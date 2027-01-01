@@ -81,7 +81,12 @@ function buildPackageDependents(): ReadonlyMap<string, ReadonlyArray<string>> {
   return map
 }
 
-const GLOBAL_DEPLOY_FILES = new Set(["bun.lock", "script/deploy-services.ts", ".github/workflows/deploy-services.yml"])
+const GLOBAL_DEPLOY_FILES = new Set([
+  "bun.lock",
+  "services/cf-base.mjs",
+  "script/deploy-services.ts",
+  ".github/workflows/deploy-services.yml",
+])
 
 function computeAffectedServices(changedFiles: ReadonlyArray<string>): ReadonlyArray<string> {
   const sharedPackageDependents = buildPackageDependents()
@@ -192,10 +197,10 @@ async function resolveDatabaseURL(dryRun: boolean): Promise<ResolvedDatabase | u
 
   if (process.env.BWF_SKIP_PSCALE !== "1") {
     const pscaleBin = Bun.which("pscale")
-    const org = process.env.BWF_PSCALE_ORG?.trim()
-    const db = process.env.BWF_PSCALE_DB?.trim()
-    const branch = process.env.BWF_PSCALE_BRANCH?.trim()
-    if (pscaleBin && org && db && branch) {
+    const org = process.env.BWF_PSCALE_ORG?.trim() || "builtbyfriends"
+    const db = process.env.BWF_PSCALE_DB?.trim() || "production"
+    const branch = process.env.BWF_PSCALE_BRANCH?.trim() || "main"
+    if (pscaleBin) {
       if (dryRun) {
         const check = Bun.spawn([pscaleBin, "org", "list"], { stdout: "ignore", stderr: "ignore" })
         if ((await check.exited) === 0) {

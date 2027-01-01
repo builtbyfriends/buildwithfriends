@@ -1,33 +1,14 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config"
-
-function requireEnv(name: string): string {
-  const value = process.env[name]?.trim()
-  if (!value) throw new Error(`Missing required environment variable: ${name}`)
-  return value
-}
+import { BWF_CF } from "../cf-base.mjs"
 
 export default defineConfig({
-  accountId: requireEnv("CLOUDFLARE_ACCOUNT_ID"),
+  accountId: BWF_CF.accountId(),
   worker: {
     name: "bwf-edge-gateway",
     entrypoint: "./src/index.ts",
-    compatibilityDate: "2026-12-20",
-    compatibilityFlags: ["nodejs_compat"],
-    observability: {
-      enabled: true,
-      // Some URLs carry sign-in tokens and OAuth codes.
-      redactQueryString: true,
-      logs: {
-        enabled: true,
-        persist: false,
-        destinations: ["bwf-axiom-logs-prod"],
-      },
-      traces: {
-        enabled: true,
-        persist: false,
-        destinations: ["bwf-axiom-traces-prod"],
-      },
-    },
+    compatibilityDate: BWF_CF.compatibilityDate,
+    compatibilityFlags: BWF_CF.compatibilityFlags,
+    observability: BWF_CF.observability,
     placement: {
       region: "aws:us-east-1",
     },
@@ -58,7 +39,7 @@ export default defineConfig({
       }),
       // The BWF GitHub App. GITHUB_APP_PRIVATE_KEY and GITHUB_APP_CLIENT_SECRET are Worker secrets;
       // GITHUB_APP_CLIENT_ID is set beside them. Without all five, GitHub routes answer "not set up".
-      GITHUB_APP_ID: bindings.text(requireEnv("GITHUB_APP_ID")),
+      GITHUB_APP_ID: bindings.text(BWF_CF.githubAppId()),
       GITHUB_APP_SLUG: bindings.text("buildwf"),
       // The Fly app bwf-voice. VOICE_SIGNING_SECRET is a Worker secret, the same value as BWF_VOICE_TOKEN_SECRET there.
       VOICE_URL: bindings.text("wss://voice.bwf.chat"),
@@ -71,7 +52,7 @@ export default defineConfig({
       KET_GATE_URL: bindings.text("https://bwf-ket-gate.buildwithfriends.workers.dev"),
       KET_GATE_REPO: bindings.text("builtbyfriends/buildwithfriends"),
       HYPERDRIVE: bindings.hyperdrive({
-        id: requireEnv("CLOUDFLARE_HYPERDRIVE_ID"),
+        id: BWF_CF.hyperdriveId(),
       }),
       OPENCODE_TENANT: bindings.durableObject({
         worker: "bwf-tenant-opencode",

@@ -1,10 +1,5 @@
 import { bindings, defineConfig, defineContainer, exports } from "cf/config"
-
-function requireEnv(name: string): string {
-  const value = process.env[name]?.trim()
-  if (!value) throw new Error(`Missing required environment variable: ${name}`)
-  return value
-}
+import { BWF_CF } from "../cf-base.mjs"
 
 const agentCliRunnerContainer = defineContainer({
   name: "bwf-agent-cli-runner-container",
@@ -15,26 +10,13 @@ const agentCliRunnerContainer = defineContainer({
 })
 
 export default defineConfig({
-  accountId: requireEnv("CLOUDFLARE_ACCOUNT_ID"),
+  accountId: BWF_CF.accountId(),
   worker: {
     name: "bwf-agent-cli-runner",
     entrypoint: "./src/index.ts",
-    compatibilityDate: "2026-12-20",
-    compatibilityFlags: ["nodejs_compat"],
-    observability: {
-      enabled: true,
-      redactQueryString: true,
-      logs: {
-        enabled: true,
-        persist: false,
-        destinations: ["bwf-axiom-logs-prod"],
-      },
-      traces: {
-        enabled: true,
-        persist: false,
-        destinations: ["bwf-axiom-traces-prod"],
-      },
-    },
+    compatibilityDate: BWF_CF.compatibilityDate,
+    compatibilityFlags: BWF_CF.compatibilityFlags,
+    observability: BWF_CF.observability,
     exports: {
       AgentCliRunnerDO: exports.durableObject({
         storage: "sqlite",

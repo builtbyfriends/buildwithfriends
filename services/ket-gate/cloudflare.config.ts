@@ -1,35 +1,19 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config"
-
-function requireEnv(name: string): string {
-  const value = process.env[name]?.trim()
-  if (!value) throw new Error(`Missing required environment variable: ${name}`)
-  return value
-}
+import { BWF_CF } from "../cf-base.mjs"
 
 export default defineConfig({
-  accountId: requireEnv("CLOUDFLARE_ACCOUNT_ID"),
+  accountId: BWF_CF.accountId(),
   worker: {
     name: "bwf-ket-gate",
     entrypoint: "./src/index.ts",
-    compatibilityDate: "2026-12-20",
-    compatibilityFlags: ["nodejs_compat"],
+    compatibilityDate: BWF_CF.compatibilityDate,
+    compatibilityFlags: BWF_CF.compatibilityFlags,
     triggers: [
       triggers.scheduled({
         schedule: "* * * * *",
       }),
     ],
-    observability: {
-      enabled: true,
-      redactQueryString: true,
-      logs: {
-        enabled: true,
-        destinations: ["bwf-axiom-logs-prod"],
-      },
-      traces: {
-        enabled: true,
-        destinations: ["bwf-axiom-traces-prod"],
-      },
-    },
+    observability: BWF_CF.observability,
     exports: {
       KetGateDO: exports.durableObject({
         storage: "sqlite",

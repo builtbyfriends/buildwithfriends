@@ -1,18 +1,13 @@
 import { bindings, defineConfig, exports } from "cf/config"
-
-function requireEnv(name: string): string {
-  const value = process.env[name]?.trim()
-  if (!value) throw new Error(`Missing required environment variable: ${name}`)
-  return value
-}
+import { BWF_CF } from "../cf-base.mjs"
 
 export default defineConfig({
-  accountId: requireEnv("CLOUDFLARE_ACCOUNT_ID"),
+  accountId: BWF_CF.accountId(),
   worker: {
     name: "bwf-qa-mailbox",
     entrypoint: "./src/index.ts",
-    compatibilityDate: "2026-12-20",
-    compatibilityFlags: ["nodejs_compat"],
+    compatibilityDate: BWF_CF.compatibilityDate,
+    compatibilityFlags: BWF_CF.compatibilityFlags,
     domains: ["qa-mailbox.bwf.chat"],
     exports: {
       MailboxDO: exports.durableObject({

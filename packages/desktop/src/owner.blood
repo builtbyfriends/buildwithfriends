@@ -1,0 +1,432 @@
+/// Read each current-state window under fresh authorization, including cache hits.
+namespace desktop
+
+/// What talks to the servers: a program, how long it takes, and the wait of a slow network.
+pub bundle Server = { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+pub struct Owner {
+    origin: str
+    issuer: str
+    key: str
+    ticket: Ticket
+    rotated: bool = false
+    persist: bool = false
+    network: NetworkMode = .Normal
+    /// The tools for developers want to know what is read and written.
+    watched: bool = false
+    notes: Vec<SyncEventRow> = []
+    /// The failure that the log said last. While there is no connection the same one comes every few seconds.
+    logged: str = ""
+}
+@derive(Copy)
+pub struct SyncFailure { status: u64, denied_read: bool = false }
+
+pub struct RequestOptions {
+    body: str = ""
+    tag: str = ""
+    method: str = ""
+}
+
+pub struct DocumentKey {
+    tenant: str
+    resource: str
+    query: str
+}
+
+pub fn Owner.request(mut owner: Owner, path: str, options: RequestOptions = RequestOptions {}) -> Answer needs { Server } fails { SyncFailure } {
+    if owner.network is .Offline { fail SyncFailure { status: 0 } }
+    let began = std.perf.now_ns()
+    let delay = owner.network.delay()
+    if delay > 0 { std.tasks.sleep(std.time.millis(delay.to_i64())) ?? () }
+    let result: std.Result<Answer, SyncFailure> = try owner.ask(path, options)
+    owner.log_answer(path, match result { .Ok(answer) => answer.status, .Err(failure) => failure.status })
+    if owner.watched {
+        let (status, payload) = match result { .Ok(answer) => (answer.status, clip_sync_payload(answer.body)), .Err(failure) => (failure.status, "") }
+        let verb = if options.method.len() > 0 { options.method.clone() } else if options.body.len() > 0 { "POST" } else { "GET" }
+        owner.note(SyncEventRow { at_ms: wall_ms(), kind: "HTTP", source: "http", detail: "${verb} ${path}", reason: if is_fault(status) { why_refused(status, payload) } else { "" }, payload, took_ms: if status > 0 { .Some((std.perf.now_ns() - began) / 1_000_000) } else { .None }, status, failed: is_fault(status) })
+    }
+    match move result { .Ok(answer) => answer, .Err(failure) => fail failure }
+}
+
+/// What isn't there yet is an answer, not a fault.
+priv fn is_fault(status: u64) -> bool { status == 0 || status >= 400 && status != 404 }
+
+/// `503, the space didn’t answer in time`: what the server says about it, when it says something.
+priv fn why_refused(status: u64, body: str) -> str {
+    if status == 0 { return "No answer" }
+    let json = parsed(body) ?? return "${status}"
+    let said = text_at(json, ["message"])
+    if said.len() == 0 { said = text_at(json, ["error"]) }
+    if said.len() == 0 { said = text_at(json, ["error", "message"]) }
+    if said.len() == 0 { "${status}" } else { "${status}, ${said}" }
+}
+
+priv fn Owner.log_answer(mut owner: Owner, path: str, status: u64) needs { std.Log } {
+    // The tools for developers break the network on purpose.
+    if !(owner.network is .Normal) { return }
+    if !is_fault(status) {
+        owner.logged = ""
+        return
+    }
+    let what = "${status} ${path_shape(path)}"
+    if owner.logged == what { return }
+    owner.logged = what.clone()
+    std.Log.warn("request failed", [.Uint("status", status), .Str("path", path_shape(path))])
+}
+
+/// A path without what it is about: ids, invite codes and the words of a search stay out of the log.
+fn path_shape(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in std.text.split(path.split("?")[0], "/") {
+        let plain = std.bytes.of_str(part).view_of().all({ b => b >= 97u8 && b <= 122u8 || b == 45u8 })
+        parts.push(if plain { part.clone() } else { "…" })
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn Owner.ask(mut owner: Owner, path: str, opts: RequestOptions) -> Answer needs { Server } fails { SyncFailure } {
+    let url = "${owner.origin}${path}"
+    let response = authorized(HttpCall { url: url.clone(), token: owner.ticket.access.clone(), tag: opts.tag.clone(), body: opts.body.clone(), method: opts.method.clone() })
+    let refreshed = false
+    if response.status == 401 && owner.ticket.refresh.len() > 0 {
+        let renewed = authorized(HttpCall { url: "${owner.issuer}/token", body: refresh_form(owner.ticket.refresh) })
+        if renewed.status == 0 || renewed.status == 429 || renewed.status >= 500 { fail SyncFailure { status: renewed.status } }
+        let ticket = ticket_in(renewed.body) ?? fail SyncFailure { status: 401 }
+        if ticket.user != owner.ticket.user { fail SyncFailure { status: 401 } }
+        if ticket.refresh.len() == 0 { ticket.refresh = owner.ticket.refresh.clone() }
+        owner.ticket = move ticket
+        owner.rotated = true
+        owner.persist = true
+        refreshed = true
+        // The server has explicitly rejected this token. Never repeat an ambiguous write.
+        response = authorized(HttpCall { url, token: owner.ticket.access.clone(), tag: opts.tag.clone(), body: opts.body.clone(), method: opts.method.clone() })
+    }
+    if response.status == 304 && opts.tag.len() > 0 && header(response, "etag") == opts.tag { return response }
+    if response.status == 403 && opts.body.len() == 0 && opts.method.len() == 0 && (path.starts_with("/t/") || path.starts_with("/api/tenants/")) {
+        fail SyncFailure { status: 403, denied_read: true }
+    }
+    if response.status == 401 && refreshed { fail SyncFailure { status: 503 } }
+    if response.status < 200 || response.status >= 300 { fail SyncFailure { status: response.status } }
+    response
+}
+
+pub fn Owner.upload_media(mut owner: Owner, tenant: str, channel: str, file: PendingFile) -> desktop.replica.Attachment needs { Server } fails { SyncFailure } {
+    if owner.network is .Offline { fail SyncFailure { status: 0 } }
+    let url = "${owner.origin}/t/${tenant}/social/media"
+    let response = authorized_upload(UploadCall { url: url.clone(), token: owner.ticket.access.clone(), file_path: file.path.clone(), filename: file.name.clone(), mime_type: file.mime_type.clone(), width: file.width, height: file.height, channel_id: channel.clone() })
+    let refreshed = false
+    if response.status == 401 && owner.ticket.refresh.len() > 0 {
+        let renewed = authorized(HttpCall { url: "${owner.issuer}/token", body: refresh_form(owner.ticket.refresh) })
+        if renewed.status == 0 || renewed.status == 429 || renewed.status >= 500 { fail SyncFailure { status: renewed.status } }
+        let ticket = ticket_in(renewed.body) ?? fail SyncFailure { status: 401 }
+        if ticket.user != owner.ticket.user { fail SyncFailure { status: 401 } }
+        if ticket.refresh.len() == 0 { ticket.refresh = owner.ticket.refresh.clone() }
+        owner.ticket = move ticket
+        owner.rotated = true
+        owner.persist = true
+        refreshed = true
+        response = authorized_upload(UploadCall { url, token: owner.ticket.access.clone(), file_path: file.path.clone(), filename: file.name.clone(), mime_type: file.mime_type.clone(), width: file.width, height: file.height, channel_id: channel.clone() })
+    }
+    if response.status == 401 && refreshed { fail SyncFailure { status: 503 } }
+    if response.status < 200 || response.status >= 300 { fail SyncFailure { status: response.status } }
+    std.json.decode<desktop.replica.Attachment>(response.body) ?? fail SyncFailure { status: 502 }
+}
+
+pub fn Owner.query(owner: Owner, tenant: str, resource: str, kind: str) -> desktop.replica.Scope {
+    desktop.replica.Scope { origin: owner.origin.clone(), user: owner.ticket.user.clone(), tenant: tenant.clone(), resource: resource.clone(), query: if kind.starts_with("/") { "1${kind}" } else { "1/${kind}" } }
+}
+
+pub fn Owner.snapshot(mut owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str, path: str) -> std.json.Value needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
+    let scope = owner.query(tenant, resource, path)
+    let old = desktop.replica.load(mut db, scope)?
+    let cached = old.position.len() > 0 && old.position == "\"${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(old.data)), .Standard)}\""
+    let answer = owner.request("/t/${tenant}${path}", RequestOptions { tag: if cached { old.position.clone() } else { "" } })?
+    let data = if answer.status == 304 { old.data.clone() } else { answer.body.clone() }
+    let tag = header(answer, "etag")
+    // The gateway streams windows above 4 MiB without a validator. An empty
+    // position forces a fresh authorized read the next time this window opens.
+    let streamed = answer.status == 200 && data.len() > 4_194_304 && tag.len() == 0
+    if answer.status != 304 && !streamed && tag != "\"${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(data)), .Standard)}\"" {
+        fail SyncFailure { status: 502 }
+    }
+    let json = parsed(data) ?? fail SyncFailure { status: 502 }
+    if path == "/social/inventory" {
+        if !array_at(json, "channels") || !array_at(json, "projects") { fail SyncFailure { status: 502 } }
+    } else if path.starts_with("/social/projects/") {
+        if text_at(json, ["projectID"]) != resource { fail SyncFailure { status: 502 } }
+        for key in ["issues", "memory", "threads", "decisions"] {
+            if !array_at(json, key) { fail SyncFailure { status: 502 } }
+        }
+    } else {
+        if !json.is_array() && !array_at(json, "data") { fail SyncFailure { status: 502 } }
+        // OpenCode may include the unfinished assistant in a message read
+        // while its deltas are still arriving. Keep the previous committed
+        // page and its tag together until the owner finalizes this step.
+        if messages_in(json).any({ message => unfinished(message) }) { return json }
+    }
+    if answer.status != 304 && (old.position != tag || old.data != data) {
+        let bytes = data.len()
+        desktop.replica.commit(mut db, scope, desktop.replica.Window { position: tag, data })?
+        owner.note(SyncEventRow { at_ms: wall_ms(), kind: "SQL", source: "database", detail: "Saved ${path}, ${sync_bytes_label(bytes)}" })
+    }
+    json
+}
+
+pub fn array_at(json: std.json.Value, key: str) -> bool {
+    if json.get_view(key) is .Some(v) { v.is_array() } else { false }
+}
+
+pub fn number_at(json: std.json.Value, key: str) -> u64 {
+    if json.get_view(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}
+
+pub fn float_at(json: std.json.Value, key: str) -> f64 {
+    if json.get_view(key) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+@derive(std.Json)
+priv struct HeadResponse { kind: str, epoch: str, head: u64, userID: str, tenantID: str, channelID: str, firstID: str = "" }
+
+/// Fetches an authenticated JSON document from `path` and commits it to SQLite if changed.
+pub fn Owner.document(mut owner: Owner, mut db: bsqlite.Database, key: DocumentKey, path: str) -> str needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
+    let scope = owner.query(key.tenant, key.resource, key.query)
+    let old = desktop.replica.load(mut db, scope)?
+    let answer = owner.request(path)?
+    let tag = "\"${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(answer.body)), .Standard)}\""
+    if old.position != tag || old.data != answer.body {
+        desktop.replica.commit(mut db, scope, desktop.replica.Window { position: tag, data: answer.body.clone() })?
+        owner.note(SyncEventRow { at_ms: wall_ms(), kind: "SQL", source: "database", detail: "Saved ${key.query}, ${sync_bytes_label(answer.body.len())}" })
+    }
+    answer.body
+}
+
+/// Reads a previously committed JSON document directly from SQLite without a network round trip.
+pub fn Owner.cached_document(owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str, query: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = owner.query(tenant, resource, query)
+    let old = desktop.replica.load(mut db, scope)?
+    if old.data.len() == 0 { return .None }
+    .Some(old.data)
+}
+
+/// Reads a locally committed chat window without a network round trip, for a space
+/// whose membership and inventory are already authorized in this session.
+pub fn Owner.cached_chat(owner: Owner, mut db: bsqlite.Database, tenant: str, channel: str) -> (Vec<desktop.replica.Message>, str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = owner.query(tenant, channel, "chat")
+    desktop.replica.load_chat(mut db, scope)?
+}
+
+/// Reads a locally committed snapshot window without a network round trip, for a space
+/// whose membership is already authorized in this session.
+pub fn Owner.cached_snapshot(owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str, path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = owner.query(tenant, resource, path)
+    let old = desktop.replica.load(mut db, scope)?
+    if old.data.len() == 0 { return .None }
+    let json = parsed(old.data) ?? return .None
+    if path == "/social/inventory" {
+        if !array_at(json, "channels") || !array_at(json, "projects") { return .None }
+    } else if path.starts_with("/social/projects/") {
+        if text_at(json, ["projectID"]) != resource { return .None }
+        for key in ["issues", "memory", "threads", "decisions"] {
+            if !array_at(json, key) { return .None }
+        }
+    } else if !json.is_array() && !array_at(json, "data") {
+        return .None
+    }
+    .Some(json)
+}
+
+/// A local row alone cannot grant read access. Ask the owner for a small
+/// authenticated head before publishing an existing window on reopen.
+pub fn Owner.cached(mut owner: Owner, mut db: bsqlite.Database, tenant: str, channel: str) -> Vec<desktop.replica.Message> needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
+    let scope = owner.query(tenant, channel, "chat")
+    let (rows, pos_str, _) = desktop.replica.load_chat(mut db, scope)?
+    let position = desktop.replica.checkpoint(pos_str) ?? return []
+    if rows.len() == 0 { return [] }
+    let response = owner.request("/t/${tenant}/social/sync/${channel}?after=head")?
+    let head = std.json.decode<HeadResponse>(response.body) ?? fail SyncFailure { status: 502 }
+    if head.kind != "head" || head.tenantID != tenant || head.channelID != channel || head.userID != owner.ticket.user { fail SyncFailure { status: 502 } }
+    if head.epoch != position.0 || head.head < position.1 || head.firstID == "" { return [] }
+    rows
+}
+
+pub fn Owner.timeline(mut owner: Owner, mut db: bsqlite.Database, tenant: str, channel: str, replace: bool) -> (Vec<desktop.replica.Message>, str, str) needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
+    let scope = owner.query(tenant, channel, "chat")
+    let old = desktop.replica.load_chat_cursor(mut db, scope)?
+    let cursor = if !replace && desktop.replica.checkpoint(old.position) is .Some(_) { "?after=${escaped(old.position)}" } else { "" }
+    let response = owner.request("/t/${tenant}/social/sync/${channel}${cursor}")?
+    let batch = std.json.decode<desktop.replica.Batch>(response.body) ?? fail SyncFailure { status: 502 }
+    let committed = desktop.replica.apply_chat_batch(mut db, scope, batch)? ?? {
+        // Never advance past a gap. Re-read a bounded, freshly authorized replacement
+        // if a delta cannot be applied to the stored rows.
+        if cursor.len() == 0 || batch.kind != "changes" { fail SyncFailure { status: 502 } }
+        let fresh = owner.request("/t/${tenant}/social/sync/${channel}")?
+        let snapshot = std.json.decode<desktop.replica.Batch>(fresh.body) ?? fail SyncFailure { status: 502 }
+        desktop.replica.apply_chat_batch(mut db, scope, snapshot)? ?? fail SyncFailure { status: 502 }
+    }
+    if committed.0 != old.position { owner.note(SyncEventRow { at_ms: wall_ms(), kind: "SQL", source: "database", detail: "Saved ${plural(batch.messages.len(), "message", "messages")}", payload: "{\"channel\":\"${channel}\",\"before\":\"${old.position}\",\"after\":\"${committed.0}\"}" }) }
+    let (rows, _, _) = desktop.replica.load_chat(mut db, scope)?
+    (rows, committed.0, committed.1)
+}
+
+priv fn messages_in(page: std.json.Value) -> Vec<std.json.Value> {
+    if page.is_array() { list_at(page, []) } else { list_at(page, ["data"]) }
+}
+
+priv fn unfinished(message: std.json.Value) -> bool {
+    if text_at(message, ["type"]) != "assistant" { return false }
+    let time = message.get_view("time") ?? return true
+    number_at(time, "completed") == 0
+}
+
+/// The answer that the bot is writing, and its last words so far.
+pub fn begun_answer(page: std.json.Value) -> Option<(str, str)> {
+    let messages = messages_in(page)
+    if messages.len() == 0 || !unfinished(messages[0]) { return .None }
+    let words = ""
+    for part in list_at(messages[0], ["content"]) { if text_at(part, ["type"]) == "text" { words = text_at(part, ["text"]) } }
+    if words.len() == 0 { return .None }
+    .Some((text_at(messages[0], ["id"]), words))
+}
+
+/// opencode asks a model again that didn’t answer. Nothing comes of that before someone connects one that does.
+pub fn waits_for_model(from: std.json.Value) -> BotState {
+    let trouble = trouble_in(from)
+    if trouble is .NoModel | .SignedOut { .Failed { trouble, why: text_at(from, ["error", "message"]) } } else { .AskedAgain }
+}
+
+/// What the bot does by the messages of a session, the newest first. `now` is what its events said.
+pub fn bot_after(page: std.json.Value, now: BotState) -> BotState {
+    let messages = messages_in(page)
+    if messages.len() == 0 { return .Quiet }
+    let last = messages[0]
+    if last.get_view("retry") is .Some(retry) { return waits_for_model(retry) }
+    if text_at(last, ["type"]) != "idle" { return if now is .Quiet | .Stopped && (text_at(last, ["type"]) == "user" || unfinished(last)) { .Thinking } else { now.clone() } }
+    match text_at(last, ["outcome"]) {
+        "failed" => .Failed { trouble: last_trouble_in(last), why: text_at(last, ["error", "message"]) }
+        "interrupted" => .Stopped
+        _ => .Quiet
+    }
+}
+
+/// The bot changed a file, or ran a command.
+pub fn has_worked(page: std.json.Value) -> bool {
+    messages_in(page).any({ m => list_at(m, ["content"]).any({ part => text_at(part, ["type"]) == "tool" && has(["shell", "edit", "write", "patch"], text_at(part, ["name"])) && text_at(part, ["state", "status"]) == "completed" }) })
+}
+
+/// The sessions of the threads that a bot started with this message.
+priv fn threads_started(message: std.json.Value) -> Vec<str> {
+    let sessions = [text_at(part, ["state", "metadata", "sessionID"]) for part in list_at(message, ["content"]) if text_at(part, ["type"]) == "tool" && text_at(part, ["name"]) == "bwf_thread_start"]
+    sessions.retain({ x => x.len() > 0 })
+    sessions
+}
+
+/// The server tells the bots about an answer in one line. For people it is a message of whoever answered, below what was asked.
+priv fn answered_question(text: str) -> Option<(str, str)> {
+    let middle = "\" answered by "
+    if !text.starts_with("Decision \"") { return .None }
+    let at = text.find(middle) ?? return .None
+    let rest = text[at + middle.len()..]
+    let end = rest.find(": ") ?? return .None
+    .Some((rest[..end].clone(), "> ${text[10..at]}\n\n${rest[end + 2..]}"))
+}
+
+priv fn is_for_model(message: std.json.Value) -> bool {
+    text_at(message, ["type"]) == "system" || text_at(message, ["role"]) == "system" || text_at(message, ["info", "role"]) == "system"
+}
+
+/// A command is two messages: what the person wrote, and what opencode makes of it for the model, which nobody wrote.
+/// `ran` is if the first one was there and the second one wasn't yet.
+pub fn is_spelled_out(message: std.json.Value, mut ran: bool) -> bool {
+    let data = message.get_view("payload") ?? message
+    if text_at(data, ["metadata", COMMAND_MARK]).len() > 0 {
+        ran = true
+        return false
+    }
+    if !ran || text_at(message, ["type"]) != "user" || text_at(data, ["metadata", "bwfAuthor", "userID"]).len() > 0 { return false }
+    ran = false
+    true
+}
+
+/// Where a message says which command it runs.
+pub const COMMAND_MARK: str = "bwfCommand"
+
+/// The messages of a session for people, and which answer is the last whole one. `with_steps` says what the bot did for each, and what it did
+/// without a word goes to the answer before it.
+pub fn session_rows(mut rows: Vec<SharedRow>, page: std.json.Value, locale: i18n.Locale = .En, with_steps: bool = false) -> str {
+    let messages = messages_in(page)
+    let completed = ""
+    messages.reverse()
+    let ran = false
+    for m in messages {
+        if text_at(m, ["type"]) == "compaction" {
+            let status = text_at(m, ["status"])
+            if status != "running" {
+                rows.push(SharedRow { id: text_at(m, ["id"]), text: if status == "failed" { i18n.t(locale, .FollowingCompactionFailed) } else { i18n.t(locale, .FollowingCompactionDone) }, created_at: if m.get_view("time") is .Some(time) { number_at(time, "created") } else { 0 }, event: true })
+            }
+            continue
+        }
+        if is_spelled_out(m, mut ran) { continue }
+        // What the server tells the model, such as a new date, is not a message of anyone.
+        if unfinished(m) || is_for_model(m) { continue }
+        let id = text_at(m, ["id"])
+        let answer = text_at(m, ["type"]) == "assistant" || text_at(m, ["info", "role"]) == "assistant" || text_at(m, ["role"]) == "assistant"
+        if text_at(m, ["type"]) == "assistant" { completed = id.clone() }
+        let author_id = text_at(m, ["metadata", "bwfAuthor", "userID"])
+        let role = text_at(m, ["metadata", "bwfAuthor", "name"])
+        if role.len() == 0 { role = text_at(m, ["info", "role"]) }
+        if role.len() == 0 { role = text_at(m, ["type"]) }
+        if role.len() == 0 { role = text_at(m, ["role"]) }
+        let model_id = text_at(m, ["model", "id"])
+        let provider_id = text_at(m, ["model", "providerID"])
+        if answer {
+            if role.len() == 0 || role == "assistant" { role = if model_id.len() > 0 { name_of_model(model_id) } else { i18n.t(locale, .ChatUnknownModel) } }
+        } else if role.len() == 0 || role == "user" {
+            role = i18n.t(locale, .FollowingRoleMember)
+        }
+        let created_at = if m.get_view("time") is .Some(time) { number_at(time, "created") } else { 0u64 }
+        let lines: Vec<str> = []
+        if text_at(m, ["text"]).len() > 0 { lines.push(text_at(m, ["text"])) }
+        for part in list_at(m, [if array_at(m, "content") { "content" } else { "parts" }]) {
+            if text_at(part, ["type"]) == "text" { lines.push(text_at(part, ["text"])) }
+        }
+        let started = threads_started(m)
+        let steps: Vec<StepRow> = if with_steps && answer { bot_steps_in(m) } else { [] }
+        if lines.len() == 0 && started.len() == 0 && steps.len() > 0 && rows.len() > 0 {
+            let last = rows.len() - 1
+            if rows[last].answer && rows[last].model_id == model_id {
+                for step in steps { rows[last].steps.push(step.clone()) }
+                continue
+            }
+        }
+        if lines.len() > 0 || started.len() > 0 || steps.len() > 0 {
+            let words = std.text.join(lines, if answer { "\n\n" } else { "\n" })
+            if !answer && author_id.len() == 0 {
+                let opened = open_envelope(words)
+                // What opencode tells the model by itself is not a message of anyone.
+                if text_at(m, ["type"]) == "synthetic" && opened.name.len() == 0 && opened.author_id.len() == 0 { continue }
+                if opened.name.len() > 0 { role = opened.name.clone() }
+                author_id = opened.author_id.clone()
+                words = opened.text.clone()
+            }
+            if !answer && answered_question(words) is .Some((name, said)) {
+                role = name.clone()
+                words = said.clone()
+            }
+            rows.push(SharedRow {
+                receipt: id.clone()
+                id
+                author_id
+                name: role
+                text: words
+                created_at
+                model_id
+                provider_id
+                answer
+                started
+                steps
+                editable: false
+            })
+        }
+    }
+    completed
+}

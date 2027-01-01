@@ -1,0 +1,714 @@
+/// What Ket runs for the code that lands: the workflows that run now, those that are over, and their logs.
+/// Everyone in the space can look at it. Nothing here starts or stops one.
+namespace desktop
+
+/// How long the card of a run stays after it is over, in seconds.
+priv const RUN_STAYS: f32 = 1.7
+/// The last lines of a part of a log that are drawn.
+priv const PART_MOST: u64 = 400
+
+@derive(Eq)
+pub struct RunStep { name: str, status: seven.RunStatus, took: Option<i64> }
+
+@derive(Eq)
+pub struct RunJob { name: str, status: seven.RunStatus, took: Option<i64>, steps: Vec<RunStep> }
+
+@derive(Eq)
+pub struct RunWorkflow {
+    /// The name of its file, which is its id in a run.
+    file: str
+    name: str
+    status: seven.RunStatus
+    /// Why it was started or skipped.
+    reason: str
+    /// The changed files that made it run.
+    matched: Vec<str>
+    /// In milliseconds, once it is over.
+    took: Option<i64>
+    /// Only of a run that is read by itself.
+    jobs: Vec<RunJob> = []
+}
+
+/// A run in the list (`Run.Summary`).
+@derive(Eq)
+pub struct RunInfo {
+    id: str
+    repo: str
+    /// The part of the repository that landed.
+    domain: str
+    /// It is about the commits after `from`, up to and with `to`.
+    from: str
+    to: str
+    title: str
+    /// In milliseconds.
+    started_at: i64
+    finished_at: Option<i64>
+    dry: bool
+    workflows: Vec<RunWorkflow>
+}
+
+/// Only one run at a time can have a lock, such as the one for a deploy.
+@derive(Eq)
+pub struct RunLock { name: str, run: str, workflow: str, since: i64, alive: bool }
+
+/// What `GET /api/tenants/:tenantID/runs` answers (`Run.List`).
+@derive(Eq)
+pub struct RunList { runs: Vec<RunInfo>, locks: Vec<RunLock> }
+
+/// What a workflow said about itself.
+@derive(Eq)
+pub struct RunNote { level: str, message: str, workflow: str, job: str, step: str }
+
+/// What `GET /api/tenants/:tenantID/runs/:runID` answers (`Run.Detail`).
+@derive(Eq)
+pub struct RunDetail { info: RunInfo, changed: Vec<str>, notes: Vec<RunNote> }
+
+/// The next part of a log, from this byte on.
+@derive(Eq)
+pub struct RunLogNews { run: str, file: str, from: u64, text: str, done: bool }
+
+/// Lines of a log that belong together.
+pub struct LogPart {
+    name: str
+    lines: Vec<str>
+    code: seven.Code
+    /// It says that something went wrong.
+    bad: bool = false
+    /// Ket says where it starts, and what it printed stands four letters in.
+    step: bool = false
+    /// Only the name of a job, above its steps.
+    job: bool = false
+}
+
+pub struct LiveRuns {
+    list: Option<RunList> = .None
+    trouble: str = ""
+    /// What the app last said that it looks at.
+    watch: str = ""
+    /// The run on the large card, and the time when it was over.
+    stage: str = ""
+    over: Option<f32> = .None
+    /// Seconds that the page moved. It stands still while the window can't be seen.
+    clock: f32 = 0.0
+    /// The run that has the page for itself, by its id, and the workflow whose log is read.
+    open: str = ""
+    file: str = ""
+    /// The person picked a check, so the page doesn't do that by itself any more.
+    chosen: bool = false
+    detail: Option<RunDetail> = .None
+    detail_trouble: str = ""
+    /// Whose log this is, and all of it so far.
+    log_run: str = ""
+    log_file: str = ""
+    lines: Vec<str> = []
+    parts: Vec<LogPart> = []
+    log_done: bool = false
+    /// How many of the lines came up on the large card.
+    risen: f32 = 0.0
+    /// The parts of the open run that aren't as they were at the start.
+    turned: Vec<str> = []
+    /// The history only has runs with one of these workflows and states, where there are any.
+    files: Vec<str> = []
+    states: Vec<seven.RunStatus> = []
+    filtering: bool = false
+}
+
+pub enum RunsAct {
+    Open(str)
+    Turn(str)
+    /// Opens the menu that narrows the history, or closes it.
+    Narrow
+    File(str)
+    State(seven.RunStatus)
+    Clear
+    Retry
+}
+
+/// A run is as good as the worst of its workflows.
+pub fn RunInfo.status(info: RunInfo) -> seven.RunStatus {
+    if info.has_flow(.Stopped) { return .Stopped }
+    if info.finished_at is .None { return .Running }
+    if info.has_flow(.Failed) { return .Failed }
+    if info.dry || info.has_flow(.Dry) { return .Dry }
+    if info.workflows.all({ x => x.status is .Skipped }) { return .Skipped }
+    .Passed
+}
+
+priv fn RunInfo.has_flow(info: RunInfo, status: seven.RunStatus) -> bool { info.workflows.any({ x => x.status == status }) }
+
+/// Those that weren't skipped.
+pub fn RunInfo.ran(info: RunInfo) -> Vec<RunWorkflow> { [x.clone() for x in info.workflows if !(x.status is .Skipped)] }
+
+/// How long this workflow usually takes: the middle of the last ten times that it went well.
+priv fn RunList.usual(list: RunList, file: str) -> Option<i64> {
+    let times: Vec<i64> = []
+    for run in list.runs {
+        for flow in run.workflows { if flow.file == file && flow.status is .Passed && flow.took is .Some(took) && times.len() < 10 { times.push(took) } }
+    }
+    if times.len() == 0 { return .None }
+    times.sort()
+    .Some(times[times.len() / 2])
+}
+
+/// How long the workflow that runs now does that already. They run one after the other.
+pub fn RunInfo.going(info: RunInfo, now: i64) -> i64 {
+    let before: i64 = 0
+    for flow in info.workflows { before += flow.took ?? 0 }
+    std.num.max(now - info.started_at - before, 0)
+}
+
+/// How far a workflow is. It never says that it is over before it is.
+pub fn RunList.flow_part(list: RunList, info: RunInfo, flow: RunWorkflow, now: i64) -> Option<f32> {
+    if !(flow.status is .Running) { return .Some(1.0) }
+    let usual = list.usual(flow.file)?
+    if usual <= 0 { return .None }
+    .Some(std.f32.min(info.going(now).to_f32() / usual.to_f32(), 0.95))
+}
+
+/// How far the run is, and how long all of it usually takes. Nobody knows when one of its workflows never went well before.
+pub fn RunList.run_part(list: RunList, info: RunInfo, now: i64) -> Option<(f32, i64)> {
+    let (whole, done): (f32, f32) = (0.0, 0.0)
+    let flows = info.ran()
+    if flows.len() == 0 { return .None }
+    for flow in flows {
+        let long = if flow.took is .Some(took) { took } else { list.usual(flow.file)? }
+        whole += long.to_f32()
+        done += long.to_f32() * list.flow_part(info, flow, now)?
+    }
+    if whole <= 0.0 { return .None }
+    .Some((done / whole, whole.to_i64()))
+}
+
+/// The job and the step that run now.
+pub fn RunDetail.doing(detail: RunDetail) -> str {
+    for flow in detail.info.workflows {
+        if !(flow.status is .Running) { continue }
+        for job in flow.jobs {
+            if !(job.status is .Running) { continue }
+            if job.steps.find_index({ x => x.status is .Running }) is .Some(at) { return "${job.name} · ${job.steps[at].name}" }
+        }
+    }
+    // Between two steps nothing runs for a moment, and then the last one stays.
+    let last = ""
+    for flow in detail.info.workflows { for job in flow.jobs { for step in job.steps { last = "${job.name} · ${step.name}" } } }
+    last
+}
+
+// -- What the page looks at -------------------------------------------------------------------
+
+/// What the list says about a run.
+pub fn App.run_info(s: App, id: str) -> Option<RunInfo> {
+    let .Some(list) = s.changes.runs.list else { return .None }
+    let at = list.runs.find_index({ x => x.id == id })?
+    .Some(list.runs[at].clone())
+}
+
+/// How many runs go on now.
+pub fn App.runs_now(s: App) -> u64 { if s.changes.runs.list is .Some(list) { list.runs.filter({ x => x.status() is .Running }).len() } else { 0 } }
+
+/// The window's loop calls this on every turn, with the seconds since the last one. True when something moved.
+pub fn App.follow_runs(mut s: App, passed: f32) -> bool {
+    let here = s.place == CHANGES && s.has_changes() && s.account is .Some(_)
+    let (run, file) = s.run_in_sight()
+    let watch = if !here { "" } else if run.len() > 0 || s.changes.page is .Main || s.runs_now() > 0 { "closely\n${run}\n${file}" } else { "now and then" }
+    if watch != s.changes.runs.watch {
+        s.changes.runs.watch = watch.clone()
+        s.command("runs_watch", watch)
+    }
+    if !here || s.changes.runs.stage.len() == 0 { return false }
+    s.changes.runs.clock += std.f32.min(passed, 0.1)
+    // Lines come in parts, and go up one after the other until the next part is here.
+    let lines = s.changes.runs.lines.len().to_f32()
+    let left = lines - s.changes.runs.risen
+    if left > 0.0 { s.changes.runs.risen = if left > 60.0 { lines - 12.0 } else { std.f32.min(s.changes.runs.risen + std.f32.min(passed, 0.1) * std.f32.max(left / 1.2, 5.0), lines) } }
+    if s.changes.runs.over is .Some(at) && s.changes.runs.clock - at >= RUN_STAYS {
+        s.changes.runs.stage = ""
+        s.changes.runs.over = .None
+        return true
+    }
+    s.changes.runs.over is .Some(_) || left > 0.0
+}
+
+/// The run that the page is about: the one that has it for itself, or that of the open change.
+pub fn App.run_at_hand(s: App) -> str { if s.open_info() is .Some(info) { info.run } else if s.changes.page is .Run { s.changes.runs.open.clone() } else { "" } }
+
+/// That run, and the workflow whose log is read.
+priv fn App.run_in_sight(s: App) -> (str, str) {
+    let run = s.run_at_hand()
+    // A summary only has the log of what runs now.
+    let reads = run.len() > 0 && (s.changes.open.len() == 0 || s.changes.tab is .Checks || s.changes.runs.stage == run)
+    (run, if reads { s.changes.runs.file.clone() } else { "" })
+}
+
+/// The run at hand is on the large card while it goes on, and a moment longer.
+fn App.take_stage(mut s: App) {
+    let run = s.run_at_hand()
+    if s.changes.runs.stage.len() > 0 && s.changes.runs.stage != run {
+        s.changes.runs.stage = ""
+        s.changes.runs.over = .None
+    }
+    let .Some(info) = s.run_info(run) else { return }
+    if info.status() is .Running { s.changes.runs.stage = run } else if s.changes.runs.stage == run && s.changes.runs.over is .None { s.changes.runs.over = .Some(s.changes.runs.clock) }
+}
+
+pub fn App.hear_runs(mut s: App, list: RunList) {
+    s.changes.runs.trouble = ""
+    if s.changes.runs.list == .Some(list.clone()) { return }
+    let went = s.runs_going()
+    s.changes.runs.list = .Some(list.clone())
+    // Something new landed, or the checks of something are over.
+    if s.changes.list is .Some(_) && s.runs_going() != went { s.command("changes_refresh", "") }
+    s.settle_changes()
+    s.take_stage()
+}
+
+priv fn App.runs_going(s: App) -> Vec<str> { if s.changes.runs.list is .Some(list) { [x.id.clone() for x in list.runs if x.finished_at is .None] } else { [] } }
+
+/// The list of changes comes less often than that of the runs, so what it calls checking can be over already.
+fn App.settle_changes(mut s: App) {
+    let .Some(runs) = s.changes.runs.list else { return }
+    let .Some(list) = s.changes.list.clone() else { return }
+    for i in 0..list.changes.len() {
+        if !(list.changes[i].status is .Checking) { continue }
+        let .Some(at) = runs.runs.find_index({ x => x.id == list.changes[i].run }) else { continue }
+        if runs.runs[at].verdict() is .Some(status) { list.changes[i].status = status }
+    }
+    s.changes.list = .Some(move list)
+}
+
+/// What a run that is over says about its changes. The code can be fine when bringing it somewhere failed.
+pub fn RunInfo.verdict(info: RunInfo) -> Option<seven.ChangeStatus> {
+    if info.finished_at is .None || info.dry { return .None }
+    let checks: Vec<seven.RunStatus> = [x.status for x in info.workflows if !x.ships()]
+    .Some(if checks.any({ x => x is .Failed }) { .Failed } else if checks.any({ x => x is .Passed }) { .Passed } else { .Merged })
+}
+
+/// It brings the code somewhere, and doesn't check it.
+pub fn RunWorkflow.ships(flow: RunWorkflow) -> bool { flow.file.starts_with("deploy") || flow.file.starts_with("release") || flow.file.starts_with("publish") }
+
+pub fn App.hear_run(mut s: App, detail: RunDetail) {
+    if detail.info.id != s.run_at_hand() { return }
+    s.changes.runs.detail_trouble = ""
+    s.changes.runs.detail = .Some(detail.clone())
+    if s.changes.runs.chosen { return }
+    // What runs now or went wrong is why someone looks.
+    let lines = s.checks_here()
+    if s.check_shown(lines) is .Some(at) && lines[at].after is .Some((f, _)) { s.changes.runs.file = detail.info.workflows[f].file.clone() }
+}
+
+pub fn App.hear_run_log(mut s: App, news: RunLogNews) {
+    if news.from == 0 {
+        s.changes.runs.lines = []
+        s.changes.runs.parts = []
+        s.changes.runs.risen = 0.0
+    } else if s.changes.runs.log_run != news.run || s.changes.runs.log_file != news.file { return }
+    s.changes.runs.log_run = news.run.clone()
+    s.changes.runs.log_file = news.file.clone()
+    s.changes.runs.log_done = news.done
+    let came: Vec<str> = [line.clone() for line in news.text.lines()]
+    read_log(mut s.changes.runs.parts, mut s.changes.runs.lines, came)
+}
+
+priv fn log_part(name: str) -> LogPart { LogPart { name: name.clone(), lines: [], code: seven.Code.new("", "") } }
+
+/// What stands before a mark, or all of it.
+priv fn until(text: str, mark: str) -> str { try { text[..std.text.find(text, mark)?].clone() } catch { std.NotFound { .. } => text.clone() } }
+
+/// The part that starts with a line of Ket's own, such as "=== [check] job: typecheck ===" or "  [run:bash] Lint (cwd: packages/app)". A step that fails has no mark, and one that can't start is "  [FAIL] Lint: Why".
+fn part_of_ket(line: str) -> Option<LogPart> {
+    let end = try { std.text.find(line, "] ")? } catch { std.NotFound { .. } => return .None }
+    let rest = line[end + 2..].clone()
+    if line.starts_with("=== [") && rest.starts_with("job: ") && rest.ends_with(" ===") { return .Some(LogPart { job: true, ..log_part(rest[5..rest.len() - 4].clone()) }) }
+    // The workflow itself says something, such as why it can't start. That belongs to no step.
+    if line.starts_with("[workflow:") { return .Some(LogPart { lines: [rest.clone()], bad: rest.starts_with("ERROR"), ..log_part("") }) }
+    if !line.starts_with("  [") { return .None }
+    let tag = line[3..end]
+    if tag == "FAIL" {
+        let name = until(rest, ": ")
+        return .Some(LogPart { lines: if name.len() < rest.len() { [rest[name.len() + 2..].clone()] } else { [] }, bad: true, step: true, ..log_part(name) })
+    }
+    let name = if tag.starts_with("run:") { until(rest, " (cwd: ") } else if tag == "composite" { until(rest, " (./") } else if tag == "skip" || tag.starts_with("shim:") { rest } else { return .None }
+    .Some(LogPart { step: true, ..log_part(name) })
+}
+
+/// Adds lines to the parts of a log, and to `shown`, the lines on the large card. Only the parts that get some are made again.
+fn read_log(mut parts: Vec<LogPart>, mut shown: Vec<str>, lines: [str]) {
+    let from = std.num.max(parts.len(), 1) - 1
+    for raw in lines {
+        if part_of_ket(raw) is .Some(part) {
+            // An empty line stands before each job.
+            if part.job && parts.len() > 0 {
+                let last = parts.len() - 1
+                while parts[last].lines.len() > 0 && parts[last].lines[parts[last].lines.len() - 1].len() == 0 { let _ = parts[last].lines.pop() ?? "" }
+            }
+            if part.name.len() > 0 { shown.push("::group::${part.name}") }
+            // Which lock it waits for is only of interest while it does.
+            if part.name.len() == 0 && !part.bad {
+                shown.push(part.lines[0].clone())
+                continue
+            }
+            for line in part.lines { shown.push(if part.bad { "::error::${line}" } else { line.clone() }) }
+            parts.push(part)
+            continue
+        }
+        if parts.len() == 0 && raw.len() == 0 { continue }
+        let step = parts.len() > 0 && parts[parts.len() - 1].step
+        let inner = if step && raw.starts_with("    ") { raw[4..].clone() } else { raw.clone() }
+        let line = if step && inner.starts_with("[err] ") { inner[6..].clone() } else { inner }
+        // The end of a group says nothing on the card.
+        if !line.starts_with("::endgroup::") { shown.push(line.clone()) }
+        if line.starts_with("::endgroup::") {
+            // What comes next belongs to nothing, or still to its step.
+            if !step { parts.push(log_part("")) }
+            continue
+        }
+        if line.starts_with("::group::") {
+            if step { parts[parts.len() - 1].lines.push(line[9..].clone()) } else { parts.push(log_part(line[9..].clone())) }
+            continue
+        }
+        if parts.len() == 0 || parts[parts.len() - 1].job { parts.push(log_part("")) }
+        let last = parts.len() - 1
+        if line.starts_with("::error") { parts[last].bad = true }
+        parts[last].lines.push(if line.starts_with("::error") || line.starts_with("::warning") || line.starts_with("::notice") { seven.after_mark(line).clone() } else { line.clone() })
+    }
+    for i in from..parts.len() {
+        let all = parts[i].lines.len()
+        parts[i].code = seven.Code.new("", std.text.join([parts[i].lines[k].clone() for k in all - std.num.min(all, PART_MOST)..all], "\n")).copies(std.text.join(parts[i].lines, "\n"))
+    }
+}
+
+/// The steps of the job with this name, or of all of them.
+priv fn steps_of_jobs(jobs: [RunJob], name: str) -> Vec<RunStep> {
+    let steps: Vec<RunStep> = []
+    for job in jobs { if name.len() == 0 || job.name == name { for step in job.steps { steps.push(step.clone()) } } }
+    steps
+}
+
+/// The parts of a log that were written by a step that failed, or by the last step inside of it. The log itself doesn't say that a step failed.
+priv fn failed_parts(parts: [LogPart], jobs: [RunJob]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let steps = steps_of_jobs(jobs, "")
+    let failing = false
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.job {
+            steps = steps_of_jobs(jobs, part.name)
+            failing = false
+            continue
+        }
+        if part.name.len() == 0 { continue }
+        if steps.find_index({ x => x.name == part.name }) is .Some(at) {
+            failing = steps[at].status is .Failed
+            if failing { found.push(i) }
+        } else if failing && part.lines.len() > 0 { found[found.len() - 1] = i }
+    }
+    found
+}
+
+pub fn LogPart.hidden(part: LogPart) -> u64 { part.lines.len() - std.num.min(part.lines.len(), PART_MOST) }
+
+/// The runs that fit what the person wants to see, by where they are in the list.
+pub fn App.run_history(s: App) -> Vec<u64> {
+    let .Some(list) = s.changes.runs.list else { return [] }
+    let runs = s.changes.runs
+    [i for i in 0..list.runs.len() if runs.wants(list.runs[i])]
+}
+
+/// Both have to be true of the same workflow. A run that did nothing of its own is what its workflows are.
+priv fn LiveRuns.wants(runs: LiveRuns, info: RunInfo) -> bool {
+    if runs.files.len() == 0 && runs.states.len() == 0 { return true }
+    info.workflows.any({ x => (runs.files.len() == 0 || has(runs.files, x.file)) && (runs.states.len() == 0 || runs.states.any({ y => y == x.status })) })
+}
+
+/// The next run with a page starts as if nobody opened anything in it.
+fn App.leave_run(mut s: App) {
+    s.changes.runs.open = ""
+    s.changes.runs.file = ""
+    s.changes.check = ""
+    s.changes.runs.stage = ""
+    s.changes.runs.over = .None
+    s.changes.runs.chosen = false
+    s.changes.runs.detail = .None
+    s.changes.runs.detail_trouble = ""
+    s.changes.runs.turned = []
+}
+
+pub fn App.runs_act(mut s: App, move act: RunsAct) {
+    match move act {
+        .Open(id) => {
+            // Its change says more about it than the run alone.
+            let own = if s.changes.list is .Some(list) { [x.id.clone() for x in list.changes if x.run == id] } else { [] }
+            if own.len() == 1 {
+                s.show_change(own[0])
+                s.changes.tab = .Checks
+                return
+            }
+            if s.changes.open.len() > 0 {
+                s.close_change()
+                s.command("change_open", "")
+            }
+            s.leave_run()
+            s.changes.page = .Run
+            s.changes.runs.open = id.clone()
+            s.take_stage()
+        }
+        .Turn(part) => if has(s.changes.runs.turned, part) { s.changes.runs.turned.retain({ x => x != part }) } else { s.changes.runs.turned.push(part) }
+        .Narrow => s.changes.runs.filtering = !s.changes.runs.filtering
+        .File(file) => if has(s.changes.runs.files, file) { s.changes.runs.files.retain({ x => x != file }) } else { s.changes.runs.files.push(file) }
+        .State(state) => if s.changes.runs.states.any({ x => x == state }) { s.changes.runs.states.retain({ x => x != state }) } else { s.changes.runs.states.push(state) }
+        .Clear => {
+            s.changes.runs.files = []
+            s.changes.runs.states = []
+            s.changes.runs.filtering = false
+        }
+        .Retry => {
+            s.changes.runs.trouble = ""
+            s.changes.runs.detail_trouble = ""
+            s.changes.runs.watch = ""
+        }
+    }
+}
+
+// -- The checks, before and after ----------------------------------------------------------------
+
+/// A line of the table: a check, how it went on the author's computer, and how it went on the main branch.
+@derive(Eq)
+pub struct CheckLine {
+    key: str
+    name: str
+    /// Which of the author's checks it is.
+    before: Option<u64> = .None
+    /// The workflow and the job of the run, by where they are in it, and the step when only that one is meant.
+    after: Option<(u64, u64)> = .None
+    step: str = ""
+    /// It isn't from a run, but it is one that Ket kept with the change.
+    kept: Option<u64> = .None
+}
+
+/// Every check once. What the author ran stands next to the job or the step with the same name.
+pub fn check_lines(before: [ChangeCheck], kept: [ChangeCheck], run: Option<RunDetail>) -> Vec<CheckLine> {
+    let lines: Vec<CheckLine> = []
+    let used: Vec<(u64, u64)> = []
+    for i in 0..before.len() {
+        let line = CheckLine { key: "before/${i}", name: before[i].name.clone(), before: .Some(i) }
+        if run is .Some(detail) { for f in 0..detail.info.workflows.len() { for j in 0..detail.info.workflows[f].jobs.len() {
+            let job = detail.info.workflows[f].jobs[j]
+            if line.after is .Some(_) { continue }
+            if same_name(job.name, line.name) || same_name(detail.info.workflows[f].name, line.name) && detail.info.workflows[f].jobs.len() == 1 {
+                line.after = .Some((f, j))
+                used.push((f, j))
+            } else if job.steps.find_index({ x => same_name(x.name, line.name) }) is .Some(k) {
+                line.after = .Some((f, j))
+                line.step = job.steps[k].name.clone()
+            }
+        } } }
+        lines.push(line)
+    }
+    if run is .Some(detail) { for f in 0..detail.info.workflows.len() {
+        let flow = detail.info.workflows[f]
+        if flow.status is .Skipped { continue }
+        // Before its first job starts, and in a dry run, a workflow has none.
+        if flow.jobs.len() == 0 { lines.push(CheckLine { key: "after/${flow.file}", name: flow.name.clone(), after: .Some((f, 0)) }) }
+        for j in 0..flow.jobs.len() { if !used.any({ x => x == (f, j) }) { lines.push(CheckLine { key: "after/${flow.file}/${j}", name: if flow.jobs.len() == 1 { flow.name.clone() } else { "${flow.name}: ${flow.jobs[j].name}" }, after: .Some((f, j)) }) } }
+    } }
+    // Ket kept these itself, where it had no run.
+    if run is .None { for i in 0..kept.len() { if lines.find_index({ x => same_name(x.name, kept[i].name) }) is .Some(at) { lines[at].kept = .Some(i) } else { lines.push(CheckLine { key: "kept/${i}", name: kept[i].name.clone(), kept: .Some(i) }) } } }
+    lines
+}
+
+priv fn same_name(a: str, b: str) -> bool { plain_name(a) == plain_name(b) }
+
+/// "ts:lint" on the author's computer is the step "Lint" on the main branch.
+priv fn plain_name(name: str) -> str {
+    let out = ""
+    let words = name.split(":")
+    let low = std.text.lower(words[words.len() - 1])
+    for i in 0..low.len() { if low.byte(i) >= 'a' && low.byte(i) <= 'z' || low.byte(i) >= '0' && low.byte(i) <= '9' { out.push(low[i..i + 1]) } }
+    out
+}
+
+/// How it went on the main branch, and how long it took.
+pub fn CheckLine.outcome(line: CheckLine, run: Option<RunDetail>, kept: [ChangeCheck]) -> Option<(seven.RunStatus, Option<i64>)> {
+    if line.kept is .Some(i) { return .Some((if kept[i].passed { .Passed } else { .Failed }, .Some(kept[i].took))) }
+    let .Some((f, j)) = line.after else { return .None }
+    let .Some(detail) = run else { return .None }
+    let flow = detail.info.workflows[f]
+    if j >= flow.jobs.len() { return .Some((flow.status, flow.took)) }
+    let job = flow.jobs[j]
+    if job.steps.find_index({ x => x.name == line.step }) is .Some(k) { .Some((job.steps[k].status, job.steps[k].took)) } else { .Some((job.status, job.took)) }
+}
+
+/// It is about a workflow that brings the code somewhere.
+pub fn CheckLine.ships(line: CheckLine, run: Option<RunDetail>) -> bool { line.after is .Some((f, _)) && run is .Some(detail) && detail.info.workflows[f].ships() }
+
+/// The lines of the table that shows.
+pub fn App.checks_here(s: App) -> Vec<CheckLine> {
+    let run: Option<RunDetail> = if s.changes.runs.detail is .Some(x) && x.info.id == s.run_at_hand() { s.changes.runs.detail.clone() } else { .None }
+    if s.changes.detail is .Some(change) && s.changes.open.len() > 0 {
+        let before: Vec<ChangeCheck> = if change.source.landing is .Some(x) { x.checks.clone() } else { [] }
+        return check_lines(before, change.source.checks, run)
+    }
+    check_lines([], [], run)
+}
+
+/// The line whose log shows: what the person picked, or what went wrong, or what runs now, or the first one.
+pub fn App.check_shown(s: App, lines: [CheckLine]) -> Option<u64> {
+    if lines.len() == 0 { return .None }
+    if lines.find_index({ x => x.key == s.changes.check }) is .Some(at) { return .Some(at) }
+    let kept: Vec<ChangeCheck> = if s.changes.detail is .Some(change) { change.source.checks.clone() } else { [] }
+    for wanted in [seven.RunStatus.Failed, .Stopped, .Running] { for i in 0..lines.len() { if lines[i].outcome(s.changes.runs.detail, kept) is .Some(x) && x.0 == wanted { return .Some(i) } } }
+    .Some(0)
+}
+
+/// Reads the log of the workflow that this line of the table is about.
+fn App.pick_check(mut s: App, key: str) {
+    let lines = s.checks_here()
+    let at = lines.find_index({ x => x.key == key }) ?? return
+    let .Some(detail) = s.changes.runs.detail else { return }
+    if lines[at].after is .Some((f, _)) {
+        s.changes.runs.chosen = true
+        s.changes.runs.file = detail.info.workflows[f].file.clone()
+    }
+}
+
+/// The parts of a log that a job wrote, step by step: the name of the step and its parts. `None` has what stands before the first step.
+pub fn log_of_job(parts: [LogPart], job: RunJob, only: bool) -> Vec<(Option<u64>, Vec<u64>)> {
+    let found: Vec<(Option<u64>, Vec<u64>)> = [(.None, [])]
+    let own = !parts.any({ x => x.job })
+    for i in 0..parts.len() {
+        if parts[i].job {
+            own = parts[i].name == job.name || only
+            continue
+        }
+        if !own { continue }
+        // A step can be made of others, whose names aren't those of the job.
+        if parts[i].step && job.steps.find_index({ x => x.name == parts[i].name }) is .Some(k) && !found.any({ x => x.0 == .Some(k) }) { found.push((.Some(k), [])) }
+        let last = found.len() - 1
+        found[last].1.push(i)
+    }
+    found
+}
+
+// -- What bwf.chat says -----------------------------------------------------------------------
+
+priv fn run_status(name: str) -> seven.RunStatus {
+    match name {
+        "running" => .Running
+        "success" => .Passed
+        "failure" => .Failed
+        "dry_run" => .Dry
+        "stopped" => .Stopped
+        _ => .Skipped
+    }
+}
+
+/// None when it isn't there, which means that it isn't over.
+priv fn maybe_at(v: std.json.Value, name: str) -> Option<i64> { .Some(u64_at(v, [name.clone()])?.to_i64()) }
+
+priv fn run_info(v: std.json.Value) -> Option<RunInfo> {
+    let id = text_at(v, ["id"])
+    if id.len() == 0 { return .None }
+    .Some(RunInfo {
+        id
+        repo: text_at(v, ["repo"])
+        domain: text_at(v, ["domain"])
+        from: text_at(v, ["from"])
+        to: text_at(v, ["to"])
+        title: text_at(v, ["title"])
+        started_at: maybe_at(v, "startedAt") ?? 0
+        finished_at: maybe_at(v, "finishedAt")
+        dry: yes_at(v, "dryRun")
+        workflows: [RunWorkflow {
+            file: text_at(x, ["file"])
+            name: text_at(x, ["name"])
+            status: run_status(text_at(x, ["status"]))
+            reason: text_at(x, ["reason"])
+            matched: [y.as_str() ?? "" for y in list_at(x, ["matched"])]
+            took: maybe_at(x, "durationMs")
+            jobs: [RunJob {
+                name: text_at(y, ["name"])
+                status: run_status(text_at(y, ["status"]))
+                took: maybe_at(y, "durationMs")
+                steps: [RunStep { name: text_at(z, ["name"]), status: run_status(text_at(z, ["status"])), took: maybe_at(z, "durationMs") } for z in list_at(y, ["steps"])]
+            } for y in list_at(x, ["jobs"])]
+        } for x in list_at(v, ["workflows"])]
+    })
+}
+
+pub fn decode_run_list(body: str) -> Option<RunList> {
+    let root = parsed(body)?
+    if root.get_view("runs") is .None { return .None }
+    let runs: Vec<RunInfo> = []
+    for item in list_at(root, ["runs"]) { runs.push(run_info(item)?) }
+    .Some(RunList { runs, locks: [RunLock { name: text_at(x, ["name"]), run: text_at(x, ["run"]), workflow: text_at(x, ["workflow"]), since: maybe_at(x, "since") ?? 0, alive: yes_at(x, "alive") } for x in list_at(root, ["locks"])] })
+}
+
+pub fn decode_run(body: str) -> Option<RunDetail> {
+    let root = parsed(body)?
+    .Some(RunDetail {
+        info: run_info(root)?
+        changed: [x.as_str() ?? "" for x in list_at(root, ["changedPaths"])]
+        notes: [RunNote { level: text_at(x, ["level"]), message: text_at(x, ["message"]), workflow: text_at(x, ["workflow"]), job: text_at(x, ["job"]), step: text_at(x, ["step"]) } for x in list_at(root, ["annotations"])]
+    })
+}
+
+test "a log of Ket falls into its steps" {
+    let parts: Vec<LogPart> = []
+    let shown: Vec<str> = []
+    read_log(mut parts, mut shown, ["[workflow:check] acquired concurrency lock 'check-main'", "", "=== [check] job: typecheck ===", "  [composite] Setup Bun (./.github/actions/setup-bun)", "  [shim:actions/setup-node] Setup Node", "    v1", "  [run:bash] Lint (cwd: packages/app)", "    ::group::Names"])
+    read_log(mut parts, mut shown, ["    ::endgroup::", "    [err] ::error file=a.ts,line=1::Pear is missing", "      [FAIL] a test of its own", "  [skip] Deploy", "  [FAIL] Upload: No such action", "", "=== [check] job: unit (linux) ==="])
+    assert [x.name.clone() for x in parts] == ["typecheck", "Setup Bun", "Setup Node", "Lint", "Deploy", "Upload", "unit (linux)"]
+    assert shown[0] == "acquired concurrency lock 'check-main'"
+    assert parts[0].job
+    assert parts[3].lines == ["Names", "Pear is missing", "  [FAIL] a test of its own"]
+    assert parts[3].bad
+    assert !parts[4].bad
+    assert parts[5].lines == ["No such action"]
+    assert parts[5].bad
+}
+
+test "the step that failed is found in the log, also inside of another one" {
+    let steps: Vec<RunStep> = [RunStep { name: "Setup", status: .Failed, took: .None }, RunStep { name: "Lint", status: .Skipped, took: .None }]
+    let jobs = [RunJob { name: "typecheck", status: .Failed, took: .None, steps }]
+    let parts: Vec<LogPart> = []
+    let shown: Vec<str> = []
+    read_log(mut parts, mut shown, ["=== [check] job: other ===", "  [run:bash] Setup", "=== [check] job: typecheck ===", "  [composite] Setup (./setup)", "  [run:bash] Install", "    Broken", "  [skip] Lint"])
+    assert failed_parts(parts, jobs) == [4]
+}
+
+test "a log with groups of its own falls into them" {
+    let parts: Vec<LogPart> = []
+    let shown: Vec<str> = []
+    read_log(mut parts, mut shown, ["::group::Lint", "    let a = 1", "::error file=a.ts::No", "::endgroup::", "done"])
+    assert [x.name.clone() for x in parts] == ["Lint", ""]
+    assert parts[0].lines == ["    let a = 1", "No"]
+    assert parts[0].bad
+    assert parts[1].lines == ["done"]
+}
+
+priv fn a_flow(name: str, status: seven.RunStatus, move jobs: Vec<RunJob>) -> RunWorkflow { RunWorkflow { file: "${name}.yml", name: name.clone(), status, reason: "", matched: [], took: .None, jobs } }
+
+test "what the author checked stands next to what ran on main" {
+    let steps: Vec<RunStep> = [RunStep { name: "Lint", status: .Passed, took: .Some(900) }, RunStep { name: "Typecheck", status: .Failed, took: .Some(3_000) }]
+    let info = RunInfo { id: "r", repo: "", domain: "", from: "", to: "", title: "", started_at: 0, finished_at: .Some(1), dry: false, workflows: [
+        a_flow("check", .Failed, [RunJob { name: "types and lint", status: .Failed, took: .None, steps }])
+        a_flow("unit tests", .Passed, [RunJob { name: "linux", status: .Passed, took: .None, steps: [] }, RunJob { name: "macos", status: .Passed, took: .None, steps: [] }])
+        a_flow("release", .Skipped, [])
+    ] }
+    let run: Option<RunDetail> = .Some(RunDetail { info, changed: [], notes: [] })
+    let before = [ChangeCheck { name: "ts:lint", command: "", passed: true, took: 1, log: "" }, ChangeCheck { name: "blood", command: "", passed: true, took: 1, log: "" }]
+    let lines = check_lines(before, [], run)
+    assert [x.name.clone() for x in lines] == ["ts:lint", "blood", "check", "unit tests: linux", "unit tests: macos"]
+    assert lines[0].step == "Lint"
+    assert lines[0].outcome(run, []) == .Some((.Passed, .Some(900)))
+    assert lines[1].outcome(run, []) is .None
+    assert lines[2].outcome(run, []) is .Some(x) && x.0 is .Failed
+}
+
+test "a run that is over says how its changes are" {
+    let run: fn(Vec<RunWorkflow>, bool) -> RunInfo = { flows, over => RunInfo { id: "r", repo: "r", domain: "app", from: "a", to: "b", title: "t", started_at: 1, finished_at: if over { .Some(2) } else { .None }, dry: false, workflows: flows.clone() } }
+    assert run([a_flow("check", .Passed, []), a_flow("deploy-services", .Failed, [])], true).verdict() == .Some(.Passed)
+    assert run([a_flow("check", .Failed, [])], true).verdict() == .Some(.Failed)
+    assert run([a_flow("check", .Skipped, [])], true).verdict() == .Some(.Merged)
+    assert run([a_flow("check", .Passed, [])], false).verdict() is .None
+}

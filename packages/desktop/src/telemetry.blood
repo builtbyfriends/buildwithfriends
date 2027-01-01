@@ -1,0 +1,777 @@
+/// Non-blocking desktop telemetry client, always-on 60s redacted action ring, and bsqlite-spooled flusher.
+/// Events follow the Glean-lite schema in `packages/schema/src/telemetry.ts` (`telemetry_schema.blood`)
+/// and ship to `POST /api/telemetry` on the Edge Gateway.
+namespace desktop
+
+priv const TELEMETRY_RING_CAP: u64 = 512
+priv const TELEMETRY_RING_WINDOW_NS: u64 = 60_000_000_000
+priv const TELEMETRY_SLOW_FRAME_TOTAL_NS: u64 = 50_000_000
+priv const TELEMETRY_SLOW_COOLDOWN_NS: u64 = 2_000_000_000
+priv const TELEMETRY_HANG_WORK_NS: u64 = 128_000_000
+priv const TELEMETRY_HANG_TOTAL_NS: u64 = 250_000_000
+priv const TELEMETRY_PERMAHANG_NS: u64 = 5_000_000_000
+priv const TELEMETRY_HANG_COOLDOWN_NS: u64 = 5_000_000_000
+priv const TELEMETRY_PERF_INTERVAL_NS: u64 = 30_000_000_000
+priv const TELEMETRY_HEALTH_INTERVAL_NS: u64 = 300_000_000_000
+priv const TELEMETRY_RAGE_WINDOW_NS: u64 = 1_000_000_000
+priv const TELEMETRY_RETRY_WINDOW_NS: u64 = 5_000_000_000
+priv const TELEMETRY_FLUSH_INTERVAL_NS: u64 = 5_000_000_000
+priv const TELEMETRY_ERROR_FLUSH_NS: u64 = 1_000_000_000
+priv const TELEMETRY_POLL_MS: i64 = 250
+priv const TELEMETRY_MAX_SPOOL_ROWS: u64 = 5_000
+
+@derive(Eq)
+pub struct TelemetryTarget {
+    gateway_url: str = ""
+    access_token: str = ""
+}
+
+pub enum TelemetryAsk {
+    Bind(TelemetryTarget)
+    Record { severity: str, payload: str }
+    Flush
+}
+
+/// Redacted `Msg` transition recorded in `on()` and drained by `TelemetryClient` each frame.
+pub struct TelemetryStep {
+    tag: str
+    view: str
+    error_code: str = ""
+}
+
+/// Redacted action entry kept in memory for the last 60s (never carries user text, paths, or secrets).
+pub struct ActionEntry {
+    mono_ns: u64
+    msg_tag: str
+    view: str
+}
+
+/// UI-thread telemetry recorder: zero disk I/O, zero network, bounded non-blocking channel.
+pub struct TelemetryClient {
+    enabled: bool = true
+    session_id: str = ""
+    started_ns: u64 = 0
+    ring: Vec<ActionEntry> = []
+    last_view: str = ""
+    view_entered_ns: u64 = 0
+    last_msg_tag: str = ""
+    last_action_tag: str = ""
+    last_action_ns: u64 = 0
+    action_repeat: u64 = 0
+    last_retry_ns: u64 = 0
+    retry_repeat: u64 = 0
+    actions_count: u64 = 0
+    frustration_count: u64 = 0
+    errors_count: u64 = 0
+    dropped_debug: u64 = 0
+    dropped_error: u64 = 0
+    last_slow_ns: u64 = 0
+    last_hang_ns: u64 = 0
+    last_health_ns: u64 = 0
+    perf_window_ns: u64 = 0
+    perf_frames: u64 = 0
+    perf_dropped: u64 = 0
+    perf_hitch_us: u64 = 0
+    perf_max_work_us: u64 = 0
+    perf_max_input_us: u64 = 0
+    last_link: Link = .Connecting
+    link_lost_ns: u64 = 0
+    last_voice_quality_ns: u64 = 0
+    voice_min_mos: f64 = 5.0
+    trace_hi: u64 = 0x517cc1b727220a95u64
+    trace_lo: u64 = 0x9e3779b97f4a7c15u64
+    span_seq: u64 = 1
+    active_trace_id: str = ""
+    active_span_id: str = ""
+    expired_providers: Vec<str> = []
+}
+
+pub fn telemetry_platform() -> str {
+    match std.os.target() {
+        .MacOs => "macos-arm64"
+        .Linux => "linux-x64"
+        .Windows => "windows-x64"
+        _ => "macos-arm64"
+    }
+}
+
+pub fn telemetry_session_id() -> str needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(16)) {
+        .Ok(bytes) => "ses_${std.text.to_hex(bytes)}"
+        .Err(_) => "ses_fallback"
+    }
+}
+
+pub fn TelemetryClient.new(asks: std.sync.Channel<TelemetryAsk>, session_id: str, now_ms: i64, mono_ns: u64, enabled: bool) -> TelemetryClient {
+    let client = TelemetryClient {
+        enabled
+        session_id: session_id.clone()
+        started_ns: mono_ns
+        last_health_ns: mono_ns
+        perf_window_ns: mono_ns
+    }
+    if enabled {
+        client.emit(asks, TelemetryEvent { kind: .UxSessionStart, severity: "info", now_ms, mono_ns, attrs_json: "{\"cold_start\":true}" })
+    }
+    client
+}
+
+pub fn TelemetryClient.bind(c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, gateway_url: str, access_token: str) {
+    if !c.enabled { return }
+    let _ = asks.try_send(.Bind(TelemetryTarget { gateway_url: gateway_url.clone(), access_token: access_token.clone() }))
+}
+
+/// Granular, privacy-safe view name (never includes room names, user names, or message content).
+pub fn telemetry_view_name(s: App) -> str {
+    if s.gate is .Some(page) {
+        return match page {
+            .Start => if s.newcomer.returning { "gate/signin" } else { "gate/signup" }
+            .Invite => "gate/invite"
+            .Code => "gate/code"
+            .Join => "gate/join"
+            .Project => "gate/project"
+        }
+    }
+    if s.stories.open { return "stories" }
+    if s.place == "Settings" {
+        if s.setting.len() > 0 { return "settings/${s.setting}" }
+        return "settings"
+    }
+    if s.sees_thread() { return "thread" }
+    if s.shared_room() { return "channel" }
+    "chat"
+}
+
+/// Privacy-safe validation or refusal code observed immediately after handling `tag`.
+pub fn telemetry_step_error(s: App, tag: str) -> str {
+    if tag == "gate.submit" {
+        if s.newcomer.wrong is .Some(field) {
+            return match field {
+                .Name => "validation_name"
+                .Email => "validation_email"
+                .Link => "validation_link"
+                .Code => "validation_code"
+                .Project => "validation_project"
+            }
+        }
+        if s.newcomer.refusal is .Some(_) { return "gate_refused" }
+        if s.newcomer.trouble.len() > 0 { return "gate_trouble" }
+    }
+    ""
+}
+
+/// Redacted, privacy-safe semantic action name for a `Msg` (never includes text, IDs, or payloads).
+pub fn msg_tag(msg: Msg) -> str {
+    match msg {
+        .Go(_) => "nav.go"
+        .Shared(_) => "nav.shared"
+        .Back => "nav.back"
+        .Setting(_) => "setting.select"
+        .FindSetting(_) => "setting.find"
+        .Search(open) => if open { "search.open" } else { "search.close" }
+        .Searched(act) => match act {
+            .Type(_) | .Move(_) => "search.type"
+            _ => "search.act"
+        }
+        .Type(_) => "composer.type"
+        .Mention(_) => "composer.mention"
+        .Slash(_) => "composer.slash"
+        .Newest => "chat.newest"
+        .Send => "composer.send"
+        .Fold(_) => "sidebar.fold"
+        .ToggleSidebar => "sidebar.toggle"
+        .Open(menu) => match menu {
+            .None => "menu.close"
+            .Servers => "menu.servers"
+            .Account => "menu.account"
+            .Themes => "menu.themes"
+            .CodeThemes => "menu.code_themes"
+            .Languages => "menu.languages"
+            .Connectors => "menu.connectors"
+            .More => "menu.more"
+            .Project { .. } => "menu.project"
+            .Channel { .. } => "menu.channel"
+            _ => "menu.other"
+        }
+        .Theme(_) => "theme.change"
+        .Locale(_) => "locale.change"
+        .CodeTheme(_) => "theme.code_change"
+        .Readable => "theme.readable"
+        .ToggleCursors => "cursor.toggle"
+        .FoldedCode => "theme.folded_code"
+        .CheckWorker => "setting.check_worker"
+        .AskWorker => "models.ask_worker"
+        .Connect(act) => match act {
+            .Open => "models.connect_open"
+            .Look(_) => "models.connect_look"
+            .SignIn(_) => "models.connect_sign_in"
+            .Use(_) => "models.use_account"
+            .Close => "models.connect_close"
+        }
+        .Profile(.Color(_)) => "profile.color"
+        .Profile(_) => "profile.act"
+        .Photo(_) => "profile.photo"
+        .Person(_) => "person.act"
+        .Copy(_) => "clipboard.copy"
+        .Code(act) => match act.does { .Copy(_) => "code.copy", .Turn(_) | .Whole(_) => "code.fold", _ => "code.pick" }
+        .Quiet(_) => "notice.quiet"
+        .Focus(_) => "ui.focus"
+        .Decide(_, _) => "agent.decide"
+        .Question(_, _) => "agent.question"
+        .AnswerBot(_) => "agent.answer_bot"
+        .Retry(_) => "agent.retry"
+        .AskAgain => "agent.ask_again"
+        .Stop => "agent.stop"
+        .BotSettings => "setting.bots"
+        .ModelSettings => "setting.models"
+        .Reconnect => "sync.reconnect_click"
+        .OpenDiagram(_) => "diagram.open"
+        .Look(_) => "diagram.look"
+        .OpenUrl(_) => "link.open"
+        .Sign(act) => match act {
+            .Start(_) => "sign.start"
+            .With(_, _) => "sign.with"
+            .Take(_) => "sign.take"
+            .EditField(_, _) | .EditKey(_) => "sign.type"
+            .SubmitForm => "sign.submit"
+            .Again => "sign.again"
+            .PasteCode => "sign.paste_code"
+            .Cancel => "sign.cancel"
+            _ => "sign.act"
+        }
+        .Build(act) => match act {
+            .Click { .. } | .Wheel { .. } | .Key(_) | .Write(_) => "build.app_input"
+            .Tell(_) => "build.type"
+            .Undo(_) => "build.undo"
+            .Restore(_) => "build.restore"
+            .Push => "build.push"
+            _ => "build.act"
+        }
+        .Model(act) => match act {
+            .Type(_) | .Search(_) => "model.type"
+            _ => "model.act"
+        }
+        .Gate(act) => match act {
+            .Write(_, _) => "gate.type"
+            .Next => "gate.submit"
+            .To(page) => match page {
+                .Start => "gate.to_start"
+                .Invite => "gate.to_invite"
+                .Code => "gate.to_code"
+                .Join => "gate.to_join"
+                .Project => "gate.to_project"
+            }
+            .Returning(is_ret) => if is_ret { "gate.switch_signin" } else { "gate.switch_signup" }
+            .Person(_) => "gate.person"
+            .Another(_) => "gate.another_email"
+            .SendAgain => "gate.send_again"
+            .WithoutInvite => "gate.without_invite"
+            .AnotherSpace => "gate.another_space"
+            .Leave => "gate.leave"
+            .LogOut => "gate.logout"
+        }
+        .FirstStep(_) => "onboarding.first_step"
+        .Invite(act) => match act {
+            .Open => "invite.open"
+            .Copy => "invite.copy"
+            .Close => "invite.close"
+        }
+        .NewChat => "chat.new"
+        .AskDelete => "chat.ask_delete"
+        .Delete(yes) => if yes { "chat.confirm_delete" } else { "chat.cancel_delete" }
+        .SelectSpace(_) => "space.switch"
+        .LeaveSettings => "setting.leave"
+        .Name(act) => match act {
+            .Write(_) => "sidebar.rename_type"
+            _ => "sidebar.rename"
+        }
+        .Project(act) => match act {
+            .Tab(_) => "project.tab"
+            .Refresh => "project.refresh"
+            .AskDelete { .. } => "project.ask_delete"
+            .FindThreads(_) => "project.type_search"
+            .SearchThreads => "project.search_threads"
+            .ShowThread(_) => "project.open_thread"
+            .CloseThread => "project.close_thread"
+            .Resolve(_, _) => "project.resolve"
+            _ => "project.act"
+        }
+        .Panes(_) => "panes.act"
+        .Perf(_) => "dev.perf"
+        .Dev(_) => "dev.tools"
+        .Sync(_) => "dev.sync"
+        .Alarm(_) => "dev.alarm"
+        .Rewind(_) => "dev.rewind"
+        .Tune(_) => "dev.tune"
+        .Dictation(act) => match act {
+            .Toggle => "dictation.toggle"
+            .Cancel => "dictation.cancel"
+            _ => "dictation.demo"
+        }
+        .Attach(act) => match act {
+            .Pick => "attach.pick"
+            .Drop(_) => "attach.drop"
+            .Remove(_) => "attach.remove"
+            .Open { .. } => "attach.open"
+            .CloseLightbox => "attach.close_lightbox"
+        }
+        .Capture(_) => "dev.capture"
+        .Story(_) => "dev.story"
+        .ExportLogs => "logs.export"
+        .Channel(act) => match act {
+            .Refresh => "channel.refresh"
+            .StartDelete { .. } => "channel.start_delete"
+            .ConfirmDelete => "channel.confirm_delete"
+            .CancelModal => "channel.cancel_modal"
+        }
+        .InThread(_) => "thread.act"
+        .Changes(act) => match act {
+            .Open(_) => "changes.open"
+            .Close => "changes.close"
+            .Log(act) => match act {
+                .Find => "changes.find"
+                .Search(_) => "changes.type_search"
+                .Highlight(_, _) => "changes.highlight"
+                .Point(_, _) | .Cut(_, _) => "changes.compare"
+                .Doubt(_) | .Report(_) => "changes.report"
+                .Fix(_) => "changes.fix"
+                .More | .Fold(_) => "changes.more"
+            }
+            .Tab(_) => "changes.tab"
+            .Page(_) => "changes.page"
+            .Piece(_) | .Read => "changes.read_code"
+            .Check(_) => "changes.check"
+            .Runs(act) => match act {
+                .Open(_) => "runs.open"
+                .File(_) | .State(_) | .Clear => "runs.filter"
+                _ => "runs.act"
+            }
+            _ => "changes.act"
+        }
+        .Issues(act) => match act {
+            .Open(_) | .OpenHere => "issues.open"
+            .Board(_) | .Layout => "issues.layout"
+            .New(_) | .NewSub(_) => "issues.new"
+            .Make(_) => "issues.make"
+            .Set(_, _) => "issues.set"
+            .Filter(_, _) => "issues.filter"
+            .Drag(_, _, _) => "issues.drag"
+            .Say => "issues.comment"
+            .Write(_, _) | .Query(_) | .Search(_) | .SubName(_) => "issues.write"
+            .Point { .. } | .At(_) | .Across(_) | .Step(_, _) | .Side(_) | .Nudge(_) | .Nothing => "issues.point"
+            _ => "issues.act"
+        }
+        .Chat(act) => match act {
+            .StartEdit { .. } => "chat.start_edit"
+            .TypeEdit(_) => "chat.type_edit"
+            .SaveEdit => "chat.save_edit"
+            .CancelEdit => "chat.cancel_edit"
+            .DeleteMessage(_) => "chat.delete_message"
+            .TogglePicker(_) => "chat.reaction_picker"
+            .ToggleReaction { .. } => "chat.react"
+        }
+        .Voice(act) => match act {
+            .Join(_, _) => "voice.join"
+            .ToggleMute => "voice.mute"
+            .ToggleDeafen => "voice.deafen"
+            .Leave => "voice.leave"
+            .OpenRoom => "voice.open_room"
+            .TogglePushToAddress => "voice.ptt"
+            .InviteAI(_, _) => "voice.invite_ai"
+            .DismissAI(_, _) => "voice.dismiss_ai"
+            .ToggleNotes => "voice.notes"
+        }
+        .VoiceSettings(act) => match act {
+            .InputMode(_) => "voice.settings.input_mode"
+            .Profile(_) => "voice.settings.profile"
+            .VadSensitivity(_) => "voice.settings.vad_sensitivity"
+            .ToggleIgnoreOtherVoices => "voice.settings.ignore_other_voices"
+            .StartEnroll => "voice.settings.enroll_start"
+            .CancelEnroll => "voice.settings.enroll_cancel"
+            .ClearVoiceprint => "voice.settings.voiceprint_clear"
+            .BargeIn(_) => "voice.settings.barge_in"
+            .TogglePreviewSound => "voice.settings.preview_sound"
+            .StartRecord => "voice.settings.ptt_record"
+            .CancelRecord => "voice.settings.ptt_cancel"
+            .ClearPtt => "voice.settings.ptt_clear"
+        }
+        .RefreshDaemon => "daemon.refresh"
+        .Update(act) => match act {
+            .Check => "update.check"
+            .Install => "update.install"
+            .Dismiss => "update.dismiss"
+        }
+        _ => "other"
+    }
+}
+
+priv fn is_high_signal_action(tag: str) -> bool {
+    // Exclude high-frequency keystroke, focus, and timer noise; capture every meaningful user intent.
+    match tag {
+        "composer.type" | "gate.type" | "sign.type" | "chat.type_edit" | "project.type_search" | "changes.type_search" | "search.type" | "model.type" | "sidebar.rename_type" | "setting.find" | "ui.focus" | "issues.point" | "issues.write" | "issues.drag" | "notice.quiet" | "menu.close" | "daemon.refresh" | "other" => false
+        _ => true
+    }
+}
+
+priv fn is_retry_or_stop(tag: str) -> bool {
+    tag == "agent.retry" || tag == "agent.stop" || tag == "sync.reconnect_click" || tag == "gate.send_again"
+}
+
+pub fn TelemetryClient.note_step(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, step: TelemetryStep, workspace_id: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    let tag = step.tag
+    let view = step.view
+    c.last_msg_tag = tag.clone()
+
+    // Always-on 60s redacted action ring.
+    c.ring.push(ActionEntry { mono_ns, msg_tag: tag.clone(), view: view.clone() })
+    if c.ring.len() > TELEMETRY_RING_CAP {
+        let _ = c.ring.remove(0) ?? ActionEntry { mono_ns: 0, msg_tag: "", view: "" }
+    }
+    c.ring.retain({ e => mono_ns <= e.mono_ns || mono_ns - e.mono_ns <= TELEMETRY_RING_WINDOW_NS })
+
+    // High-signal user actions + frustration detection.
+    if is_high_signal_action(tag) {
+        c.actions_count += 1
+        let outcome = if step.error_code.len() > 0 { "error" } else { "ok" }
+        let severity = if step.error_code.len() > 0 { "warn" } else { "info" }
+        if step.error_code.len() > 0 { c.errors_count += 1 }
+        let attrs = "{\"action_name\":${json_str(tag)},\"msg_tag\":${json_str(tag)}}"
+        c.emit(asks, TelemetryEvent { kind: .UxAction, severity, now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), outcome, error_code: step.error_code.clone(), attrs_json: attrs })
+
+        if tag == c.last_action_tag && mono_ns >= c.last_action_ns && mono_ns - c.last_action_ns <= TELEMETRY_RAGE_WINDOW_NS {
+            c.action_repeat += 1
+            if c.action_repeat == 3 {
+                c.frustration_count += 1
+                let f_attrs = "{\"frustration_kind\":\"rage_click\",\"action_name\":${json_str(tag)},\"repeat_count\":${c.action_repeat}}"
+                c.emit(asks, TelemetryEvent { kind: .UxFrustration, severity: "warn", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: f_attrs })
+            }
+        } else {
+            c.last_action_tag = tag.clone()
+            c.last_action_ns = mono_ns
+            c.action_repeat = 1
+        }
+    }
+
+    // View transition tracking (after action, so causal order is action -> new view).
+    if view.len() > 0 && view != c.last_view {
+        let prev = c.last_view.clone()
+        let dwell_ms = if c.view_entered_ns > 0 && mono_ns >= c.view_entered_ns { (mono_ns - c.view_entered_ns) / 1_000_000 } else { 0u64 }
+        let quick_back = prev.len() > 0 && dwell_ms > 0 && dwell_ms < 2_000
+        c.last_view = view.clone()
+        c.view_entered_ns = mono_ns
+        let attrs = "{\"referrer_view\":${json_str(prev)},\"previous_dwell_ms\":${dwell_ms},\"quick_back\":${if quick_back { "true" } else { "false" }}}"
+        c.emit(asks, TelemetryEvent { kind: .UxViewEnter, severity: "info", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: attrs })
+    }
+
+    if is_retry_or_stop(tag) {
+        if mono_ns >= c.last_retry_ns && mono_ns - c.last_retry_ns <= TELEMETRY_RETRY_WINDOW_NS {
+            c.retry_repeat += 1
+            if c.retry_repeat == 2 {
+                c.frustration_count += 1
+                let f_attrs = "{\"frustration_kind\":\"undo_retry\",\"action_name\":${json_str(tag)},\"repeat_count\":${c.retry_repeat}}"
+                c.emit(asks, TelemetryEvent { kind: .UxFrustration, severity: "warn", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: f_attrs })
+            }
+        } else {
+            c.retry_repeat = 1
+        }
+        c.last_retry_ns = mono_ns
+    }
+}
+
+/// Production-safe frame timing: zero allocations on fast frames, emits `ui.slow_frame` on budget overrun
+/// and `ui.perf.interval` every 30s.
+pub fn TelemetryClient.note_frame(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, stages: Stages, input_ns: u64, nodes: u64, allocs: u64, workspace_id: str, view: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    if view.len() > 0 && view != c.last_view {
+        let prev = c.last_view.clone()
+        let dwell_ms = if c.view_entered_ns > 0 && mono_ns >= c.view_entered_ns { (mono_ns - c.view_entered_ns) / 1_000_000 } else { 0u64 }
+        let quick_back = prev.len() > 0 && dwell_ms > 0 && dwell_ms < 2_000
+        c.last_view = view.clone()
+        c.view_entered_ns = mono_ns
+        let attrs = "{\"referrer_view\":${json_str(prev)},\"previous_dwell_ms\":${dwell_ms},\"quick_back\":${if quick_back { "true" } else { "false" }}}"
+        c.emit(asks, TelemetryEvent { kind: .UxViewEnter, severity: "info", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: attrs })
+    }
+    let work_ns = stages.work()
+    let total_ns = work_ns + stages.submit
+    let work_us = work_ns / 1_000
+    let input_us = input_ns / 1_000
+
+    c.perf_frames += 1
+    if work_us > c.perf_max_work_us { c.perf_max_work_us = work_us }
+    if input_us > c.perf_max_input_us { c.perf_max_input_us = input_us }
+    if work_ns > FRAME_BUDGET {
+        c.perf_dropped += 1
+        c.perf_hitch_us += (work_ns - FRAME_BUDGET) / 1_000
+    }
+
+    if (work_ns >= FRAME_BUDGET || total_ns >= TELEMETRY_SLOW_FRAME_TOTAL_NS) && (c.last_slow_ns == 0 || mono_ns >= c.last_slow_ns + TELEMETRY_SLOW_COOLDOWN_NS) {
+        c.last_slow_ns = mono_ns
+        let attrs = "{\"update_us\":${stages.update / 1_000},\"view_us\":${stages.view / 1_000},\"layout_us\":${stages.layout / 1_000},\"encode_us\":${stages.encode / 1_000},\"submit_us\":${stages.submit / 1_000},\"input_us\":${input_us},\"scene_nodes\":${nodes},\"heap_allocs\":${allocs},\"msg_tag\":${json_str(c.last_msg_tag)}}"
+        c.emit(asks, TelemetryEvent { kind: .UiSlowFrame, severity: "warn", now_ms, mono_ns, duration_ms: total_ns / 1_000_000, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: attrs })
+    }
+
+    if (work_ns >= TELEMETRY_HANG_WORK_NS || total_ns >= TELEMETRY_HANG_TOTAL_NS) && (c.last_hang_ns == 0 || mono_ns >= c.last_hang_ns + TELEMETRY_HANG_COOLDOWN_NS) {
+        c.last_hang_ns = mono_ns
+        let stall_ms = total_ns / 1_000_000
+        let permahang = total_ns >= TELEMETRY_PERMAHANG_NS
+        let rss_mb = (std.perf.rss_bytes() ?? 0u64) / 1_048_576
+        let ring_summary = c.recent_action_ring()
+        let attrs = "{\"stall_ms\":${stall_ms},\"permahang\":${if permahang { "true" } else { "false" }},\"msg_tag\":${json_str(c.last_msg_tag)},\"last_msg_tag\":${json_str(c.last_msg_tag)},\"action_ring\":${json_str(ring_summary)},\"rss_mb\":${rss_mb}}"
+        c.emit(asks, TelemetryEvent { kind: .UiHang, severity: if permahang { "error" } else { "warn" }, now_ms, mono_ns, duration_ms: stall_ms, workspace_id: workspace_id.clone(), view: view.clone(), outcome: "timeout", attrs_json: attrs })
+    }
+
+    if c.last_health_ns == 0 {
+        c.last_health_ns = mono_ns
+    } else if mono_ns >= c.last_health_ns + TELEMETRY_HEALTH_INTERVAL_NS {
+        c.last_health_ns = mono_ns
+        let h_sev = if c.dropped_error > 0 { "warn" } else { "info" }
+        let h_attrs = "{\"dropped_debug\":${c.dropped_debug},\"dropped_error\":${c.dropped_error}}"
+        c.emit(asks, TelemetryEvent { kind: .SystemTelemetryHealth, severity: h_sev, now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: h_attrs })
+    }
+
+    if c.perf_window_ns == 0 {
+        c.perf_window_ns = mono_ns
+    } else if mono_ns >= c.perf_window_ns + TELEMETRY_PERF_INTERVAL_NS && c.perf_frames > 0 {
+        let dropped_pct = (c.perf_dropped * 100) / c.perf_frames
+        let hitch_ms = c.perf_hitch_us / 1_000
+        let work_p95_ms = c.perf_max_work_us / 1_000
+        let input_p95_ms = c.perf_max_input_us / 1_000
+        let rss_mb = (std.perf.rss_bytes() ?? 0u64) / 1_048_576
+        let attrs = "{\"dropped_frames_pct\":${dropped_pct},\"hitch_time_ms\":${hitch_ms},\"work_p95_ms\":${work_p95_ms},\"input_p95_ms\":${input_p95_ms},\"rss_mb\":${rss_mb}}"
+        c.emit(asks, TelemetryEvent { kind: .UiPerfInterval, severity: "info", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: attrs })
+        c.perf_window_ns = mono_ns
+        c.perf_frames = 0
+        c.perf_dropped = 0
+        c.perf_hitch_us = 0
+        c.perf_max_work_us = 0
+        c.perf_max_input_us = 0
+    }
+}
+
+pub fn TelemetryClient.note_heard(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, heard: Heard, workspace_id: str, view: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    match heard {
+        .Gateway { news, .. } => match news {
+            .Failed { error } => {
+                c.errors_count += 1
+                let code = plain("${error.fault}")
+                c.emit(asks, TelemetryEvent { kind: .UxAction, severity: "error", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), outcome: "error", attrs_json: "{\"action_name\":\"gateway_request\",\"msg_tag\":${json_str(c.last_msg_tag)}}" })
+                let _ = code
+            }
+            _ => ()
+        }
+        .Call { news, .. } => match news.kind {
+            "quality" => {
+                if c.last_voice_quality_ns == 0 || mono_ns >= c.last_voice_quality_ns + 10_000_000_000u64 {
+                    c.last_voice_quality_ns = mono_ns
+                    let mos = estimate_mos_cq(news.rtt_ms, news.jitter_ms, news.packet_loss_pct)
+                    if mos < c.voice_min_mos { c.voice_min_mos = mos }
+                    let attrs = "{\"rtt_ms\":${news.rtt_ms},\"jitter_ms\":${news.jitter_ms},\"packet_loss_pct\":${news.packet_loss_pct},\"mos_cq\":${mos}}"
+                    c.emit(asks, TelemetryEvent { kind: .VoiceQualityInterval, severity: if mos < 3.5 { "warn" } else { "info" }, now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: attrs })
+                }
+            }
+            "failed" => {
+                c.errors_count += 1
+                let min_mos = if c.voice_min_mos < 5.0 { c.voice_min_mos } else { 0.0 }
+                let attrs = "{\"disconnect_reason\":\"failed\",\"min_mos_cq\":${min_mos}}"
+                c.emit(asks, TelemetryEvent { kind: .VoiceCallEnd, severity: "error", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), outcome: "error", attrs_json: attrs })
+                c.voice_min_mos = 5.0
+                c.last_voice_quality_ns = 0
+            }
+            _ => ()
+        }
+        .Dictation { news, .. } => match news.kind {
+            "grace_cancelled" | "cancelled" => {
+                let is_grace = news.kind == "grace_cancelled"
+                let attrs = "{\"grace_cancelled\":${if is_grace { "true" } else { "false" }},\"cancelled\":${if !is_grace { "true" } else { "false" }}}"
+                c.emit(asks, TelemetryEvent { kind: .DictationCommit, severity: "info", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), outcome: "cancelled", attrs_json: attrs })
+            }
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+/// ITU-T G.107 E-model approximation mapping RTT, jitter, and packet loss to conversational MOS (1.0..4.5).
+priv fn estimate_mos_cq(rtt_ms: f64, jitter_ms: f64, loss_pct: f64) -> f64 {
+    let eff_latency = rtt_ms / 2.0 + jitter_ms * 2.0 + 10.0
+    let id = if eff_latency < 160.0 { eff_latency / 40.0 } else { (eff_latency - 120.0) / 10.0 }
+    let r = std.f64.clamp(93.2 - id - loss_pct * 2.5, 0.0, 100.0)
+    if r <= 0.0 { return 1.0 }
+    let mos = 1.0 + 0.035 * r + r * (r - 60.0) * (100.0 - r) * 0.000007
+    std.f64.clamp(mos, 1.0, 4.5)
+}
+
+pub fn TelemetryClient.note_link(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, link: Link, workspace_id: str, view: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled || link == c.last_link { return }
+    c.last_link = link
+    match link {
+        .Lost => {
+            if c.link_lost_ns == 0 {
+                c.link_lost_ns = mono_ns
+            }
+        }
+        .Live => {
+            if c.link_lost_ns > 0 && mono_ns >= c.link_lost_ns {
+                let wake_ms = (mono_ns - c.link_lost_ns) / 1_000_000
+                let attrs = "{\"reason\":\"link_recovered\",\"wake_to_fresh_ms\":${wake_ms}}"
+                c.emit(asks, TelemetryEvent { kind: .SyncReconnect, severity: "info", now_ms, mono_ns, duration_ms: wake_ms, workspace_id: workspace_id.clone(), view: view.clone(), attrs_json: attrs })
+                c.link_lost_ns = 0
+            }
+        }
+        .Connecting => ()
+    }
+}
+
+pub fn TelemetryClient.note_rollback(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, workspace_id: str, view: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    c.errors_count += 1
+    let attrs = "{\"reason\":\"unconfirmed_timeout\",\"entity_kind\":\"message\"}"
+    c.emit(asks, TelemetryEvent { kind: .SyncMutationRollback, severity: "warn", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), outcome: "timeout", attrs_json: attrs })
+}
+
+/// Emits one `agent.provider.status` event per connected provider transitioning into `.Expired`.
+pub fn TelemetryClient.note_expired_providers(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, expired: Vec<(str, str, str)>, workspace_id: str, view: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    let next_keys: Vec<str> = []
+    for item in expired {
+        let key = "${item.1}:${item.0}"
+        next_keys.push(key.clone())
+        if !c.expired_providers.any({ x => x == key }) {
+            c.errors_count += 1
+            let attrs = "{\"provider\":${json_str(item.0)},\"state\":\"expired\",\"target\":${json_str(item.1)},\"reason\":${json_str(item.2)}}"
+            c.emit(asks, TelemetryEvent { kind: .AgentProviderStatus, severity: "warn", now_ms, mono_ns, workspace_id: workspace_id.clone(), view: view.clone(), outcome: "error", error_code: "provider_expired", attrs_json: attrs })
+        }
+    }
+    c.expired_providers = move next_keys
+}
+
+pub fn TelemetryClient.note_update(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, m: UpdateTelemetry, workspace_id: str, view: str, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    let failed = m.outcome == "failed"
+    if failed { c.errors_count += 1 }
+    let severity = if failed { "error" } else { "info" }
+    let outcome = if failed { "error" } else { "ok" }
+    let auto_s = if m.auto_apply { "true" } else { "false" }
+    let overlay_s = if m.overlay { "true" } else { "false" }
+    let attrs = "{\"channel\":${json_str(m.channel)},\"outcome\":${json_str(m.outcome)},\"from_build\":${json_str(m.from_build)},\"to_build\":${json_str(m.to_build)},\"to_sha\":${json_str(m.to_sha)},\"auto_apply\":${auto_s},\"overlay\":${overlay_s},\"changed_files\":${m.changed_files},\"downloaded_bytes\":${m.downloaded_bytes},\"clone_ms\":${m.clone_ms},\"download_ms\":${m.download_ms},\"codesign_ms\":${m.codesign_ms},\"total_ms\":${m.total_ms},\"error_reason\":${json_str(m.error_reason)}}"
+    c.emit(asks, TelemetryEvent { kind: .SystemUpdate, severity, now_ms, mono_ns, duration_ms: m.total_ms, workspace_id: workspace_id.clone(), view: view.clone(), outcome, error_code: if failed { "update_failed" } else { "" }, attrs_json: attrs })
+    if m.outcome == "applied" || failed {
+        let _ = asks.try_send(.Flush)
+    }
+}
+
+pub fn TelemetryClient.session_end(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, now_ms: i64, mono_ns: u64) {
+    if !c.enabled { return }
+    let active_ms = if mono_ns >= c.started_ns { (mono_ns - c.started_ns) / 1_000_000 } else { 0u64 }
+    let attrs = "{\"active_ms\":${active_ms},\"actions_count\":${c.actions_count},\"frustration_count\":${c.frustration_count},\"errors_count\":${c.errors_count}}"
+    c.emit(asks, TelemetryEvent { kind: .UxSessionEnd, severity: "info", now_ms, mono_ns, duration_ms: active_ms, view: c.last_view.clone(), attrs_json: attrs })
+    let h_sev = if c.dropped_debug > 0 || c.dropped_error > 0 { "warn" } else { "info" }
+    let h_attrs = "{\"dropped_debug\":${c.dropped_debug},\"dropped_error\":${c.dropped_error}}"
+    c.emit(asks, TelemetryEvent { kind: .SystemTelemetryHealth, severity: h_sev, now_ms, mono_ns, attrs_json: h_attrs })
+    let _ = asks.try_send(.Flush)
+}
+
+priv fn TelemetryClient.recent_action_ring(c: TelemetryClient) -> str {
+    let total = c.ring.len()
+    if total == 0 { return "" }
+    let start = if total > 8 { total - 8 } else { 0u64 }
+    let tags: Vec<str> = []
+    for i in start..total {
+        tags.push(c.ring[i].msg_tag.clone())
+    }
+    std.text.join(tags, " -> ")
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let shift = 60u64
+    for _ in 0..16 {
+        let idx = (v >> shift) & 0xfu64
+        out.push(digits.byte(idx))
+        if shift >= 4 { shift -= 4 }
+    }
+    std.text.from_utf8(out) ?? "0000000000000001"
+}
+
+@overflow(wrap)
+priv fn mix64(seed: u64) -> u64 {
+    let x = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9u64
+    let y = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+    let r = y ^ (y >> 31)
+    if r == 0 { 1u64 } else { r }
+}
+
+@overflow(wrap)
+priv fn TelemetryClient.next_ids(mut c: TelemetryClient, mono_ns: u64) -> (str, str) {
+    c.span_seq += 1
+    let hi = mix64(c.trace_hi ^ mono_ns ^ c.span_seq)
+    let lo = mix64(c.trace_lo ^ (c.span_seq * 0x9e3779b97f4a7c15u64))
+    let sp = mix64(hi ^ lo ^ (mono_ns >> 3))
+    c.trace_hi = hi
+    c.trace_lo = lo
+    ("${hex_u64(hi)}${hex_u64(lo)}", hex_u64(sp))
+}
+
+priv struct TelemetryEvent {
+    kind: TelemetryEventKind
+    severity: str
+    now_ms: i64
+    mono_ns: u64
+    duration_ms: u64 = 0
+    workspace_id: str = ""
+    view: str = ""
+    outcome: str = "ok"
+    error_code: str = ""
+    attrs_json: str = ""
+}
+
+priv fn TelemetryClient.emit(mut c: TelemetryClient, asks: std.sync.Channel<TelemetryAsk>, event: TelemetryEvent) {
+    let parts: Vec<str> = [
+        "\"name\":${json_str(event.kind.wire_name())}"
+        "\"ts_ms\":${event.now_ms}"
+        "\"mono_ns\":${event.mono_ns}"
+        "\"severity\":${json_str(event.severity)}"
+        "\"outcome\":${json_str(event.outcome)}"
+    ]
+    match event.kind {
+        .UxAction => {
+            let (tid, sid) = c.next_ids(event.mono_ns)
+            c.active_trace_id = tid.clone()
+            c.active_span_id = sid.clone()
+            parts.push("\"trace_id\":${json_str(tid)}")
+            parts.push("\"span_id\":${json_str(sid)}")
+        }
+        .UiSlowFrame | .UiHang | .UxFrustration | .AgentProviderStatus => {
+            if c.active_trace_id.len() == 32 && c.active_span_id.len() == 16 {
+                let (_, sid) = c.next_ids(event.mono_ns)
+                parts.push("\"trace_id\":${json_str(c.active_trace_id)}")
+                parts.push("\"span_id\":${json_str(sid)}")
+                parts.push("\"parent_span_id\":${json_str(c.active_span_id)}")
+            } else {
+                let (tid, sid) = c.next_ids(event.mono_ns)
+                parts.push("\"trace_id\":${json_str(tid)}")
+                parts.push("\"span_id\":${json_str(sid)}")
+            }
+        }
+        .SyncReconnect | .VoiceDaveTransition | .VoiceAiTurn => {
+            let (tid, sid) = c.next_ids(event.mono_ns)
+            parts.push("\"trace_id\":${json_str(tid)}")
+            parts.push("\"span_id\":${json_str(sid)}")
+        }
+        _ => ()
+    }
+    if event.duration_ms > 0 { parts.push("\"duration_ms\":${event.duration_ms}") }
+    if event.workspace_id.len() > 0 { parts.push("\"workspace_id\":${json_str(event.workspace_id)}") }
+    if event.view.len() > 0 { parts.push("\"view\":${json_str(event.view)}") }
+    if event.error_code.len() > 0 { parts.push("\"error_code\":${json_str(event.error_code)}") }
+    if event.attrs_json.len() > 0 { parts.push("\"attrs\":${event.attrs_json}") }
+    let payload = "{${std.text.join(parts, ",")}}"
+    if asks.try_send(.Record { severity: event.severity.clone(), payload }) is .Err(_) {
+        if event.severity == "error" || event.severity == "fatal" { c.dropped_error += 1 } else { c.dropped_debug += 1 }
+    }
+}
+
+priv fn json_str(s: str) -> str { std.json.encode(s) }

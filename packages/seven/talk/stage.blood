@@ -1,0 +1,246 @@
+/// A call as a page of its own: who is in it, and what the person can do.
+namespace seven
+
+@derive(Copy, Eq, Show)
+pub enum Speech { Quiet, Speaking, Muted }
+
+pub struct Caller { name: str, face: Face, speech: Speech = .Quiet }
+
+/// Everyone in the call, next to each other. It is low, so the transcript has the room below it.
+pub fn call_people<Msg>(mut v: ui.View<Msg>, look: Look, key: str, people: [Caller]) {
+    tray(mut v, look, key) { v =>
+        v.row("people", ui.Box { gap: GAP }) { v => for i in 0..people.len() { v.col_ix(i, ui.Box {}) { v => caller(mut v, look, people[i]) } } }
+    }
+}
+
+priv fn caller<Msg>(mut v: ui.View<Msg>, look: Look, who: Caller) {
+    let on = look.card
+    v.col("card", ui.Box { style: v.style(raised(look, PANEL_RADIUS)), h: .Fixed(85.5), gap: 6.0, ..middle() }) { v =>
+        talker(mut v, look, on, "face", who.face, 40.0, 2.0, who.speech)
+        v.row("name", tight(16.0, 4.0)) { v =>
+            match who.speech {
+                .Speaking => dot(mut v, look, on, "sign", .Green)
+                .Muted => icon(mut v, "sign", .MicOff, look.tone(.Red).mark)
+                .Quiet => ()
+            }
+            words(mut v, "text", who.name, .Meta, on.ink)
+        }
+    }
+}
+
+/// A face with a green ring of this width around it while they talk. A gap of the same width is between them.
+fn talker<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, face: Face, size: f32, ring: f32, speech: Speech) {
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { v =>
+        if speech is .Speaking {
+            v.canvas_static("speaks", ui.Size { w: size, h: size }) { c =>
+                c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 + ring * 1.5, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: ring, ink: look.tone(.Green).mark })
+            }
+            v.decorative()
+        }
+        avatar(mut v, look, on, "who", face, size)
+    }
+}
+
+priv const STAGE_GAP: f32 = 8.0
+/// A tile is this many times as wide as it is high.
+priv const TILE_SHAPE: f32 = 1.6
+priv const TILE_WIDEST: f32 = 480.0
+priv const TILE_NARROWEST: f32 = 140.0
+
+/// How many tiles stand next to each other in this room, and how wide each one is: as wide as they can be, in few rows.
+fn stage_tiles(count: u64, width: f32, height: f32) -> (u64, f32) {
+    let best: (u64, f32) = (1, 0.0)
+    for across in 1..count + 1 {
+        let rows = (count + across - 1) / across
+        let wide = (width - STAGE_GAP * (across - 1).to_f32()) / across.to_f32()
+        let high = (height - STAGE_GAP * (rows - 1).to_f32()) / rows.to_f32()
+        let tile = std.f32.min(std.f32.min(wide, high * TILE_SHAPE), TILE_WIDEST)
+        // A row less is worth a somewhat smaller tile.
+        if tile >= best.1 * 0.94 { best = (across, tile) }
+    }
+    if best.1 >= TILE_NARROWEST { return best }
+    // Too many for the room, so they scroll.
+    let fits = std.f32.max((width + STAGE_GAP) / (TILE_NARROWEST + STAGE_GAP), 1.0).to_u64()
+    (fits, (width - STAGE_GAP * (fits - 1).to_f32()) / fits.to_f32())
+}
+
+/// Everyone in the call, each in a tile, in the middle of a room of this size. A green line goes around who talks.
+/// `remove` is what a button does that shows while the pointer is on a tile, with its label.
+pub fn call_stage<Msg>(mut v: ui.View<Msg>, look: Look, key: str, people: [Caller], width: f32, height: f32, remove: |u64| -> Option<(str, Msg)>) {
+    if people.len() == 0 { return }
+    let (across, wide) = stage_tiles(people.len(), width, height)
+    let high = std.f32.floor(wide / TILE_SHAPE)
+    let rows = (people.len() + across - 1) / across
+    let all = rows.to_f32() * (high + STAGE_GAP) - STAGE_GAP
+    v.scroll(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { v =>
+        v.col("rows", ui.Box { h: .Fixed(std.f32.max(all, height)), gap: STAGE_GAP, ..middle() }) { v =>
+            for r in 0..rows {
+                v.row_ix(r, ui.Box { gap: STAGE_GAP, justify: .Center }) { v =>
+                    for i in r * across..std.num.min((r + 1) * across, people.len()) { tile(mut v, look, i, people[i], wide, high, remove(i)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn tile<Msg>(mut v: ui.View<Msg>, look: Look, at: u64, who: Caller, wide: f32, high: f32, move remove: Option<(str, Msg)>) {
+    let on = look.card
+    v.stack_ix(at, ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { v =>
+        let whole = v.scope_id()
+        hover_zone(mut v, look)
+        let talks = v.spring("talks", if who.speech is .Speaking { 1.0 } else { 0.0 }, motion.SWIFT)
+        let line = ui.Color.mix_srgb(look.card_edge, look.tone(.Green).mark, talks)
+        let style = v.style(ui.Style { bg: .Some(on.fill), radius: look.round(BASE_RADIUS), border_w: HAIRLINE + talks * 1.5, border: .Some(line) })
+        v.col("card", ui.Box { style, h: .Fill, ..middle() }) { v =>
+            avatar(mut v, look, on, "face", who.face, if high >= 190.0 { 80.0 } else if high >= 120.0 { 56.0 } else { 40.0 })
+        }
+        v.col("foot", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(12.0) }) { v =>
+            v.row("name", bar(20.0, 6.0)) { v =>
+                if who.speech is .Muted { icon(mut v, "muted", .MicOff, look.tone(.Red).mark) }
+                cut_words(mut v, "text", who.name, .BodyStrong, on.ink)
+            }
+        }
+        if move remove is .Some((label, msg)) {
+            let here = v.hover_within(whole) || look.live.focus == whole.child("top").child("remove").child("press")
+            v.row("top", ui.Box { justify: .End, pad: ui.Insets.all(8.0), style: v.style(ui.Style { opacity: if here { 1.0 } else { UNSEEN } }) }) { v =>
+                icon_button(mut v, look, on, "remove", label, .Close, .Some(move msg))
+            }
+        }
+    }
+}
+
+/// One more button in `call_controls`, between the sound and the one that leaves.
+pub struct CallTool {
+    act: CallAct
+    label: str
+    icon: Icon
+    on: bool = false
+    /// The keys that do the same.
+    keys: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum ToolKind { Plain, On, Off, End }
+
+priv const TOOL: f32 = 40.0
+priv const TOOL_END: f32 = 56.0
+
+/// The buttons of the call, in a tray in the middle of `width`. What is on is solid, and what is off is red. The name of the
+/// one under the pointer shows above it, so leave 32 free there.
+pub fn call_controls<Msg>(mut v: ui.View<Msg>, look: Look, key: str, width: f32, hearing: Hearing, more: [CallTool], act: |CallAct| -> Msg) {
+    let (silent, deaf) = (!(hearing is .On), hearing is .Deafened)
+    let tools: Vec<(CallTool, ToolKind)> = [
+        (CallTool { act: .Mute, label: if silent { i18n.t(look.locale, .UiCallUnmute) } else { i18n.t(look.locale, .UiCallMute) }, icon: if silent { .MicOff } else { .Mic } }, if silent { .Off } else { .Plain })
+        (CallTool { act: .Deafen, label: if deaf { i18n.t(look.locale, .UiCallUndeafen) } else { i18n.t(look.locale, .UiCallDeafen) }, icon: if deaf { .HeadphonesOff } else { .Headphones } }, if deaf { .Off } else { .Plain })
+    ]
+    for x in more { tools.push((CallTool { act: x.act, label: x.label.clone(), icon: x.icon, on: x.on, keys: x.keys.clone() }, if x.on { .On } else { .Plain })) }
+    tools.push((CallTool { act: .Leave, label: i18n.t(look.locale, .UiCallLeave), icon: .HangUp }, .End))
+    let whole = TOOL * (tools.len() - 1).to_f32() + TOOL_END + GAP * (tools.len() + 1).to_f32()
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(TOOL + 2.0 * GAP) }) { v =>
+        let row = v.scope_id().child("middle").child("tray")
+        v.row("middle", ui.Box { justify: .Center }) { v =>
+            v.row("tray", ui.Box { style: v.style(tray_style(look, 0.0, .None, .Page)), ..tight(TOOL + 2.0 * GAP, GAP, ui.Insets.all(GAP)) }) { v =>
+                for i in 0..tools.len() { call_button(mut v, look, i, tools[i].0, tools[i].1, act(tools[i].0.act)) }
+            }
+        }
+        for i in 0..tools.len() {
+            let id = row.child("tool-${i}").child("press")
+            if !v.is_hovered(id) && look.live.focus != id { continue }
+            let tip = tools[i].0
+            let long = v.measure_text(tip.label, Type.MetaStrong.font()) + 16.0 + if tip.keys.len() > 0 { v.measure_text(tip.keys, Type.Meta.font()) + 8.0 } else { 0.0 }
+            let middle = (width - whole) / 2.0 + GAP + i.to_f32() * (TOOL + GAP) + if i + 1 == tools.len() { TOOL_END } else { TOOL } / 2.0
+            // The room is taller than this column, which it leaves at the top.
+            v.col("tips", ui.Box { h: .Fixed(1.0), justify: .End }) { v =>
+                v.row("tip", ui.Box { h: .Fixed(32.0), pad: sides(middle - long / 2.0, 0.0) }) { v => tooltip(mut v, look, "text-${i}", tip.label, tip.keys) }
+            }
+        }
+    }
+}
+
+priv fn call_button<Msg>(mut v: ui.View<Msg>, look: Look, at: u64, tool: CallTool, kind: ToolKind, move msg: Msg) {
+    let red = look.tone(.Red)
+    let base = Press { radius: PANEL_RADIUS, ring: look.card.ink, shrink: 0.94 }
+    let (shape, ink): (Press, ui.Color) = match kind {
+        .Plain => (Press { hover: look.tray.hover, pressed: look.tray.pressed, ..base }, look.tray.ink)
+        .On => (Press { fill: look.solid.fill, hover: look.solid.hover, pressed: look.solid.pressed, ..base }, look.solid.ink)
+        .Off => (Press { fill: look.wash(look.tray, .Red, 0.14), hover: look.wash(look.tray, .Red, 0.22), pressed: look.wash(look.tray, .Red, 0.3), ..base }, red.text)
+        .End => {
+            let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+            (Press { fill: red.mark, hover: ui.Color.over_srgb(red.mark, white, 0.08), pressed: ui.Color.over_srgb(red.mark, white, 0.16), ..base }, white)
+        }
+    }
+    press(mut v, look, "tool-${at}", tool.label, shape, .Fixed(if kind is .End { TOOL_END } else { TOOL }), .Fixed(TOOL), middle(), .Some(move msg)) { v, _ => icon(mut v, "icon", tool.icon, ink, 20.0) }
+    v.describe(if kind is .On | .Off { ui.SELECTED } else { 0u8 }, "")
+}
+
+/// Someone wants a word: who, what about, and the answer. It floats over the controls.
+pub fn call_ask<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: Face, title: str, text: str, width: f32, yes: str, move on_yes: Msg, move on_no: Msg) {
+    let style = v.style(ui.Style { shadow_blur: look.menu_shadow.blur, shadow_dy: look.menu_shadow.dy, shadow_alpha: look.menu_shadow.alpha, fade_enter: true, ..raised(look, BASE_RADIUS) })
+    v.row(key, ui.Box { style, w: .Fixed(width), gap: 12.0, align: .Center, pad: insets(14.0, 12.0, 10.0, 12.0) }) { v =>
+        avatar(mut v, look, look.card, "face", face, 32.0)
+        v.col("text", ui.Box { gap: 1.0 }) { v =>
+            cut_words(mut v, "title", title, .BodyStrong, look.card.ink)
+            if text.len() > 0 { paragraph(mut v, "about", text, .Meta, look.card.second) }
+        }
+        v.row("answer", tight(28.0, 4.0)) { v =>
+            button(mut v, look, look.card, "yes", yes, Button { kind: .Solid }, .Some(move on_yes))
+            icon_button(mut v, look, look.card, "no", i18n.t(look.locale, .UiActionNotNow), .Close, .Some(move on_no))
+        }
+    }
+}
+
+/// Something that a bot thought and didn't say.
+pub struct CallNote { time: str, text: str }
+
+/// What a bot kept to itself, in a pane beside the call. The newest is first.
+pub fn call_notes<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, notes: [CallNote], width: f32, move close: Msg) {
+    let on = look.page
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.rect("edge", ui.Box { style: v.style(ui.Style { bg: .Some(on.line) }), w: .Fixed(1.0), h: .Fill })
+        v.col("pane", ui.Box { h: .Fill }) { v =>
+            v.row("head", bar(44.0, 4.0, sides(16.0, 8.0))) { v =>
+                cut_words(mut v, "title", title, .BodyStrong, on.ink)
+                icon_button(mut v, look, on, "close", i18n.t(look.locale, .UiActionClose), .Close, .Some(move close))
+            }
+            v.scroll("body", ui.Box { h: .Fill }) { v =>
+                v.col("list", ui.Box { gap: 16.0, pad: insets(16.0, 4.0, 16.0, 16.0) }) { v =>
+                    for i in 0..notes.len() {
+                        v.col_ix(i, ui.Box { gap: 2.0 }) { v =>
+                            words(mut v, "time", notes[i].time, .Figures, on.third)
+                            paragraph(mut v, "text", notes[i].text, .Body, on.ink)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The call that goes on while another page is open, at the end of the sidebar. Its name leads back to it. Without `live` it
+/// has no sound yet, or no more, and can only be left.
+pub fn call_strip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, status: str, hue: Hue, hearing: Hearing, live: bool, act: |CallAct| -> Msg) {
+    let on = look.card
+    let (silent, deaf) = (!(hearing is .On), hearing is .Deafened)
+    v.col(key, ui.Box { style: v.style(raised(look, PANEL_RADIUS)), pad: ui.Insets.all(GAP), gap: GAP }) { v =>
+        v.row("top", ui.Box { gap: GAP, align: .Center }) { v =>
+            press(mut v, look, "open", i18n.fmt(look.locale, .UiActionOpenItem, [("name", name.clone())]), Press { hover: on.hover, pressed: on.pressed, radius: CONTROL_RADIUS, ring: on.ink, out: RING_IN }, .Fill, .Fixed(40.0), ui.Box { pad: insets(8.0, 2.0, 4.0, 2.0) }, .Some(act(.Open))) { v, _ =>
+                v.col("text", ui.Box {}) { v =>
+                    cut_words(mut v, "status", status, .MetaStrong, look.tone(hue).text)
+                    cut_words(mut v, "name", name, .Body, on.ink)
+                }
+            }
+            strip_tool(mut v, look, "leave", i18n.t(look.locale, .UiCallLeave), .HangUp, look.tone(.Red).mark, .Fixed(32.0), act(.Leave))
+        }
+        if live {
+            v.row("sound", ui.Box { gap: GAP }) { v =>
+                strip_tool(mut v, look, "mute", if silent { i18n.t(look.locale, .UiCallUnmute) } else { i18n.t(look.locale, .UiCallMute) }, if silent { .MicOff } else { .Mic }, if silent { look.tone(.Red).text } else { on.second }, .Fill, act(.Mute))
+                strip_tool(mut v, look, "deafen", if deaf { i18n.t(look.locale, .UiCallUndeafen) } else { i18n.t(look.locale, .UiCallDeafen) }, if deaf { .HeadphonesOff } else { .Headphones }, if deaf { look.tone(.Red).text } else { on.second }, .Fill, act(.Deafen))
+            }
+        }
+    }
+}
+
+priv fn strip_tool<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, which: Icon, ink: ui.Color, wide: ui.Sizing, move msg: Msg) {
+    let shape = Press { hover: look.card.hover, pressed: look.card.pressed, radius: CONTROL_RADIUS, ring: look.card.ink, out: RING_IN, shrink: 0.97 }
+    press(mut v, look, key, label, shape, wide, .Fixed(32.0), middle(), .Some(move msg)) { v, _ => icon(mut v, "icon", which, ink) }
+}

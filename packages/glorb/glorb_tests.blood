@@ -1,0 +1,158 @@
+namespace glorb
+
+const STATES: [State; 9] = [.Idle, .Listening, .Thinking, .Working, .Waiting, .NeedsYou, .Done, .Asleep, .Recorded]
+const REACTIONS: [Reaction; 8] = [.Joy, .Sad, .Frustrated, .Curious, .Startled, .Drowsy, .Love, .HighFive]
+
+priv fn art() -> Art needs { std.sys.Fs } fails { std.sys.IoError, BadArt } {
+    Art.load(std.sys.Fs.read("packages/glorb/data/characters.bin")?[..])?
+}
+
+/// How many pixels are nearly solid, how many are see-through, and how many touch the border.
+priv fn count(p: [u8], side: u64) -> (u64, u64, u64) {
+    let (solid, thin, out) = (0u64, 0u64, 0u64)
+    for i in 0..side * side {
+        let a = p[i * 4 + 3]
+        if a > 235 { solid += 1 } else if a > 100 { thin += 1 }
+        let (x, y) = (i % side, i / side)
+        if a > 8 && (x == 0 || y == 0 || x == side - 1 || y == side - 1) { out += 1 }
+    }
+    (solid, thin, out)
+}
+
+test "every character shows its layers in every state, inside its picture" {
+    provide { std.sys.Host } {
+        let art = art()?
+        for k in KINDS {
+            for s in STATES {
+                let c = Character.new(k, s, 1.3)
+                for _ in 0..4 {
+                    c.advance(0.7)
+                    let (solid, thin, out) = count(c.picture(art, 40), 40)
+                    assert solid > 60 && thin > 40
+                    assert out == 0 || s == .Recorded
+                }
+            }
+        }
+    }
+}
+
+test "a reaction changes the shape, stays inside its picture, and gives the character back" {
+    provide { std.sys.Host } {
+        let art = art()?
+        for r in REACTIONS {
+            let c = Character.new(.Fish, .Working, 2.0)
+            let same = Character.new(.Fish, .Working, 2.0)
+            c.react(r)
+            for _ in 0..10 {
+                c.advance(0.15)
+                assert count(c.picture(art, 40), 40).2 == 0
+            }
+            same.advance(1.5)
+            assert c.reacting()
+            assert differ(c.picture(art, 40), same.picture(art, 40)) > 250
+            c.advance(6.0)
+            assert !c.reacting() && c.state() == .Working
+        }
+    }
+}
+
+priv fn differ(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { if std.num.max(a[i], b[i]) - std.num.min(a[i], b[i]) > 12 { n += 1 } }
+    n
+}
+
+test "it moves the same however often it is asked" {
+    provide { std.sys.Host } {
+        let art = art()?
+        let a = Character.new(.Bunny, .Thinking)
+        let b = Character.new(.Bunny, .Thinking)
+        for _ in 0..30 { a.advance(1.0 / 30.0) }
+        for _ in 0..120 { b.advance(1.0 / 120.0) }
+        assert differ(a.picture(art, 40), b.picture(art, 40)) == 0
+    }
+}
+
+/// The last column of 40 that shows anything.
+priv fn right(p: [u8]) -> u64 {
+    let most: u64 = 0
+    for i in 0..1600 { if p[i * 4 + 3] > 100 { most = std.num.max(most, i % 40) } }
+    most
+}
+
+test "a pulled character stretches after the hand and lets go" {
+    provide { std.sys.Host } {
+        let art = art()?
+        let c = Character.new(.Rose)
+        let calm = Character.new(.Rose)
+        c.pull(0.9, 0.0)
+        c.advance(0.5)
+        calm.advance(0.5)
+        assert right(c.picture(art, 40)) >= right(calm.picture(art, 40)) + 3
+        c.release()
+        c.advance(3.0)
+        assert right(c.picture(art, 40)) < 38
+    }
+}
+
+/// The middle of the eyes, which are the only dark pixels.
+priv fn gaze(p: [u8], side: u64) -> (f32, f32) {
+    let (x, y, n) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..side * side {
+        if p[i * 4 + 3] < 200 || p[i * 4] > 60 || p[i * 4 + 1] > 60 || p[i * 4 + 2] > 60 { continue }
+        x += (i % side).to_f32()
+        y += (i / side).to_f32()
+        n += 1.0
+    }
+    (x / std.num.max(1.0, n), y / std.num.max(1.0, n))
+}
+
+test "a resting character clearly looks to every side" {
+    provide { std.sys.Host } {
+        let art = art()?
+        for k in KINDS {
+            let at = [(0.0f32, 0.0f32); 4]
+            let sides: [(f64, f64); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+            for i in 0..4 {
+                let c = Character.new(k)
+                c.look(sides[i].0, sides[i].1)
+                c.advance(1.0)
+                at[i] = gaze(c.picture(art, 96), 96)
+            }
+            assert at[1].0 - at[0].0 > 5.0 && at[3].1 - at[2].1 > 3.0
+        }
+    }
+}
+
+test "a small character fills more of its picture" {
+    provide { std.sys.Host } {
+        let art = art()?
+        for k in KINDS {
+            let c = Character.new(k)
+            c.advance(1.0)
+            let small = count(c.picture(art, 40), 40)
+            let large = count(c.picture(art, 160), 160)
+            assert (small.0 + small.1) * 16 * 100 > (large.0 + large.1) * 105
+        }
+    }
+}
+
+test "a recorded loop ends where it began" {
+    provide { std.sys.Host } {
+        let art = art()?
+        for k in KINDS {
+            let a = Character.new(k, .Recorded)
+            let b = Character.new(k, .Recorded, art.length(k))
+            let before = a.picture(art, 40).to_vec()
+            assert differ(before[..], b.picture(art, 40)) < 40
+        }
+    }
+}
+
+test "a file that is cut short is refused" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("packages/glorb/data/characters.bin")?
+        let short = try { Art.load(whole[..whole.len() - 1])?; false } catch { BadArt { .. } => true }
+        assert short
+    }
+}

@@ -1,0 +1,450 @@
+/// Background worker news & action handlers (daemon, CLI tunnel, gateway, updater).
+namespace desktop
+
+pub fn App.refresh_daemon(mut s: App) {
+    s.daemon_asks.push(.Refresh)
+}
+
+pub fn App.hear_daemon(mut s: App, news: DaemonNews) {
+    match news {
+        .Status { snapshot } => s.apply_daemon_snapshot(snapshot)
+        .CaughtUp { result, snapshot } => {
+            s.daemon.syncing = false
+            s.daemon.last_catchup = .Some(result.clone())
+            s.apply_daemon_snapshot(snapshot)
+            s.note_sync(SyncEventRow { at_ms: s.now.to_u64(), kind: if result.ok { "REQ" } else { "ERR" }, source: "daemon", detail: if result.ok { "Caught up, ${plural(result.inserted_messages, "new message", "new messages")}" } else { "Couldn’t catch up: ${result.error}" }, failed: !result.ok })
+            if result.ok {
+                let msg = if result.inserted_messages > 0 {
+                    "Synced ${result.inserted_messages} new messages."
+                } else {
+                    "Local sync up to date."
+                }
+                s.say_later(msg)
+            } else if result.error.len() > 0 {
+                s.say_later(result.error.clone())
+            }
+        }
+        .ChannelMessages { snapshot, .. } => {
+            s.apply_daemon_snapshot(snapshot)
+            s.main.to_end = true
+        }
+        .MessageSent { snapshot, .. } => {
+            s.apply_daemon_snapshot(snapshot)
+        }
+    }
+}
+
+pub fn App.toggle_cli_tunnel(mut s: App) {
+    s.cli_tunnel.enabled = !s.cli_tunnel.enabled
+    s.cli_tunnel_dirty = true
+}
+
+pub fn App.refresh_cli_tunnel(mut s: App) {
+    s.cli_tunnel_asks.push(.Refresh)
+}
+
+pub fn App.hear_cli_tunnel(mut s: App, news: CliTunnelNews) {
+    match news {
+        .Status { snapshot } => {
+            s.cli_tunnel.phase = snapshot.phase
+            s.cli_tunnel.tenant_id = snapshot.tenant_id.clone()
+            s.cli_tunnel.profiles = snapshot.profiles.clone()
+            s.cli_tunnel.handled = snapshot.handled
+            s.cli_tunnel.error = snapshot.error.clone()
+        }
+    }
+}
+
+pub fn App.inbox_account(s: App) -> bool {
+    let .Some(health) = s.daemon.health else { return false }
+    s.account is .Some(_) && health.account_id.len() > 0 && health.account_id == s.multiplayer.view.user_id && health.server_url == s.gateway_url
+}
+
+priv fn App.apply_daemon_snapshot(mut s: App, snapshot: DaemonSnapshot) {
+    if snapshot.online {
+        s.daemon.link = .Connected
+        s.daemon.health = snapshot.health.clone()
+        s.daemon.sync = snapshot.sync.clone()
+        s.daemon.error = ""
+    } else {
+        s.daemon.link = .Offline
+        s.daemon.health = .None
+        s.daemon.sync = .None
+        s.daemon.error = snapshot.error.clone()
+    }
+}
+
+pub fn App.select_space(mut s: App, move space_id: str) {
+    if !s.spaces.any({ space => space.id == space_id }) { return }
+    if space_id == s.active_space_id { return s.go("shared/${space_id}") }
+    // Every space has its own changes and issues. Otherwise it opens at its first project, as after a sign-in.
+    s.enter_space(space_id, if s.place == CHANGES { CHANGES } else if s.place == ISSUES_PLACE || is_issue_place(s.place) { ISSUES_PLACE } else { "" })
+}
+
+/// Submits a `POST /api/tenants/:tenantID/projects` request for the active space.
+pub fn App.submit_new_project(mut s: App, name: str) {
+    let tokens = s.tokens()
+    if tokens.access_token.len() == 0 || s.active_space_id.len() == 0 { return }
+    s.gateway_turn += 1
+    s.naming_turn = s.gateway_turn
+    let slug = project_slug(name)
+    s.gateway_asks.push(.CreateProject {
+        turn: s.gateway_turn
+        tokens
+        tenant_id: s.active_space_id.clone()
+        input: CreateProjectInput { name: name.clone(), slug }
+    })
+}
+
+/// Only the account and space which issued a command can consume its result.
+pub fn App.hear_gateway(mut s: App, turn: u64, tokens: Tokens, news: GatewayNews) {
+    if news is .Inbox { news: about } { return s.hear_inbox_news(turn, tokens, about) }
+    if news is .Spotlights { seen } { return s.hear_spotlights(turn, seen) }
+    if s.newcomer.busy && turn == s.newcomer.asked { return s.hear_newcomer(tokens, news) }
+    if turn < s.multiplayer.gateway_start || s.account is .None { return }
+    let active_proj_id = if s.active_project() is .Some(p) { p.id.clone() } else { "" }
+    if news is .ThreadSteered { .. } | .ThreadSideQueried { .. } |
+        .ThreadStopped { .. } | .DecisionAnswered { .. } | .MemorySaved { .. } | .MemoryConflict { .. } {
+        if active_proj_id.len() == 0 || turn < s.multiplayer.project_start { return }
+    }
+    match news {
+        .Spaces { spaces } => {
+            if turn < s.gateway_turn { return }
+            s.gateway_turn += 1
+            s.spaces = spaces.clone()
+            if s.spaces.len() > 0 {
+                if s.active_space_id.len() == 0 || !s.spaces.any({ x => x.id == s.active_space_id }) {
+                    s.active_space_id = s.spaces[0].id.clone()
+                }
+                s.remote_dirty = true
+                s.subscribe()
+            } else {
+                s.active_space_id = ""
+                s.server_projects = []
+                s.channels = []
+                s.remote_dirty = true
+                s.found_space()
+            }
+        }
+        .Projects { tenant_id, projects } => {
+            if tenant_id != s.active_space_id || turn < s.gateway_turn { return }
+            s.server_projects = projects.clone()
+            if s.server_projects.len() > 0 {
+                let valid = is_project_place(s.place) && s.server_projects.any({ p => project_place(p.id) == s.place })
+                if s.place.len() == 0 || (is_project_place(s.place) && !valid) {
+                    s.go(project_place(s.server_projects[0].id))
+                }
+            } else if is_project_place(s.place) {
+                s.go(s.default_room())
+            }
+        }
+        .Channels { tenant_id, channels } => {
+            if tenant_id != s.active_space_id { return }
+            s.channels = channels.clone()
+            if (s.place.len() == 0 && s.channels.len() > 0) || (is_channel_place(s.place) && !s.channels.any({ c => channel_place(c.id) == s.place })) {
+                s.go(s.default_room())
+            }
+        }
+        .ChannelCreated { tenant_id, channel } => {
+            if tenant_id != s.active_space_id || turn != s.naming_turn { return }
+            s.stop_naming()
+            s.channels.retain({ c => c.id != channel.id })
+            s.channels.push(channel.clone())
+            s.command("refresh", "")
+            s.go(channel_place(channel.id))
+        }
+        .ChannelRenamed { tenant_id, channel } => {
+            if tenant_id != s.active_space_id { return }
+            if turn == s.naming_turn { s.stop_naming() }
+            if s.channels.find_index({ c => c.id == channel.id }) is .Some(i) {
+                s.channels[i] = channel.clone()
+            } else {
+                s.channels.push(channel.clone())
+            }
+            s.command("refresh", "")
+        }
+        .ChannelDeleted { tenant_id, channel_id } => {
+            if tenant_id != s.active_space_id { return }
+            if s.multiplayer.channel_change is .Delete { turn: t, .. } && t == turn { s.multiplayer.channel_change = .None }
+            s.channels.retain({ c => c.id != channel_id })
+            if s.voice_channel_id() == channel_id {
+                s.voice = .Idle
+                s.command("voice", "")
+            }
+            if s.place == channel_place(channel_id) {
+                s.go(s.default_room())
+            }
+            s.command("refresh", "")
+            s.say_later("Channel deleted")
+        }
+        .VoiceTokenMinted { tenant_id, channel_id, channel_name, token } => {
+            if tenant_id != s.active_space_id || channel_id != s.voice_channel_id() || turn != s.multiplayer.voice_turn { return }
+            s.voice = .Connected {
+                tenant_id: tenant_id.clone()
+                channel_id: channel_id.clone()
+                channel_name: channel_name.clone()
+                room_name: token.room_name.clone()
+                url: token.url.clone()
+                token: token.token.clone()
+                expires_at: token.expires_at
+                muted: s.call.muted
+                deafened: s.call.deafened
+            }
+            s.command("voice", channel_id)
+        }
+        .VoiceTokenFailed { tenant_id, channel_id, error } => {
+            if tenant_id != s.active_space_id || channel_id != s.voice_channel_id() || turn != s.multiplayer.voice_turn { return }
+            if error.status == 401 && tokens.access_token == s.multiplayer.tokens.access_token { s.command("refresh", "") }
+            if s.ask_again(error.status.to_i64()) { return }
+            let name = if s.channels.find_index({ c => c.id == channel_id }) is .Some(i) { s.channels[i].name.clone() } else { channel_id.clone() }
+            let msg = if error.fault is .Unavailable { "Voice isn’t available on bwf.chat right now." } else { gateway_words(error) }
+            s.voice = .Failed { tenant_id: tenant_id.clone(), channel_id: channel_id.clone(), channel_name: name, error: msg.clone() }
+            // A call that had to start again is still in the room.
+            s.command("voice", "")
+            s.say_later(msg)
+        }
+        .ProjectCreated { tenant_id, project } => {
+            if tenant_id != s.active_space_id || turn != s.naming_turn { return }
+            s.stop_naming()
+            s.server_projects.retain({ p => p.id != project.id })
+            s.server_projects.push(project.clone())
+            s.command("refresh", "")
+            s.go(project_place(project.id))
+        }
+        .ProjectRenamed { tenant_id, project } => {
+            if tenant_id != s.active_space_id { return }
+            if turn == s.naming_turn { s.stop_naming() }
+            if s.server_projects.find_index({ p => p.id == project.id }) is .Some(at) { s.server_projects[at] = project.clone() }
+            s.command("refresh", "")
+        }
+        .SpaceRenamed { id, name } => {
+            if turn == s.space_turn {
+                s.space_turn = 0
+                s.space_name = .None
+            }
+            if s.spaces.find_index({ x => x.id == id }) is .Some(at) { s.spaces[at].name = name.clone() }
+            s.command("refresh", "")
+            s.say_later("Saved")
+        }
+        .SpaceLeft { id, name } => {
+            s.say_later("You left ${name}")
+            if s.spaces.find_index({ x => x.id != id }) is .Some(at) { s.enter_space(s.spaces[at].id.clone(), "") }
+            s.command("refresh", "")
+        }
+        .LinkedEmails { .. } | .LinkCodeSent { .. } | .EmailLinked { .. } | .LinkedEmailUpdated { .. } | .EmailUnlinked { .. } | .AccountLinkFailed { .. } => s.hear_account(news)
+        .ProfileRead { info } => s.hear_profile(turn, info)
+        .ProfileFailed { error } => s.miss_profile(turn, error)
+        .ProjectDeleted { tenant_id, project_id } => {
+            if tenant_id != s.active_space_id { return }
+            let left = s.place == project_place(project_id)
+            s.server_projects.retain({ p => p.id != project_id })
+            if left { s.go(s.default_room()) }
+            s.past.retain({ x => x != project_place(project_id) && !std.text.contains(x, "/${project_id}/") })
+            s.command("refresh", "")
+            s.say_later("Project deleted")
+        }
+        .InviteLinkMade { tenant_id, link } => {
+            if tenant_id == s.active_space_id && s.inviting == (.Asking { turn }) { s.inviting = .Ready { link: "${s.gateway_url}/i/${link.code}", copied: false } }
+        }
+        // Only the pages before the app ask for these.
+        .Inbox { .. } | .Spotlights { .. } | .SpaceCreated { .. } | .InviteSeen { .. } | .SpaceJoined { .. } => ()
+        .IssuesAnswered { tenant_id, answer } => if tenant_id == s.active_space_id && turn == s.issues.asked { s.issue_answered(answer, tokens) }
+        .ThreadSteered { tenant_id, project_id, .. } => {
+            if tenant_id != s.active_space_id || project_id != active_proj_id || turn != s.workspace.thread_action_turn { return }
+            s.workspace.thread_action_turn = 0
+            s.workspace.thread_action = .None
+            s.workspace.active_thread_session = ""
+            s.workspace.thread_input.set("")
+            s.say_later("Note sent")
+        }
+        .ThreadStopped { tenant_id, project_id, session_id } => {
+            if tenant_id == s.active_space_id && project_id == active_proj_id && session_id == s.workspace.stopping {
+                s.workspace.stopping = ""
+                s.say_later("Thread stopped")
+                s.sync_project_data()
+            }
+        }
+        .ThreadSideQueried { tenant_id, project_id, answer } => {
+            if tenant_id != s.active_space_id || project_id != active_proj_id || turn != s.workspace.thread_action_turn { return }
+            s.workspace.thread_action_turn = 0
+            s.workspace.thread_action = .None
+            s.workspace.active_thread_session = ""
+            s.workspace.thread_input.set("")
+            s.workspace.side_answers.retain({ a => a.session_id != answer.session_id })
+            s.workspace.side_answers.push(answer.clone())
+            if s.thread_open == answer.session_id { s.show_thread_words() }
+        }
+        .DecisionAnswered { tenant_id, project_id, decision } => {
+            if tenant_id != s.active_space_id || project_id != active_proj_id { return }
+            s.workspace.decision_busy_id = ""
+            if s.workspace.decisions.find_index({ x => x.id == decision.id }) is .Some(i) { s.workspace.decisions[i] = decision.clone() }
+            s.confirm_project(turn)
+        }
+        .MemorySaved { tenant_id, project_id, file } => {
+            if tenant_id != s.active_space_id || project_id != active_proj_id { return }
+            s.workspace.memory_saving = false
+            if !s.workspace.memory.any({ x => x.path == file.path && x.version >= file.version }) {
+                s.workspace.upsert_memory_local(file.clone())
+            }
+            if s.workspace.selected_memory_path == file.path {
+                s.workspace.memory_base = file.version
+                s.workspace.memory_dirty = seven.lines_text(s.workspace.memory_editor) != file.content
+                s.workspace.memory_conflict_path = ""
+                s.workspace.memory_conflict_current = .None
+                if !s.workspace.memory_dirty && s.workspace.selected_memory() is .Some(current) && current.version > file.version {
+                    seven.set_lines(mut s.workspace.memory_editor, current.content)
+                }
+                if !s.workspace.memory_dirty && !s.workspace.memory_new { s.workspace.memory_editing = false }
+                s.workspace.memory_new = false
+            }
+            s.confirm_project(turn)
+            s.say_later("Saved")
+        }
+        .MemoryConflict { tenant_id, project_id, path, current } => {
+            if tenant_id != s.active_space_id || project_id != active_proj_id { return }
+            s.workspace.memory_saving = false
+            if s.workspace.selected_memory_path != path { return }
+            s.workspace.memory_conflict_path = path.clone()
+            s.workspace.memory_conflict_current = current.clone()
+        }
+        .DocumentRead { tenant_id, project_id, id, text } => if tenant_id == s.active_space_id && project_id == active_proj_id && id == s.workspace.open_document && turn == s.workspace.document_turn {
+            s.workspace.document_turn = 0
+            if text is .Some(_) { s.workspace.document_text = text.clone() }
+        }
+        .LinearAnswered { tenant_id, answer } => if tenant_id == s.active_space_id { s.hear_linear(turn, answer) }
+        .GitHubPage { tenant_id, url, error } => if tenant_id == s.active_space_id {
+            s.changes.connecting = false
+            if is_web_page(url) {
+                s.opens = url.clone()
+                s.changes.visit = url.clone()
+            } else { s.say_later(if error.len() > 0 { error.clone() } else { "Couldn’t open GitHub." }) }
+        }
+        .KetSourceLoaded { tenant_id, source } => if tenant_id == s.active_space_id {
+            s.changes.ket = source.clone()
+            s.changes.ket_loaded = true
+        }
+        .KetSourceConnected { tenant_id, source } => if tenant_id == s.active_space_id {
+            s.changes.ket = .Some(source.clone())
+            s.changes.ket_loaded = true
+            s.changes.ket_form = KetForm {}
+            s.changes.asked = s.now
+            s.command("changes_refresh", "")
+            s.say_later(i18n.t(s.locale, .ChangesKetConnected))
+        }
+        .KetSourceDisconnected { tenant_id } => if tenant_id == s.active_space_id {
+            s.changes.ket = .None
+            s.changes.ket_loaded = true
+            s.changes.ket_form.disconnecting = false
+            s.changes.ket_form.error = ""
+            s.changes.asked = s.now
+            s.command("changes_refresh", "")
+        }
+        .KetSourceFailed { tenant_id, message } => if tenant_id == s.active_space_id {
+            s.changes.ket_form.saving = false
+            s.changes.ket_form.disconnecting = false
+            s.changes.ket_form.error = message.clone()
+        }
+        .Failed { action, error } => {
+            if error.status == 401 && tokens.access_token == s.multiplayer.tokens.access_token || error.status == 403 || error.status == 409 { s.command("refresh", "") }
+            if s.inviting == (.Asking { turn }) {
+                s.inviting = .Failed(gateway_words(error))
+                return
+            }
+            if !(action is .Read | .Channel | .Project) && (active_proj_id.len() == 0 || turn < s.multiplayer.project_start) { return }
+            if turn == s.space_turn { s.space_turn = 0 }
+            match action {
+                .Project => if turn == s.naming_turn {
+                    s.name_failed(error)
+                    return
+                }
+                .Channel => {
+                    if turn == s.naming_turn {
+                        s.name_failed(error)
+                        return
+                    }
+                    if s.multiplayer.channel_change is .Delete { id, name, kind, turn: t } && t == turn {
+                        s.channel_modal = .Delete { id: id.clone(), name: name.clone(), kind, turn: 0 }
+                    } else { return }
+                    s.multiplayer.channel_change = .None
+                }
+                .ThreadInput => { if turn != s.workspace.thread_action_turn { return }; s.workspace.thread_action_turn = 0 }
+                .Decision => s.workspace.decision_busy_id = ""
+                .Memory => s.workspace.memory_saving = false
+                .Stop => s.workspace.stopping = ""
+                .Read => ()
+            }
+            if error.message.len() > 0 {
+                s.say_later(error.message.clone())
+            } else if error.fault is .Unauthorized {
+                s.say_later("Sign in again to go on.")
+            } else if error.fault is .Offline {
+                s.say_later("Couldn’t reach bwf.chat.")
+            }
+        }
+    }
+}
+
+pub fn App.update_act(mut s: App, act: UpdateAct) {
+    match act {
+        .Check => {
+            s.menu = .None
+            match s.updater {
+                .Downloading { .. } | .Installing { .. } => ()
+                _ => {
+                    s.updater = .Checking
+                    s.update_asks.push(.Check { manual: true })
+                }
+            }
+        }
+        .Install => {
+            s.menu = .None
+            match s.updater {
+                .Ready { version, staged_app, target_app } => {
+                    let v = version.clone()
+                    let staged = staged_app.clone()
+                    let target = target_app.clone()
+                    s.updater = .Installing { version: v.clone() }
+                    s.update_asks.push(.Install { version: v, staged_app: staged, target_app: target })
+                }
+                .Available { url, .. } => {
+                    if s.developing {
+                        s.copied = "Pull the latest origin/main into this checkout (handling any local changes cleanly), rebuild the desktop app, and relaunch ./app --dev."
+                        s.say_later("Copied pull-latest prompt")
+                    } else {
+                        s.opens = url.clone()
+                    }
+                }
+                _ => ()
+            }
+        }
+        .Dismiss => {
+            s.updater = .Idle
+        }
+    }
+}
+
+pub fn App.hear_update(mut s: App, move news: UpdateNews) {
+    match move news {
+        .UpToDate { current, manual } => {
+            s.updater = .Idle
+            if manual { s.say_later("You’re on the latest version (${current}).") }
+        }
+        .Available { version, url, sha256 } => {
+            s.updater = .Available { version, url, sha256 }
+        }
+        .Downloading { version } => {
+            s.updater = .Downloading { version }
+        }
+        .Ready { version, staged_app, target_app } => {
+            s.updater = .Ready { version, staged_app, target_app }
+        }
+        .Telemetry(_) => ()
+        .Restarting => {
+            s.wants_restart = true
+        }
+        .Failed { message, manual } => {
+            s.updater = .Failed { message: message.clone() }
+            if manual { s.say_later(move message) }
+        }
+    }
+}

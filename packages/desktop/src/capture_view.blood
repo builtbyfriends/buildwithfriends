@@ -1,0 +1,57 @@
+/// The dialogs around diagnostic captures: which file, and why one can’t be opened.
+namespace desktop
+
+priv const SMALL: f32 = 440.0
+
+pub const CAPTURE_PATH: ui.Id = CAPTURE.child("place").child("frame").child("text").child("in").child("path").child("box").child("press")
+
+pub fn capture_layer(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    match s.capture.stage {
+        // Replay shows it.
+        .Closed | .Open => ()
+        .Choosing { files } => seven.short_dialog(mut v, look, "capture", SMALL, i18n.t(loc, .CaptureDialogOpenTitle), .Capture(.Close), { v => choosing(mut v, s, files) }) { v =>
+            seven.button(mut v, look, look.base, "no", i18n.t(loc, .CommonCancel), seven.Button {}, .Some(.Capture(.Close)))
+            seven.button(mut v, look, look.base, "yes", i18n.t(loc, .CaptureDialogOpenAction), seven.Button { kind: .Solid }, if std.text.trim(s.capture.path.value).len() > 0 { .Some(.Capture(.Read(s.capture.path.value.clone()))) } else { .None })
+        }
+        .Loading { label } => seven.short_dialog(mut v, look, "capture", SMALL, i18n.t(loc, .CaptureDialogTitle), .Capture(.Close), { v =>
+            seven.words(mut v, "text", i18n.fmt(loc, .CaptureDialogReading, [("label", label.clone())]), .Body, look.base.second)
+        }) { v => seven.button(mut v, look, look.base, "close", i18n.t(loc, .CommonCancel), seven.Button {}, .Some(.Capture(.Close))) }
+        .Failed { label, why } => seven.short_dialog(mut v, look, "capture", SMALL, i18n.t(loc, .CaptureDialogFailedTitle), .Capture(.Close), { v =>
+            seven.cut_words(mut v, "label", label, .BodyStrong, look.base.ink)
+            seven.paragraph(mut v, "why", why, .Body, look.base.second)
+        }) { v =>
+            seven.button(mut v, look, look.base, "close", i18n.t(loc, .CommonClose), seven.Button {}, .Some(.Capture(.Close)))
+            seven.button(mut v, look, look.base, "other", i18n.t(loc, .CaptureActionOpenAnother), seven.Button { kind: .Solid }, .Some(.Capture(.Choose)))
+        }
+    }
+}
+
+priv fn choosing(mut v: ui.View<Msg>, s: App, files: Option<Vec<CaptureFile>>) {
+    let look = s.look.own
+    let on = look.base
+    let loc = s.locale
+    v.col("in", ui.Box { gap: 12.0 }) { v =>
+        v.col("list", ui.Box { gap: 2.0 }) { v =>
+            seven.words(mut v, "head", i18n.t(loc, .CaptureDownloadsHeading), .MetaStrong, on.second)
+            match files {
+                .None => seven.words(mut v, "wait", i18n.t(loc, .CaptureDownloadsLooking), .Body, on.third)
+                .Some(all) => {
+                    if all.len() == 0 { seven.words(mut v, "none", i18n.t(loc, .CaptureDownloadsEmpty), .Body, on.third) }
+                    for i in 0..all.len() {
+                        v.row_ix(i, ui.Box { h: .Fixed(32.0) }) { v =>
+                            let shape = seven.Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: 6.0 }
+                            seven.press(mut v, look, "file", all[i].name, shape, .Fill, .Fill, ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(.Capture(.Read(all[i].path.clone())))) { v, _ =>
+                                seven.icon(mut v, "icon", .File, on.second)
+                                v.row("name", ui.Box {}) { v => seven.cut_words(mut v, "text", all[i].name, .Body, on.ink) }
+                                seven.words(mut v, "size", size_text(all[i].bytes), .Figures, on.third)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seven.text_field(mut v, look, on, "path", seven.Field { label: i18n.t(loc, .CaptureFieldAnotherFile), hint: "~/Desktop/slow-start${CAPTURE_END}" }, s.capture.path, .Some(.Capture(.Read(s.capture.path.value.clone())))) { move change => .Capture(.Path(move change)) }
+    }
+}

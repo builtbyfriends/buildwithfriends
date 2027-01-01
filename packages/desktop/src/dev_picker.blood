@@ -1,0 +1,340 @@
+/// Element select tool for the dev bar and dev docks: highlights the element under the pointer
+/// and copies an agent-friendly description of it to the system clipboard on click.
+namespace desktop
+
+pub const DEVBAR: ui.Id = ui.key("window").child("devbar")
+pub const DEV_PICKER: ui.Id = ui.key("window").child("devpicker")
+
+priv const PICK_TEXT_LIMIT: u64 = 64
+priv const PICK_ANCESTOR_LIMIT: u64 = 8
+
+pub struct PickedElement {
+    id: u64
+    kind: str
+    text: str
+    value: str
+    rect: InspectRect
+    states: Vec<str>
+    does: Vec<str>
+    ancestors: Vec<str>
+    style_note: str
+}
+
+pub enum PickerStage {
+    Off
+    Picking { x: f32 = -1.0, y: f32 = -1.0, hovered: Option<PickedElement> = .None }
+}
+
+pub fn PickerStage.is_picking(p: PickerStage) -> bool { p is .Picking { .. } }
+
+pub fn PickerStage.toggle(mut p: PickerStage) { p = if p.is_picking() { .Off } else { .Picking {} } }
+
+pub fn PickerStage.cancel(mut p: PickerStage) { p = .Off }
+
+pub fn PickedElement.short_label(el: PickedElement) -> str {
+    let preview = if el.text.len() > 0 { el.text.clone() } else if el.value.len() > 0 { el.value.clone() } else { "" }
+    if preview.len() > 0 { "${el.kind} \"${clamp_line(preview, 36)}\"" } else { el.kind.clone() }
+}
+
+priv fn is_picker_ignored(id: ui.Id) -> bool {
+    id == DEVTOOLS || id == DEVBAR || id == DEV_PICKER || is_tool(id)
+}
+
+priv fn point_in_rect(x: f32, y: f32, r: ui.Rect) -> bool {
+    x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+priv fn clamp_line(raw: str, max_len: u64) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 { return "" }
+    let line = trimmed.lines()[0]
+    if line.len() > max_len { "${std.text.trim_end(line[..line.floor_char_boundary(max_len)])}…" } else { line.clone() }
+}
+
+priv fn picker_words_at(bytes: Vec<u8>, at: u32, long: u32) -> str {
+    let (from, len) = (at.to_u64(), long.to_u64())
+    if len == 0 || from + len > bytes.len() { "" } else { std.text.from_utf8_lossy(bytes[from..from + len]) }
+}
+
+priv fn first_descendant_text(decl: ui.engine.Decl, node: u64) -> str {
+    let end = std.num.min(std.num.max(decl.end[node].to_u64(), node + 1), decl.len())
+    for i in node..end {
+        let s = clamp_line(picker_words_at(decl.bytes, decl.text_at[i], decl.text_len[i]), PICK_TEXT_LIMIT)
+        if s.len() > 0 { return s }
+    }
+    ""
+}
+
+priv fn node_meta(decl: ui.engine.Decl, node: u64, focus: ui.Id, uses: Map<u64, bool>) -> (str, str, str, Vec<str>, Vec<str>) {
+    let text = picker_words_at(decl.bytes, decl.text_at[node], decl.text_len[node])
+    let value = ""
+    let states: Vec<str> = []
+    if decl.id[node] == focus && focus != ui.Id.none() { states.push("focused") }
+    let kind = kind_of(decl.kind[node])
+    let explicit_label = ""
+    let mark_value = ""
+    let field_lbl: Option<(u32, u32)> = .None
+    let flags = 0u8
+    for m in decl.marks {
+        let mn = m.node.to_u64()
+        if mn < node { continue }
+        if mn > node { break }
+        flags = flags | m.flags
+        if m.is_switch { kind = "Switch" }
+        if m.is_dialog { kind = "Dialog" }
+        if m.field_label is .Some(_) { field_lbl = m.field_label }
+        if m.extra == ui.engine.MARK_LABEL && m.value_len > 0u32 { explicit_label = picker_words_at(decl.bytes, m.value_at, m.value_len) }
+        if m.extra == 0u8 && m.value_len > 0u32 { mark_value = picker_words_at(decl.bytes, m.value_at, m.value_len) }
+    }
+    for (flag, name) in [(ui.CHECKED, "checked"), (ui.EXPANDED, "expanded"), (ui.SELECTED, "selected"), (ui.DISABLED, "disabled")] {
+        if flags & flag != 0u8 { states.push(name.clone()) }
+    }
+    if field_lbl is .Some((at, long)) {
+        kind = "Field"
+        value = text
+        text = picker_words_at(decl.bytes, at, long)
+        if value == text { value = "" }
+    } else if explicit_label.len() > 0 {
+        if text.len() == 0 { text = explicit_label }
+        if value.len() == 0 && mark_value.len() > 0 { value = mark_value }
+    } else if text.len() == 0 {
+        text = mark_value
+    }
+    let used = uses.contains(decl.id[node].bits) && (kind == "Button" || kind == "Switch" || kind == "Field")
+    let does: Vec<str> = if used { ["click", "focus"] } else { [] }
+    (kind, clamp_line(text, PICK_TEXT_LIMIT), clamp_line(value, PICK_TEXT_LIMIT), move states, move does)
+}
+
+priv fn node_style_note(decl: ui.engine.Decl, node: u64) -> str {
+    let parts: Vec<str> = []
+    let style_ix = decl.style[node].to_u64()
+    if style_ix < decl.styles.len() {
+        let st = decl.styles[style_ix]
+        if st.radius > 0.0 { parts.push("radius=${std.f32.round(st.radius).to_i64()}") }
+        if st.border_w > 0.0 { parts.push("border=${st.border_w}") }
+        if st.opacity < 0.99 { parts.push("opacity=${(st.opacity * 100.0).to_i64()}%") }
+    }
+    let pad = decl.pad[node]
+    if pad.specified && (pad.left > 0.0 || pad.top > 0.0 || pad.right > 0.0 || pad.bottom > 0.0) {
+        parts.push("pad=${pad.left.to_i64()}/${pad.top.to_i64()}/${pad.right.to_i64()}/${pad.bottom.to_i64()}")
+    }
+    if decl.gap[node] > 0.0 { parts.push("gap=${std.f32.round(decl.gap[node]).to_i64()}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn is_meaningful_node(decl: ui.engine.Decl, node: u64, uses: Map<u64, bool>) -> bool {
+    if uses.contains(decl.id[node].bits) { return true }
+    if decl.text_len[node] > 0u32 { return true }
+    match decl.kind[node] {
+        .Button | .Text | .Icon => return true
+        _ => ()
+    }
+    let style_ix = decl.style[node].to_u64()
+    if style_ix < decl.styles.len() {
+        let st = decl.styles[style_ix]
+        if st.border_w > 0.0 { return true }
+        if st.bg is .Some(c) && c.a > 0.01 { return true }
+    }
+    false
+}
+
+/// Finds the deepest visible app element under `(x, y)`, ignoring dev tools chrome.
+pub fn hit_element(scene: ui.Scene<Msg>, x: f32, y: f32) -> Option<PickedElement> {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let n = std.num.min(decl.len(), shown.id.len())
+    let uses: Map<u64, bool> = Map.new()
+    for hit in scene.slab.out.hits { let _ = uses.insert(hit.id.bits, true) }
+    let best_meaningful: Option<u64> = .None
+    let best_any: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        if is_picker_ignored(decl.id[i]) {
+            i = std.num.max(decl.end[i].to_u64(), i + 1)
+            continue
+        }
+        let node = i
+        i += 1
+        if in_view(scene, node) is .None { continue }
+        let r = shown.presented[node]
+        if !point_in_rect(x, y, r) { continue }
+        let clip = shown.clip[node]
+        if (clip.w > 0.0 || clip.h > 0.0) && !point_in_rect(x, y, clip) { continue }
+        best_any = .Some(node)
+        if is_meaningful_node(decl, node, uses) { best_meaningful = .Some(node) }
+    }
+    let picked = best_meaningful ?? best_any?
+    let focus = scene.focused()
+    let (kind, text, value, states, does) = node_meta(decl, picked, focus, uses)
+    let label = if text.len() > 0 { text } else { first_descendant_text(decl, picked) }
+    let r = shown.presented[picked]
+    let rev_ancestors: Vec<str> = []
+    let cur = picked
+    let steps = 0u64
+    while steps < 32 {
+        let up = decl.parent[cur].to_u64()
+        if up >= n || up == cur { break }
+        cur = up
+        steps += 1
+        let (ak, at, av, _, _) = node_meta(decl, cur, focus, uses)
+        let al = if at.len() > 0 { at } else { av }
+        let seg = if al.len() > 0 { "${ak} \"${clamp_line(al, 28)}\"" } else { ak }
+        if rev_ancestors.len() < PICK_ANCESTOR_LIMIT { rev_ancestors.push(move seg) }
+    }
+    let ancestors: Vec<str> = []
+    for k in 0..rev_ancestors.len() { ancestors.push(rev_ancestors[rev_ancestors.len() - 1 - k].clone()) }
+    .Some(PickedElement {
+        id: decl.id[picked].bits
+        kind
+        text: label
+        value
+        rect: InspectRect { x: r.x, y: r.y, w: r.w, h: r.h }
+        states: move states
+        does: move does
+        ancestors: move ancestors
+        style_note: node_style_note(decl, picked)
+    })
+}
+
+/// Formats a picked element for pasting into a coding agent prompt.
+pub fn format_picked(el: PickedElement, s: App, vp: ui.Size) -> str {
+    let lines: Vec<str> = ["<selected_element>"]
+    let head = "Element: ${el.kind}"
+    if el.text.len() > 0 { head.push(" \"${el.text}\"") }
+    if el.value.len() > 0 && el.value != el.text { head.push(" value=\"${el.value}\"") }
+    head.push(" (id: ${el.id})")
+    lines.push(move head)
+    let title = s.place_title()
+    let view_line = if title.len() > 0 {
+        "View: ${title} (place: ${s.place}, viewport: ${vp.w.to_i64()}x${vp.h.to_i64()})"
+    } else {
+        "View: ${s.place} (viewport: ${vp.w.to_i64()}x${vp.h.to_i64()})"
+    }
+    lines.push(move view_line)
+    lines.push("Bounds: x=${std.f32.round(el.rect.x).to_i64()} y=${std.f32.round(el.rect.y).to_i64()} w=${std.f32.round(el.rect.w).to_i64()} h=${std.f32.round(el.rect.h).to_i64()}")
+    let path_parts = el.ancestors.clone()
+    path_parts.push(el.short_label())
+    lines.push("Path: ${std.text.join(path_parts, " > ")}")
+    if el.states.len() > 0 { lines.push("States: ${std.text.join(el.states, ", ")}") }
+    if el.does.len() > 0 { lines.push("Actions: ${std.text.join(el.does, ", ")}") }
+    if el.style_note.len() > 0 { lines.push("Style: ${el.style_note}") }
+    lines.push("</selected_element>")
+    std.text.join(lines, "\n")
+}
+
+/// Handles a `ui.Input` while element selection is active. Returns true when consumed.
+pub fn App.handle_picker_input(mut s: App, input: ui.Input, scene: ui.Scene<Msg>) -> bool {
+    if !s.tools.picker.is_picking() { return false }
+    match input {
+        .Move { x, y } => {
+            s.tools.picker = .Picking { x, y, hovered: hit_element(scene, x, y) }
+            true
+        }
+        .Down { x, y } => {
+            if hit_element(scene, x, y) is .Some(el) {
+                let short = el.short_label()
+                s.copied = format_picked(el, s, scene.vp())
+                s.say_later("Copied ${short}")
+            }
+            s.tools.picker = .Off
+            true
+        }
+        .Up { .. } => true
+        .Key { key: .Escape, .. } => {
+            s.tools.picker = .Off
+            true
+        }
+        _ => false
+    }
+}
+
+/// Intercepts raw host pointer/escape events while element selection is active.
+pub fn App.handle_picker_host_event(mut s: App, ev: ui.engine.HostEvent, scene: ui.Scene<Msg>) -> bool {
+    if !s.tools.picker.is_picking() { return false }
+    if ev.kind == ui.engine.EV_MOVE {
+        return s.handle_picker_input(.Move { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 }, scene)
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        return s.handle_picker_input(.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 }, scene)
+    }
+    if ev.kind == ui.engine.EV_UP {
+        return s.handle_picker_input(.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 }, scene)
+    }
+    if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
+        return s.handle_picker_input(.Key { key: .Escape, mods: ui.Mods {} }, scene)
+    }
+    false
+}
+
+/// The select-element toggle button shown in both the minimized dev bar and maximized dev dock header.
+pub fn dev_select_button(mut v: ui.View<Msg>, s: App, on: seven.Ground, side: f32) {
+    let look = s.look.own
+    let active = s.tools.picker.is_picking()
+    let accent = look.tone(.Accent)
+    let label = if active { "Cancel element selection" } else { "Select element to copy" } // i18n-scan: ok
+    let shape = seven.Press {
+        fill: if active { accent.mark.with_alpha(0.18) } else { ui.Color.clear() }
+        hover: if active { accent.mark.with_alpha(0.24) } else { on.hover }
+        pressed: if active { accent.mark.with_alpha(0.30) } else { on.pressed }
+        radius: 6.0
+        ring: on.ink
+        out: 0.0
+    }
+    seven.press(mut v, look, "pick", label, shape, .Fixed(side), .Fixed(side), ui.Box { justify: .Center, align: .Center }, .Some(.Dev(.Pick))) { v, over =>
+        let ink = if active { accent.text } else if over { on.ink } else { on.second }
+        seven.icon(mut v, "icon", .Target, ink, 14.0)
+    }
+    if active { v.describe(ui.SELECTED, "") }
+}
+
+/// Draws the live bounding box and floating label over the hovered element while selecting.
+pub fn dev_picker_layer(mut v: ui.View<Msg>, s: App) {
+    let .Picking { hovered: .Some(el), .. } = s.tools.picker else { return }
+    let look = s.look.own
+    let accent = look.tone(.Accent)
+    let vp = v.vp()
+    let r = el.rect
+    let tag_text = "${el.short_label()}  ${std.f32.round(r.w).to_i64()}×${std.f32.round(r.h).to_i64()}"
+    let tag_w = std.f32.min(v.measure_text(tag_text, seven.Type.Figures.font()) + 16.0, vp.w - 16.0)
+    let tag_h = 22.0f32
+    let tag_x = std.f32.clamp(r.x, 8.0, std.f32.max(8.0, vp.w - tag_w - 8.0))
+    let (_, bottom_room) = s.docked(vp)
+    let max_y = std.f32.max(8.0, vp.h - bottom_room - tag_h - 8.0)
+    let tag_y = if r.y >= tag_h + 8.0 {
+        std.f32.min(r.y - tag_h - 4.0, max_y)
+    } else if r.y + r.h + 4.0 <= max_y {
+        r.y + r.h + 4.0
+    } else {
+        std.f32.clamp(r.y + 6.0, 8.0, max_y)
+    }
+    v.stack("devpicker", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), w: .Fill, h: .Fill }) { v =>
+        v.col("box_place", ui.Box { h: .Fill, pad: insets(r.x, r.y, 0.0, 0.0) }) { v =>
+            v.rect("box", ui.Box {
+                w: .Fixed(std.f32.max(r.w, 2.0))
+                h: .Fixed(std.f32.max(r.h, 2.0))
+                style: v.style(ui.Style {
+                    bg: .Some(accent.mark.with_alpha(0.12))
+                    border: .Some(accent.mark)
+                    border_w: 1.5
+                    radius: 4.0
+                })
+            })
+        }
+        v.col("tag_place", ui.Box { h: .Fill, pad: insets(tag_x, tag_y, 0.0, 0.0) }) { v =>
+            v.row("tag", ui.Box {
+                w: .Fixed(tag_w)
+                h: .Fixed(tag_h)
+                align: .Center
+                pad: sides(8.0, 8.0)
+                style: v.style(ui.Style {
+                    bg: .Some(look.page.fill)
+                    border: .Some(accent.mark)
+                    border_w: 1.0
+                    radius: 5.0
+                })
+            }) { v =>
+                seven.cut_words(mut v, "text", tag_text, .Figures, accent.text)
+            }
+        }
+    }
+}

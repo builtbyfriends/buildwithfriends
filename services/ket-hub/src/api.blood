@@ -1,0 +1,561 @@
+/// What agents can ask: POST /api/<name> with a JSON object and a key as a bearer token. All of it only reads.
+namespace ket_hub
+
+priv const MOST_LISTED: u64 = 50
+priv const MOST_CHANGES: u64 = 100
+
+@derive(std.Json)
+priv struct ListRunsAsk {
+    repo: str = ""
+    limit: f64 = 20.0
+}
+@derive(std.Json)
+priv struct RunAsk { run: str }
+@derive(std.Json)
+priv struct LogAsk {
+    run: str
+    workflow: str
+    offset: f64 = 0.0
+}
+@derive(std.Json)
+priv struct ListChangesAsk {
+    repo: str = ""
+    state: str = ""
+}
+@derive(std.Json)
+priv struct ChangeAsk { change: str }
+@derive(std.Json)
+priv struct ListFilesAsk {
+    repo: str
+    path: str = ""
+    rev: str = ""
+}
+@derive(std.Json)
+priv struct ListTreeAsk { repo: str }
+@derive(std.Json)
+priv struct ListCommitsAsk {
+    repo: str
+    limit: f64 = 100.0
+}
+@derive(std.Json)
+priv struct ReadFileAsk {
+    repo: str
+    path: str
+    rev: str = ""
+}
+@derive(std.Json)
+priv struct SearchCodeAsk {
+    repo: str
+    query: str
+    limit: f64 = 30.0
+}
+@derive(std.Json)
+priv struct ListFilesAnswer {
+    sha: str
+    entries: Vec<FileEntry>
+}
+@derive(std.Json)
+priv struct ReadFileAnswer {
+    path: str
+    sha: str
+    text: str
+    note: str
+}
+@derive(std.Json)
+priv struct SearchCodeAnswer {
+    sha: str
+    hits: Vec<SearchHit>
+}
+
+@derive(std.Json)
+priv struct WorkflowRow {
+    file: str
+    name: str
+    status: ket_hub.wire.Status
+    reason: str
+    matched: Vec<str>
+    duration_ms: u64
+}
+@derive(std.Json)
+priv struct RunRow {
+    id: str
+    repo: str
+    domain: str
+    from: str
+    to: str
+    title: str
+    started_at: u64
+    finished_at: Option<u64>
+    dry_run: bool
+    status: ket_hub.wire.Status
+    started_by: str
+    workflows: Vec<WorkflowRow>
+}
+@derive(std.Json)
+priv struct LockRow {
+    name: str
+    run: str
+    workflow: str
+    since: u64
+    alive: bool
+}
+@derive(std.Json)
+priv struct RunsAnswer {
+    runs: Vec<RunRow>
+    locks: Vec<LockRow>
+}
+@derive(std.Json)
+priv struct StepRow {
+    name: str
+    status: ket_hub.wire.Status
+    duration_ms: Option<u64>
+    error: str
+}
+@derive(std.Json)
+priv struct JobRow {
+    name: str
+    status: ket_hub.wire.Status
+    duration_ms: Option<u64>
+    steps: Vec<StepRow>
+}
+@derive(std.Json)
+priv struct WorkflowDetailRow {
+    @std.Json(flatten)
+    row: WorkflowRow
+    error: str
+    jobs: Vec<JobRow>
+}
+@derive(std.Json)
+priv struct RunDetailRow {
+    id: str
+    repo: str
+    domain: str
+    from: str
+    to: str
+    title: str
+    started_at: u64
+    finished_at: Option<u64>
+    dry_run: bool
+    status: ket_hub.wire.Status
+    started_by: str
+    workflows: Vec<WorkflowDetailRow>
+    changed_paths: Vec<str>
+    more_changed_paths: u64
+    annotations: Vec<ket_hub.wire.Note>
+}
+@derive(std.Json)
+priv struct LogAnswer {
+    text: str
+    next: u64
+    done: bool
+}
+@derive(std.Json)
+priv struct RepoRow {
+    repo: str
+    full_name: str
+    description: str
+    trunk: str
+    accepts_landings: bool
+}
+@derive(std.Json)
+priv struct ChangeRow {
+    id: str
+    repo: str
+    title: str
+    state: ket_hub.wire.ChangeState
+    agent: str
+    author: str
+    task: str
+    domain: str
+    commit: str
+    branch: str
+    landed_at: u64
+    added: u64
+    removed: u64
+    files: u64
+    failed_checks: u64
+}
+@derive(std.Json)
+priv struct CheckRow {
+    name: str
+    command: str
+    central: bool
+    exit_code: i64
+    duration_ms: u64
+    log: str
+}
+/// Nothing here writes a guide, findings or notes, but who asks may expect the lists.
+@derive(std.Json)
+priv struct ChangeDetailRow {
+    @std.Json(flatten)
+    row: ChangeRow
+    body: str
+    commits: Vec<ket_hub.wire.Commit>
+    attempts: u64
+    max_attempts: u64
+    irreversible: bool
+    checks: Vec<CheckRow>
+    guide: Vec<str>
+    findings: Vec<str>
+    notes: Vec<str>
+    diff: str
+    transcript: str
+}
+
+priv fn workflow_row(f: ket_hub.wire.Flow) -> WorkflowRow { WorkflowRow { file: f.file.clone(), name: f.name.clone(), status: f.status, reason: f.reason.clone(), matched: f.matched.clone(), duration_ms: f.duration_ms } }
+
+priv fn by_file(flows: Vec<ket_hub.wire.Flow>) -> Vec<ket_hub.wire.Flow> {
+    let out = flows.clone()
+    out.sort_by({ one, other => one.file.cmp(other.file) })
+    out
+}
+
+priv fn started_by(r: ket_hub.wire.Run) -> str { if r.by.is_empty() { "Ket" } else { r.by.clone() } }
+
+priv fn run_row(r: ket_hub.wire.Run) -> RunRow {
+    RunRow {
+        id: r.id.clone()
+        repo: r.repo.clone()
+        domain: r.domain.clone()
+        from: r.old_sha.clone()
+        to: r.sha.clone()
+        title: r.title.clone()
+        started_at: r.started_at
+        finished_at: if r.finished_at == 0 { .None } else { .Some(r.finished_at) }
+        dry_run: r.dry_run
+        status: r.status
+        started_by: started_by(r)
+        workflows: [workflow_row(f) for f in by_file(r.flows)]
+    }
+}
+
+priv fn jobs_of(config: Config, run: str, f: ket_hub.wire.Flow) -> Vec<JobRow> needs { std.sys.Fs } {
+    // Until the runner is done, only the log says which steps there are.
+    let is_live = f.jobs.is_empty() && f.has_log
+    let jobs = f.jobs.clone()
+    if is_live && config.runner is .Some(runner) {
+        let part = read_part(log_file(runner, run, f.file), 0, MOST_LOG, MOST_LOG)
+        jobs = [ket_hub.wire.Job { name: job.name.clone(), status: job.status, steps: [one.step.clone() for one in job.steps] } for job in ket_hub.wire.read_log(part.text, [], f.status == .Running).jobs]
+    }
+    [JobRow {
+        name: job.name.clone()
+        status: job.status
+        duration_ms: if is_live { .None } else { .Some(job.duration_ms) }
+        steps: [StepRow { name: step.name.clone(), status: step.status, duration_ms: if is_live { .None } else { .Some(step.duration_ms) }, error: step.error.clone() } for step in job.steps]
+    } for job in jobs]
+}
+
+priv fn change_row(c: ket_hub.wire.Change) -> ChangeRow {
+    ChangeRow { id: c.id.clone(), repo: c.repo.clone(), title: c.title.clone(), state: c.state, agent: c.agent.clone(), author: c.author.clone(), task: "", domain: c.domain.clone(), commit: c.commit.clone(), branch: c.branch.clone(), landed_at: c.landed_at, added: c.added, removed: c.removed, files: c.files, failed_checks: c.failed_checks }
+}
+
+/// Whole and not negative.
+priv fn whole(n: f64) -> u64 { if n >= 1.0 && n < 9.0e15 { n.to_u64() } else { 0 } }
+
+priv fn ask_of<T: std.Json>(body: str) -> T fails { Refused } {
+    let value = std.json.Value.parse(body) ?? std.json.Value.Null
+    if value is .Null { fail Refused { status: 400, why: "The body isn't JSON" } }
+    try { std.json.decode<T>(body)? } catch {
+        std.json.Bad { field, .. } => fail Refused { status: 400, why: if field is .Some(name) { "Check \"$name\"" } else { "This isn't what it takes" } }
+    }
+}
+
+@derive(std.Json)
+priv struct DisciJobEvent {
+    id: str = ""
+    job_key: str = ""
+    name: str = ""
+    status: str = ""
+    exit_code: i64 = 0
+    started_ms: u64 = 0
+    finished_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct DisciRunEvent {
+    id: str
+    workflow_name: str = ""
+    workflow_file: str = ""
+    repo: str = ""
+    sha: str = ""
+    branch: str = ""
+    status: str = ""
+    triggered_by: str = ""
+    created_ms: u64 = 0
+    finished_ms: u64 = 0
+    jobs: Vec<DisciJobEvent> = []
+}
+
+priv fn disci_status(raw: str) -> ket_hub.wire.Status {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "queued" | "running" | "in_progress" => .Running
+        "succeeded" | "success" | "passed" => .Success
+        "failed" | "failure" | "error" => .Failure
+        "cancelled" | "canceled" | "stopped" => .Stopped
+        "skipped" => .Skipped
+        "dry_run" => .DryRun
+        _ => .Finished
+    }
+}
+
+priv fn disci_duration(started_ms: u64, finished_ms: u64) -> u64 {
+    if finished_ms > started_ms && started_ms > 0 { finished_ms - started_ms } else { 0 }
+}
+
+priv fn disci_run_to_wire(config: Config, ev: DisciRunEvent) -> ket_hub.wire.Run {
+    let repo_name = ev.repo.clone()
+    for r in config.repos {
+        if r.name == ev.repo || r.shared_name() == ev.repo || (!r.shared.is_empty() && ev.repo.ends_with("/${r.shared}.git")) || (!r.shared.is_empty() && ev.repo.ends_with("/${r.shared}")) {
+            repo_name = r.name.clone()
+            break
+        }
+    }
+    let status = disci_status(ev.status)
+    let jobs: Vec<ket_hub.wire.Job> = [ket_hub.wire.Job {
+        name: if j.name.is_empty() { j.job_key.clone() } else { j.name.clone() }
+        status: disci_status(j.status)
+        duration_ms: disci_duration(j.started_ms, j.finished_ms)
+        error: if j.exit_code != 0 { "exit code ${j.exit_code}" } else { "" }
+    } for j in ev.jobs]
+    let flow_name = if ev.workflow_name.is_empty() { ev.workflow_file.clone() } else { ev.workflow_name.clone() }
+    let flows: Vec<ket_hub.wire.Flow> = if ev.workflow_file.is_empty() && flow_name.is_empty() {
+        []
+    } else {
+        [ket_hub.wire.Flow {
+            file: ev.workflow_file.clone()
+            name: flow_name
+            status
+            started_at: ev.created_ms
+            duration_ms: disci_duration(ev.created_ms, ev.finished_ms)
+            jobs
+        }]
+    }
+    ket_hub.wire.Run {
+        id: ev.id.clone()
+        repo: repo_name
+        branch: ev.branch.clone()
+        sha: ev.sha.clone()
+        title: if ev.workflow_name.is_empty() { ev.workflow_file.clone() } else { ev.workflow_name.clone() }
+        status
+        started_at: ev.created_ms
+        finished_at: ev.finished_ms
+        by: ev.triggered_by.clone()
+        flows
+    }
+}
+
+/// The JSON that answers an operation.
+pub fn answer_agent(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, caller: Caller, name: str, sent: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    if !(caller is .Agent { .. }) { fail Refused { status: 401, why: "Send an agent's key as a bearer token" } }
+    let body = if sent.is_empty() { "{}" } else { sent.clone() }
+    match name {
+        "disci_run_event" => {
+            if caller is .Agent { reads_only: true, .. } { fail Refused { status: 403, why: "This key can only read" } }
+            let ev: DisciRunEvent = ask_of(body)?
+            if ev.id.trim().is_empty() { fail Refused { status: 400, why: "Check \"id\"" } }
+            let run = disci_run_to_wire(config, ev)
+            board.with_mutex(|mut b| {
+                match b.runs.find_index({ one => one.id == run.id }) {
+                    .Some(at) => { b.runs[at] = run.clone() }
+                    .None => { b.runs.push(run.clone()) }
+                }
+                b.runs.sort_by({ one, other =>
+                    if other.started_at != one.started_at { other.started_at.cmp(one.started_at) } else { other.id.cmp(one.id) }
+                })
+                if b.runs.len() > MOST_RUNS { b.runs.truncate(MOST_RUNS) }
+                b.touch_runs()
+            })
+            keep_run(config.data, run) catch { Wrong { why } => say(why) }
+            "{\"ok\":true}"
+        }
+        "list_runs" => {
+            let ask: ListRunsAsk = ask_of(body)?
+            let most = std.num.min(MOST_LISTED, std.num.max(1, whole(ask.limit)))
+            let (runs, locks) = board.with_mutex(|mut b| (b.runs.clone(), b.locks.clone()))
+            let rows: Vec<RunRow> = []
+            for run in runs { if rows.len() < most && (ask.repo.is_empty() || run.repo == ask.repo) { rows.push(run_row(run)) } }
+            std.json.encode(RunsAnswer { runs: rows, locks: [LockRow { name: l.group.clone(), run: l.run_id.clone(), workflow: l.workflow.clone(), since: l.started_at, alive: l.alive } for l in locks] })
+        }
+        "get_run" => {
+            let ask: RunAsk = ask_of(body)?
+            let run = run_named(board, ask.run)?
+            let row = run_row(run)
+            std.json.encode(RunDetailRow {
+                id: row.id.clone()
+                repo: row.repo.clone()
+                domain: row.domain.clone()
+                from: row.from.clone()
+                to: row.to.clone()
+                title: row.title.clone()
+                started_at: row.started_at
+                finished_at: row.finished_at
+                dry_run: row.dry_run
+                status: row.status
+                started_by: row.started_by.clone()
+                workflows: [WorkflowDetailRow { row: workflow_row(f), error: f.error.clone(), jobs: jobs_of(config, run.id, f) } for f in by_file(run.flows)]
+                changed_paths: run.changed_paths.clone()
+                more_changed_paths: run.more_paths
+                annotations: run.notes.clone()
+            })
+        }
+        "get_run_log" => {
+            let ask: LogAsk = ask_of(body)?
+            let run = run_named(board, ask.run)?
+            let part = log_of(config, run, ask.workflow, whole(ask.offset), MOST_ANSWER, std.u64.MAX)?
+            std.json.encode(LogAnswer { text: part.text.clone(), next: part.next, done: part.done })
+        }
+        "list_repos" => {
+            let repos = board.with_mutex(|mut b| b.repos.clone())
+            std.json.encode([RepoRow { repo: r.name.clone(), full_name: r.full_name.clone(), description: r.description.clone(), trunk: r.trunk.clone(), accepts_landings: false } for r in repos])
+        }
+        "list_changes" => {
+            let ask: ListChangesAsk = ask_of(body)?
+            let trunk_only = caller is .Agent { reads_only: true, .. }
+            let changes = board.with_mutex(|mut b| [c.brief() for c in b.changes])
+            let rows: Vec<ChangeRow> = []
+            for c in changes {
+                if trunk_only && !is_trunk_change_state(c.state) { continue }
+                if rows.len() < MOST_CHANGES && (ask.repo.is_empty() || c.repo == ask.repo) && (ask.state.is_empty() || "\"${ask.state}\"" == std.json.encode(c.state)) { rows.push(change_row(c)) }
+            }
+            std.json.encode(rows)
+        }
+        "get_change" => {
+            let ask: ChangeAsk = ask_of(body)?
+            let trunk_only = caller is .Agent { reads_only: true, .. }
+            let (c, diff) = change_named_for(config, board, ask.change, trunk_only)?
+            std.json.encode(ChangeDetailRow {
+                row: change_row(c)
+                body: c.body.clone()
+                commits: c.commits.clone()
+                attempts: c.attempts
+                max_attempts: c.max_attempts
+                irreversible: c.irreversible
+                checks: [CheckRow { name: one.name.clone(), command: one.command.clone(), central: one.central, exit_code: one.exit_code, duration_ms: one.duration_ms, log: one.log.clone() } for one in c.checks]
+                guide: []
+                findings: []
+                notes: []
+                diff
+                transcript: c.transcript.clone()
+            })
+        }
+        "list_files" => {
+            let ask: ListFilesAsk = ask_of(body)?
+            let (git, sha) = repo_rev(config, board, caller, ask.repo, ask.rev)?
+            std.json.encode(ListFilesAnswer { sha: sha.clone(), entries: entries_of(git, sha, ask.path) })
+        }
+        "list_tree" => {
+            let ask: ListTreeAsk = ask_of(body)?
+            let (git, sha) = repo_rev(config, board, caller, ask.repo, "")?
+            std.json.encode(tree_of(git, ask.repo, sha))
+        }
+        "list_commits" => {
+            let ask: ListCommitsAsk = ask_of(body)?
+            let (git, sha) = repo_rev(config, board, caller, ask.repo, "")?
+            std.json.encode(commits_of(git, sha, whole(ask.limit)))
+        }
+        "read_file" => {
+            let ask: ReadFileAsk = ask_of(body)?
+            let (git, sha) = repo_rev(config, board, caller, ask.repo, ask.rev)?
+            let f = file_of(git, sha, ask.path)
+            std.json.encode(ReadFileAnswer { path: f.path.clone(), sha, text: f.text.clone(), note: f.note.clone() })
+        }
+        "search_code" => {
+            let ask: SearchCodeAsk = ask_of(body)?
+            let (git, sha) = repo_rev(config, board, caller, ask.repo, "")?
+            let cap = std.num.min(MOST_LISTED, std.num.max(1, whole(ask.limit)))
+            std.json.encode(SearchCodeAnswer { sha: sha.clone(), hits: search_of(git, sha, ask.query, cap) })
+        }
+        _ => fail Refused { status: if caller is .Agent { reads_only: true, .. } { 403 } else { 404 }, why: if caller is .Agent { reads_only: true, .. } { "This key can only read" } else { "There is no $name" } }
+    }
+}
+
+priv fn is_trunk_change_state(state: ket_hub.wire.ChangeState) -> bool {
+    match state {
+        .Merged | .Verified => true
+        _ => false
+    }
+}
+
+pub fn is_valid_rev(rev: str) -> bool {
+    if rev.is_empty() { return true }
+    if rev.len() > 256 || rev.starts_with("-") { return false }
+    if std.text.contains(rev, "..") || std.text.contains(rev, "@{") || std.text.contains(rev, "^{") { return false }
+    let in_suffix = false
+    for i in 0..rev.len() {
+        let b = rev.byte(i)
+        if b == '^' || b == '~' {
+            if i == 0 { return false }
+            in_suffix = true
+            continue
+        }
+        if in_suffix {
+            if !std.text.is_ascii_digit(b) { return false }
+        } else {
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '/' && b != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn repo_rev(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, caller: Caller, name: str, rev: str) -> (Git, str) needs { std.sys.Process } fails { Refused } {
+    let .Some(at) = config.repos.find_index({ one => one.name == name }) else { fail Refused { status: 404, why: "There is no such repo." } }
+    let git = config.git(config.repos[at])
+    let clean = rev.trim()
+    if !clean.is_empty() {
+        if !is_valid_rev(clean) { fail Refused { status: 400, why: "Invalid ref." } }
+        let resolved = git.word(["rev-parse", "--verify", "--end-of-options", "${clean}^{commit}"])
+        if resolved.is_empty() { fail Refused { status: 404, why: "Unknown ref ${clean}." } }
+        if caller is .Agent { reads_only: true, .. } {
+            let trunk = board.with_mutex(|mut b| b.trunk(name))
+            if trunk.is_empty() || git.word(["merge-base", resolved.clone(), "refs/heads/$trunk"]) != resolved {
+                fail Refused { status: 403, why: "This key can only read commits on trunk." }
+            }
+        }
+        return (git, resolved)
+    }
+    let sha = board.with_mutex(|mut b| b.head(name))
+    if sha.is_empty() { fail Refused { status: 404, why: "This repo has no commits yet." } }
+    (git, sha)
+}
+
+pub fn run_named(board: std.sync.Shared<std.sync.Mutex<Board>>, id: str) -> ket_hub.wire.Run fails { Refused } {
+    let .Some(run) = board.with_mutex(|mut b| b.run(id)) else { fail Refused { status: 404, why: "There is no run $id" } }
+    run
+}
+
+/// A change with its conversation, and its code.
+pub fn change_named(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, id: str) -> (ket_hub.wire.Change, str) needs { std.sys.Process } fails { Refused } {
+    change_named_for(config, board, id, false)?
+}
+
+priv fn change_named_for(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, id: str, trunk_only: bool) -> (ket_hub.wire.Change, str) needs { std.sys.Process } fails { Refused } {
+    let (found, trunk) = board.with_mutex(|mut b| {
+        let found = b.change(id)
+        let trunk = if found is .Some(c) { b.trunk(c.repo) } else { "" }
+        (found, trunk)
+    })
+    let .Some(change) = found else { fail Refused { status: 404, why: "There is no change $id" } }
+    let .Some(at) = config.repos.find_index({ one => one.name == change.repo }) else { fail Refused { status: 404, why: "There is no change $id" } }
+    let git = config.git(config.repos[at])
+    if trunk_only {
+        if !is_trunk_change_state(change.state)
+            || trunk.is_empty()
+            || !is_sha(change.commit)
+            || git.word(["merge-base", change.commit.clone(), "refs/heads/$trunk"]) != change.commit {
+            fail Refused { status: 403, why: "This key can only read changes on trunk." }
+        }
+    }
+    let said = transcript_of(git, change.id)
+    if !said.is_empty() { change.transcript = said }
+    (change, diff_of(git, trunk, change))
+}
+
+/// The log of one workflow of a run.
+pub fn log_of(config: Config, run: ket_hub.wire.Run, file: str, from: u64, most: u64, keep: u64) -> ket_hub.wire.LogPart needs { std.sys.Fs } fails { Refused } {
+    let .Some(at) = run.flows.find_index({ one => one.file == file }) else { fail Refused { status: 404, why: "$file isn't in this run" } }
+    let .Some(runner) = config.runner else { fail Refused { status: 404, why: "$file isn't in this run" } }
+    if !run.flows[at].has_log { return ket_hub.wire.LogPart { text: "", from: 0, next: 0, done: true } }
+    let part = read_part(log_file(runner, run.id, file), from, most, keep)
+    part.done = part.done && run.flows[at].status != .Running
+    part
+}

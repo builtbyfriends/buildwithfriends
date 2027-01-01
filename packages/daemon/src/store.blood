@@ -1,0 +1,571 @@
+/// Local SQLite multiplayer sync store backed by `bsqlite`.
+///
+/// Persists confirmed chat messages, channels, spaces, invites, and recovery cursors (`epoch`,
+/// `seq`, per-channel `last_message_id` / `last_created_at`) atomically inside SQLite transactions,
+/// strictly scoped by `(server_url, account_id, tenant_id, channel_id)`.
+///
+/// Ephemeral state (presence, voice rosters, and unconfirmed pending sends) is NEVER stored here.
+/// Access revocation and sign-out atomically advance a monotonic `access_epoch` and wipe all
+/// private rows for the revoked scope so stale/late in-flight responses cannot restore cleared data.
+namespace daemon
+
+pub struct SyncStore {
+    db: bsqlite.Database
+}
+
+pub fn SyncStore.open(path: str) -> SyncStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    db.set_busy_timeout(std.time.millis(5000))
+    try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        migrate_store(mut db)?
+    } catch {
+        err => {
+            (move db).close()
+            fail err
+        }
+    }
+    SyncStore { db }
+}
+
+priv fn migrate_store(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx| {
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_hub_cursor (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            epoch TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id)
+        )")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_access_epoch (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            access_epoch INTEGER NOT NULL DEFAULT 1,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            verified_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id, tenant_id)
+        )")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_space (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            plan TEXT NOT NULL,
+            role TEXT NOT NULL,
+            landing_channel_id TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id, tenant_id)
+        )")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_channel (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            open_code_session_id TEXT NOT NULL DEFAULT '',
+            last_message_id TEXT NOT NULL DEFAULT '',
+            last_created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id, tenant_id, channel_id)
+        )")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_message (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            client_message_id TEXT NOT NULL DEFAULT '',
+            author_user_id TEXT NOT NULL,
+            author_name TEXT NOT NULL,
+            author_avatar_url TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (server_url, account_id, tenant_id, channel_id, id)
+        )")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS sync_message_order_idx
+            ON sync_message (server_url, account_id, tenant_id, channel_id, created_at, id)")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS sync_message_client_dedup_idx
+            ON sync_message (server_url, account_id, tenant_id, channel_id, author_user_id, client_message_id)")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_invite (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            invite_id TEXT NOT NULL,
+            tenant_name TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'member',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id, tenant_id, invite_id)
+        )")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_attention_item (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            dedup_key TEXT NOT NULL,
+            source_kind TEXT NOT NULL DEFAULT 'decision',
+            source_provider TEXT NOT NULL DEFAULT '',
+            space_id TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            thread_id TEXT NOT NULL DEFAULT '',
+            decision_id TEXT NOT NULL DEFAULT '',
+            bucket TEXT NOT NULL DEFAULT 'needs_you',
+            urgency INTEGER NOT NULL DEFAULT 5,
+            human_urgency_override INTEGER NOT NULL DEFAULT 0,
+            has_placed_score INTEGER NOT NULL DEFAULT 0,
+            placed_score REAL NOT NULL DEFAULT 0.0,
+            has_snoozed_until INTEGER NOT NULL DEFAULT 0,
+            snoozed_until INTEGER NOT NULL DEFAULT 0,
+            claimed_by_user_id TEXT NOT NULL DEFAULT '',
+            claimed_by_name TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '',
+            summary_context TEXT NOT NULL DEFAULT '',
+            summary_done_json TEXT NOT NULL DEFAULT '[]',
+            options_json TEXT NOT NULL DEFAULT '[]',
+            draft_text TEXT NOT NULL DEFAULT '',
+            hidden INTEGER NOT NULL DEFAULT 0,
+            hidden_reason TEXT NOT NULL DEFAULT '',
+            human_visibility_override INTEGER NOT NULL DEFAULT 0,
+            autonomy_mode TEXT NOT NULL DEFAULT 'review_when_done',
+            agent_epoch INTEGER NOT NULL DEFAULT 0,
+            has_expires_at INTEGER NOT NULL DEFAULT 0,
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id, id),
+            UNIQUE (server_url, account_id, dedup_key)
+        )")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS sync_attention_space_idx
+            ON sync_attention_item (server_url, account_id, space_id)")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS sync_attention_bucket_idx
+            ON sync_attention_item (server_url, account_id, bucket, hidden, updated_at DESC)")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS sync_view_pref (
+            server_url TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            view TEXT NOT NULL DEFAULT 'inbox' CHECK (view IN ('inbox', 'board', 'digest')),
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (server_url, account_id)
+        )")?
+    })?
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rows.cell(row, col) {
+        .Some(v) => {
+            if v.as_f64() is .Some(n) { return n }
+            if v.as_i64() is .Some(n) { return n.to_f64() }
+            0.0
+        }
+        .None => 0.0
+    }
+}
+
+priv fn read_access_state_tx(
+    mut tx: bsqlite.Database,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+) -> AccessState needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT access_epoch, revoked, verified_at FROM sync_access_epoch
+         WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    if rows.is_empty() {
+        return AccessState { epoch: 1, revoked: false, verified_at: 0 }
+    }
+    AccessState {
+        epoch: cell_i64(rows, 0, 0)
+        revoked: cell_i64(rows, 0, 1) != 0
+        verified_at: cell_i64(rows, 0, 2)
+    }
+}
+
+pub fn SyncStore.access_state(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+) -> AccessState needs { std.sys.Fs } fails { bsqlite.Error } {
+    read_access_state_tx(mut store.db, server_url, account_id, tenant_id)?
+}
+
+pub fn SyncStore.hub_cursor(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> HubCursor needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT epoch, seq, updated_at FROM sync_hub_cursor
+         WHERE server_url = ? AND account_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    if rows.is_empty() {
+        return HubCursor {}
+    }
+    HubCursor {
+        epoch: cell_str(rows, 0, 0)
+        seq: cell_i64(rows, 0, 1)
+        updated_at: cell_i64(rows, 0, 2)
+    }
+}
+
+/// Atomically revokes access to a single space: increments the monotonic `access_epoch`, marks
+/// `revoked = 1`, and deletes all local private SQLite rows for `(server_url, account_id, tenant_id)`.
+pub fn SyncStore.revoke_space(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+    now: i64,
+) -> RevokeResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        revoke_space_tx(mut tx, server_url, account_id, tenant_id, now)?
+    })?
+}
+
+priv fn revoke_space_tx(
+    mut tx: bsqlite.Database,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+    now: i64,
+) -> RevokeResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = read_access_state_tx(mut tx, server_url, account_id, tenant_id)?
+    let next_epoch = cur.epoch + 1
+    let _ = tx.exec_params(
+        "INSERT INTO sync_access_epoch (server_url, account_id, tenant_id, access_epoch, revoked, verified_at)
+         VALUES (?, ?, ?, ?, 1, ?)
+         ON CONFLICT(server_url, account_id, tenant_id) DO UPDATE SET
+           access_epoch = excluded.access_epoch,
+           revoked = 1,
+           verified_at = excluded.verified_at",
+        [
+            bsqlite.OwnedVal.text(server_url),
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(tenant_id),
+            bsqlite.OwnedVal.Int(next_epoch),
+            bsqlite.OwnedVal.Int(now),
+        ],
+    )?
+    let del_msgs = tx.exec_params(
+        "DELETE FROM sync_message WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    let del_chans = tx.exec_params(
+        "DELETE FROM sync_channel WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    let del_invites = tx.exec_params(
+        "DELETE FROM sync_invite WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    let del_spaces = tx.exec_params(
+        "DELETE FROM sync_space WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    let del_attention = tx.exec_params(
+        "DELETE FROM sync_attention_item WHERE server_url = ? AND account_id = ? AND space_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    RevokeResult {
+        new_access_epoch: next_epoch
+        deleted_messages: del_msgs
+        deleted_channels: del_chans
+        deleted_invites: del_invites
+        deleted_spaces: del_spaces
+        deleted_attention: del_attention
+    }
+}
+
+/// Atomically signs out an account on `server_url`: bumps every known space's `access_epoch`,
+/// marks them revoked, and wipes all cached spaces, channels, messages, invites, attention items, and hub cursor.
+pub fn SyncStore.signout_account(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    now: i64,
+) -> RevokeResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        let _ = tx.exec_params(
+            "UPDATE sync_access_epoch
+             SET access_epoch = access_epoch + 1, revoked = 1, verified_at = ?
+             WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let del_msgs = tx.exec_params(
+            "DELETE FROM sync_message WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let del_chans = tx.exec_params(
+            "DELETE FROM sync_channel WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let del_invites = tx.exec_params(
+            "DELETE FROM sync_invite WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let del_spaces = tx.exec_params(
+            "DELETE FROM sync_space WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let del_attention = tx.exec_params(
+            "DELETE FROM sync_attention_item WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM sync_hub_cursor WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM sync_view_pref WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let max_rows = tx.query_params(
+            "SELECT COALESCE(MAX(access_epoch), 1) FROM sync_access_epoch
+             WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let max_epoch = if max_rows.is_empty() { 1 } else { cell_i64(max_rows, 0, 0) }
+        RevokeResult {
+            new_access_epoch: max_epoch
+            deleted_messages: del_msgs
+            deleted_channels: del_chans
+            deleted_invites: del_invites
+            deleted_spaces: del_spaces
+            deleted_attention: del_attention
+        }
+    })?
+}
+
+pub fn SyncStore.list_spaces(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> Vec<SpaceRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT tenant_id, slug, name, plan, role, landing_channel_id, created_at, updated_at
+         FROM sync_space
+         WHERE server_url = ? AND account_id = ?
+         ORDER BY created_at ASC, tenant_id ASC",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    let out: Vec<SpaceRecord> = []
+    for idx in 0..rows.len() {
+        out.push(SpaceRecord {
+            id: cell_str(rows, idx, 0)
+            slug: cell_str(rows, idx, 1)
+            name: cell_str(rows, idx, 2)
+            plan: cell_str(rows, idx, 3)
+            role: cell_str(rows, idx, 4)
+            landing_channel_id: cell_str(rows, idx, 5)
+            created_at: cell_i64(rows, idx, 6)
+            updated_at: cell_i64(rows, idx, 7)
+        })
+    }
+    out
+}
+
+pub fn SyncStore.list_channels(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+) -> Vec<ChannelRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT channel_id, tenant_id, slug, name, kind, open_code_session_id,
+                last_message_id, last_created_at, updated_at
+         FROM sync_channel
+         WHERE server_url = ? AND account_id = ? AND tenant_id = ?
+         ORDER BY channel_id ASC",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    let out: Vec<ChannelRecord> = []
+    for idx in 0..rows.len() {
+        out.push(ChannelRecord {
+            id: cell_str(rows, idx, 0)
+            tenant_id: cell_str(rows, idx, 1)
+            slug: cell_str(rows, idx, 2)
+            name: cell_str(rows, idx, 3)
+            kind: cell_str(rows, idx, 4)
+            open_code_session_id: cell_str(rows, idx, 5)
+            last_message_id: cell_str(rows, idx, 6)
+            last_created_at: cell_i64(rows, idx, 7)
+            updated_at: cell_i64(rows, idx, 8)
+        })
+    }
+    out
+}
+
+pub fn SyncStore.list_invites(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> Vec<InviteRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT invite_id, tenant_id, tenant_name, email, role, created_at, expires_at
+         FROM sync_invite
+         WHERE server_url = ? AND account_id = ?
+         ORDER BY created_at ASC, invite_id ASC",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    let out: Vec<InviteRecord> = []
+    for idx in 0..rows.len() {
+        out.push(InviteRecord {
+            id: cell_str(rows, idx, 0)
+            tenant_id: cell_str(rows, idx, 1)
+            tenant_name: cell_str(rows, idx, 2)
+            email: cell_str(rows, idx, 3)
+            role: cell_str(rows, idx, 4)
+            created_at: cell_i64(rows, idx, 5)
+            expires_at: cell_i64(rows, idx, 6)
+        })
+    }
+    out
+}
+
+pub fn SyncStore.list_messages(
+    mut store: SyncStore,
+    scope: ChannelScope,
+    limit: i64 = 500,
+) -> Vec<MessageRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let capped = if limit <= 0 || limit > 500 { 500 } else { limit }
+    let rows = store.db.query_params(
+        "SELECT id, channel_id, tenant_id, author_user_id, author_name, author_avatar_url,
+                body, client_message_id, created_at
+         FROM sync_message
+         WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(scope.server_url),
+            bsqlite.OwnedVal.text(scope.account_id),
+            bsqlite.OwnedVal.text(scope.tenant_id),
+            bsqlite.OwnedVal.text(scope.channel_id),
+            bsqlite.OwnedVal.Int(capped),
+        ],
+    )?
+    let out: Vec<MessageRecord> = []
+    for idx in 0..rows.len() {
+        out.push(MessageRecord {
+            id: cell_str(rows, idx, 0)
+            channel_id: cell_str(rows, idx, 1)
+            tenant_id: cell_str(rows, idx, 2)
+            author_user_id: cell_str(rows, idx, 3)
+            author_name: cell_str(rows, idx, 4)
+            author_avatar_url: cell_str(rows, idx, 5)
+            body: cell_str(rows, idx, 6)
+            client_message_id: cell_str(rows, idx, 7)
+            created_at: cell_i64(rows, idx, 8)
+        })
+    }
+    out
+}
+
+pub fn SyncStore.count_messages(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT COUNT(*) FROM sync_message
+         WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id), bsqlite.OwnedVal.text(tenant_id)],
+    )?
+    if rows.is_empty() { 0 } else { cell_i64(rows, 0, 0) }
+}
+
+pub fn SyncStore.list_access_states(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> Map<str, AccessState> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT tenant_id, access_epoch, revoked, verified_at
+         FROM sync_access_epoch
+         WHERE server_url = ? AND account_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    let out: Map<str, AccessState> = Map.new()
+    for idx in 0..rows.len() {
+        out.insert(cell_str(rows, idx, 0), AccessState {
+            epoch: cell_i64(rows, idx, 1)
+            revoked: cell_i64(rows, idx, 2) != 0
+            verified_at: cell_i64(rows, idx, 3)
+        })
+    }
+    out
+}
+
+pub fn SyncStore.count_messages_by_space(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> Map<str, i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT tenant_id, COUNT(*)
+         FROM sync_message
+         WHERE server_url = ? AND account_id = ?
+         GROUP BY tenant_id",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    let out: Map<str, i64> = Map.new()
+    for idx in 0..rows.len() {
+        out.insert(cell_str(rows, idx, 0), cell_i64(rows, idx, 1))
+    }
+    out
+}
+
+pub fn SyncStore.list_all_channels(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> Map<str, Vec<ChannelRecord>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT channel_id, tenant_id, slug, name, kind, open_code_session_id,
+                last_message_id, last_created_at, updated_at
+         FROM sync_channel
+         WHERE server_url = ? AND account_id = ?
+         ORDER BY tenant_id ASC, channel_id ASC",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    let out: Map<str, Vec<ChannelRecord>> = Map.new()
+    for idx in 0..rows.len() {
+        let tid = cell_str(rows, idx, 1)
+        let list = out.remove(tid) ?? []
+        list.push(ChannelRecord {
+            id: cell_str(rows, idx, 0)
+            tenant_id: tid.clone()
+            slug: cell_str(rows, idx, 2)
+            name: cell_str(rows, idx, 3)
+            kind: cell_str(rows, idx, 4)
+            open_code_session_id: cell_str(rows, idx, 5)
+            last_message_id: cell_str(rows, idx, 6)
+            last_created_at: cell_i64(rows, idx, 7)
+            updated_at: cell_i64(rows, idx, 8)
+        })
+        out.insert(tid, list)
+    }
+    out
+}

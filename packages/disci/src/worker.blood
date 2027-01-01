@@ -1,0 +1,255 @@
+/// Persistent or ephemeral worker daemon (`disci worker`).
+/// Connects outbound over HTTPS to the hub, advertises OS/arch/custom labels,
+/// claims matching jobs, runs them, streams logs, and reports results.
+namespace disci
+
+pub struct WorkerConfig {
+    pub hub_url: str
+    pub token: str
+    pub name: str
+    pub extra_labels: Vec<str>
+    pub work_root: str
+    pub poll_ms: u64
+    pub ephemeral: bool
+    pub idle_timeout_secs: u64
+    pub once: bool
+}
+
+priv struct HeartbeatLoopArgs {
+    hub_url: str
+    token: str
+    worker_id: str
+    job_id: str
+    cached_repos: Vec<str>
+    done: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn run_job_heartbeat_loop(move args: HeartbeatLoopArgs) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let HeartbeatLoopArgs { hub_url, token, worker_id, job_id, cached_repos, done } = move args
+    let ticks: u64 = 0
+    while !done.with(|a| a.load(.Acquire)) {
+        std.time.sleep(std.time.millis(200))
+        ticks += 1
+        if ticks >= 150 {
+            ticks = 0
+            if done.with(|a| a.load(.Acquire)) { break }
+            let hb = HeartbeatReq {
+                id: worker_id.clone()
+                status: "busy"
+                current_job: job_id.clone()
+                cached_repos: cached_repos.clone()
+            }
+            let _ = try {
+                http_json(HttpJsonRequest {
+                    method: "POST"
+                    url: "$hub_url/api/workers/heartbeat"
+                    token: token.clone()
+                    body: std.json.encode(hb)
+                    max_time_secs: 10
+                })?
+            } catch {
+                Wrong { why } => {
+                    std.sys.Stdio.eprintln("disci worker: job heartbeat failed: $why")
+                    HttpAnswer { status: 0, body: "" }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_atomic(move done)
+}
+
+pub fn run_worker(config: WorkerConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { Wrong } {
+    let host = detect_host(config.extra_labels)
+    if !config.name.is_empty() {
+        host.hostname = config.name.clone()
+    }
+    let worker_id = "${sanitize_path_part(host.hostname)}-${host.os}-${host.arch}"
+    std.sys.Fs.make_dir_all(config.work_root) ?? fail Wrong { why: "Cannot create work dir ${config.work_root}" }
+
+    let cached_repos = scan_cached_repos(config.work_root)
+    let reg = RegisterWorkerReq {
+        id: worker_id.clone()
+        name: host.hostname.clone()
+        os: host.os.clone()
+        arch: host.arch.clone()
+        labels: host.labels.clone()
+        cached_repos: cached_repos.clone()
+        ephemeral: config.ephemeral
+    }
+    let reg_ans = http_json(HttpJsonRequest {
+        method: "POST"
+        url: "${config.hub_url}/api/workers/register"
+        token: config.token.clone()
+        body: std.json.encode(reg)
+        max_time_secs: 15
+    })?
+    if reg_ans.status < 200 || reg_ans.status >= 300 {
+        fail Wrong { why: "Worker registration failed (HTTP ${reg_ans.status}): ${reg_ans.body}" }
+    }
+
+    std.sys.Stdio.write_out("disci worker '${host.hostname}' online (${host.os}/${host.arch})\n") ?? ()
+    std.sys.Stdio.write_out("  hub:    ${config.hub_url}\n") ?? ()
+    std.sys.Stdio.write_out("  labels: ${std.text.join(host.labels, ", ")}\n") ?? ()
+
+    let last_active_ms = now_ms()
+    let last_hb_ms = last_active_ms
+
+    while true {
+        let now = now_ms()
+        if now >= last_hb_ms + 15_000 {
+            let hb = HeartbeatReq {
+                id: worker_id.clone()
+                status: "idle"
+                current_job: ""
+                cached_repos: cached_repos.clone()
+            }
+            let _ = try {
+                http_json(HttpJsonRequest {
+                    method: "POST"
+                    url: "${config.hub_url}/api/workers/heartbeat"
+                    token: config.token.clone()
+                    body: std.json.encode(hb)
+                    max_time_secs: 10
+                })?
+            } catch {
+                Wrong { why } => {
+                    std.sys.Stdio.eprintln("disci worker: heartbeat failed: $why")
+                    HttpAnswer { status: 0, body: "" }
+                }
+            }
+            last_hb_ms = now
+        }
+
+        let claim_req = ClaimJobReq {
+            worker_id: worker_id.clone()
+            worker_name: host.hostname.clone()
+            labels: host.labels.clone()
+            cached_repos: cached_repos.clone()
+        }
+        let claim_ans = try {
+            http_json(HttpJsonRequest {
+                method: "POST"
+                url: "${config.hub_url}/api/workers/claim"
+                token: config.token.clone()
+                body: std.json.encode(claim_req)
+                max_time_secs: 20
+            })?
+        } catch {
+            Wrong { why } => {
+                std.sys.Stdio.eprintln("disci worker: hub unreachable ($why), retrying...")
+                std.time.sleep(std.time.millis(2000))
+                continue
+            }
+        }
+
+        if claim_ans.status == 200 {
+            if (try std.json.decode<ClaimJobResp>(claim_ans.body)) is .Ok(claimed) {
+                if claimed.has_job {
+                    std.sys.Stdio.write_out("claimed job ${claimed.job.id} (${claimed.job.name})\n") ?? ()
+                    let job_opts = RunJobOptions {
+                        hub_url: config.hub_url.clone()
+                        token: config.token.clone()
+                        worker_id: worker_id.clone()
+                        host: host.clone()
+                        work_root: config.work_root.clone()
+                        local_dir: ""
+                        repo: claimed.repo.clone()
+                        sha: claimed.sha.clone()
+                        branch: claimed.branch.clone()
+                        bundle_id: claimed.bundle_id.clone()
+                        print_local: true
+                        secrets: []
+                        needs_outputs: claimed.needs_outputs.clone()
+                        dep_failed: claimed.dep_failed
+                    }
+                    let hb_done = std.sync.Shared.new_atomic(false)
+                    let hb_args = HeartbeatLoopArgs {
+                        hub_url: config.hub_url.clone()
+                        token: config.token.clone()
+                        worker_id: worker_id.clone()
+                        job_id: claimed.job.id.clone()
+                        cached_repos: cached_repos.clone()
+                        done: hb_done.share()
+                    }
+                    let hb_thread = std.sys.Thread.spawn(move hb_args, std.sys.Thread.Options { name: .Some("disci-worker-hb") }, |move a| {
+                        run_job_heartbeat_loop(move a)
+                    })
+                    let res = execute_job(claimed.job, job_opts)
+                    hb_done.with(|a| a.store(true, .Release))
+                    match move hb_thread {
+                        .Ok(t) => std.sys.Thread.join(move t)
+                        .Err(e) => {
+                            let HeartbeatLoopArgs { done: unused, .. } = move e.arg
+                            std.sync.Shared.release_atomic(move unused)
+                        }
+                    }
+                    std.sync.Shared.release_atomic(move hb_done)
+                    let upd = UpdateJobReq {
+                        status: res.status.clone()
+                        worker_id: worker_id.clone()
+                        worker_name: host.hostname.clone()
+                        exit_code: res.exit_code
+                        outputs: res.outputs
+                    }
+                    let _ = try {
+                        http_json(HttpJsonRequest {
+                            method: "POST"
+                            url: "${config.hub_url}/api/jobs/${claimed.job.id}/update"
+                            token: config.token.clone()
+                            body: std.json.encode(upd)
+                            max_time_secs: 15
+                        })?
+                    } catch {
+                        Wrong { why } => {
+                            std.sys.Stdio.eprintln("disci worker: job update failed: $why")
+                            HttpAnswer { status: 0, body: "" }
+                        }
+                    }
+                    std.sys.Stdio.write_out("finished job ${claimed.job.id}: ${res.status} (exit ${res.exit_code})\n") ?? ()
+                    cached_repos = scan_cached_repos(config.work_root)
+                    last_active_ms = now_ms()
+                    if config.once { break }
+                    continue
+                }
+            }
+        }
+
+        if config.ephemeral && config.idle_timeout_secs > 0 {
+            let idle_ms = now_ms() - last_active_ms
+            if idle_ms >= config.idle_timeout_secs * 1000 {
+                std.sys.Stdio.write_out("ephemeral worker idle for ${config.idle_timeout_secs}s, exiting.\n") ?? ()
+                break
+            }
+        }
+
+        std.time.sleep(std.time.millis(config.poll_ms.to_i64()))
+    }
+
+    if config.ephemeral {
+        let dereg = HeartbeatReq { id: worker_id, status: "offline", current_job: "", cached_repos: [] }
+        let _ = try {
+            http_json(HttpJsonRequest {
+                method: "POST"
+                url: "${config.hub_url}/api/workers/deregister"
+                token: config.token.clone()
+                body: std.json.encode(dereg)
+                max_time_secs: 10
+            })?
+        } catch {
+            Wrong { why } => {
+                std.sys.Stdio.eprintln("disci worker: deregister failed: $why")
+                HttpAnswer { status: 0, body: "" }
+            }
+        }
+    }
+}
+
+priv fn scan_cached_repos(work_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let mirrors = std.path.join(work_root, "mirrors")
+    let entries = std.sys.Fs.list(mirrors) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        out.push(e.name.clone())
+    }
+    out
+}

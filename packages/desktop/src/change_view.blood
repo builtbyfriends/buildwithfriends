@@ -1,0 +1,490 @@
+/// The open change. Its summary says whether it works, why it was made and how that looks.
+/// The code is read one part at a time, and the checks stand once each, before and after it landed.
+namespace desktop
+
+/// So many messages of a conversation show at first.
+priv const TALK_MOST: u64 = 40
+/// The lines of an error that show on the summary.
+priv const ERROR_MOST: u64 = 6
+/// Most pictures are of the app's window, so one that isn't there yet takes that much room.
+priv const PICTURE_WIDE: u64 = 1344
+priv const PICTURE_HIGH: u64 = 812
+/// Two cards fit next to each other from here on.
+priv const CARDS_BOTH: f32 = 460.0
+
+priv fn open_change(mut v: ui.View<Msg>, s: App, info: ChangeInfo, width: f32, covers: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let side: f32 = if width < 600.0 { 32.0 } else { 64.0 }
+    // Code has all the room, and words don't.
+    let wide = if s.changes.tab is .Code { width - side } else { std.f32.min(width - side, PROSE) }
+    let map = s.changes.tab is .Code && covers && !s.changes.picked
+    v.key(.Escape, ui.Mods {}, .Changes(.Close))
+    v.stack("open", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        // Another change starts at its top, and so does another part of the code.
+        if map && s.changes.detail is .Some(change) { code_map(mut v, s, change, width) } else { v.scroll(s.change_scroll(), ui.Box { h: .Fill }) { v =>
+            v.col("piece", ui.Box { align: .Center, pad: insets(0.0, 60.0, 0.0, 48.0) }) { v =>
+                if s.changes.detail is .Some(change) {
+                    match s.changes.tab {
+                        .Summary => summary(mut v, s, change, wide)
+                        .Code => code_page(mut v, s, change, wide, covers)
+                        .Checks => v.col("checks", ui.Box { w: .Fixed(wide) }) { v => checks_table(mut v, s, wide) }
+                        .Talk => talk_page(mut v, s, change, wide)
+                    }
+                } else {
+                    v.col("change", ui.Box { w: .Fixed(wide), gap: 20.0 }) { v =>
+                        change_head(mut v, s, info)
+                        v.row("wait", ui.Box { gap: 12.0, align: .Center, justify: .Center, pad: insets(0.0, 40.0, 0.0, 0.0) }) { v =>
+                            if s.changes.detail_trouble.len() > 0 { changes_trouble(mut v, look, s.changes.detail_trouble) } else { seven.spinner(mut v, look, "busy", look.page.third) }
+                        }
+                    }
+                }
+            }
+        } }
+        pane_bar(mut v, s, covers || !(s.changes.tab is .Code), { v =>
+            if covers || !(s.changes.tab is .Code) { seven.icon_button(mut v, look, look.page, "back", i18n.t(loc, .ChangesAllChanges), .Back, .Some(.Changes(.Close))) }
+            let run = s.checks_status(info)
+            let tabs: [ChangeTab; 3] = [.Summary, .Code, .Checks]
+            seven.tabs(mut v, look, look.page, "tabs", [seven.Tab { label: i18n.t(loc, .ChangesTabSummary) }, seven.Tab { label: i18n.t(loc, .ChangesTabCode) }, seven.Tab { label: i18n.t(loc, .ChangesTabChecks), run }], tabs.find_index({ x => x == s.changes.tab }) ?? tabs.len(), { i => .Changes(.Tab(tabs[i])) })
+        }, { v =>
+            if s.changes.tab is .Code && !covers { read_button(mut v, s) }
+        })
+    }
+}
+
+/// The key of what scrolls. Every page of a change stays where it was.
+pub fn App.change_scroll(s: App) -> str {
+    match s.changes.tab {
+        .Summary => "summary/${s.changes.open}"
+        .Code => "code/${s.changes.open}/${s.changes.piece ?? 0}"
+        .Checks => "checks/${s.changes.open}"
+        .Talk => "talk/${s.changes.open}"
+    }
+}
+
+/// How its checks went, or none when nobody knows.
+priv fn App.checks_status(s: App, info: ChangeInfo) -> Option<seven.RunStatus> {
+    // A later run can pass because this change isn't in it any more.
+    if info.status is .Failed { return .Some(.Failed) }
+    if s.run_info(info.run) is .Some(run) {
+        // A deploy that failed says nothing about the change.
+        match run.verdict() { .None => return .Some(run.status()), .Some(.Failed) => return .Some(.Failed), .Some(.Passed) => return .Some(.Passed), _ => {} }
+    }
+    match info.status { .Passed => return .Some(.Passed), .Checking => return .Some(.Running), _ => {} }
+    // A change that waits has no run, but its own checks can have failed.
+    let kept: Vec<ChangeCheck> = if s.changes.detail is .Some(change) { change.source.checks.clone() } else { [] }
+    let went = [x.outcome(s.changes.runs.detail, kept) for x in s.checks_here()]
+    if went.any({ x => x is .Some(y) && y.0 is .Failed }) { return .Some(.Failed) }
+    if went.any({ x => x is .Some(y) && y.0 is .Passed }) { .Some(.Passed) } else { .None }
+}
+
+// -- The summary ------------------------------------------------------------------------------
+
+priv fn change_head(mut v: ui.View<Msg>, s: App, info: ChangeInfo) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let landed = when(loc, info.updated_at, s.now, s.inbox.zone)
+    let time = match info.status {
+        .Merged | .Passed | .Checking => i18n.fmt(loc, .ChangesTimeLanded, [("when", since(loc, info.updated_at, s.now, s.inbox.zone))])
+        .Failed => if s.undo_of(info) is .Some(undo) { i18n.fmt(loc, .ChangesTimeUndone, [("landed", since(loc, info.updated_at, s.now, s.inbox.zone)), ("out", since(loc, undo.updated_at, s.now, s.inbox.zone))]) } else { i18n.fmt(loc, .ChangesTimeLanded, [("when", since(loc, info.updated_at, s.now, s.inbox.zone))]) }
+        _ => landed
+    }
+    v.col("head", ui.Box { gap: 10.0 }) { v =>
+        seven.paragraph(mut v, "title", change_title(info.title), .DialogTitle, on.ink)
+        v.row("facts", bar(28.0, 8.0)) { v =>
+            seven.avatar(mut v, look, on, "face", s.face(info.author), 16.0)
+            seven.words(mut v, "name", info.author, .Body, on.second)
+            seven.cut_words(mut v, "time", if info.branch == "main" || info.branch.len() == 0 || info.status is .Merged | .Passed | .Failed | .Checking { time } else { "${time} · ${info.branch}" }, .Body, on.third)
+            if s.changes.detail is .Some(change) {
+                if is_web_page(change.source.session) { seven.button(mut v, look, on, "chat", i18n.t(loc, .ChangesChatOpen), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Message) }, .Some(.OpenUrl(change.source.session.clone()))) } else if change.talk.len() > 0 { seven.button(mut v, look, on, "chat", i18n.t(loc, .ChangesChatOpen), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Message) }, .Some(.Changes(.Tab(.Talk)))) }
+            }
+        }
+    }
+}
+
+/// The change that took this one back out of the main branch.
+priv fn App.undo_of(s: App, info: ChangeInfo) -> Option<ChangeInfo> {
+    let .Some(list) = s.changes.list else { return .None }
+    if info.undone_by.len() == 0 { return .None }
+    let at = list.changes.find_index({ x => x.id == info.undone_by })?
+    .Some(list.changes[at].clone())
+}
+
+/// What comes first depends on how it is: what goes on, or what went wrong, or else why it was made and how it looks.
+priv fn summary(mut v: ui.View<Msg>, s: App, change: OpenChange, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let source = change.source
+    let info = s.open_info() ?? source.info.clone()
+    v.col("change", ui.Box { w: .Fixed(width), gap: 20.0 }) { v =>
+        change_head(mut v, s, info)
+        if s.changes.runs.stage.len() > 0 && s.changes.runs.stage == info.run && s.run_info(info.run) is .Some(run) { stage_card(mut v, s, run, i18n.t(loc, .ChangesChecksRunning), width, .Changes(.Tab(.Checks))) }
+        if info.status is .Failed { what_failed(mut v, s, change, info, width - 42.0) }
+        if change.reason.len() > 0 { v.col("reason", ui.Box { gap: 8.0 }) { v =>
+            answer_blocks(mut v, look, "text", change.reason, width)
+            if change.more.len() > 0 {
+                if has(s.changes.turned, "more") { answer_blocks(mut v, look, "more", change.more, width) } else { v.row("all", ui.Box {}) { v => seven.button(mut v, look, look.page, "show", i18n.t(loc, .ChangesSummaryMore), seven.Button { kind: .Ghost, size: .Small }, .Some(.Changes(.Turn("more")))) } }
+            }
+        } }
+        if source.proof.len() > 0 { proof_of(mut v, s, source, width) }
+        v.col("evidence", ui.Box { gap: 12.0 }) { v =>
+            let both = width >= CARDS_BOTH
+            let one = if both { (width - 12.0) / 2.0 } else { width }
+            if both { v.row("cards", ui.Box { gap: 12.0 }) { v =>
+                code_card(mut v, s, change, one)
+                checks_card(mut v, s, change, info, one)
+            } } else {
+                code_card(mut v, s, change, one)
+                checks_card(mut v, s, change, info, one)
+            }
+        }
+        said_of(mut v, s, change, width)
+        if source.commits.len() > 1 { commits_of(mut v, s, change) }
+    }
+}
+
+priv fn what_failed(mut v: ui.View<Msg>, s: App, change: OpenChange, info: ChangeInfo, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let failure = change.source.failure
+    let run = s.run_info(info.run)
+    let undo = s.undo_of(info)
+    let check = if failure is .Some(x) && x.check.len() > 0 { x.check.clone() } else if run is .Some(x) && x.workflows.find_index({ y => y.status is .Failed }) is .Some(i) { x.workflows[i].name.clone() } else { "" }
+    let title = if check.len() > 0 { i18n.fmt(loc, .ChangesFailedTitle, [("check", check)]) } else { i18n.t(loc, .ChangesFailedUnnamed) }
+    v.col("failed", ui.Box { gap: 16.0 }) { v =>
+        seven.trouble_panel(mut v, look, "panel", title, i18n.t(loc, if info.undone_by.len() > 0 { .ChangesFailedUndone } else { .ChangesFailedStays })) { v =>
+            if failure is .Some(x) && x.error.len() > 0 {
+                let lines = x.error.lines()
+                let text = std.text.join([y.clone() for y in lines.view_of()[..std.num.min(lines.len(), ERROR_MOST)]], "\n")
+                seven.code_block(mut v, look, "error", seven.Code.new("", text).copies(x.error.clone()), width - 16.0, .Sunk) { move act => .Code(move act) }
+            }
+            v.row("acts", ui.Box { w: .Hug, gap: 8.0 }) { v =>
+                seven.button(mut v, look, look.page, "log", i18n.t(loc, .ChangesFailedLog), seven.Button { size: .Small }, .Some(.Changes(.Tab(.Checks))))
+                if failure is .Some(x) && is_web_page(x.issue_url) { seven.button(mut v, look, look.page, "issue", i18n.fmt(loc, .ChangesFailedIssue, [("key", x.issue.clone())]), seven.Button { kind: .Ghost, size: .Small }, .Some(.OpenUrl(x.issue_url.clone()))) }
+            }
+        }
+        let zone = s.inbox.zone
+        let events: Vec<seven.ChangeEvent> = []
+        let before = if change.source.landing is .Some(x) { if x.checks.len() == 0 { i18n.t(loc, .ChangesEventUnchecked) } else { i18n.plural(loc, .ChangesEventAfterChecks, x.checks.len()) } } else { "" }
+        events.push(seven.ChangeEvent { time: time_of_day(if change.source.landing is .Some(x) && x.landed_at > 0 { x.landed_at } else { info.updated_at }, zone), text: i18n.t(loc, .ChangesEventLanded), detail: before })
+        if run is .Some(x) && x.status() is .Failed && x.finished_at is .Some(over) { events.push(seven.ChangeEvent { time: time_of_day(over, zone), status: .Some(.Failed), text: title.clone() }) }
+        if undo is .Some(x) { events.push(seven.ChangeEvent { time: time_of_day(x.updated_at, zone), text: i18n.t(loc, .ChangesEventUndone) }) }
+        if events.len() > 1 { seven.change_events(mut v, look, "events", events) }
+    }
+}
+
+/// How much code it is, by its parts where someone knows them.
+priv fn code_card(mut v: ui.View<Msg>, s: App, change: OpenChange, width: f32) {
+    let loc = s.locale
+    let source = change.source
+    let all = std.num.max(source.info.files, source.files.len())
+    let files = i18n.plural(loc, .ChangesFiles, all)
+    let size = lines_size(source.info.added, source.info.removed)
+    let words: Vec<str> = []
+    let (new, gone) = (source.parts.filter({ x => x.edit is .Added }).len(), source.parts.filter({ x => x.edit is .Removed }).len())
+    let other = source.parts.len() - new - gone
+    if new > 0 { words.push(i18n.plural(loc, .ChangesPartsNew, new)) }
+    if other > 0 { words.push(i18n.plural(loc, .ChangesPartsChanged, other)) }
+    if gone > 0 { words.push(i18n.plural(loc, .ChangesPartsRemoved, gone)) }
+    seven.evidence_card(mut v, s.look.own, "code", if words.len() > 0 { seven.Evidence { title: std.text.join(words, ", "), detail: "${files}  ${size}" } } else { seven.Evidence { title: files, detail: size } }, width, .Changes(.Tab(.Code)))
+}
+
+priv fn checks_card(mut v: ui.View<Msg>, s: App, change: OpenChange, info: ChangeInfo, width: f32) {
+    let loc = s.locale
+    let run = s.run_info(info.run)
+    let kept = change.source.checks
+    let lines = s.checks_here()
+    let (checks, ships) = (lines.filter({ x => !x.ships(s.changes.runs.detail) }), lines.filter({ x => x.ships(s.changes.runs.detail) }))
+    let went = [x.outcome(s.changes.runs.detail, kept) for x in checks]
+    let shipped = [x.outcome(s.changes.runs.detail, kept) for x in ships]
+    let landed: Vec<ChangeCheck> = if change.source.landing is .Some(x) { x.checks.clone() } else { [] }
+    let status = s.checks_status(info)
+    let passed = went.filter({ x => x is .Some(y) && y.0 is .Passed }).len()
+    let failed = went.filter({ x => x is .Some(y) && y.0 is .Failed }).len()
+    let title = if status is .Some(.Running) { i18n.t(loc, .ChangesChecksRunning) } else if failed > 0 { i18n.fmt(loc, .ChangesChecksFailed, [("failed", "${failed}"), ("all", "${failed + passed}")]) } else if passed > 0 { i18n.plural(loc, .ChangesChecksPassed, passed) } else if run is .Some(x) && x.ran().len() > 0 { i18n.plural(loc, .ChangesChecks, x.ran().len()) } else if landed.len() > 0 { i18n.plural(loc, .ChangesChecksPassed, landed.filter({ x => x.passed }).len()) } else { i18n.t(loc, .ChangesChecksNone) }
+    let words: Vec<str> = []
+    let stuck = shipped.filter({ x => x is .Some(y) && y.0 is .Failed }).len()
+    if stuck > 0 { words.push(i18n.fmt(loc, .ChangesChecksDeploysFailed, [("failed", "${stuck}"), ("all", "${shipped.len()}")])) }
+    if run is .Some(x) {
+        words.push(i18n.t(loc, .ChangesChecksOnMain))
+        let others = if s.changes.list is .Some(list) { list.changes.filter({ y => y.run == x.id }).len().saturating_sub(1) } else { 0u64 }
+        if others > 0 { words.push(i18n.plural(loc, .ChangesRunOthers, others)) } else { words.push(lasted((x.finished_at ?? s.now) - x.started_at)) }
+    } else if landed.len() > 0 { words.push(i18n.fmt(loc, .ChangesChecksBefore, [("author", info.author.clone())])) }
+    seven.evidence_card(mut v, s.look.own, "checks", seven.Evidence { icon: .Check, run: status, title, detail: std.text.join(words, " · ") }, width, .Changes(.Tab(.Checks)))
+}
+
+/// What shows that it works: one large picture with the others below it, and the rest as something to open.
+priv fn proof_of(mut v: ui.View<Msg>, s: App, source: ChangeDetail, width: f32) {
+    let look = s.look.own
+    let pictures: Vec<u64> = [i for i in 0..source.proof.len() if s.shows_proof(source, i)]
+    v.col("proof", ui.Box { gap: 10.0 }) { v =>
+        if pictures.len() > 0 {
+            let i = if pictures.any({ x => x == s.changes.picture }) { s.changes.picture } else { pictures[0] }
+            let proof = source.proof[i]
+            let id = proof_id(source.info.id, i)
+            let loaded = s.media.image_of(id)
+            let (image, w, h): (Option<ui.ImageId>, u64, u64) = if loaded is .Some(x) { (.Some(x.image), x.width, x.height) } else { (.None, PICTURE_WIDE, PICTURE_HIGH) }
+            seven.media_image(mut v, look, "image/${i}", proof.label, image, w, h, width, 440.0, .Some(.Attach(.Open { id, name: proof.label.clone(), kind: "image", url: proof.url.clone(), width: w, height: h })))
+            seven.paragraph(mut v, "label", proof.label, .Meta, look.page.second)
+            let across = std.num.max(((width + 8.0) / 60.0).to_u64(), 1)
+            if pictures.len() > 1 { v.col("others", ui.Box { gap: 8.0 }) { v => for line in 0..(pictures.len() + across - 1) / across { v.row_ix(line, ui.Box { gap: 8.0 }) { v =>
+                for k in pictures.view_of()[line * across..std.num.min(line * across + across, pictures.len())] {
+                    let small: Option<ui.ImageId> = if s.media.image_of(proof_id(source.info.id, k)) is .Some(x) { .Some(x.image) } else { .None }
+                    seven.thumbnail(mut v, look, "small/${k}", source.proof[k].label, small, k == i, .Changes(.Picture(k)))
+                }
+            } } } }
+        }
+        for i in 0..source.proof.len() {
+            if s.shows_proof(source, i) { continue }
+            let proof = source.proof[i]
+            seven.fold_line(mut v, look, "file/${i}", seven.FoldLine { label: proof.label.clone(), detail: site_of(proof.url), leads: true }, .OpenUrl(proof.url.clone()))
+        }
+    }
+}
+
+/// It is a picture that could be read.
+priv fn App.shows_proof(s: App, source: ChangeDetail, at: u64) -> bool { source.proof[at].kind() == "image" && !has(s.media.failed, proof_id(source.info.id, at)) }
+
+/// Such as "claude.ai".
+priv fn site_of(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() > 2 { parts[2].clone() } else { url.clone() }
+}
+
+/// What nobody solved yet, and what was said about all of it. What is about a line leads there.
+priv fn said_of(mut v: ui.View<Msg>, s: App, change: OpenChange, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let all = change.source.discussions
+    let on_lines: Vec<u64> = [i for i in 0..all.len() if !all[i].resolved && change.pieces.any({ x => x.notes.any({ y => y.1 == i }) })]
+    if on_lines.len() > 0 { v.col("lines", ui.Box {}) { v =>
+        let problems = on_lines.filter({ x => all[x].title.len() > 0 }).len()
+        v.row("name", bar(28.0, 0.0)) { v => seven.words(mut v, "text", if problems == on_lines.len() { i18n.plural(loc, .ChangesProblems, problems) } else { i18n.plural(loc, .ChangesComments, on_lines.len()) }, .MetaStrong, look.page.third) }
+        for i in on_lines {
+            let talk = all[i]
+            let label = if talk.title.len() > 0 { talk.title.clone() } else { i18n.fmt(loc, .ChangesCommentAuthorOnFile, [("author", talk.comments[0].author.clone()), ("file", file_basename(talk.path))]) }
+            seven.fold_line(mut v, look, "line/${i}", seven.FoldLine { label, status: if talk.title.len() > 0 { .Some(.Blocked) } else { .None }, detail: "${file_basename(talk.path)}:${talk.line}", note: talk.priority.clone(), leads: true }, .Changes(.SeeSaid(i)))
+        }
+    } }
+    for i in 0..all.len() { if !change.pieces.any({ x => x.notes.any({ y => y.1 == i }) }) { v.col("talk/${i}", ui.Box {}) { v => discussion(mut v, s, change, i, width) } } }
+}
+
+/// What people and agents wrote. One that is resolved is a line that opens.
+priv fn discussion(mut v: ui.View<Msg>, s: App, change: OpenChange, at: u64, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let talk = change.source.discussions[at]
+    let part = "talk/${talk.id}"
+    v.col("discussion", ui.Box { gap: 12.0 }) { v =>
+        if talk.resolved {
+            let open = has(s.changes.turned, part)
+            seven.fold_line(mut v, look, "resolved", seven.FoldLine { label: talk.title.clone(), status: .Some(.Passed), note: i18n.t(loc, .ChangesDiscussionResolved), open }, .Changes(.Turn(part)))
+            if !open { return }
+        } else if talk.title.len() > 0 { seven.problem_line(mut v, look, "problem", talk.title, talk.priority, false) }
+        for i in 0..talk.comments.len() {
+            let comment = talk.comments[i]
+            seven.message(mut v, look, look.page, "comment/${i}", seven.Author { name: comment.author.clone(), face: s.face(comment.author) }, when(loc, comment.created_at, s.now, s.inbox.zone)) { v =>
+                if at < change.said.len() && i < change.said[at].len() { answer_blocks(mut v, look, "text", change.said[at][i], width) }
+            }
+        }
+    }
+}
+
+priv fn commits_of(mut v: ui.View<Msg>, s: App, change: OpenChange) {
+    let look = s.look.own
+    let loc = s.locale
+    let open = has(s.changes.turned, "commits")
+    v.col("commits", ui.Box {}) { v =>
+        seven.fold_line(mut v, look, "line", seven.FoldLine { label: i18n.plural(loc, .ChangesCommits, change.source.commits.len()), open }, .Changes(.Turn("commits")))
+        if !open { return }
+        v.col("all", ui.Box { pad: insets(24.0, 0.0, 0.0, 8.0) }) { v =>
+            for i in 0..change.source.commits.len() {
+                let commit = change.source.commits[i]
+                v.row_ix(i, bar(28.0, 10.0)) { v =>
+                    seven.words(mut v, "sha", short_sha(commit.sha), .Code, look.page.third)
+                    seven.cut_words(mut v, "title", commit.title, .Body, look.page.second)
+                    seven.words(mut v, "time", when(loc, commit.created_at, s.now, s.inbox.zone), .Figures, look.page.third)
+                }
+            }
+        }
+    }
+}
+
+/// What the author and an agent said to each other.
+priv fn talk_page(mut v: ui.View<Msg>, s: App, change: OpenChange, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let all = change.talk.len()
+    v.col("said", ui.Box { w: .Fixed(width), gap: 20.0 }) { v =>
+        seven.paragraph(mut v, "title", i18n.t(loc, .ChangesOverviewConversation), .PanelTitle, look.page.ink)
+        // The end says how it became this change.
+        let first = if has(s.changes.turned, "talk/all") { 0u64 } else { all.saturating_sub(TALK_MOST) }
+        if first > 0 { v.row("earlier", ui.Box {}) { v => seven.button(mut v, look, look.page, "all", i18n.plural(loc, .ChangesTalkEarlier, first), seven.Button { kind: .Ghost, size: .Small }, .Some(.Changes(.Turn("talk/all")))) } }
+        for i in first..all {
+            let said = change.talk[i]
+            match said.by {
+                .Nobody => v.col("said/${i}", ui.Box {}) { v => answer_blocks(mut v, look, "text", said.text, width) }
+                .Author => seven.message(mut v, look, look.page, "said/${i}", seven.Author { name: change.source.info.author.clone(), face: s.face(change.source.info.author) }, "") { v => answer_blocks(mut v, look, "text", said.text, width) }
+                .Agent => seven.message(mut v, look, look.page, "said/${i}", seven.Author { name: i18n.t(loc, .ChangesTalkAgent), face: .Project { icon: .Bot, hue: .Gray }, bot: true }, "") { v => answer_blocks(mut v, look, "text", said.text, width) }
+            }
+        }
+    }
+}
+
+// -- The code ---------------------------------------------------------------------------------
+
+/// The list of the parts, in the place of the list of changes.
+priv fn code_map_pane(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    v.stack("map", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        if s.changes.detail is .Some(change) { code_map(mut v, s, change, width) }
+        pane_bar(mut v, s, true, { v => seven.button(mut v, look, look.page, "back", i18n.t(s.locale, .ChangesAllChanges), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Back) }, .Some(.Changes(.Close))) }, { _ => () })
+    }
+}
+
+priv fn code_map(mut v: ui.View<Msg>, s: App, change: OpenChange, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let order = s.pieces_in_order()
+    v.key(.Down, ui.Mods {}, .Changes(.Step(1)))
+    v.key(.Up, ui.Mods {}, .Changes(.Step(-1)))
+    v.scroll("parts/${s.changes.open}", ui.Box { h: .Fill }) { v =>
+        v.col("rows", ui.Box { pad: insets(8.0, 52.0, 8.0, 24.0) }) { v =>
+            let read = order.filter({ x => s.is_read(x) }).len()
+            v.row("read", bar(28.0, 0.0, sides(10.0, 10.0))) { v => seven.words(mut v, "text", i18n.fmt(loc, .ChangesCodeReadProgress, [("read", "${read}"), ("all", "${order.len()}")]), .Meta, on.second) }
+            if s.changes.guide is .None { v.col("guide", ui.Box { pad: insets(10.0, 4.0, 10.0, 4.0) }) { v => no_guide(mut v, s) } }
+            for i in 0..s.changes.groups.len() {
+                let group = s.changes.groups[i]
+                v.row("name/${i}", ui.Box { pad: insets(10.0, 18.0, 10.0, 4.0) }) { v => if group.chapter is .Some(_) { seven.paragraph(mut v, "text", group.title, .MetaStrong, on.third) } else { seven.cut_words(mut v, "text", short_path(group.title), .MetaStrong, on.third) } }
+                for at in group.pieces {
+                    let piece = change.pieces[at]
+                    let file = change.source.files[piece.file]
+                    seven.part_row(mut v, look, "part/${at}", seven.PartRow {
+                        name: if piece.rest { i18n.t(loc, .ChangesCodeOtherLines) } else { change.piece_name(at) }
+                        edit: piece.edit(file)
+                        size: piece.size()
+                        noted: piece.notes.any({ x => !change.source.discussions[x.1].resolved })
+                        read: s.is_read(at)
+                        open: s.changes.piece == .Some(at) && width == CODE_MAP
+                    }, .Changes(.Piece(at)))
+                }
+            }
+            files_left(mut v, look, change)
+            if s.changes.guide is .Some(guide) && guide.model.len() > 0 { v.col("by", ui.Box { pad: insets(10.0, 20.0, 10.0, 0.0) }) { v => guide_by(mut v, s, guide.model) } }
+        }
+    }
+}
+
+/// The last folder and the name, such as "threads/change.blood".
+priv fn short_path(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 3 { path.clone() } else { "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}" }
+}
+
+/// Who wrote the guide, and another one while it is written.
+priv fn guide_by(mut v: ui.View<Msg>, s: App, model: str) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let work = s.guide_work()
+    let failed = if work is .Some(at) { s.guides.going[at].failed.clone() } else { "" }
+    let going = work is .Some(_) && failed.len() == 0
+    v.row("by", ui.Box { gap: 8.0, align: .Center }) { v =>
+        v.col("words", ui.Box {}) { v => seven.paragraph(mut v, "text", if failed.len() > 0 { failed } else { i18n.fmt(loc, if going { .ChangesGuideReading } else { .ChangesGuideWrittenBy }, [("model", model.clone())]) }, .Meta, on.third) }
+        if going {
+            seven.spinner(mut v, look, "busy", on.third)
+            seven.icon_button(mut v, look, on, "stop", i18n.t(loc, .ChangesGuideStop), .Stop, .Some(.Changes(.StopGuide)))
+        } else { seven.icon_button(mut v, look, on, "again", i18n.t(loc, .ChangesGuideRewrite), .Reload, .Some(.Changes(.WriteGuide))) }
+    }
+}
+
+/// Offers to write a guide, which sorts the parts and says what they are about.
+priv fn no_guide(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let going = s.guide_work()
+    let failed = if going is .Some(at) { s.guides.going[at].failed.clone() } else { "" }
+    if going is .Some(at) && failed.len() == 0 {
+        v.row("writes", bar(32.0, 8.0)) { v =>
+            seven.spinner(mut v, look, "busy", on.third)
+            seven.cut_words(mut v, "text", i18n.fmt(loc, .ChangesGuideReading, [("model", s.guides.going[at].model.clone())]), .Meta, on.second)
+            seven.icon_button(mut v, look, on, "stop", i18n.t(loc, .ChangesGuideStop), .Stop, .Some(.Changes(.StopGuide)))
+        }
+        return
+    }
+    v.col("none", ui.Box { gap: 8.0 }) { v =>
+        seven.paragraph(mut v, "text", if failed.len() > 0 { failed } else { i18n.t(loc, .ChangesGuideEmptyBody) }, .Meta, on.second)
+        v.col("acts", ui.Box { gap: 6.0, align: .Start }) { v =>
+            if going is .Some(at) && s.guides.going[at].gone {
+                let work = s.guides.going[at]
+                // The person may have picked another one since.
+                let next = if s.model is .Some(m) && m.key() != work.key { s.model.clone() } else { work.next.clone() }
+                if next is .Some(m) { seven.button(mut v, look, on, "next", i18n.fmt(loc, .ChangesGuideUse, [("model", m.name.clone())]), seven.Button { size: .Small }, .Some(.Changes(.GuideWith(m.clone())))) }
+                seven.button(mut v, look, on, "choose", i18n.t(loc, .ChangesGuideChooseModel), seven.Button { kind: if next is .None { .Raised } else { .Ghost }, size: .Small }, .Some(.Model(.More)))
+                return
+            }
+            let signs = going is .Some(at) && s.guides.going[at].signs
+            if signs { seven.button(mut v, look, on, "connect", i18n.t(loc, .ChangesGuideConnectModel), seven.Button { size: .Small }, .Some(.Connect(.Open))) }
+            seven.button(mut v, look, on, "write", i18n.t(loc, if failed.len() > 0 { .InviteDialogTryAgain } else { .ChangesGuideWrite }), seven.Button { kind: if signs { .Ghost } else { .Raised }, size: .Small }, .Some(.Changes(.WriteGuide)))
+            // Another one may have an answer, or be free.
+            if failed.len() > 0 && !signs { seven.button(mut v, look, on, "choose", i18n.t(loc, .ChangesGuideChooseModel), seven.Button { kind: .Ghost, size: .Small }, .Some(.Model(.More))) }
+        }
+    }
+}
+
+/// Ket cuts a very long change off, and GitHub has all of it.
+priv fn files_left(mut v: ui.View<Msg>, look: seven.Look, change: OpenChange) {
+    if change.source.info.files <= change.source.files.len() { return }
+    let loc = look.locale
+    let left = change.source.info.files - change.source.files.len()
+    let page = if change.source.info.branch == "main" { "commit/${change.source.sha}" } else { "compare/${change.source.info.branch}" }
+    v.row("left", bar(44.0, 8.0, sides(10.0, 0.0))) { v =>
+        seven.words(mut v, "text", i18n.plural(loc, .ChangesMoreFiles, left), .Meta, look.page.third)
+        seven.button(mut v, look, look.page, "all", i18n.t(loc, .ChangesSeeOnGithub), seven.Button { kind: .Ghost, size: .Small }, .Some(.OpenUrl("https://github.com/${change.source.info.repo}/${page}")))
+    }
+}
+
+/// Marks the part as read and leads to the next one.
+priv fn read_button(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let .Some(at) = s.changes.piece else { return }
+    if s.is_read(at) { seven.button(mut v, look, look.page, "read", i18n.t(loc, .ChangesCodeUnread), seven.Button { kind: .Ghost, size: .Small }, .Some(.Changes(.Read))) } else {
+        let last = s.pieces_in_order().filter({ x => !s.is_read(x) }).len() < 2
+        seven.button(mut v, look, look.page, "read", i18n.t(loc, if last { .ChangesCodeRead } else { .ChangesCodeReadNext }), seven.Button { size: .Small, icon: .Some(.Check) }, .Some(.Changes(.Read)))
+    }
+}
+
+/// One part, with nothing around it that belongs to another.
+priv fn code_page(mut v: ui.View<Msg>, s: App, change: OpenChange, width: f32, covers: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let at = s.changes.piece ?? return
+    if at >= change.pieces.len() { return }
+    let piece = change.pieces[at]
+    let file = change.source.files[piece.file]
+    v.col("head", ui.Box { w: .Fixed(width), gap: 4.0, pad: insets(0.0, 0.0, 0.0, 16.0) }) { v =>
+        if covers { v.row("back", ui.Box { pad: insets(0.0, 0.0, 0.0, 8.0) }) { v => seven.button(mut v, look, on, "all", i18n.t(loc, .ChangesCodeAllParts), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Back) }, .Some(.Changes(.Parts))) } }
+        // What the guide says about several parts stands above the first of them.
+        if s.changes.guide is .Some(guide) && s.changes.groups.find_index({ x => x.pieces.len() > 0 && x.pieces[0] == at }) is .Some(g) && s.changes.groups[g].chapter is .Some(c) { v.col("chapter", ui.Box { gap: 6.0, pad: insets(0.0, 0.0, 0.0, 20.0) }) { v =>
+            seven.paragraph(mut v, "title", guide.chapters[c].title, .PanelTitle, on.ink)
+            seven.markdown(mut v, look, on, "text", guide.chapters[c].text, std.f32.min(width, PROSE), PROSE, { url => if change.source.files.any({ x => x.path == url }) { .Some(.Changes(.See(url.clone()))) } else if is_web_page(url) { .Some(.OpenUrl(url.clone())) } else { .None } }, { move act => .Code(move act) }) { source => .Some(.OpenDiagram(source.clone())) }
+        } }
+        seven.paragraph(mut v, "name", if piece.rest { i18n.t(loc, .ChangesCodeOtherLines) } else { change.piece_name(at) }, .PanelTitle, on.ink)
+        let facts: Vec<str> = [if piece.part is .Some(part) { part.kind.clone() } else { "" }, piece.edit(file).name(loc), if piece.part is .Some(part) && part.old.len() > 0 && part.old != part.name { i18n.fmt(loc, .ChangesCodeWas, [("name", part.old.clone())]) } else { "" }, piece.size()]
+        v.row("facts", bar(20.0, 10.0)) { v =>
+            seven.words(mut v, "what", std.text.join([x.clone() for x in facts if x.len() > 0], " · "), .Body, on.second)
+            seven.cut_words(mut v, "place", if piece.line > 0 { "${file.path}:${piece.line}" } else { file.path.clone() }, .Code, on.third)
+            if width >= seven.SPLIT_LEAST && piece.code.rows.len() > 0 { v.row("sides", ui.Box { justify: .End }) { v => seven.split_chip(mut v, look, on, "split", { move act => .Code(move act) }) } }
+        }
+    }
+    let end: seven.DiffEnd<Msg> = if piece.code.rows.len() == 0 { .Note(if piece.added + piece.removed > 0 || file.patch.len() == 0 && file.added + file.removed > 0 { i18n.t(loc, .ChangesDiffTooLong) } else { i18n.t(loc, .ChangesDiffNoLines) }) } else if piece.code.rows.len() > piece.shown { .More(piece.code.rows.len() - piece.shown, .Changes(.More)) } else { .None }
+    seven.diff_lines(mut v, look, "code", piece.code, piece.shown, width, look.hands.split, move end, { move act => .Code(move act) }) { v, row =>
+        if piece.notes.find_index({ x => x.0 == row }) is .Some(n) { discussion(mut v, s, change, piece.notes[n].1, seven.diff_lines_note_width(width)) }
+    }
+    if covers { v.row("done", ui.Box { w: .Fixed(width), justify: .End, pad: insets(0.0, 16.0, 0.0, 0.0) }) { v => read_button(mut v, s) } }
+}

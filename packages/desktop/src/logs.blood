@@ -1,0 +1,231 @@
+/// The zip that helps someone else to find a problem: the log of the last day and the state of the app, without what is private.
+namespace desktop
+
+priv const DAY: i64 = 86_400_000_000_000
+/// More of a log than this isn't read.
+priv const LOG_READ: u64 = 4 * LOG_MOST
+/// A word without a break that is this long can be a key.
+priv const KEY_LENGTH: u64 = 32
+
+pub struct LogsAsk {
+    /// Nanoseconds since 1970.
+    now: i64
+    home: str
+    log: str
+    /// Which of the runs in the log is this one.
+    run: i64
+    /// Words that must not get out: names, addresses and keys of the person.
+    private: Vec<str>
+    docs: Vec<ExportFile>
+    locale: i18n.Locale = .En
+}
+
+@derive(std.Json)
+priv struct SystemDoc { format: str = "bwf.logs.system.v1", built: str, os: str, scale: f32, width: f32, height: f32, dark: bool, resident_bytes: u64, peak_bytes: u64 }
+
+@derive(std.Json)
+priv struct SettingsDoc { format: str = "bwf.logs.settings.v1", theme: Theme, sidebar_hidden: bool, performance_open: bool, rewind_on: bool, tuned: Vec<Tuned>, presets: u64 }
+
+@derive(std.Json)
+priv struct ServersDoc {
+    format: str = "bwf.logs.servers.v1"
+    signed_in: bool
+    accounts: u64
+    spaces: u64
+    projects: u64
+    channels: u64
+    chats: u64
+    agent: str
+    providers: u64
+    /// Whether this app talks to the servers of bwf.chat, and not to others that were set for a test.
+    usual_servers: bool
+    daemon: DaemonDoc
+    sync: SyncDoc
+}
+
+@derive(std.Json)
+priv struct DaemonDoc { state: str, failed: bool }
+
+@derive(Copy, std.Json)
+priv struct SyncDoc { spaces: u64, rooms: u64, rows: u64, present: u64, waiting: u64, writable: bool, expired: bool, sending: bool, unsent: bool }
+
+@derive(std.Json)
+priv struct PerformanceDoc { format: str = "bwf.logs.performance.v1", budget: u64, reading: PerfReading }
+
+/// One start of the app. `ended` is `closed`, `running` for the one that wrote this, or `not closed` after a crash, a forced
+/// quit, or while another window still runs.
+@derive(std.Json)
+priv struct RunDoc { started: str, last_line: str, ended: str, warnings: u64 }
+
+@derive(std.Json)
+priv struct RunsDoc { format: str = "bwf.logs.runs.v1", runs: Vec<RunDoc> }
+
+@derive(std.Json)
+priv struct ManifestDoc { format: str = "bwf.logs.v1", made: str, os: str, left_out: str, files: Vec<ManifestFile> }
+
+@derive(std.Json)
+priv struct ManifestFile { name: str, bytes: u64 }
+
+@derive(std.Json)
+priv struct LogLine { ts: str = "", level: str = "", msg: str = "", fields: LogRun = LogRun {} }
+
+@derive(Copy, std.Json)
+priv struct LogRun { run: i64 = 0 }
+
+/// `built` is when the app was made.
+pub struct WindowFacts { built: str, scale: f32, size: ui.Size, usual_servers: bool }
+
+pub fn App.export_logs(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    if s.packing { return }
+    s.packing = true
+    s.wants_logs = true
+    s.say(mut cmds, i18n.t(s.locale, .LogsNoticeCollecting))
+}
+
+/// Everything about the app that goes into the zip. Numbers and names from the code, nothing that somebody wrote.
+pub fn App.logs_docs(s: App, window: WindowFacts) -> Vec<ExportFile> {
+    let sync = s.multiplayer.view
+    let docs = [
+        text_file("system.json", std.json.encode(SystemDoc {
+            built: window.built.clone(), os: os_name(), scale: window.scale, width: window.size.w, height: window.size.h, dark: s.is_dark()
+            resident_bytes: std.perf.rss_bytes() ?? 0, peak_bytes: std.perf.peak_rss_bytes() ?? 0
+        }))
+        text_file("settings.json", std.json.encode(SettingsDoc { theme: s.theme, sidebar_hidden: s.sidebar_hidden, performance_open: s.perf.open, rewind_on: !(s.rewind.stage is .Off), tuned: s.tuning.values.clone(), presets: s.tuning.presets.len() }))
+        text_file("servers.json", std.json.encode(ServersDoc {
+            signed_in: s.account is .Some(_), accounts: s.others.len() + if s.account is .Some(_) { 1 } else { 0 }
+            spaces: s.spaces.len(), projects: s.server_projects.len(), channels: s.channels.len(), chats: s.chats.len()
+            agent: engine_state(s.engine), providers: s.providers.len(), usual_servers: window.usual_servers
+            daemon: DaemonDoc {
+                state: match s.daemon.link { .Checking => "checking", .Connected => "online", .Offline => "offline" }, failed: s.daemon.error.len() > 0
+            }
+            sync: SyncDoc {
+                spaces: sync.spaces.len(), rooms: sync.rooms.len(), rows: s.main.view.rows.len(), present: sync.present.len(), waiting: s.multiplayer.queue.len()
+                writable: s.main.view.writable, expired: sync.expired, sending: s.multiplayer.sending(), unsent: s.multiplayer.unsent()
+            }
+        }))
+    ]
+    // Nothing was measured while the monitor was closed.
+    if s.perf.reading.frames.len() > 0 { docs.push(text_file("performance.json", std.json.encode(PerformanceDoc { budget: FRAME_BUDGET, reading: s.perf.reading.clone() }))) }
+    docs
+}
+
+/// Names, addresses and keys that the app knows, longest first, so that none stays in part.
+pub fn App.private_words(s: App) -> Vec<str> {
+    let all: Vec<str> = [s.active_space_id.clone()]
+    if s.account is .Some(me) { all.push(me.name.clone()); all.push(me.email.clone()); all.push(me.project.clone()) }
+    let sync = s.multiplayer.view
+    for x in [s.multiplayer.tokens.clone(), sync.tokens.clone()] { all.push(x.access_token.clone()); all.push(x.refresh_token.clone()) }
+    all.push(sync.user_id.clone()); all.push(s.main.view.title.clone()); all.push(s.side.view.title.clone())
+    for x in sync.spaces { all.push(x.name.clone()); all.push(x.slug.clone()); all.push(x.session.clone()) }
+    for x in sync.rooms { all.push(x.name.clone()); all.push(x.slug.clone()); all.push(x.session.clone()) }
+    for x in s.main.view.rows { all.push(x.name.clone()) }
+    for x in s.side.view.rows { all.push(x.name.clone()) }
+    for x in sync.channels { all.push(x.id.clone()); all.push(x.name.clone()) }
+    for x in sync.projects { all.push(x.id.clone()); all.push(x.name.clone()) }
+    for word in sync.present { all.push(word.clone()) }
+    for r in sync.voice { for p in r.people { all.push(p.userID.clone()); all.push(p.name.clone()) } }
+    for other in s.others { all.push(other.email.clone()) }
+    for x in s.spaces { all.push(x.id.clone()); all.push(x.slug.clone()); all.push(x.name.clone()) }
+    for x in s.server_projects { all.push(x.id.clone()); all.push(x.name.clone()) }
+    for x in s.channels { all.push(x.id.clone()); all.push(x.name.clone()) }
+    all.retain({ x => x.len() > 2 })
+    all.sort_by({ a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } })
+    all
+}
+
+/// Makes the zips, so that the window never waits for one.
+pub fn logs_worker(asks: std.sync.Channel<LogsAsk>, out: std.sync.Channel<str>) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let ask = asks.recv() ?? return
+        let name = "buildwithfriends-logs-${ask.now / 1_000_000_000}.zip"
+        let folder = "${ask.home}/Downloads"
+        let path = "${folder}/${name}"
+        let .Ok(bytes) = (try logs_zip(ask)) else {
+            let _ = out.send(i18n.fmt(ask.locale, .LogsNoticePackFailed, [("name", name)]))
+            continue
+        }
+        let _ = std.sys.Fs.make_dir_all(folder) ?? ()
+        std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => {
+            let _ = out.send(i18n.fmt(ask.locale, .LogsNoticeSaveFailed, [("name", name)]))
+            continue
+        } }
+        show_in_folder(folder, path)
+        let _ = out.send(i18n.fmt(ask.locale, .LogsNoticeSaved, [("name", name)]))
+    }
+}
+
+priv fn logs_zip(ask: LogsAsk) -> Vec<u8> needs { std.sys.Fs } fails { zip.Error } {
+    let runs: Vec<(i64, RunDoc)> = []
+    let files = ask.docs.clone()
+    // The older file first, so that the runs are in order.
+    for (path, name) in [("${ask.log}.1", "logs/app.1.jsonl"), (ask.log.clone(), "logs/app.jsonl")] {
+        let raw = std.sys.Fs.read_regular_bounded(path, LOG_READ) ?? continue
+        files.push(text_file(name, recent(std.text.from_utf8_lossy(raw), ask, mut runs)))
+    }
+    for i in 0..runs.len() { if runs[i].0 == ask.run && runs[i].1.ended != "closed" { runs[i].1.ended = "running" } }
+    files.push(text_file("runs.json", std.json.encode(RunsDoc { runs: [r.1.clone() for r in runs] })))
+    let manifest = ManifestDoc {
+        made: std.time.format_rfc3339(std.time.Timestamp { ns: ask.now }), os: os_name()
+        left_out: "Messages, titles, names, addresses, keys, and lines older than a day."
+        files: [ManifestFile { name: x.name.clone(), bytes: x.bytes.len() } for x in files]
+    }
+    files.push(text_file("manifest.json", std.json.encode(manifest)))
+    let all = zip.Archive.new()
+    for x in files { all.put(x.name, x.bytes, .Deflated)? }
+    all.to_bytes()
+}
+
+/// The lines of the last day without what is private, and what they say about each run.
+priv fn recent(text: str, ask: LogsAsk, mut runs: Vec<(i64, RunDoc)>) -> str {
+    let kept: Vec<str> = []
+    for line in text.split("\n") {
+        // A line that was cut off in a crash can't be read, and so nobody could say what is in it.
+        let read = std.json.decode<LogLine>(line) ?? continue
+        let at = std.time.parse_rfc3339(read.ts) ?? continue
+        if ask.now - at.ns > DAY { continue }
+        let i = runs.find_index({ r => r.0 == read.fields.run }) ?? runs.len()
+        if i == runs.len() { runs.push((read.fields.run, RunDoc { started: read.ts.clone(), last_line: "", ended: "not closed", warnings: 0 })) }
+        runs[i].1.last_line = read.ts.clone()
+        if read.level == "warn" || read.level == "error" { runs[i].1.warnings += 1 }
+        if read.msg == "app closed" { runs[i].1.ended = "closed" }
+        kept.push(without_private(line, ask.home, ask.private))
+    }
+    "${std.text.join(kept, "\n")}\n"
+}
+
+/// The log has nothing private to begin with. This is for the day when somebody adds a line that does.
+pub fn without_private(line: str, home: str, private: Vec<str>) -> str {
+    let text = if home.len() > 1 { line.replace(home, "~") } else { line.clone() }
+    for word in private { text = text.replace(word, "[hidden]") }
+    let out = ""
+    let word = ""
+    for c in text.chars() {
+        // What an address or a key is made of.
+        if std.text.is_alphanumeric(c) || is_joint(c) { word.push_char(c) } else {
+            out.push(if is_private(word) { "[hidden]" } else { word })
+            word = ""
+            out.push_char(c)
+        }
+    }
+    out.push(if is_private(word) { "[hidden]" } else { word })
+    out
+}
+
+priv fn is_joint(c: std.text.Char) -> bool { match c { '@' | '.' | '_' | '+' | '-' | '/' | '=' | '~' => true, _ => false } }
+
+priv fn is_private(word: str) -> bool {
+    let starts = ["sk-", "ghp_", "gho_", "github_pat_", "xox", "eyJ"]
+    word.len() >= KEY_LENGTH || std.text.contains(word, "@") || starts.any({ x => word.starts_with(x) })
+}
+
+priv fn text_file(name: str, text: str) -> ExportFile { ExportFile { name: name.clone(), bytes: std.bytes.of_str(text) } }
+
+/// Shows the file where it is. Only a Mac can also select it there.
+priv fn show_in_folder(folder: str, path: str) needs { std.sys.Process } {
+    let mac = std.os.target() is .MacOs
+    let command = std.sys.command(if mac { "open" } else { "xdg-open" })
+    if mac { std.sys.arg(mut command, "-R") }
+    std.sys.arg(mut command, if mac { path } else { folder })
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) ?? return
+    let_go(move child)
+}

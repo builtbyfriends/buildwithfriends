@@ -1,0 +1,463 @@
+/// Attention record and view preference persistence for the SQLite sync store.
+namespace daemon
+
+priv fn upsert_attention_tx(
+    mut tx: bsqlite.Database,
+    server_url: str,
+    account_id: str,
+    item: AttentionRecord,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let newer = tx.query_params(
+        "SELECT 1 FROM sync_attention_item
+         WHERE server_url = ? AND account_id = ? AND dedup_key = ? AND updated_at > ?
+         LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(server_url),
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(item.dedup_key),
+            bsqlite.OwnedVal.Int(item.updated_at),
+        ],
+    )?
+    if !newer.is_empty() {
+        return
+    }
+    let _ = tx.exec_params(
+        "DELETE FROM sync_attention_item
+         WHERE server_url = ? AND account_id = ? AND dedup_key = ? AND id != ? AND updated_at <= ?",
+        [
+            bsqlite.OwnedVal.text(server_url),
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(item.dedup_key),
+            bsqlite.OwnedVal.text(item.id),
+            bsqlite.OwnedVal.Int(item.updated_at),
+        ],
+    )?
+    let has_placed: i64 = match item.placed_score { .Some(_) => 1, .None => 0 }
+    let placed_val: f64 = match item.placed_score { .Some(s) => s, .None => 0.0 }
+    let has_snoozed: i64 = match item.snoozed_until { .Some(_) => 1, .None => 0 }
+    let snoozed_val: i64 = match item.snoozed_until { .Some(t) => t, .None => 0 }
+    let has_expires: i64 = match item.expires_at { .Some(_) => 1, .None => 0 }
+    let expires_val: i64 = match item.expires_at { .Some(t) => t, .None => 0 }
+    let _ = tx.exec_params(
+        "INSERT INTO sync_attention_item (
+            server_url, account_id, id, dedup_key, source_kind, source_provider,
+            space_id, project_id, thread_id, decision_id, bucket, urgency,
+            human_urgency_override, has_placed_score, placed_score,
+            has_snoozed_until, snoozed_until, claimed_by_user_id, claimed_by_name,
+            title, sender_name, summary_context, summary_done_json, options_json,
+            draft_text, hidden, hidden_reason, human_visibility_override,
+            autonomy_mode, agent_epoch, has_expires_at, expires_at, updated_at
+         ) VALUES (
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?
+         )
+         ON CONFLICT(server_url, account_id, id) DO UPDATE SET
+            dedup_key = excluded.dedup_key,
+            source_kind = excluded.source_kind,
+            source_provider = excluded.source_provider,
+            space_id = excluded.space_id,
+            project_id = excluded.project_id,
+            thread_id = excluded.thread_id,
+            decision_id = excluded.decision_id,
+            bucket = excluded.bucket,
+            urgency = excluded.urgency,
+            human_urgency_override = excluded.human_urgency_override,
+            has_placed_score = excluded.has_placed_score,
+            placed_score = excluded.placed_score,
+            has_snoozed_until = excluded.has_snoozed_until,
+            snoozed_until = excluded.snoozed_until,
+            claimed_by_user_id = excluded.claimed_by_user_id,
+            claimed_by_name = excluded.claimed_by_name,
+            title = excluded.title,
+            sender_name = excluded.sender_name,
+            summary_context = excluded.summary_context,
+            summary_done_json = excluded.summary_done_json,
+            options_json = excluded.options_json,
+            draft_text = excluded.draft_text,
+            hidden = excluded.hidden,
+            hidden_reason = excluded.hidden_reason,
+            human_visibility_override = excluded.human_visibility_override,
+            autonomy_mode = excluded.autonomy_mode,
+            agent_epoch = excluded.agent_epoch,
+            has_expires_at = excluded.has_expires_at,
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= sync_attention_item.updated_at",
+        [
+            bsqlite.OwnedVal.text(server_url),
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(item.id),
+            bsqlite.OwnedVal.text(item.dedup_key),
+            bsqlite.OwnedVal.text(item.source_kind),
+            bsqlite.OwnedVal.text(item.source_provider),
+            bsqlite.OwnedVal.text(item.space_id),
+            bsqlite.OwnedVal.text(item.project_id),
+            bsqlite.OwnedVal.text(item.thread_id),
+            bsqlite.OwnedVal.text(item.decision_id),
+            bsqlite.OwnedVal.text(item.bucket),
+            bsqlite.OwnedVal.Int(item.urgency),
+            bsqlite.OwnedVal.Int(if item.human_urgency_override { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(has_placed),
+            bsqlite.OwnedVal.Real(placed_val),
+            bsqlite.OwnedVal.Int(has_snoozed),
+            bsqlite.OwnedVal.Int(snoozed_val),
+            bsqlite.OwnedVal.text(item.claimed_by_user_id),
+            bsqlite.OwnedVal.text(item.claimed_by_name),
+            bsqlite.OwnedVal.text(item.title),
+            bsqlite.OwnedVal.text(item.sender_name),
+            bsqlite.OwnedVal.text(item.summary_context),
+            bsqlite.OwnedVal.text(item.summary_done_json),
+            bsqlite.OwnedVal.text(item.options_json),
+            bsqlite.OwnedVal.text(item.draft_text),
+            bsqlite.OwnedVal.Int(if item.hidden { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(item.hidden_reason),
+            bsqlite.OwnedVal.Int(if item.human_visibility_override { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(item.autonomy_mode),
+            bsqlite.OwnedVal.Int(item.agent_epoch),
+            bsqlite.OwnedVal.Int(has_expires),
+            bsqlite.OwnedVal.Int(expires_val),
+            bsqlite.OwnedVal.Int(item.updated_at),
+        ],
+    )?
+}
+
+priv fn decode_attention_row(rows: bsqlite.RowSet, idx: u64) -> AttentionRecord {
+    let placed_score: Option<f64> = if cell_i64(rows, idx, 11) != 0 {
+        .Some(cell_f64(rows, idx, 12))
+    } else {
+        .None
+    }
+    let snoozed_until: Option<i64> = if cell_i64(rows, idx, 13) != 0 {
+        .Some(cell_i64(rows, idx, 14))
+    } else {
+        .None
+    }
+    let expires_at: Option<i64> = if cell_i64(rows, idx, 28) != 0 {
+        .Some(cell_i64(rows, idx, 29))
+    } else {
+        .None
+    }
+    AttentionRecord {
+        id: cell_str(rows, idx, 0)
+        dedup_key: cell_str(rows, idx, 1)
+        source_kind: cell_str(rows, idx, 2)
+        source_provider: cell_str(rows, idx, 3)
+        space_id: cell_str(rows, idx, 4)
+        project_id: cell_str(rows, idx, 5)
+        thread_id: cell_str(rows, idx, 6)
+        decision_id: cell_str(rows, idx, 7)
+        bucket: cell_str(rows, idx, 8)
+        urgency: cell_i64(rows, idx, 9)
+        human_urgency_override: cell_i64(rows, idx, 10) != 0
+        placed_score
+        snoozed_until
+        claimed_by_user_id: cell_str(rows, idx, 15)
+        claimed_by_name: cell_str(rows, idx, 16)
+        title: cell_str(rows, idx, 17)
+        sender_name: cell_str(rows, idx, 18)
+        summary_context: cell_str(rows, idx, 19)
+        summary_done_json: cell_str(rows, idx, 20)
+        options_json: cell_str(rows, idx, 21)
+        draft_text: cell_str(rows, idx, 22)
+        hidden: cell_i64(rows, idx, 23) != 0
+        hidden_reason: cell_str(rows, idx, 24)
+        human_visibility_override: cell_i64(rows, idx, 25) != 0
+        autonomy_mode: cell_str(rows, idx, 26)
+        agent_epoch: cell_i64(rows, idx, 27)
+        expires_at
+        updated_at: cell_i64(rows, idx, 30)
+    }
+}
+
+priv fn matches_attention_source(item: AttentionRecord, source: str) -> bool {
+    if source.len() == 0 || source == "all" { return true }
+    if source == "agents" {
+        return item.source_kind == "decision"
+            || item.source_kind == "thread"
+            || item.source_kind == "board"
+            || item.source_provider == "coordinator"
+            || item.source_provider == "thread"
+            || item.source_provider == "mcp"
+    }
+    if source == "teammates" {
+        return item.source_kind == "mention" || item.source_provider == "teammate"
+    }
+    if source == "external" {
+        return item.source_kind == "external" && item.source_provider != "mcp"
+    }
+    item.source_kind == source || item.source_provider == source
+}
+
+/// Applies `attention.upserted` from the User Hub stream idempotently, rejecting revoked spaces.
+pub fn SyncStore.commit_hub_attention_upserted(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    item: AttentionRecord,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        if item.space_id.len() > 0 {
+            let state = read_access_state_tx(mut tx, server_url, account_id, item.space_id)?
+            if state.revoked {
+                return true
+            }
+        }
+        upsert_attention_tx(mut tx, server_url, account_id, item)?
+        true
+    })?
+}
+
+/// Applies `attention.removed` from the User Hub stream idempotently.
+pub fn SyncStore.commit_hub_attention_removed(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    id: str,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let _ = tx.exec_params(
+            "DELETE FROM sync_attention_item
+             WHERE server_url = ? AND account_id = ? AND id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(id),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Applies `attention.space_wiped` from the User Hub stream idempotently.
+pub fn SyncStore.commit_hub_attention_space_wiped(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    space_id: str,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let _ = tx.exec_params(
+            "DELETE FROM sync_attention_item
+             WHERE server_url = ? AND account_id = ? AND space_id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(space_id),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Upserts attention items only if the expected space epoch still matches and no item belongs to a revoked space.
+pub fn SyncStore.upsert_attention_with_epoch(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    expected_space_id: str,
+    expected_epoch: i64,
+    items: [AttentionRecord],
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if expected_space_id.len() > 0 {
+            let state = read_access_state_tx(mut tx, server_url, account_id, expected_space_id)?
+            if state.revoked || state.epoch != expected_epoch {
+                return false
+            }
+        }
+        for item in items {
+            if item.space_id.len() > 0 {
+                let st = read_access_state_tx(mut tx, server_url, account_id, item.space_id)?
+                if st.revoked {
+                    return false
+                }
+                if item.space_id == expected_space_id && st.epoch != expected_epoch {
+                    return false
+                }
+            }
+        }
+        for item in items {
+            upsert_attention_tx(mut tx, server_url, account_id, item)?
+        }
+        true
+    })?
+}
+
+/// Deletes an attention item only if `space_id`'s access epoch still matches (or `space_id` is empty).
+pub fn SyncStore.delete_attention_with_epoch(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    space_id: str,
+    expected_epoch: i64,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if space_id.len() > 0 {
+            let state = read_access_state_tx(mut tx, server_url, account_id, space_id)?
+            if state.revoked || state.epoch != expected_epoch {
+                return false
+            }
+        }
+        let _ = tx.exec_params(
+            "DELETE FROM sync_attention_item
+             WHERE server_url = ? AND account_id = ? AND id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(id),
+            ],
+        )?
+        true
+    })?
+}
+
+pub fn SyncStore.get_attention(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    id: str,
+) -> Option<AttentionRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT id, dedup_key, source_kind, source_provider, space_id, project_id,
+                thread_id, decision_id, bucket, urgency, human_urgency_override,
+                has_placed_score, placed_score, has_snoozed_until, snoozed_until,
+                claimed_by_user_id, claimed_by_name, title, sender_name,
+                summary_context, summary_done_json, options_json, draft_text,
+                hidden, hidden_reason, human_visibility_override, autonomy_mode,
+                agent_epoch, has_expires_at, expires_at, updated_at
+         FROM sync_attention_item
+         WHERE server_url = ? AND account_id = ? AND id = ?
+         LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(server_url),
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(id),
+        ],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_attention_row(rows, 0))
+}
+
+pub struct AttentionFilter {
+    pub bucket: str = ""
+    pub source: str = ""
+    pub include_hidden: bool = false
+}
+
+pub fn SyncStore.list_attention(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    filter: AttentionFilter = AttentionFilter {},
+) -> Vec<AttentionRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT i.id, i.dedup_key, i.source_kind, i.source_provider, i.space_id, i.project_id,
+                      i.thread_id, i.decision_id, i.bucket, i.urgency, i.human_urgency_override,
+                      i.has_placed_score, i.placed_score, i.has_snoozed_until, i.snoozed_until,
+                      i.claimed_by_user_id, i.claimed_by_name, i.title, i.sender_name,
+                      i.summary_context, i.summary_done_json, i.options_json, i.draft_text,
+                      i.hidden, i.hidden_reason, i.human_visibility_override, i.autonomy_mode,
+                      i.agent_epoch, i.has_expires_at, i.expires_at, i.updated_at
+               FROM sync_attention_item i
+               WHERE i.server_url = ? AND i.account_id = ?"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(server_url),
+        bsqlite.OwnedVal.text(account_id),
+    ]
+    if filter.bucket.len() > 0 {
+        sql = "${sql} AND i.bucket = ?"
+        params.push(bsqlite.OwnedVal.text(filter.bucket))
+    }
+    if !filter.include_hidden {
+        sql = "${sql} AND i.hidden = 0"
+    }
+    if filter.source == "agents" {
+        sql = "${sql} AND (i.source_kind IN ('decision', 'thread', 'board') OR i.source_provider IN ('coordinator', 'thread', 'mcp'))"
+    } else if filter.source == "teammates" {
+        sql = "${sql} AND (i.source_kind = 'mention' OR i.source_provider = 'teammate')"
+    } else if filter.source == "external" {
+        sql = "${sql} AND (i.source_kind = 'external' AND i.source_provider != 'mcp')"
+    } else if filter.source.len() > 0 && filter.source != "all" {
+        sql = "${sql} AND (i.source_provider = ? OR i.source_kind = ?)"
+        params.push(bsqlite.OwnedVal.text(filter.source))
+        params.push(bsqlite.OwnedVal.text(filter.source))
+    }
+    sql = "${sql} AND NOT EXISTS (SELECT 1 FROM sync_access_epoch e WHERE e.server_url = i.server_url AND e.account_id = i.account_id AND e.tenant_id = i.space_id AND e.revoked = 1)
+               ORDER BY i.updated_at DESC
+               LIMIT 500"
+    let rows = store.db.query_params(sql, params)?
+    let out: Vec<AttentionRecord> = []
+    for idx in 0..rows.len() {
+        out.push(decode_attention_row(rows, idx))
+    }
+    out
+}
+
+pub fn is_valid_view_mode(view: str) -> bool {
+    view == "inbox" || view == "board" || view == "digest"
+}
+
+pub fn SyncStore.get_view_pref(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params(
+        "SELECT view FROM sync_view_pref
+         WHERE server_url = ? AND account_id = ?
+         LIMIT 1",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    if rows.is_empty() {
+        return "inbox"
+    }
+    let view = cell_str(rows, 0, 0)
+    if is_valid_view_mode(view) { view } else { "inbox" }
+}
+
+pub fn SyncStore.set_view_pref(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    view: str,
+    now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_view_mode(view) {
+        fail bsqlite.Error.Constraint
+    }
+    let _ = store.db.exec_params(
+        "INSERT INTO sync_view_pref (server_url, account_id, view, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(server_url, account_id) DO UPDATE SET
+           view = excluded.view,
+           updated_at = excluded.updated_at",
+        [
+            bsqlite.OwnedVal.text(server_url),
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(view),
+            bsqlite.OwnedVal.Int(now),
+        ],
+    )?
+}

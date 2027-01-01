@@ -1,0 +1,366 @@
+/// Message dispatcher for `App` state transitions.
+namespace desktop
+
+pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let step_tag = msg_tag(msg)
+    let result = on_inner(mut s, move msg, move cmds)
+    if s.telemetry_steps.len() < 256 {
+        s.telemetry_steps.push(TelemetryStep {
+            tag: step_tag.clone()
+            view: telemetry_view_name(s)
+            error_code: telemetry_step_error(s, step_tag)
+        })
+    }
+    result
+}
+
+priv fn on_inner(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // A menu closes with what was picked.
+    if !(msg is .Quiet(_) | .Focus(_) | .Open(_)) { s.menu = .None }
+    if !(msg is .Key(_)) { s.inbox.going = 0 }
+    if !(msg is .Quiet(_) | .Focus(_) | .Model(_) | .Fold(_)) { s.model_menu = .Closed }
+    match move msg {
+        .Go(place) => {
+            s.searching = false
+            s.go(move place)
+        }
+        .Shared(action) => s.shared_action(action)
+        .InThread(act) => {
+            std.mem.swap(mut s.main, mut s.side)
+            cmds = on(mut s, move act, move cmds)
+            std.mem.swap(mut s.main, mut s.side)
+        }
+        .Back => s.go_back()
+        .Setting(setting) => {
+            s.go("Settings")
+            s.open_setting(setting)
+        }
+        .FindSetting(change) => { let _ = s.finding.apply_change(change) }
+        .Search(open) => {
+            s.searching = open
+            s.query = ""
+            s.found_messages = []
+            s.found_remote = []
+            s.chosen = 0
+            if open { cmds.focus(seven.search_field(SEARCH)) }
+        }
+        .Searched(act) => match move act {
+            .Type(query) => {
+                s.query = move query
+                s.chosen = 0
+                s.find_messages()
+            }
+            .Move(by) => {
+                let n = s.found().len().to_i64()
+                if n > 0 { s.chosen = ((s.chosen.to_i64() + by + n) % n).to_u64() }
+                s.to_found = true
+            }
+            .Pick(at) => {
+                let found = s.found()
+                if at < found.len() {
+                    s.searching = false
+                    match found[at].does.clone() {
+                        .Go(place) => s.go(move place)
+                        .Setting(page) => {
+                            s.go("Settings")
+                            s.open_setting(page)
+                        }
+                        .Message { place, id } => s.go_to_message(move place, move id)
+                        .Theme(theme) => {
+                            s.theme = theme
+                            s.recolor()
+                        }
+                        .NewChat => s.open_new_chat(mut cmds)
+                        .Perf(act) => s.perf_act(mut cmds, act)
+                        .Dev(act) => s.dev_act(mut cmds, move act)
+                        .Sync(act) => s.sync_act(mut cmds, move act)
+                        .Rewind(act) => s.rewind_act(mut cmds, move act)
+                        .Tune(act) => s.tune_act(mut cmds, move act)
+                        .Capture(act) => s.capture_act(mut cmds, move act)
+                        .ExportLogs => s.export_logs(mut cmds)
+                        .Story(act) => s.story_act(mut cmds, move act)
+                        .Issues(act) => {
+                            s.issues_act(mut cmds, move act)
+                            s.lay_issues()
+                        }
+                        .Changes(act) => {
+                            s.go(CHANGES.clone())
+                            s.changes_act(mut cmds, move act)
+                        }
+                        .Invite(act) => s.invite(act)
+                        .Update(act) => s.update_act(act)
+                        _ => ()
+                    }
+                }
+            }
+            .Close => s.searching = false
+        }
+        .Mention(act) => s.mention(mut cmds, act)
+        .Dictation(act) => s.dictation_act(mut cmds, act)
+        .Attach(act) => match move act {
+            .Pick => {
+                s.media.want_pick = true
+                s.media.for_thread = s.main.is_thread()
+            }
+            .Drop(paths) => {
+                s.media.for_thread = s.main.is_thread()
+                for p in move paths { s.media.want_paths.push(move p) }
+            }
+            .Remove(idx) => {
+                if idx < s.main.attachments.len() {
+                    let _ = s.main.attachments.remove(idx) ?? return cmds
+                }
+            }
+            .Open { id, name, kind, url, width, height } => {
+                if kind == "image" {
+                    s.lightbox = .Some(MediaLightbox { id: id.clone(), name: name.clone(), url: url.clone(), width, height })
+                    s.request_media(MediaRef { id, name, url, kind }, false)
+                } else if s.media.local_of(id) is .Some(local_path) {
+                    s.media.open_local = move local_path
+                } else {
+                    s.say(mut cmds, i18n.fmt(s.locale, .PaneNoticeDownloading, [("name", name.clone())]))
+                    s.request_media(MediaRef { id, name, url, kind }, true)
+                }
+            }
+            .CloseLightbox => s.lightbox = .None
+        }
+        .Slash(act) => s.slash_act(mut cmds, act)
+        .Newest => s.main.to_end = true
+        .Type(change) => {
+            let before = s.main.draft.value.clone()
+            let pasted = ""
+            if change is .Paste { s.pasting = true }
+            if change is .Put(text) { pasted = text.clone() }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let copied = seven.edit_lines(mut s.main.draft, move change)
+            if copied.len() > 0 { s.copied = move copied }
+            if pasted.len() > 0 { s.auto_upgrade_paste(pasted) }
+            s.sync_draft_mentions(before)
+            s.follow_slash()
+            if s.is_text_channel() && s.slash_menu(s.main) is .None {
+                if std.text.trim(seven.lines_text(s.main.draft)).len() > 0 {
+                    if s.typing_sent_at == 0 || s.now - s.typing_sent_at >= 3000 {
+                        s.typing_sent_at = s.now
+                        s.command("typing", "1")
+                    }
+                    s.typing_stop_at = s.now + 4000
+                } else {
+                    s.stop_typing()
+                }
+            }
+        }
+        .Send => {
+            if s.dictates(s.main) && s.dictation.phase is .Grace { .. } {
+                s.dictation.phase = .Armed { listening: false, level: 0.0 }
+                s.dictation.base_draft = ""
+                s.dictation.committed = ""
+                s.dictation.volatile = ""
+                s.dictation.orders.push(.Say("{\"action\":\"cancel\"}"))
+            }
+            s.stop_typing()
+            if s.send_slash(mut cmds) { return s.do_next(move cmds) }
+            let text = std.text.trim(seven.lines_text(s.main.draft))
+            let has_files = s.main.attachments.len() > 0
+            if s.shared_room() {
+                if (text.len() > 0 || has_files) && s.can_submit(s.main) {
+                    s.submit_shared(text)
+                    cmds.focus(s.chat_field())
+                }
+                return move cmds
+            }
+            if text.len() > 0 || has_files {
+                let names: Vec<str> = [a.name.clone() for a in s.main.attachments]
+                s.main.attachments = []
+                let body = if names.len() > 0 {
+                    if text.len() > 0 { "${text}\n\n[Attached: ${std.text.join(names, ", ")}]" } else { "[Attached: ${std.text.join(names, ", ")}]" }
+                } else { text }
+                s.post(mut cmds, move body)
+                s.main.draft.set("")
+            }
+        }
+        .Fold(group) => {
+            // What opens in the last answer pushes its end down, and the page goes with it.
+            if s.sent.len() > 0 && s.sent[s.sent.len() - 1].reply is .Some(r) && (group == helpers_of(r.turn) || group == steps_of(r.turn)) { s.main.reel.grew = true }
+            toggle(mut s.folded, move group)
+        }
+        .ToggleSidebar => {
+            s.sidebar_hidden = !s.sidebar_hidden
+            s.sidebar_tucked = false
+        }
+        .SidebarEdge(act) => { s.sidebar_split.take(.Edge(act)) }
+        .Open(menu) => { s.menu = if s.menu == menu { .None } else { menu } }
+        .Theme(theme) => {
+            s.theme = theme
+            s.searching = false
+            s.recolor()
+        }
+        .Locale(loc) => {
+            s.locale = loc
+            s.locale_saved = .Some(loc)
+            s.recolor()
+        }
+        .CodeTheme(theme) => {
+            s.code_theme = theme
+            s.recolor()
+        }
+        .Readable => {
+            s.readable = !s.readable
+            s.recolor()
+        }
+        .ToggleCursors => {
+            s.show_cursors = !s.show_cursors
+            if !s.show_cursors {
+                s.cursors.live = []
+                s.cursors.active = false
+            }
+            s.sync_cursor_page(false)
+        }
+        .CheckWorker => s.switch_worker_check()
+        .AskWorker => s.ask_worker()
+        .Connect(act) => s.connect_act(mut cmds, move act)
+        .FoldedCode => {
+            s.folded_code = !s.folded_code
+            s.recolor()
+            // Messages get shorter or longer, and who is at the end stays there.
+            if s.main.reel.follows { s.main.to_end = true }
+            if s.side.reel.follows { s.side.to_end = true }
+        }
+        .Copy(text) => {
+            s.copied = move text
+            s.say(mut cmds, i18n.t(s.locale, .PaneNoticeTextCopied))
+        }
+        .Code(act) => {
+            s.main.reel.turned = true
+            s.side.reel.turned = true
+            if s.look.own.hands.take(move act) is .Some(text) {
+                s.copied = move text
+                s.say(mut cmds, i18n.t(s.locale, .PaneNoticeTextCopied))
+            }
+        }
+        .Quiet(which) => if which == s.notices { s.hush() }
+        .Focus(id) => cmds.focus(id)
+        .Decide(turn, permit) => s.decide(turn, permit)
+        .Question(turn, act) => {
+            if s.question_act(turn, move act) is .Some(id) { cmds.focus(id) }
+            // The next step can be higher.
+            s.main.reel.grew = true
+        }
+        .AnswerBot(act) => {
+            if s.answer_shared(move act) is .Some(id) { cmds.focus(id) }
+            s.main.reel.grew = true
+        }
+        .AskAgain => if s.main.asked_by(s.multiplayer.view.user_id) is .Some(text) { s.post(mut cmds, text) }
+        .Retry(turn) => {
+            s.retry(turn)
+            s.main.to_end = true
+        }
+        .Stop => {
+            if s.shared_room() { s.stop_shared() }
+            // The last ones first, so that stopping one doesn't start the next.
+            let turns = s.open_turns()
+            turns.reverse()
+            for turn in turns { s.stop(turn) }
+            // The button that had the keyboard is gone.
+            cmds.focus(s.chat_field())
+        }
+        .BotSettings => {
+            s.go("Settings")
+            s.open_setting("Developer")
+        }
+        .ModelSettings => {
+            s.go("Settings")
+            s.close_connect()
+            s.open_setting("Models")
+        }
+        .Reconnect => {
+            s.remote_dirty = true
+            s.engine = .Connecting
+        }
+        .OpenDiagram(source) => s.diagram = seven.DiagramView.new(source)
+        .Look(act) => if std.mem.replace(mut s.diagram, .None) is .Some(open) {
+            let view = open
+            if !view.follow(act) { s.diagram = .Some(view) }
+        }
+        .OpenUrl(url) => {
+            if url.starts_with("bwf://issue/") {
+                let id = url[12..].clone()
+                if id.len() > 0 { s.go("issue/${id}") }
+            } else if url.starts_with("bwf://channel/") {
+                let id = url[14..].clone()
+                if id.len() > 0 && s.active_space_id.len() > 0 { s.go("shared/${s.active_space_id}/${id}") }
+            } else if url.starts_with("bwf://msg/") {
+                let id = url[10..].clone()
+                if id.len() > 0 { s.go_to_message(s.place.clone(), id) }
+            } else {
+                s.opens = move url
+            }
+        }
+        .Sign(act) => s.sign(move act)
+        .Model(act) => s.model_act(mut cmds, move act)
+        .Build(act) => s.build_act(mut cmds, move act)
+        .LocalBuild(act) => s.local_build_act(mut cmds, move act)
+        .Gate(act) => s.pass(mut cmds, move act)
+        .FirstStep(step) => s.first_step(mut cmds, step)
+        .Invite(act) => s.invite(act)
+        .NewChat => s.open_new_chat(mut cmds)
+        .AskDelete => s.ask_delete(mut cmds)
+        .Delete(yes) => s.answer_delete(mut cmds, yes)
+        .SelectSpace(space_id) => s.select_space(move space_id)
+        .LeaveSettings => {
+            s.go_back()
+            if s.place == "Settings" { s.go(s.default_room()) }
+        }
+        .Name(act) => s.name_act(mut cmds, move act)
+        .Project(act) => s.project_act(mut cmds, move act)
+        .Panes(act) => {
+            if s.panes.take(move act) is .Some(id) { cmds.focus(id) }
+            // The chat shows the questions of a thread only while that is out of sight.
+            s.main.reel.grew = true
+        }
+        .Perf(act) => s.perf_act(mut cmds, act)
+        .Dev(act) => s.dev_act(mut cmds, move act)
+        .Sync(act) => s.sync_act(mut cmds, move act)
+        .Alarm(act) => s.alarm_act(mut cmds, act)
+        .Rewind(act) => s.rewind_act(mut cmds, move act)
+        .Tune(act) => s.tune_act(mut cmds, move act)
+        .Capture(act) => s.capture_act(mut cmds, move act)
+        .ExportLogs => s.export_logs(mut cmds)
+        .Story(act) => s.story_act(mut cmds, move act)
+        .Changes(act) => s.changes_act(mut cmds, move act)
+        .Issues(act) => {
+            let needs_layout = !(act is .Point { .. } || act is .At(_))
+            s.issues_act(mut cmds, move act)
+            if needs_layout { s.lay_issues() }
+        }
+        .Channel(act) => s.channel_act(mut cmds, move act)
+        .Chat(act) => s.chat_act(mut cmds, move act)
+        .Voice(act) => s.voice_act(move act)
+        .RefreshDaemon => s.refresh_daemon()
+        .Inbox(act) => s.inbox_act(mut cmds, move act)
+        .Spotlight(act) => s.spotlight_act(mut cmds, act)
+        .Space(act) => s.space_act(mut cmds, move act)
+        .AccountLink(act) => s.account_link_act(mut cmds, move act)
+        .Profile(act) => s.profile_act(mut cmds, move act)
+        .Photo(act) => s.photo_act(act)
+        .Person(act) => s.person_act(mut cmds, move act)
+        .Linear(act) => s.linear_act(mut cmds, move act)
+        .QuietMentions => s.mentions_quiet = !s.mentions_quiet
+        .Notify(which) => s.toggle_notification(which)
+        .VoiceSettings(act) => s.voice_settings_act(move act)
+        .PreviewNotifications => s.preview_notifications()
+        .Message { place, id } => s.go_to_message(move place, move id)
+        .Key(act) => s.key_act(act)
+        .SyncDaemon => s.command("refresh", "")
+        .ToggleCliTunnel => s.toggle_cli_tunnel()
+        .RefreshCliTunnel => s.refresh_cli_tunnel()
+        .Update(act) => s.update_act(act)
+    }
+    s.do_next(move cmds)
+}
+
+/// Does what a command asked for. A thread is in the place of the page while something is done in it, so this waits for the page.
+priv fn App.do_next(mut s: App, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if s.main.is_thread() { return cmds }
+    for next in move std.mem.replace(mut s.then, []) { cmds = on(mut s, move next, move cmds) }
+    cmds
+}

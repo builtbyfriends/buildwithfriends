@@ -1,0 +1,94 @@
+namespace voice.turn_fsm
+
+test "turn fsm holds mid-sentence pause and yields on smart-turn" {
+    let fsm = TurnFsm.new(TurnConfig.for_preset(.Balanced))
+
+    // User speaks for 200 ms.
+    for _ in 0..10u32 {
+        let act = fsm.step(TurnInput { vad_prob: 0.88f64 })
+        assert(act == .None)
+    }
+    assert(fsm.state == .Listening)
+
+    // User pauses mid-thought; smart-turn reports low EOT probability (0.20).
+    let saw_hold = false
+    for _ in 0..20u32 {
+        let act = fsm.step(TurnInput { vad_prob: 0.05f64, smart_turn_prob: .Some(0.20f64) })
+        if act == .HoldMidSentence {
+            saw_hold = true
+        }
+        assert(act != .TriggerEot)
+    }
+    assert(saw_hold)
+    assert(fsm.state == .Listening)
+
+    // User resumes speaking, then finishes sentence; smart-turn reports high EOT (0.86).
+    let _ = fsm.step(TurnInput { vad_prob: 0.85f64 })
+    let triggered = false
+    for _ in 0..15u32 {
+        let act = fsm.step(TurnInput { vad_prob: 0.05f64, smart_turn_prob: .Some(0.86f64) })
+        if act == .TriggerEot {
+            triggered = true
+            break
+        }
+    }
+    assert(triggered)
+    assert(fsm.state == .Thinking)
+}
+
+test "turn fsm ignores backchannel and resumes ai" {
+    let fsm = TurnFsm.new(TurnConfig.for_preset(.Balanced))
+    fsm.on_ai_response_start()
+    assert(fsm.state == .Speaking)
+
+    // Advance past AEC guard.
+    for _ in 0..4u32 {
+        assert(fsm.step(TurnInput { vad_prob: 0.02f64 }) == .None)
+    }
+
+    // Short 40 ms backchannel ("uh-huh") triggers PauseDuck, then drops to silence -> ResumeFromBackchannel.
+    assert(fsm.step(TurnInput { vad_prob: 0.80f64 }) == .PauseDuck)
+    assert(fsm.state == .BargeInEval)
+    assert(fsm.step(TurnInput { vad_prob: 0.75f64 }) == .None)
+
+    let resumed = false
+    for _ in 0..8u32 {
+        let act = fsm.step(TurnInput { vad_prob: 0.05f64 })
+        if act == .ResumeFromBackchannel {
+            resumed = true
+            break
+        }
+    }
+    assert(resumed)
+    assert(fsm.state == .Backchannel)
+    assert(fsm.step(TurnInput { vad_prob: 0.05f64 }) == .None)
+    assert(fsm.state == .Speaking)
+}
+
+test "turn fsm confirms sustained barge-in and ignores non-target voice" {
+    let fsm = TurnFsm.new(TurnConfig.for_preset(.Balanced))
+    fsm.on_ai_response_start()
+
+    // Non-target speaker (roommate/TV) never triggers barge-in.
+    for _ in 0..10u32 {
+        let act = fsm.step(TurnInput {
+            vad_prob: 0.95f64,
+            speaker_class: .NonTargetSpeech,
+        })
+        assert(act == .None)
+    }
+    assert(fsm.state == .Speaking)
+
+    // Target speaker sustains speech across the 120 ms window -> PauseDuck then ConfirmBargeIn.
+    assert(fsm.step(TurnInput { vad_prob: 0.90f64, speaker_class: .TargetSpeaker }) == .PauseDuck)
+    let confirmed = false
+    for _ in 0..8u32 {
+        let act = fsm.step(TurnInput { vad_prob: 0.88f64, speaker_class: .TargetSpeaker })
+        if act == .ConfirmBargeIn {
+            confirmed = true
+            break
+        }
+    }
+    assert(confirmed)
+    assert(fsm.state == .Listening)
+}

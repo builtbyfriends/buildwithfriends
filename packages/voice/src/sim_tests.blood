@@ -1,0 +1,201 @@
+namespace voice.sim
+
+test "50-bot deterministic simulation under 15% loss, 80 ms jitter, reordering, and NAT rebinding" {
+    let cfg = Config {
+        seed: 42u64,
+        bot_count: 50u64,
+        duration_ms: 1000u64,
+        frame_ms: 20u64,
+        active_speakers: 8u64,
+        nat_rebind_interval_ms: 400u64,
+        trigger_sfu_migrate: true,
+        trigger_dave_rotation: true,
+        trigger_ai_barge_in: true,
+        net: NetProfile {
+            base_latency_ms: 15u64,
+            jitter_ms: 80u64,
+            loss_permille: 150u32,
+            burst_loss_permille: 15u32,
+            burst_len: 3u32,
+            reorder_permille: 100u32,
+        },
+    }
+
+    let r1 = run_voice_sim(cfg)?
+    let r2 = run_voice_sim(cfg)?
+
+    // Exact bit-for-bit determinism across runs with the same seed
+    assert r1 == r2
+    assert r1.state_digest == r2.state_digest
+
+    // All 50 bots join and stay connected through loss, jitter, NAT rebinding, and SFU migration
+    assert r1.bots_joined == 50u64
+    assert r1.bots_dropped == 0u64
+    assert r1.stun_bindings_ok >= 52u64
+    assert r1.nat_rebinds_ok >= 2u64
+    assert r1.sfu_migrations_ok == 50u64
+    assert r1.dave_epoch_final == 2u32
+    assert r1.heartbeats_acked >= 4u64
+
+    // Media packets flowed through real SRTP/RTP codecs under loss, jitter, and reordering
+    assert r1.rtp_sent == 400u64
+    assert r1.rtp_delivered > 250u64
+    assert r1.rtp_dropped > 20u64
+    assert r1.rtp_reordered > 10u64
+    assert r1.rtp_delivered + r1.rtp_dropped == r1.rtp_sent
+
+    // RTCP NACK recovery & TWCC congestion feedback operated on real packet stream
+    assert r1.nack_sent > 0u64
+    assert r1.nack_recovered >= r1.nack_sent
+    assert r1.twcc_sent > 0u64
+
+    // AI barge-in flushed immediately (<20 ms target)
+    assert r1.ai_flushes >= 1u64
+    assert r1.ai_barge_in_flush_ms < 20u64
+}
+
+test "seeded simulation sweep preserves zero dropped calls and exact packet accounting" (seed: u64) {
+    let cfg = Config {
+        seed: seed + 100u64,
+        bot_count: 50u64,
+        duration_ms: 600u64,
+        frame_ms: 20u64,
+        active_speakers: 6u64,
+        nat_rebind_interval_ms: 300u64,
+        trigger_sfu_migrate: true,
+        trigger_dave_rotation: true,
+        trigger_ai_barge_in: true,
+        net: NetProfile {
+            base_latency_ms: 10u64,
+            jitter_ms: 80u64,
+            loss_permille: 150u32,
+            burst_loss_permille: 10u32,
+            burst_len: 3u32,
+            reorder_permille: 100u32,
+        },
+    }
+    let rep = run_voice_sim(cfg)?
+    assert rep.bots_joined == 50u64
+    assert rep.bots_dropped == 0u64
+    assert rep.sfu_migrations_ok == 50u64
+    assert rep.dave_epoch_final == 2u32
+    assert rep.rtp_delivered + rep.rtp_dropped == rep.rtp_sent
+    assert rep.ai_barge_in_flush_ms < 20u64
+}
+
+test "SimCrypto AEAD rejects tampered ciphertext and invalid tokens" {
+    let addr = voice.effects.NetAddr { ip_a: 127u8, ip_b: 0u8, ip_c: 0u8, ip_d: 1u8, port: 5000u16 }
+    let world = std.sync.Shared.new_mutex<World>(World.new(7u64, NetProfile {}, addr))
+    defer std.sync.Shared.release_mutex<World>(move world)
+    provide { SimCrypto(world) } {
+        let nonce: [u8; 12] = [1u8; 12]
+        let aad = std.bytes.of_str("rtp_hdr")
+        let pt = std.bytes.of_str("opus_payload")
+        let sealed = voice.effects.Crypto.aead_seal(1u32, nonce, aad, pt)?
+        let opened = voice.effects.Crypto.aead_open(1u32, nonce, aad, sealed)?
+        assert opened == pt
+
+        // Flip one bit in ciphertext -> must fail AuthFailed
+        let tampered = sealed.clone()
+        tampered[0] = tampered[0] ^ 0xFFu8
+        let bad_open = try voice.effects.Crypto.aead_open(1u32, nonce, aad, tampered)
+        assert bad_open.is_err()
+
+        // Invalid token prefix -> must fail InvalidToken
+        let bad_tok = try voice.effects.Crypto.verify_token("invalid.token")
+        assert bad_tok.is_err()
+    }
+}
+
+test "SimUdpNet enforces MAX_UDP_DATAGRAM_BYTES = 1200" {
+    let addr = voice.effects.NetAddr { ip_a: 127u8, ip_b: 0u8, ip_c: 0u8, ip_d: 1u8, port: 5000u16 }
+    let world = std.sync.Shared.new_mutex<World>(World.new(11u64, NetProfile {}, addr))
+    defer std.sync.Shared.release_mutex<World>(move world)
+    provide { SimUdpNet(world) } {
+        let ok_pkt: Vec<u8> = Vec.with_capacity<u8>(1200u64)
+        for _ in 0..1200u64 {
+            ok_pkt.push(0x42u8)
+        }
+        voice.effects.UdpNet.send_to(addr, ok_pkt)?
+
+        let big_pkt: Vec<u8> = Vec.with_capacity<u8>(1201u64)
+        for _ in 0..1201u64 {
+            big_pkt.push(0x42u8)
+        }
+        let big_res = try voice.effects.UdpNet.send_to(addr, big_pkt)
+        assert big_res.is_err()
+    }
+}
+
+test "DST multi-human overlap keeps AI silent and emits InnerThought and RaiseHand only" {
+    let rep = run_turn_dst(TurnConfig {
+        seed: 42u64,
+        scenario: .MultiHumanOverlap,
+    })?
+    assert rep.ai_uninvited_speech_turns == 0u64
+    assert rep.ai_audio_packets_sent == 0u64
+    assert rep.inner_thoughts_emitted >= 2u64
+    assert rep.raise_hand_emitted >= 1u64
+    assert rep.final_floor_state == .AiListening
+    assert rep.barge_in_pause_duck_count == 0u64
+    assert rep.signal_frames_exchanged >= 3u64
+}
+
+test "DST backchannel pauses via PauseDuck <20ms then resumes Speaking without tool cancel" {
+    let rep = run_turn_dst(TurnConfig {
+        seed: 42u64,
+        scenario: .BackchannelResume,
+        confirm_window_ms: 220u64,
+    })?
+    assert rep.barge_in_pause_duck_count == 1u64
+    assert rep.barge_in_resume_count == 1u64
+    assert rep.barge_in_confirm_count == 0u64
+    assert rep.duck_latency_ms < 20u64
+    assert rep.confirm_or_resume_latency_ms >= 150u64
+    assert rep.confirm_or_resume_latency_ms <= 400u64
+    assert rep.final_turn_epoch == rep.initial_turn_epoch
+    assert rep.final_floor_state == .AiSpeaking
+    assert rep.ai_flushes == 0u64
+    assert rep.tool_calls_started == 1u64
+    assert rep.tool_calls_committed == 1u64
+    assert rep.tool_calls_aborted == 0u64
+    assert rep.stale_tool_commits_rejected == 0u64
+}
+
+test "DST mid-tool-cancel confirms barge-in, advances turn_epoch, aborts tool, and rejects stale result" {
+    let rep = run_turn_dst(TurnConfig {
+        seed: 42u64,
+        scenario: .MidToolCancel,
+        confirm_window_ms: 220u64,
+    })?
+    assert rep.barge_in_pause_duck_count == 1u64
+    assert rep.barge_in_confirm_count == 1u64
+    assert rep.barge_in_resume_count == 0u64
+    assert rep.duck_latency_ms < 20u64
+    assert rep.confirm_or_resume_latency_ms >= 150u64
+    assert rep.confirm_or_resume_latency_ms <= 400u64
+    assert rep.final_turn_epoch == rep.initial_turn_epoch + 1u64
+    assert rep.final_floor_state == .HumanSpeaking
+    assert rep.ai_flushes >= 1u64
+    assert rep.tool_calls_started == 1u64
+    assert rep.tool_calls_aborted == 1u64
+    assert rep.tool_calls_committed == 0u64
+    assert rep.stale_tool_commits_rejected >= 1u64
+}
+
+test "DST turn-controller scenarios are deterministic across seeds" (seed: u64) {
+    let r_a = run_turn_dst(TurnConfig { seed: seed + 1u64, scenario: .MultiHumanOverlap })?
+    let r_b = run_turn_dst(TurnConfig { seed: seed + 1u64, scenario: .MultiHumanOverlap })?
+    assert r_a == r_b
+    assert r_a.ai_uninvited_speech_turns == 0u64
+
+    let r_bc = run_turn_dst(TurnConfig { seed: seed + 1u64, scenario: .BackchannelResume })?
+    assert r_bc.final_turn_epoch == r_bc.initial_turn_epoch
+    assert r_bc.tool_calls_committed == 1u64
+    assert r_bc.ai_flushes == 0u64
+
+    let r_mc = run_turn_dst(TurnConfig { seed: seed + 1u64, scenario: .MidToolCancel })?
+    assert r_mc.final_turn_epoch == r_mc.initial_turn_epoch + 1u64
+    assert r_mc.tool_calls_aborted == 1u64
+    assert r_mc.stale_tool_commits_rejected >= 1u64
+}

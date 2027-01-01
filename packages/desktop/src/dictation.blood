@@ -1,0 +1,365 @@
+/// Local voice transcription with voice activation and "send" detection.
+/// Runs `transcribe-helper` (`packages/voice/transcribe`) out-of-process over JSON lines so ONNX
+/// Runtime, ML models, and CoreAudio stay isolated from the desktop window.
+namespace desktop
+
+@derive(Eq)
+pub enum DictationPhase {
+    Off
+    Loading { note: str, progress: f32 }
+    Armed { listening: bool, level: f32 }
+    Grace { text: str, started_at: i64, duration_ms: i64, level: f32 }
+    Failed { note: str }
+}
+
+pub struct Dictation {
+    turn: u64 = 0
+    /// The chat or the thread where the person started it. All they say goes there.
+    place: str = ""
+    phase: DictationPhase = .Off
+    /// How loud the person was since they started, for the waveform. The helper tells it every `VOICE_MILLIS`.
+    levels: Vec<f32> = []
+    /// It wrote since the caret was last read.
+    wrote: bool = false
+    level_at: i64 = 0
+    /// Any text already in the composer before dictation started, preserved as a prefix.
+    base_draft: str = ""
+    committed: str = ""
+    volatile: str = ""
+    orders: Vec<DictationOrder> = []
+}
+
+@derive(Copy, Eq)
+pub enum DictationAct {
+    Toggle
+    Cancel
+    DemoArmed
+    DemoGrace
+}
+
+pub enum DictationOrder {
+    Start { turn: u64, line: str }
+    Say(str)
+    Stop
+}
+
+@derive(std.Json, Eq)
+pub struct DictationNews {
+    kind: str
+    on: bool = false
+    level: f32 = 0.0
+    progress: f32 = 0.0
+    note: str = ""
+    committed: str = ""
+    volatile: str = ""
+    text: str = ""
+    reason: str = ""
+    ms: i64 = 0
+    prob: f32 = 0.0
+}
+
+@derive(std.Json)
+priv struct DictationLine {
+    action: str
+    mode: str = "auto"
+    grace_ms: i64 = 1000
+}
+
+/// Voice input is on in this talk.
+pub fn App.dictates(s: App, t: Talk) -> bool { !(s.dictation.phase is .Off) && s.dictation.place == s.dictation_place(t) }
+
+/// It hears the person now, for this talk.
+pub fn App.hears(s: App, t: Talk) -> bool { s.dictates(t) && (s.dictation.phase is .Armed { .. } || s.dictation.phase is .Grace { .. }) }
+
+/// A private chat has no place of its own on the server, so the page says which one it is.
+priv fn App.dictation_place(s: App, t: Talk) -> str { if t.is_thread() { t.place.clone() } else { s.place.clone() } }
+
+/// Stops listening once the person has left the chat or the thread that they spoke in.
+pub fn App.follow_dictation(mut s: App) {
+    if s.dictation.phase is .Off || s.dictates(s.main) || s.sees_thread() && s.dictates(s.side) { return }
+    s.dictation_disarm()
+}
+
+pub fn App.dictation_grace_progress(s: App, t: Talk) -> f32 {
+    if !s.dictates(t) { return 0.0 }
+    let .Grace { started_at, duration_ms, .. } = s.dictation.phase else { return 0.0 }
+    if duration_ms <= 0 { return 1.0 }
+    let elapsed = if s.now > started_at { s.now - started_at } else { 0 }
+    std.f32.clamp(elapsed.to_f32() / duration_ms.to_f32(), 0.02, 1.0)
+}
+
+pub fn App.dictation_grace_remaining_ms(s: App) -> i64 {
+    let .Grace { started_at, duration_ms, .. } = s.dictation.phase else { return 0 }
+    let elapsed = if s.now > started_at { s.now - started_at } else { 0 }
+    if elapsed >= duration_ms { 0 } else { duration_ms - elapsed }
+}
+
+pub fn App.dictation_level(s: App) -> f32 {
+    match s.dictation.phase {
+        .Armed { level, .. } => level
+        .Grace { level, .. } => level
+        _ => 0.0
+    }
+}
+
+/// The window still has the caret where it was before the last words, and the page took it from there.
+pub fn App.caret_after_words(mut s: App) {
+    if !std.mem.replace(mut s.dictation.wrote, false) { return }
+    if s.dictates(s.main) {
+        let end = s.main.draft.value.len()
+        s.main.draft.select(end, end)
+    } else {
+        let end = s.side.draft.value.len()
+        s.side.draft.select(end, end)
+    }
+}
+
+/// The waveform behind the message box.
+pub fn App.dictation_voice(s: App, width: f32) -> seven.TrayVoice {
+    let part = (s.now - s.dictation.level_at).to_f32() / seven.VOICE_MILLIS.to_f32()
+    seven.TrayVoice { levels: s.dictation.levels.clone(), part, width }
+}
+
+/// More than the widest message box can show.
+priv const MOST_LEVELS: u64 = 400
+
+priv fn App.keep_level(mut s: App, level: f32) {
+    s.dictation.levels.push(level)
+    if s.dictation.levels.len() > MOST_LEVELS { let _ = s.dictation.levels.remove(0) ?? 0.0 }
+    s.dictation.level_at = s.now
+}
+
+priv fn App.dictation_mode(s: App) -> (str, i64) {
+    // Bot / AI chats default to auto-send with a 1.0s cancellable grace ring.
+    // Shared human channels default to draft-only (explicit "send it" still sends immediately).
+    if s.shared_room() { ("draft", 1500) } else { ("auto", 1000) }
+}
+
+priv fn join_dictation_draft(base: str, committed: str, volatile: str) -> str {
+    let spoken = if committed.len() > 0 && volatile.len() > 0 {
+        "${committed} ${volatile}"
+    } else if committed.len() > 0 {
+        committed.clone()
+    } else {
+        volatile.clone()
+    }
+    if base.len() > 0 && spoken.len() > 0 { "${base} ${spoken}" } else if spoken.len() > 0 { spoken } else { base.clone() }
+}
+
+pub fn App.dictation_act(mut s: App, mut cmds: ui.Cmds<Msg>, act: DictationAct) {
+    match act {
+        .Toggle => {
+            if s.dictates(s.main) && !(s.dictation.phase is .Failed { .. }) {
+                s.dictation_disarm()
+                return
+            }
+            s.dictation.turn += 1
+            s.dictation.place = s.dictation_place(s.main)
+            s.dictation.base_draft = std.text.trim(seven.lines_text(s.main.draft))
+            s.dictation.committed = ""
+            s.dictation.volatile = ""
+            s.dictation.levels = []
+            s.dictation.phase = .Loading { note: i18n.t(s.locale, .DictationStatusStarting), progress: 0.0 }
+            let (mode, grace_ms) = s.dictation_mode()
+            let line = std.json.encode(DictationLine { action: "arm", mode, grace_ms })
+            s.dictation.orders.push(.Start { turn: s.dictation.turn, line })
+            cmds.focus(s.chat_field())
+        }
+        .Cancel => {
+            match s.dictation.phase {
+                .Grace { .. } => {
+                    s.dictation.phase = .Armed { listening: true, level: 0.0 }
+                    s.dictation.orders.push(.Say(std.json.encode(DictationLine { action: "cancel" })))
+                }
+                _ => s.dictation_disarm()
+            }
+        }
+        .DemoArmed => {
+            s.dictation.place = s.dictation_place(s.main)
+            s.dictation.committed = "Can you summarize the latest changes"
+            s.dictation.volatile = "in the desktop"
+            s.dictation.phase = .Armed { listening: true, level: 0.72 }
+            for i in 0..90u64 { s.keep_level(0.5 + 0.45 * std.f32.sin(i.to_f32() * 0.9)) }
+            s.main.draft.set(join_dictation_draft("", s.dictation.committed, s.dictation.volatile))
+        }
+        .DemoGrace => {
+            s.dictation.place = s.dictation_place(s.main)
+            let text = "Can you summarize the latest changes in the desktop app"
+            s.dictation.committed = text.clone()
+            s.dictation.volatile = ""
+            s.dictation.phase = .Grace { text: text.clone(), started_at: s.now - 620, duration_ms: 1000, level: 0.15 }
+            for i in 0..90u64 { s.keep_level(0.5 + 0.45 * std.f32.sin(i.to_f32() * 0.9)) }
+            s.main.draft.set(text)
+        }
+    }
+}
+
+pub fn App.dictation_disarm(mut s: App) {
+    s.dictation.turn += 1
+    s.dictation.phase = .Off
+    s.dictation.base_draft = ""
+    s.dictation.committed = ""
+    s.dictation.volatile = ""
+    s.dictation.orders.push(.Stop)
+}
+
+pub fn App.hear_dictation(mut s: App, turn: u64, news: DictationNews) {
+    if turn != s.dictation.turn { return }
+    if s.dictates(s.main) { return s.hear_here(news) }
+    if s.dictates(s.side) { s.in_thread({ s => s.hear_here(news) }) }
+}
+
+/// What it heard goes into the talk of the page, or into the open thread while that is in its place.
+priv fn App.hear_here(mut s: App, news: DictationNews) {
+    match news.kind {
+        "ready" => {
+            if s.dictation.phase is .Loading { .. } {
+                s.dictation.phase = .Armed { listening: true, level: 0.0 }
+            }
+        }
+        "downloading" => {
+            let note = if news.note.len() > 0 { news.note.clone() } else { i18n.t(s.locale, .DictationStatusDownloading) }
+            s.dictation.phase = .Loading { note, progress: news.progress }
+        }
+        "listening" => {
+            if s.dictation.phase is .Loading { .. } || s.dictation.phase is .Armed { .. } {
+                let lvl = s.dictation_level()
+                s.dictation.phase = .Armed { listening: news.on, level: lvl }
+            }
+        }
+        "level" => {
+            s.keep_level(news.level)
+            let next_phase: Option<DictationPhase> = match s.dictation.phase {
+                .Armed { listening, .. } => .Some(.Armed { listening, level: news.level })
+                .Grace { text, started_at, duration_ms, .. } => .Some(.Grace { text: text.clone(), started_at, duration_ms, level: news.level })
+                _ => .None
+            }
+            if next_phase is .Some(p) { s.dictation.phase = p }
+        }
+        "partial" => {
+            s.dictation.committed = news.committed.clone()
+            s.dictation.volatile = news.volatile.clone()
+            if s.dictation.phase is .Loading { .. } {
+                s.dictation.phase = .Armed { listening: true, level: 0.2 }
+            }
+            s.main.draft.set(join_dictation_draft(s.dictation.base_draft, news.committed, news.volatile))
+            s.dictation.wrote = true
+        }
+        "grace" => {
+            let full = join_dictation_draft(s.dictation.base_draft, news.text, "")
+            s.dictation.committed = news.text.clone()
+            s.dictation.volatile = ""
+            s.main.draft.set(full.clone())
+            s.dictation.wrote = true
+            let dur = if news.ms > 0 { news.ms } else { 1000 }
+            s.dictation.phase = .Grace { text: full, started_at: s.now, duration_ms: dur, level: s.dictation_level() }
+        }
+        "grace_cancelled" => {
+            s.dictation.phase = .Armed { listening: true, level: s.dictation_level() }
+        }
+        "send" => {
+            let full = join_dictation_draft(s.dictation.base_draft, news.text, "")
+            s.dictation.base_draft = ""
+            s.dictation.committed = ""
+            s.dictation.volatile = ""
+            s.dictation.levels = []
+            s.dictation.phase = .Armed { listening: false, level: 0.0 }
+            let trimmed = std.text.trim(full)
+            if trimmed.len() > 0 {
+                s.main.draft.set(trimmed.clone())
+                s.stop_typing()
+                if s.shared_room() {
+                    if s.can_send(s.main) { s.submit_shared(trimmed) }
+                } else {
+                    let cmds = ui.Cmds.new<Msg>()
+                    s.post(mut cmds, move trimmed)
+                    s.main.draft.set("")
+                }
+            }
+        }
+        "cancelled" => {
+            s.dictation.committed = ""
+            s.dictation.volatile = ""
+            s.main.draft.set(s.dictation.base_draft.clone())
+            if !(s.dictation.phase is .Off) {
+                s.dictation.phase = .Armed { listening: false, level: 0.0 }
+            }
+        }
+        "failed" => {
+            let note = if news.note == "Local transcription helper (transcribe-helper) is missing." { i18n.t(s.locale, .DictationErrorMissingHelper) } else if news.note == "Voice transcription stopped unexpectedly." { i18n.t(s.locale, .DictationErrorUnexpectedStop) } else if news.note.len() > 0 { news.note.clone() } else { i18n.t(s.locale, .DictationErrorStopped) }
+            s.dictation.phase = .Failed { note }
+        }
+        _ => ()
+    }
+}
+
+/// Locates `transcribe-helper` next to the app binary, via `BWF_TRANSCRIBE_HELPER`, or on `PATH`.
+pub fn dictation_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BWF_TRANSCRIBE_HELPER") is .Some(path) && path.len() > 0 { return path }
+    let parts = (std.sys.Process.self_path() ?? "").split("/")
+    let _ = parts.pop() ?? ""
+    let near = "${std.text.join(parts, "/")}/transcribe-helper"
+    if std.sys.Fs.exists(near) ?? false { near } else { "transcribe-helper" }
+}
+
+/// Runs `transcribe-helper` on demand. Closing stdin tears down CoreAudio cleanly.
+pub fn dictation_worker(program: str, orders: std.sync.Channel<DictationOrder>, out: std.sync.Channel<Heard>) needs { std.sys.Process, std.tasks.Tasks } {
+    let next: Option<(u64, str)> = .None
+    loop {
+        let (turn, line) = if std.mem.replace(mut next, .None) is .Some(start) { start } else {
+            let order = orders.recv() ?? return
+            match order {
+                .Start { turn, line } => (turn, line)
+                _ => continue
+            }
+        }
+        let command = std.sys.command(program)
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? {
+            let _ = out.send(.Dictation { turn, news: DictationNews { kind: "failed", note: "Local transcription helper (transcribe-helper) is missing." } })
+            continue
+        }
+        next = one_dictation(mut child, turn, line, orders, out)
+        child.close_stdin()
+        for _ in 0..20 {
+            if (child.try_wait() ?? .None) is .Some(_) { break }
+            std.tasks.sleep(std.time.millis(50)) ?? break
+        }
+        (move child).abort()
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+priv fn one_dictation(mut child: std.sys.IoChild, turn: u64, line: str, orders: std.sync.Channel<DictationOrder>, out: std.sync.Channel<Heard>) -> Option<(u64, str)> {
+    let text = std.bytes.Bytes.new()
+    let ended = DictationNews { kind: "failed", note: "Voice transcription stopped unexpectedly." }
+    child.write_all(std.bytes.of_str("${line}\n")) ?? {
+        let _ = out.send(.Dictation { turn, news: ended })
+        return .None
+    }
+    while !std.tasks.scope_cancelled() {
+        while orders.try_recv() is .Ok(order) {
+            match order {
+                .Start { turn: newer, line: first } => return .Some((newer, first))
+                .Say(words) => child.write_all(std.bytes.of_str("${words}\n")) ?? {}
+                .Stop => return .None
+            }
+        }
+        let n = try { child.read_stdout_within(mut text, 40_000_000)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { 0u64 }
+        }
+        if n == 0 {
+            let _ = out.send(.Dictation { turn, news: ended })
+            return .None
+        }
+        let lines = std.text.from_utf8_lossy(text.view_of()).split("\n")
+        let rest = lines.pop() ?? ""
+        text.clear()
+        text.push_str(rest)
+        for x in lines {
+            if (try std.json.decode<DictationNews>(x)) is .Ok(news) {
+                let _ = out.send(.Dictation { turn, news })
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,57 @@
+# Marketing
+
+buildwithfriends is software for building software. A team and AI share one chat. The running app is next to the chat.
+
+## Rules
+
+- **Name:** buildwithfriends. One word, lowercase.
+- **Files:** see [assets.md](assets.md).
+- **Example:** [Open Games](https://github.com/nvsd/open-games), an open-source game store that takes 0% from developers. Use real apps only.
+- **Page:** headline, one or two sentences, email form, app screenshot, footer. No other sections.
+- **Video:** show the whole feature first. Then show its parts.
+- **Background:** the space colony in [setting.md](setting.md).
+- **Art:** painted. See [art-style.md](art-style.md).
+- **Screenshot:** current app, light and dark. No errors visible.
+- **Action:** join the beta by email. No pricing, credits, or plans.
+- **Claims:** shipped features only.
+- **People:** Zack, Joe, Louis. See [Example data](#example-data).
+- **Games:** the featured game is 0 A.D. by Wildfire Games. It is free and open source. The other games are invented. Do not show other real games: the Open Games sample data contains some. Replace them.
+- **Credit:** the page footer names 0 A.D., Wildfire Games and CC BY-SA 3.0, and says the image is cropped.
+- **Logo:** cut from the scene paintings. See [art-style.md](art-style.md).
+- **Bots:** model name and logo. No mascots.
+- **Design system:** Seven Years (`packages/seven`).
+
+## Layout
+
+Approved 2027-01-01. Not built. Mockups: <https://claude.ai/artifact/B9k6tdXsrHUn48kq3PZLyt> (private).
+
+- **Order:** logo and sign-in link, headline, sentence, email form, app screenshot, footer.
+- **Headline and sentence:** one line each on desktop. Centered.
+- **App screenshot:** 1384 px wide on a 1440 px screen. Maximum 1680 px. Side margin 28 px.
+- **Fold:** on a 1440 × 900 screen, a quarter of the screenshot is below the first screen.
+- **Phone:** the chat, then the running app below it.
+
+## Text
+
+- **Headline:** Building is better with friends
+- **Sentence:** One chat for your team and AI, with the software you're building running beside it.
+- **Button:** Join the beta
+- **After sign-up:** You're on the list. We'll email you when your invite is ready.
+
+## Example data
+
+For the marketing page, its screenshots, and its mockups.
+
+- **Space:** Open Games
+- **Users:** Zack (signed in, writes first), Joe, Louis. Joe and Louis are in the Standup voice channel. Initials as pictures. No last names or email addresses.
+- **Model:** Claude Sonnet 5.6, with its logo
+- **Projects:** Developer portal, 0% launch
+- **Text channels:** general, game-devs
+- **Voice channels:** Standup
+- **Build channels:** store (open), launcher, server
+- **Running app:** the Open Games store. Featured game: 0 A.D., free.
+
+## Undecided
+
+- The scene in the app icon.
+- Where beta emails are stored.

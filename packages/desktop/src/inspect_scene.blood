@@ -1,0 +1,297 @@
+/// Scene tree extraction, input translation, screenshots, and viewport clip audit for `Inspector`.
+namespace desktop
+
+priv fn id_name(id: ui.Id) -> str { if id == ui.Id.none() { "" } else { "${id.bits}" } }
+
+priv fn id_bits(name: str) -> u64 { std.num.parse_u64(name) ?? 0 }
+
+/// Whether it is worth reading: it has words, can be used, or says how it is.
+fn InspectNode.says(n: InspectNode) -> bool { n.text.len() > 0 || n.value.len() > 0 || n.does.len() > 0 || n.states.len() > 0 }
+
+fn InspectNode.is_for(n: InspectNode, p: InspectParams) -> bool {
+    if p.id.len() > 0 && n.id != p.id { return false }
+    if p.kind.len() > 0 && std.text.lower(n.kind) != std.text.lower(p.kind) { return false }
+    p.text.len() == 0 || std.text.contains(n.text, p.text) || std.text.contains(n.value, p.text)
+}
+
+/// The scroll area that a point of this part lies outside of.
+priv fn hidden_by(nodes: Vec<InspectNode>, node: InspectNode, x: f32, y: f32) -> Option<InspectRect> {
+    let up = node.parent.clone()
+    while up.len() > 0 {
+        let at = nodes.find_index({ n => n.id == up }) ?? return .None
+        let r = nodes[at].rect
+        if nodes[at].kind == "Scroll area" && (y < r.y || y > r.y + r.h || x < r.x || x > r.x + r.w) { return .Some(r) }
+        up = nodes[at].parent.clone()
+    }
+    .None
+}
+
+/// The part that is meant: what can be used goes before what can only be read, and all of a text before a piece of it.
+priv fn target(nodes: Vec<InspectNode>, p: InspectParams) -> Option<u64> {
+    if p.id.len() > 0 { return nodes.find_index({ n => n.id == p.id }) }
+    if p.text.len() == 0 { return .None }
+    for (whole, used) in [(true, true), (false, true), (true, false), (false, false)] {
+        // What was drawn last lies on top.
+        for back in 0..nodes.len() {
+            let at = nodes.len() - 1 - back
+            let n = nodes[at]
+            if (!used || n.does.len() > 0) && n.is_for(p) && (!whole || n.text == p.text) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// What the window shows, without the tools for developers. `all` has also what is scrolled out of sight.
+pub fn nodes_of(scene: ui.Scene<Msg>, all: bool) -> Vec<InspectNode> {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let nodes: Vec<InspectNode> = []
+    let uses: Map<u64, bool> = Map.new()
+    for hit in scene.slab.out.hits { let _ = uses.insert(hit.id.bits, true) }
+    let mark_ix = 0u64
+    let focus = scene.focused()
+    let i = 0u64
+    let n = std.num.min(decl.len(), shown.id.len())
+    while i < n {
+        if is_tool(decl.id[i]) {
+            i = std.num.max(decl.end[i].to_u64(), i + 1)
+            continue
+        }
+        let node = i
+        i += 1
+        let seen = in_view(scene, node)
+        if seen is .None && !all { continue }
+        let r = shown.presented[node]
+        let text = words_at(decl.bytes, decl.text_at[node], decl.text_len[node])
+        let value = ""
+        let states: Vec<str> = []
+        if decl.id[node] == focus && focus != ui.Id.none() { states.push("focused") }
+        if seen is .None { states.push("out of sight") }
+        let kind = kind_of(decl.kind[node])
+        while mark_ix < decl.marks.len() && decl.marks[mark_ix].node.to_u64() < node { mark_ix += 1 }
+        let explicit_label = ""
+        let mark_value = ""
+        let field_lbl: Option<(u32, u32)> = .None
+        let flags = 0u8
+        while mark_ix < decl.marks.len() && decl.marks[mark_ix].node.to_u64() == node {
+            let m = decl.marks[mark_ix]
+            mark_ix += 1
+            flags = flags | m.flags
+            if m.is_switch { kind = "Switch" }
+            if m.is_dialog { kind = "Dialog" }
+            if m.field_label is .Some(_) { field_lbl = m.field_label }
+            if m.extra == ui.engine.MARK_LABEL && m.value_len > 0u32 { explicit_label = words_at(decl.bytes, m.value_at, m.value_len) }
+            if m.extra == 0u8 && m.value_len > 0u32 { mark_value = words_at(decl.bytes, m.value_at, m.value_len) }
+        }
+        for (flag, name) in [(ui.CHECKED, "checked"), (ui.EXPANDED, "expanded"), (ui.SELECTED, "selected"), (ui.DISABLED, "disabled")] { if flags & flag != 0u8 { states.push(name.clone()) } }
+        if field_lbl is .Some((at, long)) {
+            kind = "Field"
+            value = text
+            text = words_at(decl.bytes, at, long)
+            // An empty field shows its hint.
+            if value == text { value = "" }
+        } else if explicit_label.len() > 0 {
+            if text.len() == 0 { text = explicit_label.clone() }
+            if value.len() == 0 && mark_value.len() > 0 { value = mark_value.clone() }
+        } else if text.len() == 0 {
+            text = mark_value.clone()
+        }
+        let used = uses.contains(decl.id[node].bits) && (kind == "Button" || kind == "Switch" || kind == "Field")
+        let up = decl.parent[node].to_u64()
+        nodes.push(InspectNode {
+            id: id_name(decl.id[node]), parent: if up < n && up != node { id_name(decl.id[up]) } else { "" }
+            kind, text, value, states: move states, does: if used { ["click", "focus"] } else { [] }
+            rect: InspectRect { x: r.x, y: r.y, w: r.w, h: r.h }, alpha: shown.alpha[node]
+        })
+    }
+    nodes
+}
+
+priv fn words_at(bytes: Vec<u8>, at: u32, long: u32) -> str {
+    let (from, len) = (at.to_u64(), long.to_u64())
+    if len == 0 || from + len > bytes.len() { "" } else { std.text.from_utf8_lossy(bytes[from..from + len]) }
+}
+
+/// False when the event makes no sense.
+priv fn add_events(mut out: Vec<ui.Input>, e: InspectEvent) -> bool {
+    let (x, y) = (e.x, e.y)
+    match e.kind {
+        "click" => {
+            out.push(.Move { x, y })
+            out.push(.Down { x, y })
+            out.push(.Up { x, y })
+        }
+        "move" => out.push(.Move { x, y })
+        "down" => out.push(.Down { x, y })
+        "up" => out.push(.Up { x, y })
+        "wheel" => out.push(.Wheel { x, y, dx: e.dx, dy: e.dy, precise: true })
+        "text" => {
+            if e.text.len() == 0 { return false }
+            out.push(.Commit { text: e.text.clone() })
+        }
+        "key" => {
+            let .Some((key, mods)) = key_of(e.key) else { return false }
+            out.push(.Key { key, mods })
+        }
+        _ => return false
+    }
+    true
+}
+
+/// `cmd+shift+d`, `enter` and the like.
+priv fn key_of(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in std.text.lower(name).split("+") {
+        match part {
+            "cmd" => { mods.cmd = true }
+            "shift" => { mods.shift = true }
+            "opt" | "alt" => { mods.opt = true }
+            "ctrl" => { mods.ctrl = true }
+            "tab" => { key = .Some(.Tab) }
+            "enter" => { key = .Some(.Enter) }
+            "escape" | "esc" => { key = .Some(.Escape) }
+            "backspace" => { key = .Some(.Backspace) }
+            "space" => { key = .Some(.Space) }
+            "delete" => { key = .Some(.Delete) }
+            "home" => { key = .Some(.Home) }
+            "end" => { key = .Some(.End) }
+            "pageup" => { key = .Some(.PageUp) }
+            "pagedown" => { key = .Some(.PageDown) }
+            "left" => { key = .Some(.Left) }
+            "right" => { key = .Some(.Right) }
+            "up" => { key = .Some(.Up) }
+            "down" => { key = .Some(.Down) }
+            _ => {
+                let letters = [c for c in part.chars()]
+                if letters.len() != 1 { return .None }
+                key = .Some(.Char { ch: letters[0] })
+            }
+        }
+    }
+    let .Some(found) = key else { return .None }
+    .Some((found, mods))
+}
+
+/// Writes the window as it is in memory, blue first and four bytes a pixel, which takes a tenth of the time of a PNG.
+priv fn save_pixels(window: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let size = window.pixel_size()
+    let pixels = std.Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    if window.read_pixels(mut pixels) == 0 { return false }
+    std.sys.Fs.write(path, pixels) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv const UNCLIPPED_DETAIL_SUFFIX: str = ": unclipped draw spills outside viewport"
+/// Matches `FOCUS_OUTSET` in `ui/gpu/encode.blood`.
+priv const FOCUS_OUTSET_PT: f32 = 3.5
+
+@derive(Copy)
+priv enum DrawKind { Quad, Run, Icon, Image }
+
+priv fn rect_from_simd(v: simd<f32, 4>) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(v)
+    ui.Rect.new(a[0], a[1], a[2], a[3])
+}
+
+priv fn rect_matches_vp(r: ui.Rect, vp: ui.Rect) -> bool {
+    ui.engine.finite_rect(r) && !ui.engine.is_no_clip(r)
+        && (r.x - vp.x).abs() <= 0.5 && (r.y - vp.y).abs() <= 0.5
+        && (r.w - vp.w).abs() <= 1.0 && (r.h - vp.h).abs() <= 1.0
+}
+
+priv fn rect_approx(a: ui.Rect, b: ui.Rect, tol: f32) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+        && (a.w - b.w).abs() <= tol && (a.h - b.h).abs() <= tol
+}
+
+priv fn rect_contains(outer: ui.Rect, inner: ui.Rect, tol: f32) -> bool {
+    inner.x >= outer.x - tol && inner.y >= outer.y - tol
+        && inner.x + inner.w <= outer.x + outer.w + tol
+        && inner.y + inner.h <= outer.y + outer.h + tol
+}
+
+priv fn resolve_draw_clip(raw: simd<f32, 4>, indexed: bool, cix: u64, clips: [ui.engine.ClipRect]) -> Option<ui.Rect> {
+    if !indexed { return .Some(rect_from_simd(raw)) }
+    if cix < clips.len() { .Some(rect_from_simd(clips[cix].rect)) } else { .None }
+}
+
+priv fn parse_unclipped_ref(detail: str) -> Option<(DrawKind, u64)> {
+    if !detail.ends_with(UNCLIPPED_DETAIL_SUFFIX) { return .None }
+    let head = detail[..detail.len() - UNCLIPPED_DETAIL_SUFFIX.len()]
+    let colon = head.find(":") catch { NotFound => return .None }
+    let kind = match head[..colon] {
+        "quad" => DrawKind.Quad
+        "run" => DrawKind.Run
+        "icon" => DrawKind.Icon
+        "image" => DrawKind.Image
+        _ => return .None
+    }
+    let ix = std.num.parse_u64(head[colon + 1..]) catch { Malformed => return .None, std.Overflow => return .None }
+    .Some((kind, ix))
+}
+
+/// Guards against an upstream `ui.audit_frame_panes` false positive where
+/// `audit_clip_is_full` treats a real clip matching `vp` as unclipped for a viewport-filling
+/// vertical `Kind.Scroll` or `Kind.List`. Keeps truly unclipped (`NO_CLIP`) draws, non-vp
+/// clips, horizontal spills, and any non-scrolling chrome extending outside `vp`.
+priv fn is_viewport_clipped_scroll_draw(scene: ui.Scene<Msg>, fb: ui.engine.FrameBuffers, vp: ui.Rect, f: ui.LayoutFinding) -> bool {
+    let .Some((kind, ix)) = parse_unclipped_ref(f.detail) else { return false }
+    let r = f.rect
+    if !ui.engine.finite_rect(r) || r.x < vp.x - 0.5 || r.x + r.w > vp.x + vp.w + 0.5 { return false }
+    let clips = fb.clips.view_of()
+    let (clip_opt, overlay) = match kind {
+        .Quad => {
+            if ix >= fb.quads.len() { return false }
+            let q = fb.quads[ix]
+            (resolve_draw_clip(q.clip, (q.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32, (q.flags >> 16u32).to_u64(), clips), (q.flags & ui.engine.QUAD_OVERLAY) != 0u32)
+        }
+        .Run => {
+            if ix >= fb.runs.len() { return false }
+            let tr = fb.runs[ix]
+            let indexed = (tr.align & ui.engine.RUN_CLIP_INDEX) != 0u8
+            let banded = indexed && (tr.align & ui.engine.RUN_BANDED) != 0u8
+            let cix = std.simd.f32x4.to_array(tr.clip)[0].to_bits().to_u64()
+            let opt = if banded && cix == ui.engine.NO_CLIP.to_u64() { Option<ui.Rect>.None } else { resolve_draw_clip(tr.clip, indexed, cix, clips) }
+            (opt, (tr.align & 128u8) != 0u8)
+        }
+        .Icon => {
+            if ix >= fb.icons.len() { return false }
+            let ic = fb.icons[ix]
+            let cix = std.simd.f32x4.to_array(ic.clip)[0].to_bits().to_u64()
+            (resolve_draw_clip(ic.clip, (ic.kind & ui.engine.ICON_CLIP_INDEX) != 0u8, cix, clips), (ic.kind & ui.engine.ICON_OVERLAY) != 0u8)
+        }
+        .Image => {
+            if ix >= fb.images.len() { return false }
+            let im = fb.images[ix]
+            (resolve_draw_clip(im.clip, (im.flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32, (im.flags >> 16u32).to_u64(), clips), (im.flags & ui.engine.QUAD_OVERLAY) != 0u32)
+        }
+    }
+    let .Some(clip) = clip_opt else { return false }
+    if !rect_matches_vp(clip, vp) { return false }
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let n = std.num.min(std.num.min(decl.len(), shown.presented.len()), std.num.min(shown.clip.len(), shown.style.len()))
+    let px: u64 = 0
+    while px < n {
+        let is_scroll = decl.kind[px] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ }
+        if is_scroll && rect_matches_vp(shown.presented[px], vp) {
+            let end = std.num.min(decl.end[px].to_u64(), n)
+            for j in (px + 1)..end {
+                if shown.style[j].overlay != overlay || !rect_matches_vp(shown.clip[j], vp) { continue }
+                let pr = shown.presented[j]
+                let matches = match kind {
+                    .Quad => rect_approx(pr, r, 1.0) || rect_approx(pr.inset(-FOCUS_OUTSET_PT), r, 1.0)
+                    .Run => (decl.kind[j] is ui.engine.Kind.Text | ui.engine.Kind.Button) && rect_contains(pr, r, 1.0)
+                    .Icon => (decl.kind[j] is ui.engine.Kind.Icon) && rect_approx(pr, r, 1.0)
+                    .Image => rect_approx(pr, r, 1.0)
+                }
+                if matches { return true }
+            }
+            px = end
+        } else {
+            px += 1
+        }
+    }
+    false
+}

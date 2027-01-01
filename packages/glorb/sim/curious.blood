@@ -1,0 +1,123 @@
+namespace glorb.sim
+
+/// The face stays in the heavy drop. A curl of glass rises above it,
+/// briefly breaks free, then pours down through the same narrow throat.
+pub fn Score.curious(mut s: Score, t: f64, a: f64) {
+    let gather = pulse(a, 0.219, 0.143)
+    let lift = hold(a, 0.234, 0.998, 3.51, 4.45)
+    let breakaway = hold(a, 0.691, 1.128, 3.264, 3.869)
+    let tip = pulse(a, 1.036, 0.22)
+    let tick = pulse(a, 2.41, 0.219)
+    let bob = pulse(a, 2.13, 0.188)
+    let chase = pulse(a, 3.214, 0.172)
+    let land = pulse(a, 4.294, 0.296)
+    let sway = sin(2.54 * a + 0.23 * cos(t))
+    let heave = 0.015 * cos(3.53 * a) + 0.018 * tip - 0.02 * bob + 0.026 * tick
+    let x = 0.034 * sin(1.76 * t) + lift * (0.029 * sway - 0.036 * chase + 0.028 * bob)
+    let y = 0.024 * cos(t) -
+        0.084 * gather -
+        0.331 * lift -
+        0.18 * breakaway -
+        0.092 * land +
+        0.036 * pulse(a, 4.821, 0.283) +
+        0.017 * chase -
+        0.019 * tick
+    let tilt = -0.053 + lift * (-0.087 - 0.214 * sway + 0.33 * bob - 0.233 * tick)
+    let h = 1.0 - 0.319 * lift - 0.135 * gather + 0.042 * tick
+    let w = 1.0 - 0.413 * lift + 0.086 * gather - 0.043 * tip + 0.067 * bob
+    s.lens(0, x, y, 0.414 * w, 0.371 * h, 0.341 * w, -0.11 * sway, 0.119 * w * w)
+    s.lens(
+        1,
+        x + 0.023 * sway,
+        y - 0.067 + 0.05 * lift,
+        0.386 * w,
+        0.314 * h,
+        0.29 * w,
+        -0.135 * sway,
+        0.121 * w * w,
+    )
+    s.lens(
+        2,
+        x - 0.043 * sway,
+        y - 0.16 + 0.149 * lift,
+        0.354 * w,
+        0.257 * h,
+        0.24 * w,
+        0.08 * sway,
+        0.094 * w * w,
+    )
+    s.lens(
+        3,
+        x + 0.035 * sway,
+        y - 0.1 + 0.101 * lift,
+        0.287 * w,
+        0.254 * h,
+        0.195 * w,
+        0.072 * sway,
+        0.087 * w * w,
+    )
+    // Draw the arc from its throat to the moving free end.
+    let twist = (0.15 * sway - 0.12 * bob + 0.132 * tick) * lift
+    let last = 10.0
+    let front = last * hold(a, 0.321, 1.111, 3.659, 4.502)
+    let buoyancy = hold(a, 0.196, 0.831, 3.64, 4.479)
+    let reach = pulse(a, 2.931, 0.273)
+    for i in 0..QUESTION.len() {
+        let pos = min(i.to_f64(), front)
+        let j: u64 = station(pos)
+        let k = pos - j.to_f64()
+        let l = QUESTION[j]
+        let next = QUESTION[j + 1]
+        let px = l[0] + k * (next[0] - l[0])
+        let py = l[1] + k * (next[1] - l[1])
+        let f = pos / last
+        let wave = sin(4.7 * a - 6.0 * f)
+        let wet = 1.0 - ramp(i.to_f64() - front, 0.11, 1.25)
+        let sx = x * 0.52 +
+            buoyancy * (px + twist * py + 0.012 * wave + 0.026 * tick * f - 0.045 * reach * f * f)
+        let sy = 0.137 -
+            0.11 * gather +
+            buoyancy * (
+                py -
+                    0.137 +
+                    heave +
+                    0.012 * wave +
+                    0.033 * sin(5.11 * a) * f * f * f -
+                    0.156 * (1.0 - breakaway) * (1.0 - f)
+            )
+        let cap = pulse(f, 0.688, 0.158)
+        let r = (
+            0.15 + (l[2] + k * (next[2] - l[2]) - 0.15) * buoyancy + 0.006 * wave + 0.012 * tip * f
+        ) * wet
+        // Keep dry stations submerged and tracking the tip before they emerge.
+        s.lens(
+            if i < 7 { 4 + i } else { i + 6 },
+            sx,
+            sy,
+            r * (1.04 + 0.062 * cap),
+            r * (1.036 + 0.06 * cap),
+            max(0.007, r * 1.12),
+            0.06 * wave,
+            r * r * 1.49,
+        )
+    }
+    let glance = hold(a, 0.062, 0.235, 1.224, 1.44) + hold(a, 1.923, 2.151, 3.675, 4.233)
+    let blink = max_of(
+        [pulse(a, 0.214, 0.062), pulse(a, 1.91, 0.061), pulse(a, 3.969, 0.074), pulse(a, 5.131, 0.072)],
+    )
+    s.lids(0.228 * lift, 0.116 * sway, -0.1 * tick, -0.071 * bob)
+    s.gaze[14] = 0.79 * glance
+    s.gaze[15] = hold(a, 0.52, 0.99, 2.85, 3.737)
+    s.look_at(
+        x + 0.022 * glance,
+        y + 0.013 + 0.036 * glance,
+        tilt,
+        (1.0 + 0.127 * lift + 0.077 * tip - 0.179 * bob) * (1.0 - 0.975 * blink),
+        0.211 * land,
+        -0.14 * lift,
+        0.14 * sway - 0.497 * glance,
+        0.713 * glance,
+        0.31 * tick,
+        0.137 * tip,
+    )
+}

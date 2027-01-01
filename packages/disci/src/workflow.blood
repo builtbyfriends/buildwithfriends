@@ -1,0 +1,606 @@
+/// GitHub Actions YAML workflow parser, `${{ ... }}` expression evaluator, matrix expander, and job planner.
+namespace disci
+
+pub struct ExprContext {
+    pub env: Vec<KeyVal>
+    pub matrix: Vec<KeyVal>
+    pub secrets: Vec<KeyVal>
+    pub needs_outputs: Vec<KeyVal>
+    pub steps_outputs: Vec<KeyVal>
+    pub github_sha: str
+    pub github_ref: str
+    pub github_repo: str
+    pub github_actor: str
+    pub runner_os: str
+    pub runner_arch: str
+    pub job_failed: bool
+}
+
+pub fn empty_expr_context() -> ExprContext {
+    ExprContext {
+        env: []
+        matrix: []
+        secrets: []
+        needs_outputs: []
+        steps_outputs: []
+        github_sha: ""
+        github_ref: ""
+        github_repo: ""
+        github_actor: ""
+        runner_os: ""
+        runner_arch: ""
+        job_failed: false
+    }
+}
+
+pub fn eval_concurrency_group(raw: str, branch: str, sha: str, env: Vec<KeyVal>) -> str {
+    if raw.is_empty() { return "" }
+    let ctx = empty_expr_context()
+    ctx.env = env.clone()
+    ctx.github_sha = sha.clone()
+    ctx.github_ref = if branch.is_empty() { "" } else { "refs/heads/$branch" }
+    eval_template(raw, ctx)
+}
+
+pub fn parse_workflow(file: str, text: str) -> WorkflowDef fails { Wrong } {
+    let doc = yaml.parse(text) catch { e => fail Wrong { why: "Invalid YAML in $file: $e" } }
+    let .Some(root) = doc.root_id() else { fail Wrong { why: "Empty YAML in $file" } }
+    if !(doc.kind(root) is .Map) { fail Wrong { why: "Workflow root must be a YAML map in $file" } }
+
+    let name = if doc.get(root, "name") is .Some(n) { doc.as_str(n) ?? file.clone() } else { file.clone() }
+    let (events, trigger_rules) = parse_events(doc, root)
+    let concurrency = parse_concurrency(doc, root)
+    let env = parse_kv_map(doc, root, "env")
+    let (default_shell, default_wd) = parse_defaults_run(doc, root)
+    let jobs = parse_jobs(doc, root, env, default_shell, default_wd)?
+
+    WorkflowDef {
+        name
+        file: file.clone()
+        events
+        trigger_rules
+        concurrency
+        env
+        default_shell
+        default_working_directory: default_wd
+        jobs
+    }
+}
+
+priv fn parse_concurrency(doc: yaml.Doc, root: yaml.NodeId) -> ConcurrencyDef {
+    let found = doc.get(root, "concurrency") ?? return ConcurrencyDef { group: "", cancel_in_progress: false }
+    let node = doc.resolve(found) ?? found
+    if doc.kind(node) is .Scalar {
+        return ConcurrencyDef { group: scalar_text(doc, node), cancel_in_progress: false }
+    }
+    if doc.kind(node) is .Map {
+        let group = if doc.get(node, "group") is .Some(g) { scalar_text(doc, g) } else { "" }
+        let cancel = if doc.get(node, "cancel-in-progress") is .Some(c) {
+            std.text.ascii_lower_str(scalar_text(doc, c)) == "true"
+        } else {
+            false
+        }
+        return ConcurrencyDef { group, cancel_in_progress: cancel }
+    }
+    ConcurrencyDef { group: "", cancel_in_progress: false }
+}
+
+priv fn parse_events(doc: yaml.Doc, root: yaml.NodeId) -> (Vec<str>, Vec<TriggerRule>) {
+    let out: Vec<str> = []
+    let rules: Vec<TriggerRule> = []
+    let on = doc.get(root, "on") ?? return (out, rules)
+    let node = doc.resolve(on) ?? on
+    if doc.kind(node) is .Scalar {
+        let s = doc.as_str(node) ?? ""
+        if !s.is_empty() {
+            out.push(s.clone())
+            rules.push(TriggerRule { event: s, paths: [], paths_ignore: [], tags: [], branches: [] })
+        }
+        return (out, rules)
+    }
+    if doc.kind(node) is .Seq {
+        for i in 0..doc.child_count(node) {
+            if doc.at(node, i) is .Some(child) {
+                let s = doc.as_str(child) ?? ""
+                if !s.is_empty() {
+                    out.push(s.clone())
+                    rules.push(TriggerRule { event: s, paths: [], paths_ignore: [], tags: [], branches: [] })
+                }
+            }
+        }
+        return (out, rules)
+    }
+    if doc.kind(node) is .Map {
+        let key = doc.first_child(node)
+        while key is .Some(k) {
+            let val = doc.next_child(node, k) ?? break
+            let s = doc.as_str(k) ?? ""
+            let vnode = doc.resolve(val) ?? val
+            if !s.is_empty() {
+                out.push(s.clone())
+                if doc.kind(vnode) is .Map {
+                    rules.push(TriggerRule {
+                        event: s
+                        paths: parse_str_or_list(doc, vnode, "paths")
+                        paths_ignore: parse_str_or_list(doc, vnode, "paths-ignore")
+                        tags: parse_str_or_list(doc, vnode, "tags")
+                        branches: parse_str_or_list(doc, vnode, "branches")
+                    })
+                } else {
+                    rules.push(TriggerRule { event: s, paths: [], paths_ignore: [], tags: [], branches: [] })
+                }
+            }
+            key = doc.next_child(node, val)
+        }
+    }
+    (out, rules)
+}
+
+priv fn parse_kv_map(doc: yaml.Doc, parent: yaml.NodeId, key_name: str) -> Vec<KeyVal> {
+    let out: Vec<KeyVal> = []
+    let found = doc.get(parent, key_name) ?? return out
+    let node = doc.resolve(found) ?? found
+    if !(doc.kind(node) is .Map) { return out }
+    let key = doc.first_child(node)
+    while key is .Some(k) {
+        let val = doc.next_child(node, k) ?? break
+        let kstr = doc.as_str(k) ?? ""
+        let vstr = scalar_text(doc, val)
+        if !kstr.is_empty() {
+            out.push(KeyVal { key: kstr, value: vstr })
+        }
+        key = doc.next_child(node, val)
+    }
+    out
+}
+
+priv fn scalar_text(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let node = doc.resolve(id) ?? id
+    if doc.as_str(node) is .Some(s) { return s }
+    std.text.from_utf8_lossy(doc.as_bytes(node))
+}
+
+priv fn parse_str_or_list(doc: yaml.Doc, parent: yaml.NodeId, key_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = doc.get(parent, key_name) ?? return out
+    let node = doc.resolve(found) ?? found
+    if doc.kind(node) is .Scalar {
+        let s = scalar_text(doc, node)
+        if !s.is_empty() { out.push(s) }
+        return out
+    }
+    if doc.kind(node) is .Seq {
+        for i in 0..doc.child_count(node) {
+            if doc.at(node, i) is .Some(child) {
+                let s = scalar_text(doc, child)
+                if !s.is_empty() { out.push(s) }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_defaults_run(doc: yaml.Doc, parent: yaml.NodeId) -> (str, str) {
+    let defaults = doc.get(parent, "defaults") ?? return ("", "")
+    let dnode = doc.resolve(defaults) ?? defaults
+    if !(doc.kind(dnode) is .Map) { return ("", "") }
+    let run_node = doc.get(dnode, "run") ?? return ("", "")
+    let rnode = doc.resolve(run_node) ?? run_node
+    if !(doc.kind(rnode) is .Map) { return ("", "") }
+    let sh = if doc.get(rnode, "shell") is .Some(s) { scalar_text(doc, s) } else { "" }
+    let wd = if doc.get(rnode, "working-directory") is .Some(w) { scalar_text(doc, w) } else { "" }
+    (sh, wd)
+}
+
+priv fn parse_jobs(doc: yaml.Doc, root: yaml.NodeId, wf_env: Vec<KeyVal>, wf_shell: str, wf_wd: str) -> Vec<JobDef> fails { Wrong } {
+    let out: Vec<JobDef> = []
+    let jobs_id = doc.get(root, "jobs") ?? fail Wrong { why: "Workflow has no 'jobs:' section" }
+    let jobs_node = doc.resolve(jobs_id) ?? jobs_id
+    if !(doc.kind(jobs_node) is .Map) { fail Wrong { why: "'jobs:' must be a map" } }
+    let key = doc.first_child(jobs_node)
+    while key is .Some(k) {
+        let val = doc.next_child(jobs_node, k) ?? break
+        let job_id = doc.as_str(k) ?? ""
+        let jnode = doc.resolve(val) ?? val
+        if !job_id.is_empty() && (doc.kind(jnode) is .Map) {
+            let jname = if doc.get(jnode, "name") is .Some(n) { scalar_text(doc, n) } else { job_id.clone() }
+            let runs_on = parse_str_or_list(doc, jnode, "runs-on")
+            let needs = parse_str_or_list(doc, jnode, "needs")
+            let cond = if doc.get(jnode, "if") is .Some(c) { scalar_text(doc, c) } else { "" }
+            let jenv = kv_merge(wf_env, parse_kv_map(doc, jnode, "env"))
+            let outputs_def = parse_kv_map(doc, jnode, "outputs")
+            let (jsh, jwd) = parse_defaults_run(doc, jnode)
+            let shell = if !jsh.is_empty() { jsh } else { wf_shell.clone() }
+            let wd = if !jwd.is_empty() { jwd } else { wf_wd.clone() }
+            let matrix = parse_matrix(doc, jnode)
+            let steps = parse_steps(doc, jnode)
+            out.push(JobDef {
+                id: job_id
+                name: jname
+                runs_on
+                needs
+                cond
+                shell
+                working_directory: wd
+                env: jenv
+                outputs_def
+                matrix
+                steps
+            })
+        }
+        key = doc.next_child(jobs_node, val)
+    }
+    if out.is_empty() { fail Wrong { why: "Workflow has zero jobs" } }
+    out
+}
+
+priv fn parse_matrix(doc: yaml.Doc, jnode: yaml.NodeId) -> MatrixDef {
+    let empty = MatrixDef { axes: [], include: [], exclude: [], fail_fast: true }
+    let strat = doc.get(jnode, "strategy") ?? return empty
+    let snode = doc.resolve(strat) ?? strat
+    if !(doc.kind(snode) is .Map) { return empty }
+    let fail_fast = if doc.get(snode, "fail-fast") is .Some(ff) {
+        let txt = std.text.ascii_lower_str(scalar_text(doc, ff))
+        txt != "false"
+    } else {
+        true
+    }
+    let mat = doc.get(snode, "matrix") ?? return MatrixDef { axes: [], include: [], exclude: [], fail_fast }
+    let mnode = doc.resolve(mat) ?? mat
+    if !(doc.kind(mnode) is .Map) { return MatrixDef { axes: [], include: [], exclude: [], fail_fast } }
+
+    let axes: Vec<MatrixAxis> = []
+    let include: Vec<MatrixRow> = []
+    let exclude: Vec<MatrixRow> = []
+    let key = doc.first_child(mnode)
+    while key is .Some(k) {
+        let val = doc.next_child(mnode, k) ?? break
+        let kname = doc.as_str(k) ?? ""
+        let vnode = doc.resolve(val) ?? val
+        if kname == "include" {
+            include = parse_matrix_rows(doc, vnode)
+        } else if kname == "exclude" {
+            exclude = parse_matrix_rows(doc, vnode)
+        } else if !kname.is_empty() && (doc.kind(vnode) is .Seq) {
+            let vals: Vec<str> = []
+            for i in 0..doc.child_count(vnode) {
+                if doc.at(vnode, i) is .Some(child) {
+                    vals.push(scalar_text(doc, child))
+                }
+            }
+            axes.push(MatrixAxis { name: kname, values: vals })
+        }
+        key = doc.next_child(mnode, val)
+    }
+    MatrixDef { axes, include, exclude, fail_fast }
+}
+
+priv fn parse_matrix_rows(doc: yaml.Doc, seq: yaml.NodeId) -> Vec<MatrixRow> {
+    let out: Vec<MatrixRow> = []
+    if !(doc.kind(seq) is .Seq) { return out }
+    for i in 0..doc.child_count(seq) {
+        let .Some(item) = doc.at(seq, i) else { continue }
+        let inode = doc.resolve(item) ?? item
+        if !(doc.kind(inode) is .Map) { continue }
+        let entries: Vec<KeyVal> = []
+        let k = doc.first_child(inode)
+        while k is .Some(kn) {
+            let vn = doc.next_child(inode, kn) ?? break
+            let kstr = doc.as_str(kn) ?? ""
+            if !kstr.is_empty() {
+                entries.push(KeyVal { key: kstr, value: scalar_text(doc, vn) })
+            }
+            k = doc.next_child(inode, vn)
+        }
+        out.push(MatrixRow { entries })
+    }
+    out
+}
+
+priv fn parse_steps(doc: yaml.Doc, jnode: yaml.NodeId) -> Vec<StepDef> {
+    let out: Vec<StepDef> = []
+    let found = doc.get(jnode, "steps") ?? return out
+    let snode = doc.resolve(found) ?? found
+    if !(doc.kind(snode) is .Seq) { return out }
+    for i in 0..doc.child_count(snode) {
+        let .Some(item) = doc.at(snode, i) else { continue }
+        let node = doc.resolve(item) ?? item
+        if !(doc.kind(node) is .Map) { continue }
+        let id = if doc.get(node, "id") is .Some(x) { scalar_text(doc, x) } else { "" }
+        let run = if doc.get(node, "run") is .Some(x) { scalar_text(doc, x) } else { "" }
+        let uses = if doc.get(node, "uses") is .Some(x) { scalar_text(doc, x) } else { "" }
+        let default_name = if !uses.is_empty() { uses.clone() } else if !id.is_empty() { id.clone() } else { "step-${i + 1}" }
+        let name = if doc.get(node, "name") is .Some(x) { scalar_text(doc, x) } else { default_name }
+        let shell = if doc.get(node, "shell") is .Some(x) { scalar_text(doc, x) } else { "" }
+        let wd = if doc.get(node, "working-directory") is .Some(x) { scalar_text(doc, x) } else { "" }
+        let cond = if doc.get(node, "if") is .Some(x) { scalar_text(doc, x) } else { "" }
+        let env = parse_kv_map(doc, node, "env")
+        let with_args = parse_kv_map(doc, node, "with")
+        out.push(StepDef {
+            id
+            name
+            run
+            uses
+            shell
+            working_directory: wd
+            cond
+            env
+            with_args
+        })
+    }
+    out
+}
+
+/// Expand matrix rows and produce the concrete list of `PlannedJob`s ready to schedule.
+pub fn plan_workflow(wf: WorkflowDef) -> Vec<PlannedJob> {
+    let planned: Vec<PlannedJob> = []
+    let key_to_ids: Vec<(str, Vec<str>)> = []
+
+    for job in wf.jobs {
+        let combos = expand_matrix(job.matrix)
+        let ids_for_key: Vec<str> = []
+        if combos.is_empty() {
+            let ctx = empty_expr_context()
+            ctx.env = job.env.clone()
+            let resolved_runs_on = eval_list(job.runs_on, ctx)
+            let resolved_name = eval_template(job.name, ctx)
+            ids_for_key.push(job.id.clone())
+            planned.push(PlannedJob {
+                id: job.id.clone()
+                job_key: job.id.clone()
+                name: resolved_name
+                runs_on: resolved_runs_on
+                needs: job.needs.clone()
+                cond: job.cond.clone()
+                shell: job.shell.clone()
+                working_directory: job.working_directory.clone()
+                env: job.env.clone()
+                outputs_def: job.outputs_def.clone()
+                matrix: []
+                steps: job.steps.clone()
+            })
+        } else {
+            for idx in 0..combos.len() {
+                let row = combos[idx].clone()
+                let ctx = empty_expr_context()
+                ctx.env = job.env.clone()
+                ctx.matrix = row.clone()
+                let suffix = matrix_suffix(row)
+                let concrete_id = "${job.id}--${sanitize_path_part(suffix)}"
+                let resolved_runs_on = eval_list(job.runs_on, ctx)
+                let resolved_name = if std.text.contains(job.name, "$${{") {
+                    eval_template(job.name, ctx)
+                } else {
+                    "${job.name} (${suffix})"
+                }
+                ids_for_key.push(concrete_id.clone())
+                planned.push(PlannedJob {
+                    id: concrete_id
+                    job_key: job.id.clone()
+                    name: resolved_name
+                    runs_on: resolved_runs_on
+                    needs: job.needs.clone()
+                    cond: job.cond.clone()
+                    shell: job.shell.clone()
+                    working_directory: job.working_directory.clone()
+                    env: job.env.clone()
+                    outputs_def: job.outputs_def.clone()
+                    matrix: row
+                    steps: job.steps.clone()
+                })
+            }
+        }
+        key_to_ids.push((job.id.clone(), ids_for_key))
+    }
+
+    // Rewrite `needs` from logical job_key to concrete expanded job IDs.
+    for i in 0..planned.len() {
+        let expanded_needs: Vec<str> = []
+        for dep in planned[i].needs {
+            let found = for (k, ids) in key_to_ids {
+                if k == dep {
+                    for cid in ids { expanded_needs.push(cid.clone()) }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found { expanded_needs.push(dep.clone()) }
+        }
+        planned[i].needs = expanded_needs
+    }
+    planned
+}
+
+pub const MAX_MATRIX_JOBS: u64 = 256
+
+pub fn expand_matrix(mat: MatrixDef) -> Vec<Vec<KeyVal>> {
+    if mat.axes.is_empty() && mat.include.is_empty() {
+        return []
+    }
+    let rows: Vec<Vec<KeyVal>> = if mat.axes.is_empty() { [] } else { [[]] }
+    for axis in mat.axes {
+        let next: Vec<Vec<KeyVal>> = []
+        for base in rows {
+            for v in axis.values {
+                if next.len() >= MAX_MATRIX_JOBS { break }
+                let copy = base.clone()
+                kv_set(mut copy, axis.name, v)
+                next.push(copy)
+            }
+            if next.len() >= MAX_MATRIX_JOBS { break }
+        }
+        rows = next
+    }
+    // Filter out excludes.
+    let kept: Vec<Vec<KeyVal>> = []
+    for row in rows {
+        if kept.len() >= MAX_MATRIX_JOBS { break }
+        let excluded = for ex in mat.exclude {
+            if row_matches(row, ex.entries) { break true }
+        } else {
+            false
+        }
+        if !excluded { kept.push(row.clone()) }
+    }
+    // Apply includes (augment matching rows or append new row).
+    for inc in mat.include {
+        let matched_any = false
+        for i in 0..kept.len() {
+            if row_shares_axis_values(kept[i], inc.entries, mat.axes) {
+                for kv in inc.entries {
+                    kv_set(mut kept[i], kv.key, kv.value)
+                }
+                matched_any = true
+            }
+        }
+        if !matched_any && kept.len() < MAX_MATRIX_JOBS {
+            kept.push(inc.entries.clone())
+        }
+    }
+    kept
+}
+
+priv fn row_matches(row: Vec<KeyVal>, pattern: Vec<KeyVal>) -> bool {
+    if pattern.is_empty() { return false }
+    for p in pattern {
+        let actual = kv_get(row, p.key) ?? return false
+        if actual != p.value { return false }
+    }
+    true
+}
+
+priv fn row_shares_axis_values(row: Vec<KeyVal>, inc: Vec<KeyVal>, axes: Vec<MatrixAxis>) -> bool {
+    let checked = false
+    for kv in inc {
+        let is_axis = for a in axes {
+            if a.name == kv.key { break true }
+        } else {
+            false
+        }
+        if is_axis {
+            checked = true
+            let actual = kv_get(row, kv.key) ?? return false
+            if actual != kv.value { return false }
+        }
+    }
+    checked
+}
+
+priv fn matrix_suffix(row: Vec<KeyVal>) -> str {
+    let parts: Vec<str> = []
+    for kv in row {
+        parts.push(kv.value.clone())
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn eval_list(items: Vec<str>, ctx: ExprContext) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let v = eval_template(item, ctx)
+        if !v.is_empty() { out.push(v) }
+    }
+    out
+}
+
+/// Evaluate `${{ ... }}` templates inside strings.
+pub fn eval_template(input: str, ctx: ExprContext) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < input.len() {
+        let found = input.find_from("$${{", pos) catch { std.NotFound => {
+            out.push(input[pos..])
+            break
+        } }
+        out.push(input[pos..found])
+        let expr_start = found + 3
+        let close = input.find_from("}}", expr_start) catch { std.NotFound => {
+            out.push(input[found..])
+            break
+        } }
+        let expr = std.text.trim(input[expr_start..close])
+        out.push(eval_expr(expr, ctx))
+        pos = close + 2
+    }
+    out
+}
+
+pub fn eval_expr(expr: str, ctx: ExprContext) -> str {
+    let e = std.text.trim(expr)
+    if e.is_empty() { return "" }
+    if e == "true" || e == "false" { return e }
+    if (e.starts_with("'") && e.ends_with("'") && e.len() >= 2) || (e.starts_with("\"") && e.ends_with("\"") && e.len() >= 2) {
+        return e[1..(e.len() - 1)].clone()
+    }
+    if e == "always()" { return "true" }
+    if e == "success()" { return if ctx.job_failed { "false" } else { "true" } }
+    if e == "failure()" { return if ctx.job_failed { "true" } else { "false" } }
+    if e.starts_with("matrix.") {
+        return kv_get(ctx.matrix, e[7..]) ?? ""
+    }
+    if e.starts_with("env.") {
+        return kv_get(ctx.env, e[4..]) ?? ""
+    }
+    if e.starts_with("secrets.") {
+        return kv_get(ctx.secrets, e[8..]) ?? ""
+    }
+    if e.starts_with("needs.") {
+        return kv_get(ctx.needs_outputs, e[6..]) ?? ""
+    }
+    if e.starts_with("steps.") {
+        return kv_get(ctx.steps_outputs, e[6..]) ?? ""
+    }
+    if e == "github.sha" || e == "ket.sha" { return ctx.github_sha.clone() }
+    if e == "github.ref" || e == "ket.ref" { return ctx.github_ref.clone() }
+    if e == "github.repository" || e == "ket.repository" { return ctx.github_repo.clone() }
+    if e == "github.actor" || e == "ket.actor" { return ctx.github_actor.clone() }
+    if e == "runner.os" { return ctx.runner_os.clone() }
+    if e == "runner.arch" { return ctx.runner_arch.clone() }
+    ""
+}
+
+/// Evaluate a step or job `if:` condition (supports `==`, `!=`, `&&`, `||`, `!`, `always()`, `success()`, `failure()`).
+pub fn eval_condition(raw: str, ctx: ExprContext) -> bool {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return !ctx.job_failed
+    }
+    let expr = trimmed
+    if expr.starts_with("$${{") && expr.ends_with("}}") && expr.len() >= 5 {
+        expr = std.text.trim(expr[3..(expr.len() - 2)])
+    }
+    eval_or(expr, ctx)
+}
+
+priv fn eval_or(expr: str, ctx: ExprContext) -> bool {
+    for part in std.text.split(expr, "||") {
+        if eval_and(std.text.trim(part), ctx) { return true }
+    }
+    false
+}
+
+priv fn eval_and(expr: str, ctx: ExprContext) -> bool {
+    for part in std.text.split(expr, "&&") {
+        if !eval_atom(std.text.trim(part), ctx) { return false }
+    }
+    true
+}
+
+priv fn eval_atom(expr: str, ctx: ExprContext) -> bool {
+    let e = std.text.trim(expr)
+    let negate = false
+    while e.starts_with("!") {
+        negate = !negate
+        e = std.text.trim(e[1..])
+    }
+    let res = if (try std.text.split_once(e, "==")) is .Ok(pair) {
+        eval_expr(pair.before, ctx) == eval_expr(pair.after, ctx)
+    } else if (try std.text.split_once(e, "!=")) is .Ok(pair) {
+        eval_expr(pair.before, ctx) != eval_expr(pair.after, ctx)
+    } else {
+        let val = eval_expr(e, ctx)
+        !val.is_empty() && val != "false" && val != "0"
+    }
+    if negate { !res } else { res }
+}

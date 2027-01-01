@@ -1,0 +1,369 @@
+/// The connection of the space to a team in Linear: what bwf.chat says about it, and its page in the settings.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum LinearState { Off, ChoosingTeam, Importing, On, SignedOut }
+
+@derive(Eq)
+pub struct LinearTeam { id: str, key: str, name: str, issues: u64 = 0 }
+
+@derive(Eq)
+pub struct LinearStatus {
+    state: LinearState
+    /// The person can sign in on Linear's own page. An API key always works.
+    sign_in: bool = false
+    workspace: str = ""
+    workspace_url: str = ""
+    team: Option<LinearTeam> = .None
+    /// How many issues are only here, because they are older than the connection.
+    unsent: u64 = 0
+    /// Those are on their way.
+    sends: bool = false
+    imported: u64 = 0
+    total: u64 = 0
+    synced_at: u64 = 0
+    problem: str = ""
+}
+
+@derive(Eq)
+pub enum LinearOp { Look, SignIn, Key(str), Teams, Choose(str), SendExisting, Sync, Disconnect }
+
+@derive(Eq)
+pub enum LinearAnswer { Status(LinearStatus), Page(str), Teams(Vec<LinearTeam>), Refused(str) }
+
+/// Where signing in stands. `Visiting` has the page that is open in the browser.
+@derive(Eq)
+pub enum LinearStep { Idle, Asking(LinearOp), Visiting(str) }
+
+pub struct LinearPage {
+    status: Option<LinearStatus> = .None
+    teams: Vec<LinearTeam> = []
+    step: LinearStep = .Idle
+    /// The request that `step` waits for.
+    turn: u64 = 0
+    /// The API key while the person enters it.
+    key: Option<ui.TextField> = .None
+    trouble: str = ""
+    /// The last news of a change that was looked at, and when.
+    heard: u64 = 0
+    looked: i64 = 0
+}
+
+pub enum LinearAct {
+    SignIn
+    VisitAgain
+    CancelVisit
+    ShowKey
+    EditKey(ui.FieldChange)
+    SendKey
+    Choose(str)
+    SendExisting
+    Sync
+    AskDisconnect
+    Disconnect
+    Retry
+}
+
+pub const LINEAR: str = "Linear"
+
+/// News of a change ends the wait at once. This is for when the connection to bwf.chat was away.
+priv const LINEAR_LOOK: i64 = 15_000
+
+priv const LINEAR_KEYS: str = "https://linear.app/settings/account/security"
+
+priv fn App.ask_linear(mut s: App, move op: LinearOp) {
+    if s.active_space_id.len() == 0 { return }
+    s.gateway_turn += 1
+    if !(op is .Look | .Teams) {
+        s.linear.turn = s.gateway_turn
+        s.linear.step = .Asking(op.clone())
+        s.linear.trouble = ""
+    }
+    s.gateway_asks.push(.Linear { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), op })
+}
+
+/// Reads how the connection is while its page is open, and now and then for the details of a build channel.
+pub fn App.look_at_linear(mut s: App) {
+    let builds = s.in_build() && s.tokens().access_token.len() > 0
+    if !builds && (s.place != "Settings" || s.setting != LINEAR) || s.active_space_id.len() == 0 { return }
+    let news = s.multiplayer.view.linear_changes
+    if s.linear.heard == news && s.linear.looked > 0 && s.now - s.linear.looked < if builds { 4 * LINEAR_LOOK } else { LINEAR_LOOK } { return }
+    s.linear.heard = news
+    s.linear.looked = s.now
+    s.ask_linear(.Look)
+}
+
+pub fn App.linear_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: LinearAct) {
+    if s.linear.step is .Asking(_) && !(act is .EditKey(_)) { return }
+    match move act {
+        .SignIn => s.ask_linear(.SignIn)
+        .VisitAgain => if s.linear.step is .Visiting(url) { s.opens = url.clone() }
+        .CancelVisit => { s.linear.step = .Idle }
+        .ShowKey => {
+            s.linear.trouble = ""
+            s.linear.key = if s.linear.key is .Some(_) { .None } else { .Some(ui.TextField {}) }
+            if s.linear.key is .Some(_) { cmds.focus(LINEAR_KEY) }
+        }
+        .EditKey(change) => {
+            let field = s.linear.key.clone() ?? ui.TextField {}
+            let _ = field.apply_change(change)
+            s.linear.key = .Some(move field)
+            s.linear.trouble = ""
+        }
+        .SendKey => if s.linear.key is .Some(field) {
+            let key = std.text.trim(field.value)
+            if key.len() > 0 { s.ask_linear(.Key(key)) }
+        }
+        .Choose(id) => s.ask_linear(.Choose(move id))
+        .SendExisting => s.ask_linear(.SendExisting)
+        .Sync => s.ask_linear(.Sync)
+        .AskDisconnect => s.ask_about(mut cmds, .Linear)
+        .Disconnect => s.ask_linear(.Disconnect)
+        .Retry => {
+            s.linear.trouble = ""
+            s.ask_linear(.Look)
+            if s.linear.status is .Some(now) && now.state is .ChoosingTeam { s.ask_linear(.Teams) }
+        }
+    }
+}
+
+pub fn App.hear_linear(mut s: App, turn: u64, answer: LinearAnswer) {
+    let awaited = turn == s.linear.turn
+    if awaited { s.linear.step = .Idle }
+    match answer {
+        .Status(now) => {
+            // An answer to an earlier question says nothing about what the person did since.
+            if turn < s.linear.turn { return }
+            let before = s.linear.status.clone()
+            s.linear.status = .Some(now.clone())
+            if now.state is .Off | .SignedOut { return }
+            s.linear.key = .None
+            s.linear.trouble = ""
+            if s.linear.step is .Visiting(_) { s.linear.step = .Idle }
+            if now.state is .ChoosingTeam && !(before is .Some(x) && x.state is .ChoosingTeam && s.linear.teams.len() > 0) {
+                s.linear.teams = []
+                s.ask_linear(.Teams)
+            }
+        }
+        .Page(url) => {
+            if !awaited { return }
+            if !is_web_page(url) {
+                s.linear.trouble = i18n.t(s.locale, .LinearErrorOpenFailed)
+                return
+            }
+            s.opens = url.clone()
+            s.linear.step = .Visiting(url.clone())
+        }
+        .Teams(teams) => { s.linear.teams = teams.clone() }
+        .Refused(why) => { s.linear.trouble = why.clone() }
+    }
+}
+
+// -- What bwf.chat says -----------------------------------------------------------------------
+
+priv fn LinearOp.request(op: LinearOp, tenant_id: str) -> GatewayRequest {
+    let base = "/t/${escaped(tenant_id)}/social/linear"
+    match op {
+        .Look => GatewayRequest { method: "GET", path: base }
+        .SignIn => GatewayRequest { method: "POST", path: "${base}/connect" }
+        .Key(key) => GatewayRequest { method: "POST", path: "${base}/key", body: "{\"key\":${std.json.encode(key)}}" }
+        .Teams => GatewayRequest { method: "GET", path: "${base}/teams" }
+        .Choose(id) => GatewayRequest { method: "POST", path: "${base}/team", body: "{\"teamID\":${std.json.encode(id)}}" }
+        .SendExisting => GatewayRequest { method: "PATCH", path: base, body: "{\"sendExisting\":true}" }
+        .Sync => GatewayRequest { method: "POST", path: "${base}/sync" }
+        .Disconnect => GatewayRequest { method: "DELETE", path: base }
+    }
+}
+
+priv fn linear_team(v: std.json.Value) -> LinearTeam { LinearTeam { id: text_at(v, ["id"]), key: text_at(v, ["key"]), name: text_at(v, ["name"]), issues: number_at(v, "issueCount") } }
+
+priv fn linear_status(v: std.json.Value) -> Option<LinearStatus> {
+    let state: LinearState = match text_at(v, ["state"]) {
+        "disconnected" => .Off
+        "choosing_team" => .ChoosingTeam
+        "importing" => .Importing
+        "connected" => .On
+        "signed_out" => .SignedOut
+        _ => return .None
+    }
+    .Some(LinearStatus {
+        state
+        sign_in: yes_at(v, "signIn")
+        workspace: text_at(v, ["workspace"])
+        workspace_url: text_at(v, ["workspaceURL"])
+        team: if v.get_view("team") is .Some(x) { .Some(linear_team(x)) } else { .None }
+        unsent: number_at(v, "unsentCount")
+        sends: yes_at(v, "sendExisting")
+        imported: number_at(v, "imported")
+        total: number_at(v, "total")
+        synced_at: number_at(v, "lastSyncedAt")
+        problem: text_at(v, ["problem"])
+    })
+}
+
+pub fn Gateway.linear(g: Gateway, mut tokens: Tokens, tenant_id: str, op: LinearOp) -> LinearAnswer needs { std.sys.Process } {
+    let answer = try { g.call(mut tokens, op.request(tenant_id))? } catch {
+        GatewayError { fault, status, message } => return .Refused(if message.len() > 0 && status >= 400 && status != 401 { message } else { gateway_words(GatewayError { fault, status, message }) })
+    }
+    let bad: LinearAnswer = .Refused(i18n.t(.En, .LinearErrorBadResponse))
+    let .Some(v) = parsed(answer.body) else { return bad }
+    match op {
+        .SignIn => .Page(text_at(v, ["url"]))
+        .Teams => .Teams([linear_team(x) for x in list_at(v, ["teams"])])
+        _ => if linear_status(v) is .Some(now) { .Status(now) } else { bad }
+    }
+}
+
+// -- The page ---------------------------------------------------------------------------------
+
+priv const LINEAR_KEY: ui.Id = OPEN_PAGE.child("main").child("both").child("page").child("list").child("connect").child("rows").child("key").child("in").child("field").child("box").child("press")
+
+/// "2,374".
+priv fn with_commas(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn issue_count(loc: i18n.Locale, n: u64) -> str { if n == 1 { i18n.t(loc, .LinearIssueCountSingle) } else { i18n.fmt(loc, .LinearIssueCountMany, [("count", with_commas(n))]) } }
+
+pub fn linear_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    settings_frame(mut v, s, width, i18n.t(loc, .SettingsPageLinear)) { v => settings_scroll(mut v) { v =>
+        let .Some(space) = s.active_space() else {
+            seven.words(mut v, "none", i18n.t(loc, .SettingsSpaceEmpty), .Body, look.page.second)
+            return
+        }
+        let .Some(now) = s.linear.status else {
+            if s.linear.trouble.len() > 0 { return linear_trouble(mut v, s) }
+            v.row("wait", ui.Box { justify: .Center, ..bar(48.0, 0.0) }) { v => seven.spinner(mut v, look, "busy", look.page.third) }
+            return
+        }
+        let runs = space.is_run()
+        match now.state {
+            .Off | .SignedOut => linear_sign_in(mut v, s, now, runs)
+            .ChoosingTeam => linear_teams(mut v, s, now, runs)
+            .Importing | .On => linear_sync(mut v, s, now, runs)
+        }
+    } }
+}
+
+/// Why nothing is here, and a way to try again.
+priv fn linear_trouble(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    seven.settings_list(mut v, look, "trouble", "") { v =>
+        seven.setting(mut v, look, "why", seven.Setting { title: i18n.t(loc, .LinearTroubleTitle), text: s.linear.trouble.clone(), first: true }) { v =>
+            seven.button(mut v, look, look.card, "again", i18n.t(loc, .InviteDialogTryAgain), seven.Button { size: .Small }, .Some(.Linear(.Retry)))
+        }
+    }
+}
+
+priv fn linear_sign_in(mut v: ui.View<Msg>, s: App, now: LinearStatus, runs: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let ended = now.state is .SignedOut
+    let busy = s.linear.step is .Asking(_)
+    let visits = s.linear.step is .Visiting(_)
+    let title = if ended { i18n.t(loc, .LinearSignInTitleAgain) } else { i18n.t(loc, .LinearSignInTitleConnect) }
+    let text = if !runs { if ended { i18n.t(loc, .LinearSignInEndedMember) } else { i18n.t(loc, .LinearSignInConnectMember) } }
+        else if visits { i18n.t(loc, .SigninStepFinishInBrowser) }
+        else if s.linear.key is .None && s.linear.trouble.len() > 0 { s.linear.trouble.clone() }
+        else if ended { i18n.fmt(loc, .LinearSignInEndedWorkspace, [("workspace", now.workspace.clone())]) }
+        else { i18n.t(loc, .LinearSignInDescription) }
+    seven.settings_list(mut v, look, "connect", "") { v =>
+        seven.setting(mut v, look, "sign-in", seven.Setting { title, text, logo: .Some(s.look.logo("linear")), first: true }) { v =>
+            if !runs || !now.sign_in { return }
+            if visits {
+                seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small, kind: .Ghost }, .Some(.Linear(.CancelVisit)))
+                seven.button(mut v, look, on, "again", i18n.t(loc, .SigninActionOpenAgain), seven.Button { size: .Small }, .Some(.Linear(.VisitAgain)))
+                return
+            }
+            seven.button(mut v, look, on, "go", if ended { i18n.t(loc, .SigninActionSignIn) } else { i18n.t(loc, .SigninActionConnect) }, seven.Button { size: .Small, kind: if s.linear.key is .Some(_) { .Raised } else { .Solid }, loading: s.linear.step is .Asking(.SignIn) }, if busy { .None } else { .Some(.Linear(.SignIn)) })
+        }
+        if !runs { return }
+        let opened = s.linear.key is .Some(_)
+        seven.setting_link(mut v, look, "with-key", seven.SettingLink { title: i18n.t(loc, .LinearApiKeyToggle), text: "", open: .Some(opened), last: !opened }, .Linear(.ShowKey))
+        let .Some(field) = s.linear.key else { return }
+        seven.setting_part(mut v, look, "key", false) { v =>
+            v.col("in", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0) }) { v =>
+                seven.text_field(mut v, look, on, "field", seven.Field { label: "", hint: "lin_api_…", help: i18n.t(loc, .LinearApiKeyHelp), error: s.linear.trouble.clone() }, field, .Some(.Linear(.SendKey))) { move change => .Linear(.EditKey(move change)) }
+                v.row("control", ui.Box { gap: 8.0, align: .Center, justify: .End }) { v =>
+                    seven.button(mut v, look, on, "make", i18n.t(loc, .LinearApiKeyGet), seven.Button { size: .Small, kind: .Ghost }, .Some(.OpenUrl(LINEAR_KEYS.clone())))
+                    seven.button(mut v, look, on, "send", i18n.t(loc, .SigninActionConnect), seven.Button { size: .Small, kind: .Solid, loading: s.linear.step is .Asking(.Key(_)) }, if busy || std.text.trim(field.value).len() == 0 { .None } else { .Some(.Linear(.SendKey)) })
+                }
+            }
+        }
+    }
+}
+
+priv fn linear_teams(mut v: ui.View<Msg>, s: App, now: LinearStatus, runs: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let busy = s.linear.step is .Asking(_)
+    seven.settings_list(mut v, look, "about", "") { v =>
+        seven.setting(mut v, look, "workspace", seven.Setting { title: now.workspace.clone(), text: if runs { i18n.t(loc, .LinearTeamsChooseAdmin) } else { i18n.t(loc, .LinearTeamsChooseMember) }, logo: .Some(s.look.logo("linear")), first: true }) { v =>
+            if runs { seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small, kind: .Ghost }, if busy { .None } else { .Some(.Linear(.Disconnect)) }) }
+        }
+    }
+    if !runs { return }
+    if s.linear.trouble.len() > 0 { linear_trouble(mut v, s) }
+    if s.linear.teams.len() == 0 {
+        if s.linear.trouble.len() == 0 { v.row("wait", ui.Box { justify: .Center, ..bar(48.0, 0.0) }) { v => seven.spinner(mut v, look, "busy", look.page.third) } }
+        return
+    }
+    seven.settings_list(mut v, look, "teams", i18n.t(loc, .LinearTeamsHeading)) { v =>
+        for i in 0..s.linear.teams.len() {
+            let team = s.linear.teams[i]
+            let chosen = s.linear.step == (.Asking(.Choose(team.id.clone())))
+            seven.setting(mut v, look, "team ${team.id}", seven.Setting { title: team.name.clone(), text: "${team.key} · ${issue_count(loc, team.issues)}", first: i == 0 }) { v =>
+                seven.button(mut v, look, on, "use", i18n.t(loc, .LinearTeamsUse), seven.Button { size: .Small, loading: chosen }, if busy { .None } else { .Some(.Linear(.Choose(team.id.clone()))) })
+            }
+        }
+    }
+}
+
+priv fn linear_sync(mut v: ui.View<Msg>, s: App, now: LinearStatus, runs: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let imports = now.state is .Importing
+    let busy = s.linear.step is .Asking(_)
+    let team = if now.team is .Some(x) { "${x.name} · ${x.key}" } else { "" }
+    let trouble = if s.linear.trouble.len() > 0 { s.linear.trouble.clone() } else { now.problem.clone() }
+    seven.settings_list(mut v, look, "about", "") { v =>
+        seven.setting(mut v, look, "workspace", seven.Setting { title: now.workspace.clone(), text: team, logo: .Some(s.look.logo("linear")), first: true }) { v =>
+            if is_web_page(now.workspace_url) { seven.button(mut v, look, on, "open", i18n.t(loc, .LinearSyncOpenLinear), seven.Button { size: .Small, kind: .Ghost }, .Some(.OpenUrl(now.workspace_url.clone()))) }
+        }
+        if imports {
+            let text = if trouble.len() > 0 { trouble.clone() } else if now.total > 0 { i18n.fmt(loc, .LinearSyncImportProgress, [("imported", with_commas(now.imported)), ("total", issue_count(loc, now.total))]) } else { i18n.t(loc, .LinearSyncImportFirst) }
+            seven.setting(mut v, look, "import", seven.Setting { title: i18n.t(loc, .LinearSyncImportingTitle), text }) { v => seven.progress_line(mut v, look, on, "done", now.imported, now.total, 120.0) }
+        } else {
+            let when = when_said(now.synced_at.to_i64(), s.now, s.inbox.zone)
+            let title = if s.linear.step is .Asking(.Sync) { i18n.t(loc, .LinearSyncSyncing) } else if trouble.len() > 0 { i18n.t(loc, .LinearSyncPartial) } else if when.len() > 0 { i18n.fmt(loc, .LinearSyncSyncedAt, [("when", when)]) } else { i18n.t(loc, .LinearSyncSynced) }
+            seven.setting(mut v, look, "sync", seven.Setting { title, text: if trouble.len() > 0 { trouble.clone() } else { i18n.t(loc, .LinearSyncBothWays) } }) { v =>
+                if runs { seven.button(mut v, look, on, "now", i18n.t(loc, .LinearSyncSyncNow), seven.Button { size: .Small, loading: s.linear.step is .Asking(.Sync) }, if busy { .None } else { .Some(.Linear(.Sync)) }) }
+            }
+        }
+        let sends = now.sends && trouble.len() == 0
+        if runs && !imports && now.unsent > 0 {
+            let older = issue_count(loc, now.unsent)
+            seven.setting(mut v, look, "older", seven.Setting { title: if sends { i18n.fmt(loc, .LinearSyncSendingOlder, [("issues", older)]) } else { i18n.fmt(loc, .LinearSyncOlderTitle, [("issues", older)]) }, text: if now.unsent == 1 { i18n.t(loc, .LinearSyncOlderOne) } else { i18n.t(loc, .LinearSyncOlderMany) } }) { v =>
+                seven.button(mut v, look, on, "send", i18n.t(loc, .LinearSyncSendToLinear), seven.Button { size: .Small, loading: sends || s.linear.step is .Asking(.SendExisting) }, if busy || sends { .None } else { .Some(.Linear(.SendExisting)) })
+            }
+        }
+    }
+    if !runs { return }
+    seven.settings_list(mut v, look, "end", "") { v =>
+        seven.setting(mut v, look, "disconnect", seven.Setting { title: i18n.t(loc, .LinearDisconnectTitle), text: i18n.t(loc, .LinearDisconnectDescription), first: true }) { v =>
+            seven.button(mut v, look, on, "off", i18n.t(loc, .LinearDisconnectAction), seven.Button { size: .Small }, if busy { .None } else { .Some(.Linear(.AskDisconnect)) })
+        }
+    }
+}

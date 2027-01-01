@@ -1,0 +1,150 @@
+/// RFC 6455 framing, masking, fragmentation and upgrade validation belong to Blood's HTTP library.
+/// `Secure` checks the certificate and the name of the server.
+namespace desktop
+
+pub struct Listen { lease: u64, origin: str, path: str, access: str, resume: str = "", session: str = "", last_event_id: str = "" }
+pub enum Wire { Bind(Listen), Write { lease: u64, text: str }, Stop }
+/// The state of a frame about another session of the space, which is named in its text: it began to work, or ended.
+pub const ELSEWHERE: str = "elsewhere"
+pub struct Frame { lease: u64, text: str = "", state: str = "", last_event_id: str = "" }
+
+pub fn listen(input: std.sync.Channel<Wire>, output: std.sync.Channel<Frame>, ca_file: str = "") needs { MacStreams, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let next: Option<Listen> = .None
+    loop {
+        let request = if next is .Some(x) { x.clone() } else {
+            let wire = input.recv() ?? return
+            let .Bind(x) = wire else { continue }
+            x.clone()
+        }
+        next = if request.session.len() > 0 { session_events(request, input, output) } else { connected(request, input, output, ca_file) }
+        if next is .None { let _ = output.send(Frame { lease: request.lease, state: "offline" }) }
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+/// The tenant event stream includes other members' sessions. Filter before
+/// queueing, and never store partial output as a confirmed message.
+priv fn session_events(request: Listen, input: std.sync.Channel<Wire>, output: std.sync.Channel<Frame>) -> Option<Listen> needs { std.sys.Process, std.sys.Clock } {
+    if !request.origin.starts_with("https://") { return .None }
+    let types: Vec<str> = ["session.inbox.enqueued", "session.inbox.delivered", "session.inbox.cancelled", "session.inbox.delivery.changed",
+        "session.step.started", "session.retry.scheduled", "session.model.selected",
+        "session.text.started", "session.text.delta", "session.text.ended", "session.tool.called", "session.tool.success", "session.tool.failed",
+        "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted",
+        "form.created", "form.replied", "form.cancelled"]
+    let url = "${request.origin}${request.path}?types=${std.text.join(types, "&types=")}&own=build.changed"
+    let cmd = std.sys.command("curl")
+    for word in ["-q", "--silent", "--fail", "--no-buffer", "--globoff", "--proto", "=https", "--connect-timeout", "10", "--config", "-"] { std.sys.arg(mut cmd, word) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    defer (move child).abort()
+    let resume_hdr = if request.last_event_id.len() > 0 { "header = ${quoted("Last-Event-ID: ${request.last_event_id}")}\n" } else { "" }
+    let settings = "url = ${quoted(url)}\nheader = ${quoted("Authorization: Bearer ${request.access}")}\nheader = \"Accept: text/event-stream\"\n${resume_hdr}"
+    child.write_all(std.bytes.of_str(settings)) ?? return .None
+    child.close_stdin()
+    let parser = http.SseParser.new()
+    let buf = std.bytes.Bytes.new()
+    let clock = std.time.Timer.start()
+    let received = 0u64
+    while !std.tasks.scope_cancelled() {
+        if input.try_recv() is .Ok(wire) {
+            if wire is .Bind(x) { return .Some(x.clone()) }
+            return .None
+        }
+        if clock.elapsed_ns() - received >= 45_000_000_000 { return .None }
+        buf.clear()
+        let n = try { child.read_stdout_within(mut buf, 80_000_000)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return .None }
+        }
+        if n == 0 { return .None }
+        received = clock.elapsed_ns()
+        let at = 0u64
+        loop {
+            let .Some(event) = parser.step(buf.view_of(), mut at) ?? return .None else { break }
+            let json = parsed(event.data) ?? continue
+            let kind = text_at(json, ["type"])
+            if kind == "server.connected" {
+                let _ = output.send(Frame { lease: request.lease, state: "open" })
+                continue
+            }
+            let session = if kind == "form.created" { text_at(json, ["data", "form", "sessionID"]) } else { text_at(json, ["data", "sessionID"]) }
+            if session == request.session {
+                let _ = output.send(Frame {
+                    lease: request.lease
+                    state: kind.clone()
+                    text: if kind == "session.step.started" || kind == "session.retry.scheduled" || kind == "session.model.selected" || kind.starts_with("session.text.") { event.data.clone() } else { "" }
+                    last_event_id: event.id.clone()
+                })
+            } else if kind.starts_with("session.execution.") {
+                let _ = output.send(Frame { lease: request.lease, state: ELSEWHERE.clone(), text: session, last_event_id: event.id.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn connected(request: Listen, input: std.sync.Channel<Wire>, output: std.sync.Channel<Frame>, ca_file: str) -> Option<Listen> needs { MacStreams, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !request.origin.starts_with("https://") { return .None }
+    let host = request.origin[8..].clone()
+    let parts = host.split(":")
+    if parts.len() > 2 || parts[0].len() == 0 || std.text.contains(host, "/") || std.text.contains(host, "@") { return .None }
+    let address = if parts.len() == 1 { "${host}:443" } else { host.clone() }
+    let raw = std.sys.Random.bytes(16) ?? return .None
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16 { nonce[i] = raw[i] }
+    let ws = http.WsClient.connect(host, request.path, nonce, [("Authorization", "Bearer ${request.access}")], .None, http.WsClientConfig {}) ?? return .None
+    let line = Secure.connect(parts[0], address, ca_file) ?? return .None
+    defer (move line).close()
+    let clock = std.time.Timer.start()
+    let received = 0u64
+    let ping = 0u64
+    let buf = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        let now = clock.elapsed_ns()
+        if now - received >= 90_000_000_000 || ws.phase() is .Handshaking && now >= 12_000_000_000 { return .None }
+        let text = ""
+        if input.try_recv() is .Ok(wire) {
+            match move wire {
+                .Bind(x) => return .Some(move x)
+                .Stop => return .None
+                .Write { lease, text: body } => if lease == request.lease && ws.phase() is .Open { text = move body }
+            }
+        }
+        if text.len() == 0 && ws.phase() is .Open && now - ping >= 30_000_000_000 {
+            ping = now
+            text = if request.path == "/u/ws" { "{\"type\":\"ping\"}" } else { "{\"type\":\"sync.check\"}" }
+        }
+        if text.len() > 0 { ws.send_text(text, mask()?) ?? return .None }
+        while ws.has_pending_reply() { if !ws.encode_next_reply(mask()?) { return .None } }
+        if ws.has_tx() {
+            let size = ws.tx_view().len()
+            if !line.write(ws.tx_view()) { return .None }
+            ws.consume_tx(size)
+        }
+        buf.clear()
+        if !line.read(mut buf) { return .None }
+        if buf.len() == 0 { continue }
+        let events: Vec<http.WsEvent> = []
+        ws.receive(buf.view_of(), mut events) ?? return .None
+        for event in events {
+            received = clock.elapsed_ns()
+            match event {
+                .Opened { .. } => {
+                    if request.resume.len() > 0 { ws.send_text(request.resume, mask()?) ?? return .None }
+                    let _ = output.send(Frame { lease: request.lease, state: "open" })
+                }
+                .Message(.Text(body)) => { let _ = output.send(Frame { lease: request.lease, text: body.clone() }) }
+                .Closed(.Clean(.Status { code, .. })) => {
+                    if code == 4003u16 { let _ = output.send(Frame { lease: request.lease, state: "revoked" }) }
+                    return .None
+                }
+                .Closed(_) => return .None
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(4) ?? return .None
+    .Some([b[0], b[1], b[2], b[3]])
+}

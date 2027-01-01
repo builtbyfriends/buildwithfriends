@@ -1,0 +1,231 @@
+/// Where each line of code is drawn. It is worked out from the code and the room alone, so what is out of sight costs little, and a
+/// place on the screen can be found in the code again.
+namespace seven
+
+@derive(Copy, Eq)
+enum StripKind {
+    Text
+    /// Lines that aren't there, or the name of a file.
+    Gap
+    /// Nothing is next to the lines on the other side.
+    Blank
+    /// What the caller draws, however high it is.
+    Note
+}
+
+/// One line on the screen: the bytes of a row from `from` to `to`, after `indent` spaces.
+@derive(Copy)
+struct CodeStrip {
+    kind: StripKind = .Text
+    row: u64
+    from: u64 = 0
+    to: u64 = 0
+    indent: u64 = 0
+    /// It is the first of its row, which has the number.
+    first: bool = false
+    /// The part that the row above can fold, and whether that is closed, on the line that ends in dots or that can.
+    fold: Option<u64> = .None
+    closed: bool = false
+}
+
+struct Sheet {
+    strips: Vec<CodeStrip> = []
+    /// Where each strip starts, and the end of the last one. A note has no height of its own here.
+    tops: Vec<f32> = [0.0]
+    /// The most letters in a line.
+    longest: u64 = 0
+}
+
+const GAP_ROW: f32 = 28.0
+/// CodeFit for the dots and a bracket after a line that is folded.
+priv const DOTS: u64 = 4
+
+/// What `Sheet.of` and `split_sheets` need to know.
+@derive(Copy)
+struct CodeFit {
+    layout: Layout
+    most: u64
+    line: f32
+    /// So many letters fit after the spaces at the start, however deep a line is. Then it can take more than `most`, and moves sideways.
+    after: u64 = 0
+}
+
+priv fn Sheet.add(mut sheet: Sheet, strip: CodeStrip, room: CodeFit) {
+    let height = match strip.kind { .Text | .Blank => room.line, .Gap => GAP_ROW, .Note => 0.0 }
+    sheet.tops.push(sheet.tops[sheet.tops.len() - 1] + height)
+    sheet.strips.push(strip)
+}
+
+/// `closed` says which of the folds are. `open` says that more code may come.
+fn Sheet.of(rows: [CodeRow], folds: [Fold], closed: [bool], room: CodeFit, open: bool) -> Sheet {
+    let sheet = Sheet {}
+    let next = 0u64
+    let i = 0u64
+    while i < rows.len() {
+        // What is hidden without a sign of it.
+        if next < folds.len() && folds[next].from == i && folds[next].cut is .None {
+            if closed[next] { i = std.num.max(folds[next].to, i + 1); next += 1; continue }
+            next += 1
+        }
+        let own: Option<u64> = if next < folds.len() && folds[next].from == i + 1 && folds[next].cut is .Some(_) { .Some(next) } else { .None }
+        if own is .Some(at) && closed[at] {
+            sheet.lay(rows, i, folds[at].cut, room, true)
+            let last = sheet.strips.len() - 1
+            sheet.strips[last].fold = own
+            sheet.strips[last].closed = true
+            sheet.longest = std.num.max(sheet.longest, sheet.width(rows, last) + DOTS)
+            i = std.num.max(folds[at].to, i + 1)
+            next += 1
+            continue
+        }
+        let before = sheet.strips.len()
+        sheet.lay(rows, i, .None, room, open && i + 1 == rows.len())
+        if own is .Some(_) { sheet.strips[before].fold = own; next += 1 }
+        i += 1
+    }
+    sheet
+}
+
+/// The strips of one row, up to `cut`.
+priv fn Sheet.lay(mut sheet: Sheet, rows: [CodeRow], at: u64, cut: Option<u64>, room: CodeFit, open: bool) {
+    match rows[at] {
+        .Line(line) => {
+            let end = cut.unwrap_or(line.text.len())
+            let most = std.num.max(if cut is .Some(_) && room.most > 6 * DOTS { room.most - DOTS } else { room.most }, if room.after > 0 { spaces(line.text) + room.after } else { 0 })
+            // Most lines fit.
+            if end <= most {
+                let indent = spaces(line.text)
+                sheet.add(CodeStrip { row: at, from: std.num.min(indent, end), to: end, indent: std.num.min(indent, end), first: true }, room)
+                sheet.longest = std.num.max(sheet.longest, end)
+                return
+            }
+            let note: Option<u64> = if line.note is .Some(from) && from < end { line.note } else { .None }
+            let first = true
+            for part in fit_line(line.text[..end], line.quoted, note, room.layout, most, open) {
+                sheet.add(CodeStrip { row: at, from: part.from, to: part.to, indent: part.indent, first }, room)
+                sheet.longest = std.num.max(sheet.longest, part.indent + letters(line.text[part.from..part.to]))
+                first = false
+            }
+        }
+        .Unchanged(_) | .File(_) => sheet.add(CodeStrip { kind: .Gap, row: at }, room)
+        .Note => sheet.add(CodeStrip { kind: .Note, row: at }, room)
+    }
+}
+
+/// Whether the caller draws it: a note, and with `opens` also the lines that it can show.
+fn CodeStrip.is_drawn_elsewhere(strip: CodeStrip, rows: [CodeRow], opens: bool) -> bool { strip.kind is .Note || opens && rows[strip.row] is .Unchanged(_) }
+
+/// The strips in parts, by where each starts and ends. What the caller draws is a part of its own.
+fn Sheet.runs(sheet: Sheet, rows: [CodeRow], opens: bool) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    let from = 0u64
+    for i in 0..sheet.strips.len() {
+        if !sheet.strips[i].is_drawn_elsewhere(rows, opens) { continue }
+        if i > from { runs.push((from, i)) }
+        runs.push((i, i + 1))
+        from = i + 1
+    }
+    if from < sheet.strips.len() { runs.push((from, sheet.strips.len())) }
+    runs
+}
+
+fn Sheet.width(sheet: Sheet, rows: [CodeRow], at: u64) -> u64 {
+    let strip = sheet.strips[at]
+    if strip.kind is .Text && rows[strip.row] is .Line(line) { strip.indent + letters(line.text[strip.from..strip.to]) } else { 0 }
+}
+
+/// The lines before a change, and those after it, where each stands next to the one that took its place.
+fn split_sheets(rows: [CodeRow], room: CodeFit) -> (Sheet, Sheet) {
+    let (before, after) = (Sheet {}, Sheet {})
+    let i = 0u64
+    while i < rows.len() {
+        let .Line(line) = rows[i] else {
+            before.lay(rows, i, .None, room, false)
+            after.lay(rows, i, .None, room, false)
+            i += 1
+            continue
+        }
+        if line.edit is .Same {
+            side_by_side(mut before, mut after, rows, .Some(i), .Some(i), room)
+            i += 1
+            continue
+        }
+        let (gone, come): (Vec<u64>, Vec<u64>) = ([], [])
+        while i < rows.len() && rows[i] is .Line(x) && x.edit is .Removed { gone.push(i); i += 1 }
+        while i < rows.len() && rows[i] is .Line(x) && x.edit is .Added { come.push(i); i += 1 }
+        let (g, c) = (0u64, 0u64)
+        while g < gone.len() || c < come.len() {
+            // The next two that belong together. What is before them goes side by side as it comes.
+            let (to_g, to_c) = (gone.len(), come.len())
+            for k in g..gone.len() {
+                let .Line(old) = rows[gone[k]] else { continue }
+                if old.mate == 0 { continue }
+                if come.find_index({ x => rows[x] is .Line(new) && new.new == old.mate }) is .Some(m) && m >= c { to_g = k; to_c = m; break }
+            }
+            while g < to_g || c < to_c {
+                side_by_side(mut before, mut after, rows, if g < to_g { .Some(gone[g]) } else { .None }, if c < to_c { .Some(come[c]) } else { .None }, room)
+                if g < to_g { g += 1 }
+                if c < to_c { c += 1 }
+            }
+            if g < gone.len() && c < come.len() {
+                side_by_side(mut before, mut after, rows, .Some(gone[g]), .Some(come[c]), room)
+                g += 1
+                c += 1
+            }
+        }
+    }
+    (before, after)
+}
+
+/// Both take as many lines as the longer one needs.
+priv fn side_by_side(mut before: Sheet, mut after: Sheet, rows: [CodeRow], old: Option<u64>, new: Option<u64>, room: CodeFit) {
+    if old is .Some(at) { before.lay(rows, at, .None, room, false) }
+    if new is .Some(at) { after.lay(rows, at, .None, room, false) }
+    let row = old.unwrap_or(new.unwrap_or(0))
+    while before.strips.len() < after.strips.len() { before.add(CodeStrip { kind: .Blank, row }, room) }
+    while after.strips.len() < before.strips.len() { after.add(CodeStrip { kind: .Blank, row }, room) }
+}
+
+/// The strip at this height, from the first one or up to the last one.
+@budget(max_heap_allocs: 0)
+fn Sheet.strip_at(sheet: Sheet, y: f32) -> u64 {
+    let (low, high) = (0u64, sheet.strips.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if sheet.tops[middle] <= y { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The place in the code that is closest to this height and so many letters from its left side, in the strips from `first` to `end`.
+/// None if there are no words.
+fn Sheet.place_at(sheet: Sheet, rows: [CodeRow], first: u64, end: u64, y: f32, x: f32) -> Option<CodePlace> {
+    if first >= end { return .None }
+    let at = std.num.clamp(sheet.strip_at(y), first, end - 1)
+    // Next to a gap, the words above it are what someone drags over.
+    let on = at
+    while on > first && !(sheet.strips[on].kind is .Text) { on -= 1 }
+    while on < end && !(sheet.strips[on].kind is .Text) { on += 1 }
+    if on >= end { return .None }
+    let strip = sheet.strips[on]
+    let .Line(line) = rows[strip.row] else { return .None }
+    if on < at || y >= sheet.tops[end] { return .Some(CodePlace { row: strip.row, at: strip.to }) }
+    if on > at || y < sheet.tops[first] { return .Some(CodePlace { row: strip.row, at: if strip.first { 0 } else { strip.from } }) }
+    .Some(CodePlace { row: strip.row, at: byte_at(line.text, strip, x) })
+}
+
+/// The byte whose letter starts closest to `x`, which counts letters.
+priv fn byte_at(text: str, strip: CodeStrip, x: f32) -> u64 {
+    let wide = strip.indent.to_f32()
+    // Spaces at the start count too.
+    if x <= wide { return if strip.first && strip.from == strip.indent { std.num.min(std.f32.max(std.f32.round(x), 0.0).to_u64(), strip.from) } else { strip.from } }
+    let at = strip.from
+    while at < strip.to {
+        let sign = std.text.decode_char(text, at)
+        let one = letters(text[at..at + sign.len]).to_f32()
+        if x < wide + one / 2.0 { return at }
+        wide += one
+        at += sign.len
+    }
+    strip.to
+}

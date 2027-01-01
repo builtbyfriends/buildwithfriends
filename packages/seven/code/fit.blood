@@ -1,0 +1,339 @@
+/// Lays out lines of code that are too long for their place. It moves words and spaces, and never adds or drops a sign.
+namespace seven
+
+/// How a language may be laid out.
+@derive(Copy)
+struct Layout {
+    /// The spaces of one step to the right.
+    step: u64
+    /// Whether brackets hold parts that can go on lines of their own.
+    brackets: bool
+    /// Whether words such as FROM start a new part.
+    clauses: bool
+}
+
+/// Bytes of a line that are drawn on a line of their own, after `indent` spaces.
+@derive(Copy, Eq)
+struct Part { from: u64, to: u64, indent: u64 }
+
+/// A line longer than this only breaks between words, because it is data that no one reads.
+priv const LONGEST_LINE: u64 = 2000
+/// What is in brackets stays with them if it is shorter.
+priv const LEAST_BODY: u64 = 12
+/// Many short values share lines.
+priv const SHORT_VALUE: u64 = 12
+
+fn Layout.of(which: syntax.Lang, lines: [str]) -> Layout {
+    let step = 0u64
+    for line in lines {
+        let n = spaces(line)
+        if n >= 2 && n < line.len() && (step == 0 || n < step) { step = n }
+    }
+    let usual = match which { .Blood | .Rust | .Swift | .Kotlin | .Python => 4u64, _ => 2u64 }
+    Layout { step: if step == 0 { usual } else { std.num.min(step, 4) }, brackets: !(which is .Plain | .Shell | .Diff), clauses: which is .Sql }
+}
+
+/// The spaces a line starts with.
+fn spaces(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// The lines without the room that all of them have at their start, without space at their end, and with no two empty ones in a row.
+fn trim_lines(lines: [str]) -> Vec<str> {
+    let shared: Option<u64> = .None
+    for line in lines {
+        if spaces(line) == line.len() { continue }
+        shared = .Some(std.num.min(shared.unwrap_or(spaces(line)), spaces(line)))
+    }
+    let left = shared.unwrap_or(0)
+    let out: Vec<str> = []
+    for line in lines {
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == ' ' { end -= 1 }
+        if end == 0 {
+            if out.len() > 0 && out[out.len() - 1] != "" { out.push("") }
+            continue
+        }
+        out.push(line[left..end].clone())
+    }
+    if out.len() > 0 && out[out.len() - 1] == "" { out.truncate(out.len() - 1) }
+    out
+}
+
+/// The parts of a line, so that none has more than `most` letters. `quoted` is what strings and comments take, in order, and `note` is where
+/// the comment at its end starts. `open` says that more may come, so a bracket that isn't closed yet counts as one.
+fn fit_line(text: str, quoted: [(u64, u64)], note: Option<u64>, layout: Layout, most: u64, open: bool = false) -> Vec<Part> {
+    let indent = spaces(text)
+    let note_at = std.num.min(note.unwrap_or(text.len()), text.len())
+    if text.len() <= most || letters(text) <= most { return [Part { from: indent, to: text.len(), indent }] }
+    let closed: Vec<bool> = Vec.filled(text.len(), false)
+    for q in quoted { for at in q.0..std.num.min(q.1, text.len()) { closed[at] = true } }
+    // What a string takes from the code around it stays in it.
+    for i in 1..quoted.len() {
+        let (from, to) = (quoted[i - 1].1, quoted[i].0)
+        if to > from && text[from..to].starts_with("$${") { for at in from..to { closed[at] = true } }
+    }
+    let fit = Fitting { text: text.clone(), closed, layout, most, open, parts: [] }
+    // A deep line would have no room left.
+    if indent * 2 > most { indent = most / 2 }
+    if note_at < text.len() {
+        // The comment goes above what it is about, and its lines start below each other.
+        let mark = note_at
+        while mark < text.len() && text.byte(mark) != ' ' { mark += 1 }
+        fit.wrap(note_at, text.len(), indent, if mark - note_at <= 4 { mark - note_at + 1 } else { 0 })
+    }
+    if text.len() <= LONGEST_LINE { fit.lay(0, note_at, indent) } else { fit.wrap(0, note_at, indent, layout.step) }
+    fit.parts
+}
+
+priv struct Fitting { text: str, closed: Vec<bool>, layout: Layout, most: u64, open: bool, parts: Vec<Part> }
+
+/// Without the spaces at both ends.
+priv fn Fitting.trimmed(fit: Fitting, from: u64, to: u64) -> (u64, u64) {
+    let (start, end) = (from, to)
+    while start < end && fit.text.byte(start) == ' ' { start += 1 }
+    while end > start && fit.text.byte(end - 1) == ' ' { end -= 1 }
+    (start, end)
+}
+
+priv fn Fitting.fits(fit: Fitting, from: u64, to: u64, indent: u64) -> bool { indent + letters(fit.text[from..to]) <= fit.most }
+
+/// One step to the right, while there is room.
+priv fn Fitting.deeper(fit: Fitting, indent: u64) -> u64 { if (indent + fit.layout.step) * 2 > fit.most { indent } else { indent + fit.layout.step } }
+
+priv fn Fitting.lay(mut fit: Fitting, first: u64, last: u64, indent: u64) {
+    let (from, to) = fit.trimmed(first, last)
+    if from == to { return }
+    if fit.fits(from, to, indent) { fit.parts.push(Part { from, to, indent }); return }
+    if !fit.layout.brackets { fit.wrap(from, to, indent, fit.layout.step); return }
+    // A tag has values between its words.
+    if fit.text.byte(from) == '<' { fit.wrap(from, to, indent, fit.layout.step); return }
+    let below = fit.starts(from, to)
+    if below.len() > 0 && !fit.layout.clauses && fit.block(from, to) is .Some(open) && below[0] < open {
+        // The conditions belong to the head of a block, so the block opens first.
+        fit.lay(from, open + 1, indent)
+        fit.lay_values(open + 1, to - 1, fit.deeper(indent))
+        fit.lay(to - 1, to, indent)
+        return
+    }
+    if below.len() > 0 {
+        fit.lay(from, below[0], indent)
+        for i in 0..below.len() { fit.lay(below[i], if i + 1 < below.len() { below[i + 1] } else { to }, if fit.layout.clauses { indent } else { fit.deeper(indent) }) }
+        return
+    }
+    let .Some((open, close)) = fit.widest(from, to) else { fit.wrap(from, to, indent, fit.layout.step); return }
+    // Brackets that hold only other brackets open and close with them.
+    loop {
+        let (a, b) = fit.trimmed(open + 1, close)
+        if a >= b || !is_open(fit.text.byte(a)) || fit.closed[a] || fit.end_of(a, b) != b - 1 { break }
+        open = a
+        close = b - 1
+    }
+    let body = open + 1 + fit.names(open + 1, close)
+    fit.lay(from, body, indent)
+    fit.lay_values(body, close, fit.deeper(indent))
+    fit.lay(close, to, indent)
+}
+
+/// Where the block opens that a line ends with, as in `if a && b { c }`.
+priv fn Fitting.block(fit: Fitting, from: u64, to: u64) -> Option<u64> {
+    if fit.text.byte(to - 1) != '}' || fit.closed[to - 1] { return .None }
+    let depth = 0u64
+    let at = to
+    while at > from {
+        at -= 1
+        if fit.closed[at] { continue }
+        if is_close(fit.text.byte(at)) { depth += 1 } else if is_open(fit.text.byte(at)) {
+            if depth < 2 { return if at > from && fit.text.byte(at) == '{' { .Some(at) } else { .None } }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// What is in brackets: each value on its own line, or many short ones on one.
+priv fn Fitting.lay_values(mut fit: Fitting, from: u64, to: u64, indent: u64) {
+    let ends = fit.separators(from, to)
+    ends.push(to)
+    let longest = 0u64
+    let start = from
+    for end in ends { longest = std.num.max(longest, end - start); start = end }
+    let packed = ends.len() > 8 && longest <= SHORT_VALUE
+    start = from
+    for i in 0..ends.len() {
+        if packed && i + 1 < ends.len() {
+            let (a, b) = fit.trimmed(start, ends[i + 1])
+            if fit.fits(a, b, indent) { continue }
+        }
+        fit.lay(start, ends[i], indent)
+        start = ends[i]
+    }
+}
+
+/// The brackets with the most in them, and where they close.
+priv fn Fitting.widest(fit: Fitting, from: u64, to: u64) -> Option<(u64, u64)> {
+    let opened: Vec<u64> = []
+    let best: Option<(u64, u64)> = .None
+    let size = LEAST_BODY
+    for at in from..to {
+        if fit.closed[at] { continue }
+        let sign = fit.text.byte(at)
+        if is_open(sign) { opened.push(at) } else if is_close(sign) {
+            if opened.len() == 0 { continue }
+            let open = opened[opened.len() - 1]
+            opened.truncate(opened.len() - 1)
+            if at - open - 1 > size { size = at - open - 1; best = .Some((open, at)) }
+        }
+    }
+    if fit.open && to == fit.text.len() && opened.len() > 0 && to - opened[0] - 1 > size { best = .Some((opened[0], to)) }
+    best
+}
+
+/// The length of the names that a block starts with, as in `{ a, b => a + b }`.
+priv fn Fitting.names(fit: Fitting, from: u64, to: u64) -> u64 {
+    if fit.text.byte(from - 1) != '{' { return 0 }
+    let at = from
+    while at < to && fit.text.byte(at) == ' ' { at += 1 }
+    if at < to && !(fit.text.byte(at) >= 'a' && fit.text.byte(at) <= 'z') { return 0 }
+    while at < to && (is_name(fit.text.byte(at)) || fit.text.byte(at) == ' ' || fit.text.byte(at) == ',') { at += 1 }
+    if at + 2 > to || fit.text[at..].starts_with("=>") == false { return 0 }
+    // With a second arrow these are cases.
+    for i in at + 2..to - 1 { if !fit.closed[i] && fit.text.byte(i) == '=' && fit.text.byte(i + 1) == '>' { return 0 } }
+    at + 2 - from
+}
+
+/// Where each value ends, after its comma or semicolon.
+priv fn Fitting.separators(fit: Fitting, from: u64, to: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let (depth, angles) = (0u64, 0u64)
+    for at in from..to {
+        if fit.closed[at] { continue }
+        let sign = fit.text.byte(at)
+        if is_open(sign) { depth += 1 } else if is_close(sign) { if depth > 0 { depth -= 1 } }
+        else if sign == '<' && at > from && at + 1 < to && is_name(fit.text.byte(at - 1)) && fit.text.byte(at + 1) != ' ' && fit.text.byte(at + 1) != '=' { angles += 1 }
+        else if sign == '>' && angles > 0 && fit.text.byte(at - 1) != '-' && fit.text.byte(at - 1) != '=' { angles -= 1 }
+        else if (sign == ',' && angles == 0 || sign == ';') && depth == 0 && at + 1 < to { found.push(at + 1) }
+    }
+    found
+}
+
+/// Where the bracket at `open` closes, or `to`.
+priv fn Fitting.end_of(fit: Fitting, open: u64, to: u64) -> u64 {
+    let depth = 0u64
+    for at in open..to {
+        if fit.closed[at] { continue }
+        if is_open(fit.text.byte(at)) { depth += 1 } else if is_close(fit.text.byte(at)) {
+            depth -= 1
+            if depth == 0 { return at }
+        }
+    }
+    to
+}
+
+/// What stands below each other: the clauses of a query, conditions, or the calls of a chain. None is in brackets.
+priv fn Fitting.starts(fit: Fitting, from: u64, to: u64) -> Vec<u64> {
+    let words: Vec<u64> = []
+    let calls: Vec<u64> = []
+    let depth = 0u64
+    for at in from..to {
+        if fit.closed[at] { continue }
+        let sign = fit.text.byte(at)
+        if is_open(sign) { depth += 1 } else if is_close(sign) { if depth > 0 { depth -= 1 } }
+        else if depth > 0 || at <= from + 1 { continue }
+        else if sign == '.' && fit.text.byte(at - 1) == ')' { calls.push(at) }
+        else if fit.text.byte(at - 1) == ' ' && (if fit.layout.clauses { fit.is_clause(from, at, to) } else { fit.joins(at, to) }) { words.push(at) }
+    }
+    if words.len() > 0 { words } else if calls.len() > 1 { calls } else { [] }
+}
+
+priv fn Fitting.joins(fit: Fitting, at: u64, to: u64) -> bool {
+    at + 2 < to && (fit.text.byte(at) == '&' || fit.text.byte(at) == '|') && fit.text.byte(at + 1) == fit.text.byte(at) && fit.text.byte(at + 2) == ' '
+}
+
+priv const CLAUSES: [str; 18] = ["from", "where", "left", "right", "inner", "cross", "full", "group", "order", "having", "limit", "union", "values", "set", "returning", "and", "or", "join"]
+
+priv fn Fitting.is_clause(fit: Fitting, from: u64, at: u64, to: u64) -> bool {
+    let end = at
+    while end < to && is_name(fit.text.byte(end)) { end += 1 }
+    let word = std.text.lower(fit.text[at..end])
+    let found = false
+    for name in CLAUSES { if name == word { found = true } }
+    if word != "join" { return found }
+    // LEFT JOIN is one.
+    let before = " ${std.text.lower(fit.text[from..at])}"
+    for kind in [" left ", " right ", " inner ", " cross ", " outer ", " full "] { if before.ends_with(kind) { return false } }
+    true
+}
+
+/// Breaks where it reads best. What goes on below starts `hang` spaces further in.
+priv fn Fitting.wrap(mut fit: Fitting, first: u64, last: u64, indent: u64, hang: u64) {
+    let (from, to) = fit.trimmed(first, last)
+    let left = indent
+    while from < to {
+        if fit.fits(from, to, left) { fit.parts.push(Part { from, to, indent: left }); return }
+        let end = fit.best_break(from, to, std.num.max(1, fit.most - left))
+        let (a, b) = fit.trimmed(from, end)
+        fit.parts.push(Part { from: a, to: b, indent: left })
+        from = fit.trimmed(end, to).0
+        left = if (indent + hang) * 2 > fit.most { indent } else { indent + hang }
+    }
+}
+
+/// The best place to break in `room` letters, and not close to their start, or else their end.
+priv fn Fitting.best_break(fit: Fitting, from: u64, to: u64, room: u64) -> u64 {
+    let (n, best, rank, depth) = (0u64, 0u64, 0u64, 0u64)
+    let at = from
+    while at < to {
+        if fit.text.floor_char_boundary(at) != at { at += 1; continue }
+        if at > from {
+            let found = fit.rank(at, depth)
+            // A good one may be further away.
+            if found > 0 && found >= rank && n * 5 >= room * (if found >= 4 { 1u64 } else { 2 }) { best = at; rank = found }
+        }
+        // A space after the last letter needs no room, so it may be the place.
+        if n == room { break }
+        if !fit.closed[at] { if is_open(fit.text.byte(at)) { depth += 1 } else if is_close(fit.text.byte(at)) && depth > 0 { depth -= 1 } }
+        n += 1
+        at += 1
+    }
+    if rank > 0 { best } else { at }
+}
+
+/// How well a new line starts at `at`: 0 is not at all.
+priv fn Fitting.rank(fit: Fitting, at: u64, depth: u64) -> u64 {
+    let (before, sign) = (fit.text.byte(at - 1), fit.text.byte(at))
+    if sign != ' ' || before == ' ' {
+        if !fit.closed[at] && before == ')' && sign == '.' { return if depth == 0 { 5 } else { 4 } }
+        // In an address.
+        return if before == '/' && sign != '/' && sign != ' ' || sign == '?' { 1 } else { 0 }
+    }
+    if fit.closed[at] { return 2 }
+    let next = if at + 1 < fit.text.len() { fit.text.byte(at + 1) } else { sign }
+    let is_good = before == ',' || before == ';' || next == '-' || next == '|' || next == '&'
+    (if is_good { 4u64 } else { 3 }) + (if depth == 0 { 1u64 } else { 0 })
+}
+
+priv fn is_open(sign: u8) -> bool { sign == '(' || sign == '[' || sign == '{' }
+priv fn is_close(sign: u8) -> bool { sign == ')' || sign == ']' || sign == '}' }
+fn is_name(sign: u8) -> bool { sign >= 'a' && sign <= 'z' || sign >= 'A' && sign <= 'Z' || sign >= '0' && sign <= '9' || sign == '_' }
+
+/// How many letters wide a text is. Those of Chinese, Japanese and Korean, and most small pictures, are as wide as two.
+fn letters(text: str) -> u64 {
+    let n = 0u64
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) < 128 { n += 1; at += 1; continue }
+        let sign = std.text.decode_char(text, at)
+        n += letter_width(sign.c)
+        at += sign.len
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+fn letter_width(sign: u32) -> u64 {
+    if sign < 0x1100 { return 1 }
+    if sign <= 0x115f || sign >= 0x2e80 && sign <= 0xa4cf || sign >= 0xac00 && sign <= 0xd7a3 || sign >= 0xf900 && sign <= 0xfaff || sign >= 0xfe30 && sign <= 0xfe6f || sign >= 0xff00 && sign <= 0xff60 || sign >= 0xffe0 && sign <= 0xffe6 || sign >= 0x1f300 && sign <= 0x1faff || sign >= 0x20000 && sign <= 0x3fffd { 2 } else { 1 }
+}

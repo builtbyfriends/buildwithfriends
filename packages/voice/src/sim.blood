@@ -1,0 +1,490 @@
+namespace voice.sim
+
+// ============================================================================
+// Deterministic PRNG (SplitMix64)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed ^ 0x9E3779B97F4A7C15u64 }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut rng: Rng) -> u64 {
+    rng.state = rng.state + 0x9E3779B97F4A7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+pub fn Rng.range_u64(mut rng: Rng, max_exclusive: u64) -> u64 {
+    if max_exclusive == 0u64 {
+        return 0u64
+    }
+    rng.next_u64() % max_exclusive
+}
+
+pub fn Rng.chance_permille(mut rng: Rng, permille: u32) -> bool {
+    if permille == 0u32 {
+        return false
+    }
+    if permille >= 1000u32 {
+        return true
+    }
+    rng.range_u64(1000u64) < permille.to_u64()
+}
+
+// ============================================================================
+// Network Profile, Simulation Config & Report
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NetProfile {
+    pub base_latency_ms: u64 = 15u64
+    pub jitter_ms: u64 = 80u64
+    /// Packet loss in parts per 1000 (e.g. 150 = 15%).
+    pub loss_permille: u32 = 150u32
+    /// Chance per packet to trigger a consecutive burst loss.
+    pub burst_loss_permille: u32 = 15u32
+    /// Number of consecutive packets dropped when a burst triggers.
+    pub burst_len: u32 = 3u32
+    /// Chance per packet to add extra reordering delay.
+    pub reorder_permille: u32 = 100u32
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub seed: u64 = 42u64
+    pub bot_count: u64 = 50u64
+    pub duration_ms: u64 = 1000u64
+    pub frame_ms: u64 = 20u64
+    pub active_speakers: u64 = 8u64
+    pub nat_rebind_interval_ms: u64 = 400u64
+    pub trigger_sfu_migrate: bool = true
+    pub trigger_dave_rotation: bool = true
+    pub trigger_ai_barge_in: bool = true
+    pub net: NetProfile = NetProfile {}
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub seed: u64
+    pub bots_joined: u64
+    pub bots_dropped: u64
+    pub signal_frames_exchanged: u64
+    pub heartbeats_acked: u64
+    pub stun_bindings_ok: u64
+    pub nat_rebinds_ok: u64
+    pub sfu_migrations_ok: u64
+    pub dave_epoch_final: u32
+    pub rtp_sent: u64
+    pub rtp_delivered: u64
+    pub rtp_dropped: u64
+    pub rtp_reordered: u64
+    pub nack_sent: u64
+    pub nack_recovered: u64
+    pub twcc_sent: u64
+    pub ai_barge_in_flush_ms: u64
+    pub ai_flushes: u64
+    pub virtual_time_ms: u64
+    pub state_digest: u64
+}
+
+// ============================================================================
+// Shared Deterministic World State
+// ============================================================================
+
+priv struct ScheduledPacket {
+    deliver_at_ms: u64
+    packet: voice.effects.UdpPacket
+}
+
+@derive(Copy)
+priv struct SimAiSession {
+    id: u64
+    active: bool
+    speaking: bool
+    pending_chunks: u64
+    cancel_count: u64
+}
+
+pub struct World {
+    pub now_ms: u64
+    pub rng: Rng
+    pub profile: NetProfile
+    pub local_addr: voice.effects.NetAddr
+    pub dave_epoch: u32
+    pub burst_remaining: u32
+    in_flight: Vec<ScheduledPacket>
+    inbox: Vec<voice.effects.UdpPacket>
+    ai_sessions: Vec<SimAiSession>
+    pub packets_sent: u64
+    pub packets_delivered: u64
+    pub packets_dropped: u64
+    pub packets_reordered: u64
+    pub nat_rebinds: u64
+    pub audio_captured: u64
+    pub audio_played: u64
+    pub audio_flushes: u64
+}
+
+pub fn World.new(seed: u64, profile: NetProfile, local_addr: voice.effects.NetAddr) -> World {
+    World {
+        now_ms: 0u64,
+        rng: Rng.new(seed),
+        profile,
+        local_addr,
+        dave_epoch: 1u32,
+        burst_remaining: 0u32,
+        in_flight: [],
+        inbox: [],
+        ai_sessions: [],
+        packets_sent: 0u64,
+        packets_delivered: 0u64,
+        packets_dropped: 0u64,
+        packets_reordered: 0u64,
+        nat_rebinds: 0u64,
+        audio_captured: 0u64,
+        audio_played: 0u64,
+        audio_flushes: 0u64,
+    }
+}
+
+priv fn world_deliver_due(mut w: World) {
+    let remaining: Vec<ScheduledPacket> = []
+    for sp in move std.mem.take(mut w.in_flight) {
+        if sp.deliver_at_ms <= w.now_ms {
+            w.packets_delivered = w.packets_delivered + 1u64
+            w.inbox.push(move sp.packet)
+        } else {
+            remaining.push(move sp)
+        }
+    }
+    w.in_flight = move remaining
+}
+
+// ============================================================================
+// Deterministic FNV-1a & Keyed AEAD Helpers (Simulation Layer Only)
+// ============================================================================
+
+@overflow(wrap)
+priv fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001B3u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for i in 0..8u64 {
+        let byte = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+        acc = fnv1a_step(acc, byte)
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn sim_compute_tag(key_id: u32, nonce: [u8], aad: [u8], ciphertext: [u8]) -> [u8; 16] {
+    let h1: u64 = 0xCBF29CE484222325u64
+    let h2: u64 = 0x84222325CBF29CE4u64
+    h1 = fnv1a_u64(h1, key_id.to_u64())
+    h2 = fnv1a_u64(h2, key_id.to_u64() ^ 0xA5A5A5A5u64)
+    for b in nonce {
+        h1 = fnv1a_step(h1, b)
+        h2 = fnv1a_step(h2, b ^ 0x5Au8)
+    }
+    for b in aad {
+        h1 = fnv1a_step(h1, b)
+        h2 = fnv1a_step(h2, b ^ 0x3Cu8)
+    }
+    for b in ciphertext {
+        h1 = fnv1a_step(h1, b)
+        h2 = fnv1a_step(h2, b ^ 0xC3u8)
+    }
+    let tag: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        tag[i] = ((h1 >> (i * 8u64)) & 0xFFu64).to_u8()
+        tag[i + 8u64] = ((h2 >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    tag
+}
+
+@overflow(wrap)
+priv fn sim_xor_stream(key_id: u32, nonce: [u8], input: [u8]) -> Vec<u8> {
+    let seed = fnv1a_u64(0xCBF29CE484222325u64, key_id.to_u64())
+    for b in nonce {
+        seed = fnv1a_step(seed, b)
+    }
+    let rng = Rng.new(seed)
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for b in input {
+        let mask = (rng.next_u64() & 0xFFu64).to_u8()
+        out.push_byte(b ^ mask)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Typed Effect Layers Backed by Shared World
+// ============================================================================
+
+pub layer SimClock(world: std.sync.Shared<std.sync.Mutex<World>>): voice.effects.Clock {
+    fn now_ms() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| {
+            w.now_ms
+        })
+    }
+    fn now_ns() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| {
+            w.now_ms * 1000000u64
+        })
+    }
+    fn sleep_ms(ms: u64) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.now_ms = w.now_ms + ms
+            world_deliver_due(mut w)
+        })
+    }
+}
+
+pub layer SimUdpNet(world: std.sync.Shared<std.sync.Mutex<World>>): voice.effects.UdpNet {
+    fn local_addr() -> voice.effects.NetAddr {
+        std.sync.Shared.with_mutex<World, voice.effects.NetAddr>(world, |mut w: World| {
+            w.local_addr
+        })
+    }
+    fn send_to(dst: voice.effects.NetAddr, datagram: [u8]) fails { voice.effects.VoiceNetError } {
+        if datagram.len() > voice.proto.MAX_UDP_DATAGRAM_BYTES {
+            fail voice.effects.VoiceNetError.PacketTooLarge { len: datagram.len() }
+        }
+        let payload = std.bytes.Bytes.with_capacity(datagram.len())
+        payload.push_bytes(datagram)
+        let data = std.bytes.Bytes.into_vec(move payload)
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.packets_sent = w.packets_sent + 1u64
+            // Burst loss check
+            if w.burst_remaining > 0u32 {
+                w.burst_remaining = w.burst_remaining - 1u32
+                w.packets_dropped = w.packets_dropped + 1u64
+                return
+            }
+            if w.rng.chance_permille(w.profile.burst_loss_permille) {
+                w.burst_remaining = if w.profile.burst_len > 0u32 { w.profile.burst_len - 1u32 } else { 0u32 }
+                w.packets_dropped = w.packets_dropped + 1u64
+                return
+            }
+            // Independent random loss
+            if w.rng.chance_permille(w.profile.loss_permille) {
+                w.packets_dropped = w.packets_dropped + 1u64
+                return
+            }
+            let jitter = if w.profile.jitter_ms > 0u64 {
+                w.rng.range_u64(w.profile.jitter_ms + 1u64)
+            } else {
+                0u64
+            }
+            let reorder_extra: u64 = if w.rng.chance_permille(w.profile.reorder_permille) {
+                w.packets_reordered = w.packets_reordered + 1u64
+                20u64 + w.rng.range_u64(40u64)
+            } else {
+                0u64
+            }
+            let deliver_at = w.now_ms + w.profile.base_latency_ms + jitter + reorder_extra
+            let pkt = voice.effects.UdpPacket {
+                src: w.local_addr,
+                dst,
+                data: move data,
+                received_at_ms: deliver_at,
+            }
+            w.in_flight.push(ScheduledPacket {
+                deliver_at_ms: deliver_at,
+                packet: move pkt,
+            })
+        })
+    }
+    fn recv_from() -> Option<voice.effects.UdpPacket> fails { voice.effects.VoiceNetError } {
+        std.sync.Shared.with_mutex<World, Option<voice.effects.UdpPacket>>(world, |mut w: World| {
+            world_deliver_due(mut w)
+            if w.inbox.is_empty() {
+                return .None
+            }
+            // FIFO pop via reverse/pop or remove-0: swap_remove is fine since inbox is already jittered,
+            // but keeping FIFO order for equal timestamps preserves determinism cleanly.
+            w.inbox.reverse()
+            let pkt = try { w.inbox.pop()? } catch { std.NotFound { .. } => return .None }
+            w.inbox.reverse()
+            .Some(move pkt)
+        })
+    }
+    fn rebind_nat(new_addr: voice.effects.NetAddr) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.local_addr = new_addr
+            w.nat_rebinds = w.nat_rebinds + 1u64
+        })
+    }
+}
+
+pub layer SimAudioSource(world: std.sync.Shared<std.sync.Mutex<World>>): voice.effects.AudioSource {
+    fn capture_frame() -> Option<voice.effects.PcmFrame> fails { voice.effects.VoiceAudioError } {
+        let ts = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| {
+            w.audio_captured = w.audio_captured + 1u64
+            w.now_ms
+        })
+        // Deterministic 20 ms tone-fixture summary (16 representative samples for fast sim).
+        let samples: Vec<i16> = Vec.with_capacity<i16>(16u64)
+        for i in 0..16u64 {
+            let v = (((ts + i * 37u64) % 1000u64).to_i64() - 500i64).to_i16()
+            samples.push(v)
+        }
+        .Some(voice.effects.PcmFrame {
+            sample_rate: 48000u32,
+            channels: 1u8,
+            timestamp_ms: ts,
+            samples,
+        })
+    }
+    fn sample_rate() -> u32 { 48000u32 }
+    fn frame_ms() -> u16 { 20u16 }
+}
+
+pub layer SimAudioSink(world: std.sync.Shared<std.sync.Mutex<World>>): voice.effects.AudioSink {
+    fn playout_frame(_frame: voice.effects.PcmFrame) fails { voice.effects.VoiceAudioError } {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.audio_played = w.audio_played + 1u64
+        })
+    }
+    fn flush() {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            w.audio_flushes = w.audio_flushes + 1u64
+        })
+    }
+}
+
+pub layer SimCrypto(world: std.sync.Shared<std.sync.Mutex<World>>): voice.effects.Crypto {
+    fn aead_seal(key_id: u32, nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { voice.effects.VoiceCryptoError } {
+        if key_id == 0u32 {
+            fail voice.effects.VoiceCryptoError.InvalidKey { key_id }
+        }
+        let ct = sim_xor_stream(key_id, nonce, plaintext)
+        let tag = sim_compute_tag(key_id, nonce, aad, ct)
+        let out = std.bytes.Bytes.with_capacity(ct.len() + 16u64)
+        out.push_bytes(ct)
+        out.push_bytes(tag)
+        std.bytes.Bytes.into_vec(move out)
+    }
+    fn aead_open(key_id: u32, nonce: [u8], aad: [u8], ciphertext: [u8]) -> Vec<u8> fails { voice.effects.VoiceCryptoError } {
+        if key_id == 0u32 {
+            fail voice.effects.VoiceCryptoError.InvalidKey { key_id }
+        }
+        if ciphertext.len() < 16u64 {
+            fail voice.effects.VoiceCryptoError.AuthFailed
+        }
+        let ct_len = ciphertext.len() - 16u64
+        let body = ciphertext[0..ct_len]
+        let expected = sim_compute_tag(key_id, nonce, aad, body)
+        for i in 0..16u64 {
+            if ciphertext[ct_len + i] != expected[i] {
+                fail voice.effects.VoiceCryptoError.AuthFailed
+            }
+        }
+        sim_xor_stream(key_id, nonce, body)
+    }
+    fn verify_token(token: str) -> voice.effects.TokenClaims fails { voice.effects.VoiceCryptoError } {
+        if !token.starts_with("bwf.voice.") {
+            fail voice.effects.VoiceCryptoError.InvalidToken
+        }
+        let now = std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| {
+            w.now_ms
+        })
+        voice.effects.TokenClaims {
+            tenant_id: "tenant_sim",
+            channel_id: "voice_main",
+            participant_id: token.clone(),
+            role: "member",
+            expires_at_ms: now + 3600000u64,
+        }
+    }
+    fn mls_epoch() -> u32 {
+        std.sync.Shared.with_mutex<World, u32>(world, |mut w: World| {
+            w.dave_epoch
+        })
+    }
+}
+
+pub layer SimAiProvider(world: std.sync.Shared<std.sync.Mutex<World>>): voice.effects.AiProvider {
+    fn open_session(_channel_id: str, _ai_id: str) -> u64 fails { voice.effects.VoiceAiError } {
+        std.sync.Shared.with_mutex<World, u64>(world, |mut w: World| {
+            let id = w.ai_sessions.len() + 1u64
+            w.ai_sessions.push(SimAiSession {
+                id,
+                active: true,
+                speaking: true,
+                pending_chunks: 4u64,
+                cancel_count: 0u64,
+            })
+            id
+        })
+    }
+    fn push_audio(session_id: u64, _speaker_ssrc: u32, _pcm: voice.effects.PcmFrame) fails { voice.effects.VoiceAiError } {
+        let found = std.sync.Shared.with_mutex<World, bool>(world, |mut w: World| {
+            for s in mut w.ai_sessions {
+                if s.id == session_id && s.active {
+                    s.pending_chunks = s.pending_chunks + 1u64
+                    return true
+                }
+            }
+            false
+        })
+        if !found {
+            fail voice.effects.VoiceAiError.SessionNotFound { session_id }
+        }
+    }
+    fn cancel_response(session_id: u64) fails { voice.effects.VoiceAiError } {
+        let found = std.sync.Shared.with_mutex<World, bool>(world, |mut w: World| {
+            for s in mut w.ai_sessions {
+                if s.id == session_id && s.active {
+                    s.speaking = false
+                    s.pending_chunks = 0u64
+                    s.cancel_count = s.cancel_count + 1u64
+                    return true
+                }
+            }
+            false
+        })
+        if !found {
+            fail voice.effects.VoiceAiError.SessionNotFound { session_id }
+        }
+    }
+    fn poll_event(session_id: u64) -> Option<voice.effects.AiEvent> fails { voice.effects.VoiceAiError } {
+        std.sync.Shared.with_mutex<World, Option<voice.effects.AiEvent>>(world, |mut w: World| {
+            for s in mut w.ai_sessions {
+                if s.id == session_id && s.active {
+                    if s.cancel_count > 0u64 && !s.speaking {
+                        return .Some(voice.effects.AiEvent.Cancelled { reason: "human_barge_in" })
+                    }
+                    if s.pending_chunks > 0u64 {
+                        s.pending_chunks = s.pending_chunks - 1u64
+                        return .Some(voice.effects.AiEvent.SpeakingChanged { speaking: true })
+                    }
+                    return .None
+                }
+            }
+            .None
+        })
+    }
+    fn close_session(session_id: u64) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            for s in mut w.ai_sessions {
+                if s.id == session_id {
+                    s.active = false
+                    s.speaking = false
+                    s.pending_chunks = 0u64
+                }
+            }
+        })
+    }
+}

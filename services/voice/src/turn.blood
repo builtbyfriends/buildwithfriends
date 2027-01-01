@@ -1,0 +1,646 @@
+namespace voice_gateway.turn
+
+// ============================================================================
+// Constants & Error Types (RFC 5766 / RFC 8656 TURN + Stall Fallback)
+// ============================================================================
+
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = voice.proto.MAX_UDP_DATAGRAM_BYTES
+pub const STUN_MAGIC_COOKIE: u32 = voice.proto.STUN_MAGIC_COOKIE
+
+pub const TURN_TYPE_ALLOCATE_REQUEST: u16 = 0x0003u16
+pub const TURN_TYPE_ALLOCATE_SUCCESS: u16 = 0x0103u16
+pub const TURN_TYPE_ALLOCATE_ERROR: u16 = 0x0113u16
+pub const TURN_TYPE_REFRESH_REQUEST: u16 = 0x0004u16
+pub const TURN_TYPE_REFRESH_SUCCESS: u16 = 0x0104u16
+pub const TURN_TYPE_SEND_INDICATION: u16 = 0x0016u16
+pub const TURN_TYPE_DATA_INDICATION: u16 = 0x0017u16
+pub const TURN_TYPE_CREATE_PERMISSION_REQUEST: u16 = 0x0008u16
+pub const TURN_TYPE_CREATE_PERMISSION_SUCCESS: u16 = 0x0108u16
+pub const TURN_TYPE_CREATE_PERMISSION_ERROR: u16 = 0x0118u16
+pub const TURN_TYPE_CHANNEL_BIND_REQUEST: u16 = 0x0009u16
+pub const TURN_TYPE_CHANNEL_BIND_SUCCESS: u16 = 0x0109u16
+pub const TURN_TYPE_CHANNEL_BIND_ERROR: u16 = 0x0119u16
+
+pub const ATTR_USERNAME: u16 = 0x0006u16
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008u16
+pub const ATTR_ERROR_CODE: u16 = 0x0009u16
+pub const ATTR_CHANNEL_NUMBER: u16 = 0x000Cu16
+pub const ATTR_LIFETIME: u16 = 0x000Du16
+pub const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012u16
+pub const ATTR_DATA: u16 = 0x0013u16
+pub const ATTR_REALM: u16 = 0x0014u16
+pub const ATTR_NONCE: u16 = 0x0015u16
+pub const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016u16
+pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019u16
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020u16
+
+pub const TURN_TRANSPORT_UDP: u8 = 17u8
+pub const CHANNEL_NUM_MIN: u16 = 0x4000u16
+pub const CHANNEL_NUM_MAX: u16 = 0x7FFEu16
+
+@derive(Copy, Eq, Show)
+pub enum TurnError {
+    Truncated { need: u64, have: u64 }
+    InvalidMagic { got: u32 }
+    InvalidChannel { got: u16 }
+    PacketTooLarge { len: u64, max: u64 }
+    InvalidFormat
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransportMode {
+    DirectUdp
+    TurnUdp
+    TurnTls
+}
+
+@derive(Eq, Show)
+pub struct FallbackConfig {
+    pub stun_timeout_ms: u64 = 1000u64
+    pub stall_fallback_ms: u64 = 1500u64
+    pub turn_udp_endpoint: str = ""
+    pub turn_tls_endpoint: str = ""
+}
+
+pub struct FallbackController {
+    pub config: FallbackConfig
+    pub mode: TransportMode
+    pub stun_started_ms: u64
+    pub stun_bound: bool
+    pub last_rx_ms: u64
+    pub fallbacks_triggered: u64
+}
+
+pub fn FallbackController.new(move config: FallbackConfig, now_ms: u64) -> FallbackController {
+    FallbackController {
+        config,
+        mode: .DirectUdp,
+        stun_started_ms: now_ms,
+        stun_bound: false,
+        last_rx_ms: now_ms,
+        fallbacks_triggered: 0u64,
+    }
+}
+
+pub fn FallbackController.on_stun_success(mut ctrl: FallbackController, now_ms: u64) {
+    ctrl.stun_bound = true
+    ctrl.last_rx_ms = now_ms
+}
+
+pub fn FallbackController.on_media_rx(mut ctrl: FallbackController, now_ms: u64) {
+    ctrl.last_rx_ms = now_ms
+}
+
+/// Evaluates STUN timeout / media stall triggers and transitions
+/// `DirectUdp -> TurnUdp -> TurnTls` when active connectivity stalls.
+pub fn FallbackController.tick(
+    mut ctrl: FallbackController,
+    now_ms: u64,
+) -> Option<TransportMode> {
+    match ctrl.mode {
+        .DirectUdp => {
+            let stun_timed_out = !ctrl.stun_bound &&
+                now_ms >= ctrl.stun_started_ms &&
+                (now_ms - ctrl.stun_started_ms) >= ctrl.config.stun_timeout_ms
+            let media_stalled = ctrl.stun_bound &&
+                now_ms >= ctrl.last_rx_ms &&
+                (now_ms - ctrl.last_rx_ms) >= ctrl.config.stall_fallback_ms
+            if stun_timed_out || media_stalled {
+                let next_mode = if !ctrl.config.turn_udp_endpoint.is_empty() {
+                    TransportMode.TurnUdp
+                } else {
+                    TransportMode.TurnTls
+                }
+                ctrl.mode = next_mode
+                ctrl.last_rx_ms = now_ms
+                ctrl.stun_started_ms = now_ms
+                ctrl.stun_bound = false
+                ctrl.fallbacks_triggered = ctrl.fallbacks_triggered + 1u64
+                return .Some(next_mode)
+            }
+            .None
+        },
+        .TurnUdp => {
+            let turn_stalled = now_ms >= ctrl.last_rx_ms &&
+                (now_ms - ctrl.last_rx_ms) >= ctrl.config.stall_fallback_ms
+            if turn_stalled && !ctrl.config.turn_tls_endpoint.is_empty() {
+                ctrl.mode = .TurnTls
+                ctrl.last_rx_ms = now_ms
+                ctrl.stun_started_ms = now_ms
+                ctrl.stun_bound = false
+                ctrl.fallbacks_triggered = ctrl.fallbacks_triggered + 1u64
+                return .Some(.TurnTls)
+            }
+            .None
+        },
+        .TurnTls => .None,
+    }
+}
+
+// ============================================================================
+// Pure-Blood MD5 & HMAC-SHA1 (RFC 1321 + RFC 2104 for TURN Long-Term Auth)
+// ============================================================================
+
+@overflow(wrap)
+priv fn u32_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+/// Computes RFC 1321 MD5 digest (16 bytes) for TURN long-term credential key
+/// `MD5(username ":" realm ":" password)`.
+pub fn md5(input: [u8]) -> [u8; 16] {
+    let orig_bit_len = input.len() * 8u64
+    let rem = (input.len() + 1u64) % 64u64
+    let zero_pad = if rem <= 56u64 { 56u64 - rem } else { 120u64 - rem }
+    let padded_len = input.len() + 1u64 + zero_pad + 8u64
+
+    let buf = std.bytes.Bytes.with_capacity(padded_len)
+    buf.push_bytes(input)
+    buf.push_byte(0x80u8)
+    for _ in 0..zero_pad {
+        buf.push_byte(0u8)
+    }
+    for b_idx in 0..8u64 {
+        buf.push_byte(((orig_bit_len >> (b_idx * 8u64)) & 0xFFu64).to_u8())
+    }
+
+    let s: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    let k: [u32; 64] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+        0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+        0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+        0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+        0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+        0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+
+    let v = buf.view_of()
+    let blocks = padded_len / 64u64
+    for blk in 0..blocks {
+        let base = blk * 64u64
+        let m: [u32; 16] = [0u32; 16]
+        for j in 0..16u64 {
+            let off = base + j * 4u64
+            m[j] = v[off].to_u32() |
+                (v[off + 1u64].to_u32() << 8u32) |
+                (v[off + 2u64].to_u32() << 16u32) |
+                (v[off + 3u64].to_u32() << 24u32)
+        }
+
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+
+        for i in 0..64u64 {
+            let f: u32 = 0u32
+            let g: u64 = 0u64
+            if i < 16u64 {
+                f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+                g = i
+            } else if i < 32u64 {
+                f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+                g = (5u64 * i + 1u64) % 16u64
+            } else if i < 48u64 {
+                f = b ^ c ^ d
+                g = (3u64 * i + 5u64) % 16u64
+            } else {
+                f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+                g = (7u64 * i) % 16u64
+            }
+            let tmp = u32_add(u32_add(a, f), u32_add(k[i], m[g]))
+            a = d
+            d = c
+            c = b
+            b = u32_add(b, rotl32(tmp, s[i]))
+        }
+
+        a0 = u32_add(a0, a)
+        b0 = u32_add(b0, b)
+        c0 = u32_add(c0, c)
+        d0 = u32_add(d0, d)
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [a0, b0, c0, d0]
+    for w_idx in 0..4u64 {
+        let w = words[w_idx]
+        out[w_idx * 4u64] = (w & 0xFFu32).to_u8()
+        out[w_idx * 4u64 + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+        out[w_idx * 4u64 + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+        out[w_idx * 4u64 + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+pub fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] {
+    let k_block: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let hashed = std.crypto.sha1(key)
+        for i in 0..20u64 {
+            k_block[i] = hashed[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            k_block[i] = key[i]
+        }
+    }
+
+    let inner = std.bytes.Bytes.with_capacity(64u64 + data.len())
+    for i in 0..64u64 {
+        inner.push_byte(k_block[i] ^ 0x36u8)
+    }
+    inner.push_bytes(data)
+    let inner_hash = std.crypto.sha1(inner.view_of())
+
+    let outer = std.bytes.Bytes.with_capacity(84u64)
+    for i in 0..64u64 {
+        outer.push_byte(k_block[i] ^ 0x5Cu8)
+    }
+    outer.push_bytes(inner_hash)
+    std.crypto.sha1(outer.view_of())
+}
+
+pub fn compute_long_term_key(username: str, realm: str, password: str) -> [u8; 16] {
+    md5(std.bytes.of_str("$username:$realm:$password"))
+}
+
+// ============================================================================
+// RFC 5766 TURN Message & ChannelData Codec (PMTU Clamped <= 1200 B)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Credentials {
+    pub username: str = ""
+    pub realm: str = ""
+    pub nonce: str = ""
+    pub password: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub msg_type: u16
+    pub tx_id: [u8; 12]
+    pub error_code: u16
+    pub lifetime_secs: u32
+    pub channel_number: u16
+    pub realm: str
+    pub nonce: str
+    pub xor_relayed: Option<voice.proto.Ipv4Addr>
+    pub xor_mapped: Option<voice.proto.Ipv4Addr>
+    pub xor_peer: Option<voice.proto.Ipv4Addr>
+    pub data: Vec<u8>
+}
+
+priv fn push_stun_attr(mut out: std.bytes.Bytes, attr_type: u16, val: [u8]) {
+    out.push_u16_be(attr_type)
+    out.push_u16_be(val.len().to_u16())
+    out.push_bytes(val)
+    let pad = (4u64 - (val.len() % 4u64)) % 4u64
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn encode_xor_ipv4(addr: voice.proto.Ipv4Addr) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    out[1] = 0x01u8
+    let xport = addr.port ^ ((STUN_MAGIC_COOKIE >> 16u32).to_u16())
+    out[2] = ((xport >> 8u16) & 0xFFu16).to_u8()
+    out[3] = (xport & 0xFFu16).to_u8()
+    let ip_u32 =
+        (addr.a.to_u32() << 24u32) |
+        (addr.b.to_u32() << 16u32) |
+        (addr.c.to_u32() << 8u32) |
+        addr.d.to_u32()
+    let xip = ip_u32 ^ STUN_MAGIC_COOKIE
+    out[4] = ((xip >> 24u32) & 0xFFu32).to_u8()
+    out[5] = ((xip >> 16u32) & 0xFFu32).to_u8()
+    out[6] = ((xip >> 8u32) & 0xFFu32).to_u8()
+    out[7] = (xip & 0xFFu32).to_u8()
+    out
+}
+
+priv fn decode_xor_ipv4(val: [u8]) -> Option<voice.proto.Ipv4Addr> {
+    if val.len() < 8u64 || val[1] != 0x01u8 {
+        return .None
+    }
+    let xport = (val[2].to_u16() << 8u16) | val[3].to_u16()
+    let xip =
+        (val[4].to_u32() << 24u32) |
+        (val[5].to_u32() << 16u32) |
+        (val[6].to_u32() << 8u32) |
+        val[7].to_u32()
+    let port = xport ^ ((STUN_MAGIC_COOKIE >> 16u32).to_u16())
+    let ip = xip ^ STUN_MAGIC_COOKIE
+    .Some(voice.proto.Ipv4Addr {
+        a: ((ip >> 24u32) & 0xFFu32).to_u8(),
+        b: ((ip >> 16u32) & 0xFFu32).to_u8(),
+        c: ((ip >> 8u32) & 0xFFu32).to_u8(),
+        d: (ip & 0xFFu32).to_u8(),
+        port,
+    })
+}
+
+priv fn finalize_turn_packet(
+    msg_type: u16,
+    tx_id: [u8; 12],
+    attrs: std.bytes.Bytes,
+    creds: Option<Credentials>,
+) -> Vec<u8> fails { TurnError } {
+    let has_auth = match creds {
+        .Some(c) => !c.username.is_empty() && !c.realm.is_empty() && !c.nonce.is_empty(),
+        .None => false,
+    }
+    let integrity_add: u64 = if has_auth { 24u64 } else { 0u64 }
+    let msg_len_with_integrity = attrs.len() + integrity_add
+    let total_len = 20u64 + msg_len_with_integrity
+    if total_len > MAX_UDP_DATAGRAM_BYTES {
+        fail TurnError.PacketTooLarge { len: total_len, max: MAX_UDP_DATAGRAM_BYTES }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u16_be(msg_type)
+    out.push_u16_be(msg_len_with_integrity.to_u16())
+    out.push_u32_be(STUN_MAGIC_COOKIE)
+    out.push_bytes(tx_id)
+    out.push_bytes(attrs.view_of())
+
+    if creds is .Some(c) {
+        if has_auth {
+            let key = compute_long_term_key(c.username, c.realm, c.password)
+            let mac = hmac_sha1(key, out.view_of())
+            out.push_u16_be(ATTR_MESSAGE_INTEGRITY)
+            out.push_u16_be(20u16)
+            out.push_bytes(mac)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_auth_attrs(mut attrs: std.bytes.Bytes, creds: Option<Credentials>) {
+    if creds is .Some(c) {
+        if !c.username.is_empty() && !c.realm.is_empty() && !c.nonce.is_empty() {
+            push_stun_attr(mut attrs, ATTR_USERNAME, std.bytes.of_str(c.username))
+            push_stun_attr(mut attrs, ATTR_REALM, std.bytes.of_str(c.realm))
+            push_stun_attr(mut attrs, ATTR_NONCE, std.bytes.of_str(c.nonce))
+        }
+    }
+}
+
+pub fn encode_allocate_request(
+    tx_id: [u8; 12],
+    lifetime_secs: u32,
+    creds: Option<Credentials>,
+) -> Vec<u8> fails { TurnError } {
+    let attrs = std.bytes.Bytes.with_capacity(128u64)
+    let req_tr: [u8; 4] = [TURN_TRANSPORT_UDP, 0u8, 0u8, 0u8]
+    push_stun_attr(mut attrs, ATTR_REQUESTED_TRANSPORT, req_tr)
+    if lifetime_secs > 0u32 {
+        let lt: [u8; 4] = [
+            ((lifetime_secs >> 24u32) & 0xFFu32).to_u8(),
+            ((lifetime_secs >> 16u32) & 0xFFu32).to_u8(),
+            ((lifetime_secs >> 8u32) & 0xFFu32).to_u8(),
+            (lifetime_secs & 0xFFu32).to_u8(),
+        ]
+        push_stun_attr(mut attrs, ATTR_LIFETIME, lt)
+    }
+    push_auth_attrs(mut attrs, creds)
+    finalize_turn_packet(TURN_TYPE_ALLOCATE_REQUEST, tx_id, attrs, creds)?
+}
+
+pub fn encode_create_permission_request(
+    tx_id: [u8; 12],
+    peer: voice.proto.Ipv4Addr,
+    creds: Option<Credentials>,
+) -> Vec<u8> fails { TurnError } {
+    let attrs = std.bytes.Bytes.with_capacity(128u64)
+    let xor_peer = encode_xor_ipv4(peer)
+    push_stun_attr(mut attrs, ATTR_XOR_PEER_ADDRESS, xor_peer)
+    push_auth_attrs(mut attrs, creds)
+    finalize_turn_packet(TURN_TYPE_CREATE_PERMISSION_REQUEST, tx_id, attrs, creds)?
+}
+
+pub fn encode_channel_bind_request(
+    tx_id: [u8; 12],
+    channel_number: u16,
+    peer: voice.proto.Ipv4Addr,
+    creds: Option<Credentials>,
+) -> Vec<u8> fails { TurnError } {
+    if channel_number < CHANNEL_NUM_MIN || channel_number > CHANNEL_NUM_MAX {
+        fail TurnError.InvalidChannel { got: channel_number }
+    }
+    let attrs = std.bytes.Bytes.with_capacity(128u64)
+    let ch_val: [u8; 4] = [
+        ((channel_number >> 8u16) & 0xFFu16).to_u8(),
+        (channel_number & 0xFFu16).to_u8(),
+        0u8,
+        0u8,
+    ]
+    push_stun_attr(mut attrs, ATTR_CHANNEL_NUMBER, ch_val)
+    let xor_peer = encode_xor_ipv4(peer)
+    push_stun_attr(mut attrs, ATTR_XOR_PEER_ADDRESS, xor_peer)
+    push_auth_attrs(mut attrs, creds)
+    finalize_turn_packet(TURN_TYPE_CHANNEL_BIND_REQUEST, tx_id, attrs, creds)?
+}
+
+pub fn encode_send_indication(
+    tx_id: [u8; 12],
+    peer: voice.proto.Ipv4Addr,
+    data: [u8],
+) -> Vec<u8> fails { TurnError } {
+    let attrs = std.bytes.Bytes.with_capacity(20u64 + data.len())
+    let xor_peer = encode_xor_ipv4(peer)
+    push_stun_attr(mut attrs, ATTR_XOR_PEER_ADDRESS, xor_peer)
+    push_stun_attr(mut attrs, ATTR_DATA, data)
+    finalize_turn_packet(TURN_TYPE_SEND_INDICATION, tx_id, attrs, .None)?
+}
+
+pub fn encode_channel_data(
+    channel_number: u16,
+    payload: [u8],
+    pad_to_4_for_stream: bool,
+) -> Vec<u8> fails { TurnError } {
+    if channel_number < CHANNEL_NUM_MIN || channel_number > CHANNEL_NUM_MAX {
+        fail TurnError.InvalidChannel { got: channel_number }
+    }
+    let pad = if pad_to_4_for_stream { (4u64 - (payload.len() % 4u64)) % 4u64 } else { 0u64 }
+    let total = 4u64 + payload.len() + pad
+    if total > MAX_UDP_DATAGRAM_BYTES {
+        fail TurnError.PacketTooLarge { len: total, max: MAX_UDP_DATAGRAM_BYTES }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_be(channel_number)
+    out.push_u16_be(payload.len().to_u16())
+    out.push_bytes(payload)
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Eq, Show)
+pub struct DecodedChannelData {
+    pub channel_number: u16
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+pub fn is_channel_data(buf: [u8]) -> bool {
+    if buf.len() < 4u64 {
+        return false
+    }
+    let ch = (buf[0].to_u16() << 8u16) | buf[1].to_u16()
+    ch >= CHANNEL_NUM_MIN && ch <= CHANNEL_NUM_MAX
+}
+
+pub fn decode_channel_data(buf: [u8], stream_padded: bool) -> DecodedChannelData fails { TurnError } {
+    if buf.len() < 4u64 {
+        fail TurnError.Truncated { need: 4u64, have: buf.len() }
+    }
+    let ch = (buf[0].to_u16() << 8u16) | buf[1].to_u16()
+    if ch < CHANNEL_NUM_MIN || ch > CHANNEL_NUM_MAX {
+        fail TurnError.InvalidChannel { got: ch }
+    }
+    let plen = ((buf[2].to_u16() << 8u16) | buf[3].to_u16()).to_u64()
+    let pad = if stream_padded { (4u64 - (plen % 4u64)) % 4u64 } else { 0u64 }
+    let need = 4u64 + plen + pad
+    if buf.len() < need {
+        fail TurnError.Truncated { need, have: buf.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(plen)
+    out.push_bytes(buf[4u64..(4u64 + plen)])
+    DecodedChannelData {
+        channel_number: ch,
+        payload: std.bytes.Bytes.into_vec(move out),
+        consumed: need,
+    }
+}
+
+pub fn decode_turn_message(buf: [u8]) -> Response fails { TurnError } {
+    if buf.len() < 20u64 {
+        fail TurnError.Truncated { need: 20u64, have: buf.len() }
+    }
+    let msg_type = (buf[0].to_u16() << 8u16) | buf[1].to_u16()
+    let msg_len = ((buf[2].to_u16() << 8u16) | buf[3].to_u16()).to_u64()
+    let magic =
+        (buf[4].to_u32() << 24u32) |
+        (buf[5].to_u32() << 16u32) |
+        (buf[6].to_u32() << 8u32) |
+        buf[7].to_u32()
+    if magic != STUN_MAGIC_COOKIE {
+        fail TurnError.InvalidMagic { got: magic }
+    }
+    if 20u64 + msg_len > buf.len() {
+        fail TurnError.Truncated { need: 20u64 + msg_len, have: buf.len() }
+    }
+
+    let tx_id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        tx_id[i] = buf[8u64 + i]
+    }
+
+    let error_code: u16 = 0u16
+    let lifetime_secs: u32 = 0u32
+    let channel_number: u16 = 0u16
+    let realm = ""
+    let nonce = ""
+    let xor_relayed: Option<voice.proto.Ipv4Addr> = .None
+    let xor_mapped: Option<voice.proto.Ipv4Addr> = .None
+    let xor_peer: Option<voice.proto.Ipv4Addr> = .None
+    let data: Vec<u8> = []
+
+    let pos: u64 = 20u64
+    let end = 20u64 + msg_len
+    while pos + 4u64 <= end {
+        let attr_type = (buf[pos].to_u16() << 8u16) | buf[pos + 1u64].to_u16()
+        let attr_len = ((buf[pos + 2u64].to_u16() << 8u16) | buf[pos + 3u64].to_u16()).to_u64()
+        let val_start = pos + 4u64
+        let padded = attr_len + ((4u64 - (attr_len % 4u64)) % 4u64)
+        if val_start + padded > end {
+            fail TurnError.Truncated { need: val_start + padded, have: end }
+        }
+        let val = buf[val_start..(val_start + attr_len)]
+
+        if attr_type == ATTR_ERROR_CODE && attr_len >= 4u64 {
+            let err_class = (val[2] & 0x07u8).to_u16()
+            let err_num = val[3].to_u16()
+            error_code = err_class * 100u16 + err_num
+        } else if attr_type == ATTR_LIFETIME && attr_len >= 4u64 {
+            lifetime_secs =
+                (val[0].to_u32() << 24u32) |
+                (val[1].to_u32() << 16u32) |
+                (val[2].to_u32() << 8u32) |
+                val[3].to_u32()
+        } else if attr_type == ATTR_CHANNEL_NUMBER && attr_len >= 2u64 {
+            channel_number = (val[0].to_u16() << 8u16) | val[1].to_u16()
+        } else if attr_type == ATTR_REALM {
+            realm = try {
+                std.text.from_utf8_slice(val)?
+            } catch {
+                std.Malformed { .. } => fail TurnError.InvalidFormat
+            }
+        } else if attr_type == ATTR_NONCE {
+            nonce = try {
+                std.text.from_utf8_slice(val)?
+            } catch {
+                std.Malformed { .. } => fail TurnError.InvalidFormat
+            }
+        } else if attr_type == ATTR_XOR_RELAYED_ADDRESS {
+            xor_relayed = decode_xor_ipv4(val)
+        } else if attr_type == ATTR_XOR_MAPPED_ADDRESS {
+            xor_mapped = decode_xor_ipv4(val)
+        } else if attr_type == ATTR_XOR_PEER_ADDRESS {
+            xor_peer = decode_xor_ipv4(val)
+        } else if attr_type == ATTR_DATA {
+            let db = std.bytes.Bytes.with_capacity(attr_len)
+            db.push_bytes(val)
+            data = std.bytes.Bytes.into_vec(move db)
+        }
+
+        pos = val_start + padded
+    }
+
+    Response {
+        msg_type,
+        tx_id,
+        error_code,
+        lifetime_secs,
+        channel_number,
+        realm,
+        nonce,
+        xor_relayed,
+        xor_mapped,
+        xor_peer,
+        data,
+    }
+}

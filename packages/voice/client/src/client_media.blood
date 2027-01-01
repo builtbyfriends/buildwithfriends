@@ -1,0 +1,737 @@
+namespace voice.client
+
+priv fn process_capture_through_sonora(
+    mut c: VoiceClient,
+    pcm: [i16],
+) -> Vec<i16> needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let expected = FRAME_SAMPLES.to_u64() * c.config.channels.to_u64()
+    if pcm.len() != expected {
+        fail ClientError.Ffi(voice.client.ffi.FfiError.InvalidFrameSize {
+            got: pcm.len(),
+            expected,
+        })
+    }
+    if c.sonora.is_empty() {
+        let copy: Vec<i16> = Vec.with_capacity<i16>(pcm.len())
+        for s in pcm {
+            copy.push(s)
+        }
+        return copy
+    }
+
+    let half = expected / 2u64
+    let merged: Vec<i16> = Vec.with_capacity<i16>(expected)
+    let err_opt: Option<voice.client.ffi.FfiError> = .None
+    for sp in move std.mem.take(mut c.sonora) {
+        if err_opt is .None {
+            let res0 = try voice.client.ffi.SonoraProcessor.process_capture_10ms(
+                sp,
+                pcm[0..half],
+                c.config.stream_delay_ms,
+            )
+            match move res0 {
+                .Ok(v0) => {
+                    let res1 = try voice.client.ffi.SonoraProcessor.process_capture_10ms(
+                        sp,
+                        pcm[half..expected],
+                        c.config.stream_delay_ms,
+                    )
+                    match move res1 {
+                        .Ok(v1) => {
+                            for s in v0 {
+                                merged.push(s)
+                            }
+                            for s in v1 {
+                                merged.push(s)
+                            }
+                            c.sonora_capture_frames_10ms = c.sonora_capture_frames_10ms + 2u64
+                        }
+                        .Err(e) => {
+                            err_opt = .Some(e)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    err_opt = .Some(e)
+                }
+            }
+        }
+        c.sonora.push(move sp)
+    }
+    if err_opt is .Some(e) {
+        fail ClientError.Ffi(e)
+    }
+    merged
+}
+
+priv fn feed_render_to_sonora(
+    mut c: VoiceClient,
+    render_pcm: [i16],
+) needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let expected = FRAME_SAMPLES.to_u64() * c.config.channels.to_u64()
+    if render_pcm.len() != expected || c.sonora.is_empty() {
+        return
+    }
+    let half = expected / 2u64
+    let err_opt: Option<voice.client.ffi.FfiError> = .None
+    for sp in move std.mem.take(mut c.sonora) {
+        if err_opt is .None {
+            let r0 = try voice.client.ffi.SonoraProcessor.process_render_10ms(sp, render_pcm[0..half])
+            match r0 {
+                .Ok(_) => {
+                    let r1 = try voice.client.ffi.SonoraProcessor.process_render_10ms(sp, render_pcm[half..expected])
+                    match r1 {
+                        .Ok(_) => {
+                            c.sonora_render_frames_10ms = c.sonora_render_frames_10ms + 2u64
+                        }
+                        .Err(e) => {
+                            err_opt = .Some(e)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    err_opt = .Some(e)
+                }
+            }
+        }
+        c.sonora.push(move sp)
+    }
+    if err_opt is .Some(e) {
+        fail ClientError.Ffi(e)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Shared Neural TEN-VAD + 3-Class Personal VAD + Enrollment Evaluation
+// ----------------------------------------------------------------------------
+
+priv fn evaluate_vad_and_speaker(
+    mut c: VoiceClient,
+    processed_pcm: [i16],
+) -> (f64, f64, bool, voice.voiceprint.SpeakerClass) needs { voice.client.ffi.VoiceNativeFfi } {
+    let adaptive_threshold = std.f64.max(c.config.vad_dbfs_threshold, c.noise_floor_dbfs + 6.0f64)
+    let analysis = analyze_pcm_frame(processed_pcm, adaptive_threshold)
+    c.local_rms_dbfs = analysis.dbfs
+    if !analysis.voice_active || analysis.zcr > 0.36f64 {
+        let clamped_floor = std.f64.clamp(analysis.dbfs, -96.0f64, -36.0f64)
+        let alpha = if clamped_floor < c.noise_floor_dbfs { 0.25f64 } else { 0.04f64 }
+        c.noise_floor_dbfs = c.noise_floor_dbfs + alpha * (clamped_floor - c.noise_floor_dbfs)
+    }
+
+    let open_thr = c.config.vad_threshold
+    let close_thr = std.f64.max(open_thr * 0.65f64, 0.10f64)
+
+    let (vad_prob, raw_voice) = if !c.ten_vad.is_empty() {
+        match voice.client.ffi.TenVad.process_20ms(c.ten_vad[0u64], processed_pcm) {
+            .Some((p, _)) => {
+                // Combine neural TEN-VAD with near-field energy gate so faint distant TV /
+                // room dialogue (-48 dBFS) cannot open the mic without a nearby voice.
+                let energy_ok = if c.last_vad_open {
+                    analysis.dbfs >= adaptive_threshold - 4.0f64
+                } else {
+                    analysis.dbfs >= adaptive_threshold
+                }
+                let prob_ok = if c.last_vad_open { p >= close_thr } else { p >= open_thr }
+                let eff_p = if energy_ok { p } else { p * 0.25f64 }
+                (eff_p, prob_ok && energy_ok)
+            }
+            .None => {
+                let margin = (analysis.dbfs - adaptive_threshold) / 20.0f64
+                let p = std.f64.clamp(0.5f64 + margin * 0.5f64, 0.0f64, 1.0f64)
+                let active = analysis.voice_active && p >= (if c.last_vad_open { close_thr } else { open_thr })
+                (p, active)
+            }
+        }
+    } else {
+        let margin = (analysis.dbfs - adaptive_threshold) / 20.0f64
+        let p = std.f64.clamp(0.5f64 + margin * 0.5f64, 0.0f64, 1.0f64)
+        let active = analysis.voice_active && p >= (if c.last_vad_open { close_thr } else { open_thr })
+        (p, active)
+    }
+
+    let prox_score = c.drr_proximity.score_frame(processed_pcm, analysis.dbfs, c.noise_floor_dbfs)
+    c.last_proximity = prox_score
+    let prox_ok = if c.config.enable_proximity_gate {
+        let thr = c.config.proximity_threshold
+        if c.last_vad_open { prox_score >= std.f64.max(thr - 0.14f64, 0.25f64) } else { prox_score >= thr }
+    } else {
+        true
+    }
+    let gated_raw_voice = raw_voice && prox_ok
+
+    let confirmed_voice = if gated_raw_voice && vad_prob >= open_thr + 0.15f64 {
+        c.vad_onset_frames = 2u32
+        true
+    } else if gated_raw_voice {
+        c.vad_onset_frames = c.vad_onset_frames + 1u32
+        c.last_vad_open || c.vad_onset_frames >= 2u32
+    } else {
+        c.vad_onset_frames = 0u32
+        false
+    }
+
+    let vad_open = if confirmed_voice {
+        c.vad_hangover_left = c.config.vad_hangover_frames
+        true
+    } else if c.vad_hangover_left > 0u32 {
+        c.vad_hangover_left = c.vad_hangover_left - 1u32
+        true
+    } else {
+        false
+    }
+
+    let (speaker_class, sim) = c.personal_vad.classify(processed_pcm, vad_open)
+    if c.enroller.is_active() {
+        let _ = c.enroller.push_frame(processed_pcm, vad_open)
+    }
+
+    c.last_vad_prob = vad_prob
+    c.last_vad_open = vad_open
+    c.last_speaker_class = speaker_class
+    c.last_speaker_sim = sim
+
+    let _ = c.turn_fsm.step(voice.turn_fsm.TurnInput {
+        vad_prob,
+        speaker_class,
+        smart_turn_prob: .None,
+        aec_echo_residual: false,
+    })
+
+    (analysis.rms, analysis.dbfs, vad_open, speaker_class)
+}
+
+// ----------------------------------------------------------------------------
+// Local Mic Preview Path: PCM -> Sonora AEC3 -> GTCRN Neural NS -> StudioVoiceChain -> TEN-VAD/PVAD
+// ----------------------------------------------------------------------------
+
+pub fn VoiceClient.process_mic_preview(
+    mut c: VoiceClient,
+    pcm: [i16],
+) -> Vec<i16> needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let sonora_pcm = process_capture_through_sonora(mut c, pcm)?
+    let denoised_pcm = if c.gtcrn.is_empty() || c.neural_ns_bypass {
+        move sonora_pcm
+    } else {
+        voice.client.ffi.GtcrnDenoiser.process_20ms(c.gtcrn[0u64], sonora_pcm)
+    }
+    let processed_pcm = c.studio_dsp.process_frame(denoised_pcm)
+    let _ = evaluate_vad_and_speaker(mut c, processed_pcm.view_of())
+    processed_pcm
+}
+
+pub fn VoiceClient.feed_preview_render(
+    mut c: VoiceClient,
+    render_pcm: [i16],
+) needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    feed_render_to_sonora(mut c, render_pcm)?
+}
+
+// ----------------------------------------------------------------------------
+// Capture Path: Mute -> Sonora 10ms AEC3/NS/AGC2 -> GTCRN -> StudioVoiceChain -> VAD -> Opus DRED -> DAVE -> PMTU <= 1200 B
+// ----------------------------------------------------------------------------
+
+pub fn VoiceClient.capture_and_encode(
+    mut c: VoiceClient,
+    pcm: [i16],
+) -> Option<EncodedMediaPacket> needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    if !c.connected {
+        fail ClientError.NotConnected
+    }
+    c.frames_captured = c.frames_captured + 1u64
+
+    // Advance RTP timestamp on every 20 ms capture tick regardless of DTX/mute.
+    let frame_ts = c.next_tx_ts
+    c.next_tx_ts = ts_wrapping_add(c.next_tx_ts, FRAME_SAMPLES)
+
+    if c.muted {
+        c.muted_frames_skipped = c.muted_frames_skipped + 1u64
+        c.local_rms_dbfs = -96.0f64
+        c.talkspurt_start = true
+        return .None
+    }
+
+    let sonora_pcm = process_capture_through_sonora(mut c, pcm)?
+    let denoised_pcm = if c.gtcrn.is_empty() || c.neural_ns_bypass {
+        move sonora_pcm
+    } else {
+        voice.client.ffi.GtcrnDenoiser.process_20ms(c.gtcrn[0u64], sonora_pcm)
+    }
+    let processed_pcm = c.studio_dsp.process_frame(denoised_pcm)
+
+    let (rms, dbfs, vad_open, speaker_class) = evaluate_vad_and_speaker(mut c, processed_pcm.view_of())
+    c.telemetry.push(TelemetryEvent.AudioLevel {
+        ssrc: c.local_ssrc,
+        rms,
+        dbfs,
+    })
+
+    let was_speaking = c.local_speaking
+    // Personal VAD gating: when enabled and enrolled, ignore NonTargetSpeech (roommates / TV).
+    c.local_speaking = vad_open && !(speaker_class is .NonTargetSpeech)
+
+    if c.local_speaking != was_speaking {
+        c.telemetry.push(TelemetryEvent.SpeakingChanged {
+            ssrc: c.local_ssrc,
+            speaking: c.local_speaking,
+            rms_dbfs: dbfs,
+        })
+        if c.local_speaking {
+            c.talkspurt_start = true
+        }
+    }
+
+    // DTX suppression: when VAD indicates silence or non-target speech beyond hangover, skip transmitting.
+    if c.config.enable_dtx && !c.local_speaking {
+        c.dtx_frames_skipped = c.dtx_frames_skipped + 1u64
+        c.talkspurt_start = true
+        return .None
+    }
+
+    let seq = c.next_tx_seq
+    c.next_tx_seq = seq_wrapping_add(c.next_tx_seq, 1u16)
+
+    let vad_flag: u8 = if c.local_speaking { 1u8 } else { 0u8 }
+    let ext_bytes: Vec<u8> = if c.config.enable_turn_ext {
+        let dbov = std.num.clamp<i64>((-std.f64.round(dbfs)).to_i64(), 0i64, 127i64).to_u8()
+        voice.proto.encode_rtp_turn_ext(
+            voice.proto.RtpTurnMeta {
+                turn_id: c.active_turn_id,
+                vad: vad_flag,
+                addressee: c.active_addressee,
+            },
+            .Some(dbov),
+        )
+    } else {
+        []
+    }
+
+    let header = voice.proto.RtpHeader {
+        padding: false,
+        marker: c.talkspurt_start,
+        payload_type: OPUS_PAYLOAD_TYPE,
+        seq,
+        timestamp: frame_ts,
+        ssrc: c.local_ssrc,
+        ext_profile: if c.config.enable_turn_ext { voice.proto.RTP_EXT_ONE_BYTE_PROFILE } else { 0u16 },
+        ext_data: move ext_bytes,
+    }
+    c.talkspurt_start = false
+
+    let rtp_hdr_len = 12u64 + (if header.ext_data.is_empty() { 0u64 } else { 4u64 + header.ext_data.len() })
+    // Total non-Opus bytes = RTP header + 4B dave_epoch + 10B DAVE footer + 16B AEAD tag
+    // (Note: DAVE replaces 1B Opus TOC with 1B unencrypted TOC, so net payload delta is +30B + rtp_hdr_len).
+    let framing_overhead = rtp_hdr_len + 4u64 + voice.dave.DAVE_FOOTER_LEN + voice.proto.SRTP_AUTH_TAG_LEN
+    let max_opus_bytes = if MAX_CLIENT_MEDIA_DATAGRAM_BYTES > framing_overhead {
+        MAX_CLIENT_MEDIA_DATAGRAM_BYTES - framing_overhead
+    } else {
+        0u64
+    }
+
+    // Encode via real libopus (48 kHz, 20 ms = 960 samples, DTX + FEC + DRED).
+    let opus_payload = try {
+        voice.client.ffi.OpusEncoder.encode(c.encoder, processed_pcm, FRAME_SAMPLES)?
+    } catch {
+        e => fail ClientError.Ffi(e)
+    }
+
+    // Dynamically cap DRED duration & bitrate if packet would exceed 1200 B PMTU.
+    if opus_payload.len() > max_opus_bytes {
+        c.pmtu_clamped_packets = c.pmtu_clamped_packets + 1u64
+        let steps: [i32; 3] = [10i32, 4i32, 0i32]
+        for step in steps {
+            if opus_payload.len() <= max_opus_bytes {
+                break
+            }
+            if c.active_dred_duration_10ms > step {
+                try {
+                    voice.client.ffi.OpusEncoder.set_dred_duration(c.encoder, step)?
+                    c.active_dred_duration_10ms = step
+                    opus_payload = voice.client.ffi.OpusEncoder.encode(c.encoder, processed_pcm, FRAME_SAMPLES)?
+                } catch {
+                    e => fail ClientError.Ffi(e)
+                }
+            }
+        }
+        if opus_payload.len() > max_opus_bytes {
+            try {
+                voice.client.ffi.OpusEncoder.set_bitrate(c.encoder, 64000i32)?
+                opus_payload = voice.client.ffi.OpusEncoder.encode(c.encoder, processed_pcm, FRAME_SAMPLES)?
+                voice.client.ffi.OpusEncoder.set_bitrate(c.encoder, c.config.bitrate_bps)?
+            } catch {
+                e => fail ClientError.Ffi(e)
+            }
+        }
+    }
+
+    // libopus DTX signals suppressed comfort-noise frames with 1-2 byte TOC-only payloads.
+    let opus_dtx = c.config.enable_dtx && opus_payload.len() <= 2u64
+    if opus_dtx {
+        c.dtx_frames_skipped = c.dtx_frames_skipped + 1u64
+        c.talkspurt_start = true
+        return .None
+    }
+
+    let ctx = voice.proto.DaveFrameContext {
+        ssrc: c.local_ssrc,
+        turn_id: c.active_turn_id,
+        vad: vad_flag,
+        addressee: c.active_addressee,
+    }
+    let enc = provide { voice.client.dave_native.NativeDaveCrypto() } {
+        try {
+            voice.dave.encrypt_opus_frame(c.local_sender_slot, header, ctx, opus_payload)?
+        } catch {
+            voice.dave.DaveError.Proto(pe) => fail ClientError.Proto(pe)
+            _ => fail ClientError.Ffi(voice.client.ffi.FfiError.AeadEncryptFailed)
+        }
+    }
+
+    let env = voice.proto.SrtpEnvelope {
+        header,
+        dave_epoch: c.dave_epoch,
+        ciphertext: move enc.wire_payload,
+        auth_tag: enc.auth_tag,
+    }
+    let datagram = try {
+        voice.proto.encode_srtp_envelope(env)?
+    } catch {
+        e => fail ClientError.Proto(e)
+    }
+
+    c.frames_encoded = c.frames_encoded + 1u64
+    c.tx_bytes = c.tx_bytes + datagram.len()
+
+    .Some(EncodedMediaPacket {
+        seq,
+        timestamp: frame_ts,
+        datagram: move datagram,
+        opus_bytes: opus_payload.len(),
+        is_dtx: false,
+    })
+}
+
+// ----------------------------------------------------------------------------
+// Playback Path: SrtpEnvelope -> SFrame AAD v2 Decrypt -> Jitter Buffer -> DRED/FEC/PLC -> Binaural/Mono Mixer
+// ----------------------------------------------------------------------------
+
+priv fn find_sender_slot(list: [voice.dave.SenderKeySlot], ssrc: u32) -> Option<voice.dave.SenderKeySlot> {
+    for s in list {
+        if s.ssrc == ssrc {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Ingests one received UDP media datagram: decodes `SrtpEnvelope`, verifies & decrypts
+/// with per-leaf `SenderKeySlot` + SFrame AAD v2 (`{ssrc, turn_id, vad, addressee}`),
+/// and inserts into the per-SSRC jitter buffer.
+pub fn VoiceClient.ingest_packet(
+    mut c: VoiceClient,
+    datagram: [u8],
+    arrived_ms: u64,
+) -> bool needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    if !c.connected {
+        fail ClientError.NotConnected
+    }
+    let env = try {
+        voice.proto.decode_srtp_envelope(datagram)?
+    } catch {
+        voice.proto.ProtoError.Truncated { .. }
+        | voice.proto.ProtoError.InvalidVersion { .. }
+        | voice.proto.ProtoError.InvalidMagic { .. }
+        | voice.proto.ProtoError.InvalidPacketType { .. }
+        | voice.proto.ProtoError.InvalidFormat { .. }
+        | voice.proto.ProtoError.InvalidLength { .. }
+        | voice.proto.ProtoError.TrailingBytes { .. }
+        | voice.proto.ProtoError.MalformedJson
+        | voice.proto.ProtoError.BufferTooLarge { .. } => {
+            c.decrypt_failures = c.decrypt_failures + 1u64
+            return false
+        }
+    }
+
+    // Ignore looped-back packets from our own SSRC.
+    if env.header.ssrc == c.local_ssrc {
+        return false
+    }
+
+    // Expire dual-epoch receive grace window once past deadline.
+    if c.previous_epoch != 0u32 && arrived_ms > c.previous_expires_at_ms {
+        c.previous_epoch = 0u32
+        c.previous_expires_at_ms = 0u64
+        c.previous_senders = []
+    }
+
+    // Resolve matching per-leaf SenderKeySlot (active epoch or dual-epoch grace window).
+    let used_prev_epoch = false
+    let rx_slot_opt: Option<voice.dave.SenderKeySlot> = if env.dave_epoch == c.dave_epoch {
+        find_sender_slot(c.current_senders, env.header.ssrc)
+    } else if c.previous_epoch != 0u32
+        && env.dave_epoch == c.previous_epoch
+        && arrived_ms <= c.previous_expires_at_ms
+    {
+        used_prev_epoch = true
+        find_sender_slot(c.previous_senders, env.header.ssrc)
+    } else {
+        .None
+    }
+
+    let .Some(rx_slot) = rx_slot_opt else {
+        c.decrypt_failures = c.decrypt_failures + 1u64
+        return false
+    }
+
+    let ctx = try {
+        voice.proto.rtp_header_dave_context(env.header)?
+    } catch {
+        voice.proto.ProtoError.Truncated { .. }
+        | voice.proto.ProtoError.InvalidVersion { .. }
+        | voice.proto.ProtoError.InvalidMagic { .. }
+        | voice.proto.ProtoError.InvalidPacketType { .. }
+        | voice.proto.ProtoError.InvalidFormat { .. }
+        | voice.proto.ProtoError.InvalidLength { .. }
+        | voice.proto.ProtoError.TrailingBytes { .. }
+        | voice.proto.ProtoError.MalformedJson
+        | voice.proto.ProtoError.BufferTooLarge { .. } => {
+            c.decrypt_failures = c.decrypt_failures + 1u64
+            return false
+        }
+    }
+
+    let plaintext = provide { voice.client.dave_native.NativeDaveCrypto() } {
+        try {
+            voice.dave.decrypt_opus_frame(rx_slot, env.header, ctx, env.ciphertext, env.auth_tag)?
+        } catch {
+            voice.dave.DaveError.DecryptFailed
+            | voice.dave.DaveError.MalformedFrame
+            | voice.dave.DaveError.InvalidEpoch { .. }
+            | voice.dave.DaveError.EpochKeyUnavailable { .. }
+            | voice.dave.DaveError.SenderKeyUnavailable { .. }
+            | voice.dave.DaveError.ContextMismatch
+            | voice.dave.DaveError.InvalidKeyLen { .. }
+            | voice.dave.DaveError.InvalidNonceLen { .. }
+            | voice.dave.DaveError.InvalidSignature
+            | voice.dave.DaveError.InvalidProtocolVersion { .. }
+            | voice.dave.DaveError.MemberAlreadyExists
+            | voice.dave.DaveError.MemberNotFound
+            | voice.dave.DaveError.AiModelRequired
+            | voice.dave.DaveError.CommitNotAddressedToSelf
+            | voice.dave.DaveError.WelcomeNotAddressedToSelf
+            | voice.dave.DaveError.KeyDerivationFailed
+            | voice.dave.DaveError.DhFailed
+            | voice.dave.DaveError.TreeHashMismatch
+            | voice.dave.DaveError.ParentHashMismatch
+            | voice.dave.DaveError.UnauthorizedWelcomeRoster
+            | voice.dave.DaveError.TransitionTimedOut { .. }
+            | voice.dave.DaveError.TransitionNotFound { .. }
+            | voice.dave.DaveError.TransitionAlreadyExists { .. }
+            | voice.dave.DaveError.TransitionWindowTooLarge { .. }
+            | voice.dave.DaveError.RosterMismatch => {
+                c.decrypt_failures = c.decrypt_failures + 1u64
+                return false
+            }
+            voice.dave.DaveError.Proto(pe) => fail ClientError.Proto(pe)
+        }
+    }
+    if used_prev_epoch {
+        c.prev_epoch_rx_packets = c.prev_epoch_rx_packets + 1u64
+    }
+
+    let ssrc = env.header.ssrc
+    let seq = env.header.seq
+    let ts = env.header.timestamp
+    let marker = env.header.marker
+
+    let existing_idx: Option<u64> = .None
+    for i in 0..c.speakers.len() {
+        if c.speakers[i].ssrc == ssrc {
+            existing_idx = .Some(i)
+        }
+    }
+    if existing_idx is .Some(idx) {
+        speaker_stream_push_packet(mut c.speakers[idx], seq, ts, marker, move plaintext, arrived_ms)
+    } else {
+        let (is_ai, az_deg) = lookup_spatial_config(c, ssrc)
+        let stream = speaker_stream_create(ssrc, c.config.sample_rate, c.config.channels, is_ai, az_deg, c.config.rx_target_lufs)?
+        speaker_stream_push_packet(mut stream, seq, ts, marker, move plaintext, arrived_ms)
+        c.speakers.push(move stream)
+    }
+    true
+}
+
+/// Advances playout by one 20 ms tick across all active remote speakers:
+/// decodes (normal / DRED / in-band FEC / Opus PLC), levels per-speaker loudness,
+/// mixes with smooth soft clipping, feeds render reference into `sonora` AEC3, and applies the deafen gate.
+pub fn VoiceClient.playout_tick(
+    mut c: VoiceClient,
+) -> Vec<i16> needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let total_samples = FRAME_SAMPLES.to_u64() * c.config.channels.to_u64()
+    let mix_accum: Vec<f64> = Vec.with_capacity<f64>(total_samples)
+    for _ in 0..total_samples {
+        mix_accum.push(0.0f64)
+    }
+
+    let contributed: u64 = 0u64
+    let updated_speakers: Vec<SpeakerStream> = []
+    let playout_err: Option<ClientError> = .None
+    for s in move std.mem.take(mut c.speakers) {
+        if playout_err is .None {
+            let was_speaking = s.speaking
+            try {
+                if speaker_stream_pop_decoded_frame(mut s, FRAME_SAMPLES, c.config.vad_dbfs_threshold)? is .Some(raw_pcm) {
+                    let pcm = if c.config.enable_rx_loudness_leveling && c.config.channels == 1u8 {
+                        s.rx_leveler.process_frame(raw_pcm)
+                    } else {
+                        move raw_pcm
+                    }
+                    contributed = contributed + 1u64
+                    let n = std.num.min(pcm.len(), total_samples)
+                    for i in 0..n {
+                        mix_accum[i] = mix_accum[i] + (pcm[i].to_f64() / 32768.0f64)
+                    }
+                    if s.speaking != was_speaking {
+                        c.telemetry.push(TelemetryEvent.SpeakingChanged {
+                            ssrc: s.ssrc,
+                            speaking: s.speaking,
+                            rms_dbfs: s.last_dbfs,
+                        })
+                    }
+                }
+            } catch {
+                e => {
+                    playout_err = .Some(e)
+                }
+            }
+        }
+        updated_speakers.push(move s)
+    }
+    for s in move updated_speakers {
+        c.speakers.push(move s)
+    }
+    if playout_err is .Some(e) {
+        fail e
+    }
+
+    let out: Vec<i16> = Vec.with_capacity<i16>(total_samples)
+    if c.deafened {
+        c.cng_gain = 0.0f64
+        for _ in 0..total_samples {
+            out.push(0i16)
+        }
+    } else if contributed == 0u64 {
+        if c.config.enable_cng && !c.speakers.is_empty() {
+            // Subtle -68 dBFS warm low-pass comfort noise so DTX pauses never feel "disconnected".
+            let target_amp = 13.0f64
+            for _ in 0..total_samples {
+                c.cng_gain = c.cng_gain + 0.002f64 * (target_amp - c.cng_gain)
+                let lsb = c.cng_lfsr & 1u32
+                c.cng_lfsr = c.cng_lfsr >> 1u32
+                if lsb != 0u32 {
+                    c.cng_lfsr = c.cng_lfsr ^ 0xB400u32
+                }
+                let white = ((c.cng_lfsr & 0xFFFFu32).to_f64() / 32768.0f64) - 1.0f64
+                c.cng_lp = c.cng_lp * 0.85f64 + white * 0.15f64
+                let s = std.f64.clamp(std.f64.round(c.cng_lp * c.cng_gain), -64.0f64, 64.0f64)
+                out.push(s.to_i64().to_i16())
+            }
+        } else {
+            c.cng_gain = 0.0f64
+            for _ in 0..total_samples {
+                out.push(0i16)
+            }
+        }
+    } else {
+        c.cng_gain = 0.0f64
+        for i in 0..total_samples {
+            let clipped = soft_clip_sample(mix_accum[i])
+            let scaled = std.f64.round(clipped * 32767.0f64)
+            let clamped = std.f64.clamp(scaled, -32768.0f64, 32767.0f64)
+            out.push(clamped.to_i64().to_i16())
+        }
+    }
+
+    feed_render_to_sonora(mut c, out)?
+    out
+}
+
+/// Advances playout by one 20 ms tick and renders client-side per-SSRC binaural stereo PCM
+/// (`960 * 2 = 1920` interleaved `i16` samples @ 48 kHz) with constant-power/head-shadowing
+/// ILD + ITD delay line, feeding downmixed/matched render reference into `sonora` AEC3.
+pub fn VoiceClient.playout_tick_stereo(
+    mut c: VoiceClient,
+) -> Vec<i16> needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let frames = FRAME_SAMPLES.to_u64()
+    let mix_l: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let mix_r: Vec<f64> = Vec.with_capacity<f64>(frames)
+    for _ in 0..frames {
+        mix_l.push(0.0f64)
+        mix_r.push(0.0f64)
+    }
+
+    let contributed: u64 = 0u64
+    let updated_speakers: Vec<SpeakerStream> = []
+    let playout_err: Option<ClientError> = .None
+    for s in move std.mem.take(mut c.speakers) {
+        if playout_err is .None {
+            let was_speaking = s.speaking
+            try {
+                if speaker_stream_pop_decoded_frame(mut s, FRAME_SAMPLES, c.config.vad_dbfs_threshold)? is .Some(raw_pcm) {
+                    let pcm = if c.config.enable_rx_loudness_leveling && c.config.channels == 1u8 {
+                        s.rx_leveler.process_frame(raw_pcm)
+                    } else {
+                        move raw_pcm
+                    }
+                    contributed = contributed + 1u64
+                    speaker_stream_binaural_pan_frame(mut s, pcm, c.config.channels, mut mix_l, mut mix_r)
+                    if s.speaking != was_speaking {
+                        c.telemetry.push(TelemetryEvent.SpeakingChanged {
+                            ssrc: s.ssrc,
+                            speaking: s.speaking,
+                            rms_dbfs: s.last_dbfs,
+                        })
+                    }
+                }
+            } catch {
+                e => {
+                    playout_err = .Some(e)
+                }
+            }
+        }
+        updated_speakers.push(move s)
+    }
+    for s in move updated_speakers {
+        c.speakers.push(move s)
+    }
+    if playout_err is .Some(e) {
+        fail e
+    }
+
+    let stereo_out: Vec<i16> = Vec.with_capacity<i16>(frames * 2u64)
+    if c.deafened || contributed == 0u64 {
+        for _ in 0..(frames * 2u64) {
+            stereo_out.push(0i16)
+        }
+    } else {
+        for i in 0..frames {
+            let l_clip = soft_clip_sample(mix_l[i])
+            let r_clip = soft_clip_sample(mix_r[i])
+            let l_i16 = std.f64.clamp(std.f64.round(l_clip * 32767.0f64), -32768.0f64, 32767.0f64).to_i64().to_i16()
+            let r_i16 = std.f64.clamp(std.f64.round(r_clip * 32767.0f64), -32768.0f64, 32767.0f64).to_i64().to_i16()
+            stereo_out.push(l_i16)
+            stereo_out.push(r_i16)
+        }
+    }
+
+    if c.config.channels == 2u8 {
+        feed_render_to_sonora(mut c, stereo_out)?
+    } else {
+        let mono_ref: Vec<i16> = Vec.with_capacity<i16>(frames)
+        for i in 0..frames {
+            let avg = (stereo_out[i * 2u64].to_i32() + stereo_out[i * 2u64 + 1u64].to_i32()) / 2i32
+            mono_ref.push(avg.to_i16())
+        }
+        feed_render_to_sonora(mut c, mono_ref)?
+    }
+    stereo_out
+}

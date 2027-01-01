@@ -1,0 +1,310 @@
+/// The changelog: the best changes of the day are shown large, and the rest are rows. Every entry says what is different, what triggered it, how it was before, and how we know that it works.
+namespace desktop
+
+priv const LOG_WIDTH: f32 = 960.0
+/// From here on before and now fit next to each other, and so do words and a picture.
+priv const LOG_BOTH: f32 = 560.0
+/// Two smaller highlights fit next to each other.
+priv const LOG_PAIR: f32 = 720.0
+/// The highest that a picture on its own gets.
+priv const LOG_HIGH: f32 = 460.0
+priv const LOG_COLUMN: f32 = 16.0
+/// So many changes that nobody notices show for each day, until someone wants to see the rest.
+priv const HOOD_MOST: u64 = 3
+
+/// Each list has its own place, so the search starts at the top, and leaving it goes back to where the person was.
+priv fn ChangeLog.scroll_key(log: ChangeLog) -> str { "scroll/${log.finding}" }
+
+pub fn log_list(log: ChangeLog) -> ui.Id { OPEN_PAGE.child("changes").child("log").child(log.scroll_key()).child("center").child("in") }
+
+fn log_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let log = s.changes.log
+    let wide = std.f32.min(width - if width < 600.0 { 32.0 } else { 64.0 }, LOG_WIDTH)
+    v.stack("log", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        if s.changes.list is .Some(list) { v.scroll(log.scroll_key(), ui.Box { h: .Fill }) { v => v.col("center", ui.Box { align: .Center, pad: insets(0.0, 44.0, 0.0, 48.0) }) { v => v.col("in", ui.Box { w: .Fixed(wide), gap: 16.0, pad: insets(0.0, 24.0, 0.0, 0.0) }) { v =>
+            if log.finding { v.col("find", ui.Box {}) { v =>
+                v.key(.Escape, ui.Mods {}, .Changes(.Log(.Find)))
+                seven.text_field(mut v, look, on, "field", seven.Field { label: "", hint: i18n.t(loc, .ChangesSearchPlaceholder), icon: .Some(.Search) }, log.query) { move change => .Changes(.Log(.Search(move change))) }
+            } }
+            let parts = s.log_parts()
+            let none = parts.needs.len() + parts.days.len() + parts.unlanded.len() == 0
+            for rows in parts.needs { log_problem(mut v, s, list, rows, wide) }
+            if none { v.row("none", ui.Box { h: .Fixed(120.0), align: .Center, justify: .Center }) { v => seven.words(mut v, "text", i18n.t(loc, if std.text.trim(log.query.value).len() > 0 { .SettingsSearchEmpty } else { .ChangesLogNone }), .Body, on.second) } }
+            v.row("top", ui.Box { h: .Fixed(28.0), align: .Center }) { v =>
+                let day = if parts.days.len() > 0 { capital(day_said(loc, list.changes[parts.days[0].rows[0]].updated_at, s.now, s.inbox.zone)) } else { "" }
+                seven.log_head(mut v, look, "day", day, true)
+                for main in s.mains() { log_main(mut v, s, main) }
+            }
+            for i in 0..std.num.min(parts.days.len(), log.most) { log_item(mut v, s, list, parts.days, i, wide) }
+            if parts.days.len() > log.most { v.row("more", ui.Box { justify: .Center }) { v => seven.button(mut v, look, on, "show", i18n.t(loc, .ChangesLogMore), seven.Button {}, .Some(.Changes(.Log(.More)))) } } else if parts.unlanded.len() > 0 { log_fold(mut v, s, list, "unlanded", i18n.plural(loc, .ChangesLogUnlandedCount, parts.unlanded.len()), parts.unlanded) }
+        } } } } else {
+            v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { v => if s.changes.trouble.len() > 0 { changes_trouble(mut v, look, s.changes.trouble) } else { seven.spinner(mut v, look, "busy", on.third) } }
+        }
+        pane_bar(mut v, s, true, { v => title(mut v, on, i18n.t(loc, .SidebarChanges)) }, { v =>
+            seven.icon_button(mut v, look, on, "search", i18n.t(loc, .ChangesSearchPlaceholder), .Search, .Some(.Changes(.Log(.Find))))
+        })
+    }
+}
+
+/// How the main branch is. It leads to what ran there.
+priv fn log_main(mut v: ui.View<Msg>, s: App, main: MainInfo) {
+    let look = s.look.own
+    let on = look.page
+    let (words, status): (i18n.Key, Option<seven.RunStatus>) = match main.status {
+        .Healthy => (.ChangesMainPasses, .Some(.Passed))
+        .Broken => (.ChangesMainBroken, .Some(.Failed))
+        .Checking => (.ChangesMainChecking, .Some(.Running))
+        .Unknown => (.ChangesRunRuns, .None)
+    }
+    v.row("main/${main.repo}", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { v =>
+        if status is .Some(x) { seven.run_sign(mut v, look, on, "sign", x) }
+        seven.quiet_button(mut v, look, on, "say", capital(i18n.fmt(s.locale, words, [("name", s.main_name(main.repo))])), false, .Some(.Changes(.Page(.Main))), if main.status is .Broken { .Some(.Red) } else { .None })
+    }
+}
+
+/// Another day starts here, or the rest of the one whose best changes stand above.
+priv fn log_item(mut v: ui.View<Msg>, s: App, list: ChangeList, items: [LogItem], at: u64, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let item = items[at]
+    let info = list.changes[item.rows[0]]
+    let said = day_said(loc, info.updated_at, s.now, s.inbox.zone)
+    if at > 0 && items[at - 1].day != item.day { v.col("day/${item.day}", ui.Box { pad: insets(0.0, 16.0, 0.0, 0.0) }) { v => seven.log_head(mut v, look, "day", capital(said), true) } } else if at > 0 && items[at - 1].kind is .Large && !(item.kind is .Hood) { seven.log_head(mut v, look, "also/${item.day}", i18n.fmt(loc, .ChangesLogAlso, [("day", said)]), false) }
+    match item.kind {
+        .Large => log_highlights(mut v, s, list, item.rows, width)
+        .Entry => log_change(mut v, s, info, width)
+        .Plain => seven.log_lane(mut v, look, "change/${info.id}", info.name(), "", log_note(s, info), false, .Changes(.Open(info.id.clone())))
+        .Hood => v.col("hood/${item.day}", ui.Box {}) { v =>
+            seven.log_head(mut v, look, "name", i18n.t(loc, .ChangesLogHood), false)
+            let key = "hood/${item.day}"
+            let all = item.rows.len() <= HOOD_MOST + 1 || has(s.changes.log.unfolded, key) || std.text.trim(s.changes.log.query.value).len() > 0
+            let shown = if all { item.rows.len() } else { HOOD_MOST }
+            log_lanes(mut v, s, list, item.rows.view_of()[..shown], true)
+            if !all { v.row("rest", ui.Box { pad: insets(10.0, 4.0, 0.0, 0.0) }) { v => seven.log_link(mut v, look, "turn", i18n.plural(loc, .ChangesLogHoodMore, item.rows.len() - shown), .Changes(.Log(.Fold(key)))) } }
+        }
+    }
+}
+
+/// Who asked for it, and when it landed.
+priv fn log_note(s: App, info: ChangeInfo) -> str {
+    let time = time_of_day(info.updated_at, s.inbox.zone)
+    if info.entry is .Some(entry) && entry.who.len() > 0 { "${entry.who} · ${time}" } else { "${info.author} · ${time}" }
+}
+
+/// Two parts next to each other where there is room, and below each other where there isn't.
+priv fn log_next(mut v: ui.View<Msg>, key: str, both: bool, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    if both { v.row(key, ui.Box { gap }) { v => body(mut v) } } else { v.col(key, ui.Box { gap }) { v => body(mut v) } }
+}
+
+// -- What needs someone -----------------------------------------------------------------------
+
+/// What went wrong, with everything that it is about, and what to do about it.
+priv fn log_problem(mut v: ui.View<Msg>, s: App, list: ChangeList, rows: [u64], width: f32) {
+    let look = s.look.own
+    let on = look.card
+    let loc = s.locale
+    let info = list.changes[rows[0]]
+    let (words, hue): (i18n.Key, seven.Hue) = match info.status { .Ready => (.ChangesNeedsDayReady, .Orange), .Blocked => (.ChangesNeedsDayBlocked, .Orange), _ => if info.undone_by.len() > 0 { (.ChangesNeedsDayUndone, .Red) } else { (.ChangesNeedsDayBroken, .Red) } }
+    let one = rows.len() == 1
+    v.col("needs/${info.id}", ui.Box { w: .Fixed(width), gap: 12.0, pad: ui.Insets.all(20.0), style: v.style(ui.Style { bg: .Some(on.fill), radius: look.round(seven.BASE_RADIUS), border_w: seven.HAIRLINE, border: .Some(look.card_edge) }) }) { v =>
+        v.col("say", ui.Box { gap: 4.0 }) { v =>
+            v.row("when", ui.Box { gap: 8.0 }) { v =>
+                seven.words(mut v, "what", i18n.t(loc, words), .BodyStrong, look.tone(hue).text)
+                seven.words(mut v, "time", when(loc, info.updated_at, s.now, s.inbox.zone), .Body, on.third)
+            }
+            seven.paragraph(mut v, "title", if one { info.name() } else { s.went_wrong(info) }, .DialogTitle, on.ink)
+            if one { seven.paragraph(mut v, "why", s.went_wrong(info), .Message, on.second) }
+        }
+        if !one { v.col("all", ui.Box {}) { v => log_lanes(mut v, s, list, rows, false) } }
+        v.row("acts", ui.Box { gap: 8.0 }) { v =>
+            if info.status is .Ready { seven.button(mut v, look, on, "look", i18n.t(loc, .ChangesNeedsLook), seven.Button { kind: .Solid }, .Some(.Changes(.Open(info.id.clone())))) } else {
+                seven.button(mut v, look, on, "fix", i18n.t(loc, .ChangesNeedsFix), seven.Button { kind: .Solid }, .Some(.Changes(.Log(.Fix(info.id.clone())))))
+                seven.button(mut v, look, on, "issue", i18n.t(loc, .ChangesNeedsIssue), seven.Button {}, .Some(.Changes(.Log(.Report(info.id.clone())))))
+                seven.button(mut v, look, on, "look", i18n.t(loc, .ChangesFailedLog), seven.Button { kind: .Ghost }, .Some(.Changes(.Look(info.id.clone(), .Checks))))
+            }
+        }
+    }
+}
+
+// -- What is shown large ----------------------------------------------------------------------
+
+/// The best change of the day, and the next two below it.
+priv fn log_highlights(mut v: ui.View<Msg>, s: App, list: ChangeList, rows: [u64], width: f32) {
+    let first = list.changes[rows[0]]
+    log_highlight(mut v, s, first, width, true)
+    let pair = rows.len() == 3 && width >= LOG_PAIR
+    // One that is alone takes the whole width, because half of a row would look as if something were missing.
+    if pair { v.row("others", ui.Box { gap: LOG_COLUMN }) { v => for at in rows[1..] { log_highlight(mut v, s, list.changes[at], (width - LOG_COLUMN) / 2.0, false) } } } else { for at in rows[1..] { log_highlight(mut v, s, list.changes[at], width, width >= LOG_PAIR) } }
+}
+
+priv fn log_highlight(mut v: ui.View<Msg>, s: App, info: ChangeInfo, width: f32, lead: bool) {
+    let .Some(entry) = info.entry else { return }
+    let at = s.changes.log.look_of(info.id).step
+    seven.highlight(mut v, s.look.own, "large/${info.id}", highlight_of(s, info, at), width, lead, { act => .Changes(.Log(.Highlight(info.id.clone(), act))) }) { v, room =>
+        log_facts(mut v, s, info, entry, 0, room)
+        log_foot(mut v, s, info)
+    }
+}
+
+priv fn highlight_of(s: App, info: ChangeInfo, at: u64) -> seven.Highlight {
+    let steps = info.steps()
+    let shown = std.num.min(at, steps.len().saturating_sub(1))
+    let named = info.entry is .Some(entry) && entry.spotlight.len() > 0
+    let told = [seven.SpotlightStep { title: if x.before && (named || steps.len() == 1) { i18n.t(s.locale, .ChangesHighlightCompare) } else { x.title }, text: if x.before && named { i18n.t(s.locale, .ChangesHighlightCompareText) } else { x.text } } for x in steps]
+    let loaded = s.media.image_of(log_picture(info.id, steps[shown].which))
+    seven.Highlight { name: info.name(), note: log_note(s, info), steps: told, at: shown, stage: stage_of(s, info, steps[shown]), glow: if loaded is .Some(x) { x.glow } else { .None }, open: has(s.changes.log.unfolded, info.id) }
+}
+
+/// What the step shows now: a picture of its film, or the line where it is.
+priv fn stage_of(s: App, info: ChangeInfo, step: ShownStep) -> seven.Stage {
+    let .Some(now) = s.media.image_of(log_picture(info.id, step.which)) else { return seven.Stage {} }
+    let moves = s.moving_step() is .Some((other, own)) && other.id == info.id && own.which == step.which
+    let film = s.spotlights.film
+    let plays = moves && media_kind(step.media) == "film"
+    let base = seven.Stage { now: .Some(if plays { film.picture(now.local_path) ?? now.image } else { now.image }), natural: size_in(.Some(now)), playing: if plays { .Some(!film.still) } else { .None } }
+    if s.compared(info, step) is .Some(before) { return seven.Stage { before: .Some(before.image), before_natural: size_in(.Some(before)), cut: .Some(if !moves { 0.5 } else if s.changes.log.held is .Some(at) { at } else { seven.sweep(s.changes.log.swept) }), ..base } }
+    base
+}
+
+/// The step that has the whole window.
+pub fn log_large(mut v: ui.View<Msg>, s: App) {
+    let .Some((change, at)) = s.changes.log.watching else { return }
+    let .Some((info, _)) = s.moving_step() else { return }
+    let all = s.large_steps()
+    let place = (all.find_index({ x => x.0 == change && x.1 == at }) ?? 0) + 1
+    let look = seven.Look.new(true, s.accent)
+    look.live = s.look.own.live
+    look.locale = s.locale
+    seven.highlight_large(mut v, look, "log-large", highlight_of(s, info, at), i18n.fmt(s.locale, .ChangesHighlightCount, [("at", "${place}"), ("all", "${all.len()}")]), ui.Size { w: v.vp().w, h: v.vp().h }) { act => .Changes(.Log(.Highlight(info.id.clone(), act))) }
+}
+
+// -- A change in a row ------------------------------------------------------------------------
+
+priv fn log_change(mut v: ui.View<Msg>, s: App, info: ChangeInfo, width: f32) {
+    let .Some(entry) = info.entry else { return }
+    let open = has(s.changes.log.unfolded, info.id)
+    let room = width - 24.0
+    v.col("change/${info.id}", ui.Box {}) { v =>
+        seven.log_lane(mut v, s.look.own, "turn", entry.title, if entry.now.len() > 0 { entry.now[0].text } else { "" }, log_note(s, info), open, .Changes(.Log(.Fold(info.id.clone()))))
+        if open { v.col("open", ui.Box { gap: 16.0, pad: insets(12.0, 8.0, 12.0, 20.0) }) { v =>
+            let seen = s.changes.log.look_of(info.id)
+            let point = std.num.min(entry.shown_point(seen.point), entry.now.len().saturating_sub(1))
+            if entry.audience is .People && entry.now.len() > 0 { log_pictures(mut v, s, info, entry, point, seen.cut, room) }
+            log_facts(mut v, s, info, entry, point, room)
+            log_foot(mut v, s, info)
+        } }
+    }
+}
+
+/// How it was, how it is, what triggered it, and how we know.
+priv fn log_facts(mut v: ui.View<Msg>, s: App, info: ChangeInfo, entry: ChangeEntry, point: u64, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let narrow = width < LOG_BOTH
+    let row = has(s.changes.log.unfolded, info.id) && !has(s.changes.log.large, info.id)
+    v.col("facts", ui.Box { gap: 10.0 }) { v =>
+        seven.log_fact(mut v, look, "before", i18n.t(loc, .UiChangeBefore), narrow) { v => seven.paragraph(mut v, "text", if entry.before is .Some(before) { before.text } else { i18n.t(loc, .ChangesEntryNew) }, .Body, on.ink) }
+        if entry.now.len() > 0 { seven.log_fact(mut v, look, "now", i18n.t(loc, .UiChangeNow), narrow) { v => for i in 0..entry.now.len() {
+            // Pressing one shows its picture above.
+            if row && entry.now.len() > 1 && entry.now[i].media.len() > 0 { v.row_ix(i, ui.Box {}) { v => seven.log_point(mut v, look, "point", entry.now[i].text, i == point, .Changes(.Log(.Point(info.id.clone(), i)))) } } else { v.row_ix(i, ui.Box {}) { v => seven.paragraph(mut v, "text", entry.now[i].text, .Body, on.ink) } }
+        } } }
+        seven.log_fact(mut v, look, "why", i18n.t(loc, .ChangesEntryWhy), narrow) { v =>
+            seven.paragraph(mut v, "text", "${entry.words} (${entry.who})", .Body, on.ink)
+            if is_web_page(entry.link) { v.row("link", ui.Box {}) { v => seven.log_link(mut v, look, "see", i18n.t(loc, .ChangesEntrySource), .OpenUrl(entry.link.clone())) } }
+        }
+        seven.log_fact(mut v, look, "known", i18n.t(loc, .ChangesEntryKnown), narrow) { v => for i in 0..entry.tried.len() { v.col("tried/${i}", ui.Box { gap: 4.0 }) { v =>
+            let tried = entry.tried[i]
+            let words: i18n.Key = match tried.kind() { "video" => .ChangesEntryWatch, "image" => .ChangesEntryPicture, _ => .ChangesFailedLog }
+            seven.paragraph(mut v, "text", tried.label, .Body, on.ink)
+            v.row("open", ui.Box {}) { v => seven.button(mut v, look, on, "see", i18n.t(loc, words), seven.Button { size: .Small, icon: .Some(match tried.kind() { "video" => .Play, "image" => .Image, _ => .File }) }, .Some(open_media(log_picture(info.id, "tried-${i}"), tried.label, tried.url))) }
+        } } }
+    }
+}
+
+/// Before and now next to each other, or in one large picture with a line to drag. What is new has only a now.
+priv fn log_pictures(mut v: ui.View<Msg>, s: App, info: ChangeInfo, entry: ChangeEntry, point: u64, cut: Option<f32>, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let now = entry.now[point]
+    let .Some(before) = entry.before else { return log_shown(mut v, s, info, "${point}", now, width, entry.now.len() == 1, .None) }
+    let compares = media_kind(before.media) == "image" && media_kind(now.media) == "image"
+    if cut is .Some(part) && compares {
+        let (old, new) = (s.media.image_of(log_picture(info.id, "before")), s.media.image_of(log_picture(info.id, "${point}")))
+        let shape = seven.Compare { before: image_in(old), now: image_in(new), natural: size_in(new), before_natural: size_in(old), cut: part }
+        return seven.compare(mut v, look, "compare", shape, width, .Changes(.Log(.Cut(info.id.clone(), .None)))) { x => .Changes(.Log(.Cut(info.id.clone(), .Some(x)))) }
+    }
+    let one = if width >= LOG_BOTH { (width - LOG_COLUMN) / 2.0 } else { width }
+    log_next(mut v, "pictures", width >= LOG_BOTH, LOG_COLUMN) { v =>
+        v.col("before", ui.Box { w: .Fixed(one), gap: 8.0 }) { v =>
+            seven.words(mut v, "name", i18n.t(loc, .UiChangeBefore), .BodyStrong, on.second)
+            log_shown(mut v, s, info, "before", before, one, true, if compares { .Some(.Changes(.Log(.Cut(info.id.clone(), .Some(0.5))))) } else { .None })
+        }
+        v.col("now", ui.Box { w: .Fixed(one), gap: 8.0 }) { v =>
+            seven.words(mut v, "name", i18n.t(loc, .UiChangeNow), .BodyStrong, on.ink)
+            log_shown(mut v, s, info, "${point}", now, one, entry.now.len() == 1, if compares { .Some(.Changes(.Log(.Cut(info.id.clone(), .Some(0.5))))) } else { .None })
+        }
+    }
+}
+
+/// A picture or a film, and what it shows if `says`. Of several things that are different, the list below them says that.
+priv fn log_shown(mut v: ui.View<Msg>, s: App, info: ChangeInfo, which: str, shown: ChangeShown, width: f32, says: bool, move large: Option<Msg>) {
+    let look = s.look.own
+    let on = look.page
+    if shown.media.len() > 0 { log_image(mut v, s, info, which, shown, width, LOG_HIGH, move large) }
+    if says { seven.paragraph(mut v, "text", shown.text, .Body, on.second) }
+    if shown.media.len() == 0 && shown.missing.len() > 0 { seven.paragraph(mut v, "missing", i18n.fmt(s.locale, .ChangesEntryNoPicture, [("why", shown.missing.clone())]), .Meta, on.third) }
+}
+
+/// Pressing it shows it larger, unless `press` does something else.
+priv fn log_image(mut v: ui.View<Msg>, s: App, info: ChangeInfo, which: str, shown: ChangeShown, width: f32, high: f32, move press: Option<Msg>) {
+    let id = log_picture(info.id, which)
+    let kind = media_kind(shown.media)
+    if kind != "image" { return seven.media_card(mut v, s.look.own, "film", icon_of_kind(kind), hue_of_kind(kind), shown.text, kind_label(kind, s.locale), width, .Some(open_media(id, shown.text, shown.media))) }
+    let loaded = s.media.image_of(id)
+    let (w, h): (u64, u64) = if loaded is .Some(x) { (x.width, x.height) } else { (PICTURE_WIDE, PICTURE_HIGH) }
+    let act: Msg = if move press is .Some(own) { move own } else { .Attach(.Open { id, name: shown.text.clone(), kind: "image", url: shown.media.clone(), width: w, height: h }) }
+    seven.media_image(mut v, s.look.own, "image", shown.text, image_in(loaded), w, h, width, high, .Some(move act))
+}
+
+priv fn image_in(loaded: Option<LoadedImage>) -> Option<ui.ImageId> { if loaded is .Some(x) { .Some(x.image) } else { .None } }
+
+priv fn size_in(loaded: Option<LoadedImage>) -> ui.Size { if loaded is .Some(x) { ui.Size { w: x.width.to_f32(), h: x.height.to_f32() } } else { ui.Size { w: PICTURE_WIDE.to_f32(), h: PICTURE_HIGH.to_f32() } } }
+
+priv fn open_media(id: str, name: str, url: str) -> Msg { .Attach(.Open { id: id.clone(), name: name.clone(), kind: media_kind(url), url: url.clone() }) }
+
+/// What a person can do with something that landed.
+priv fn log_foot(mut v: ui.View<Msg>, s: App, info: ChangeInfo) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    v.row("foot", ui.Box { gap: 16.0, align: .Center }) { v =>
+        if s.has_issues() { seven.log_link(mut v, look, "doubt", i18n.t(loc, .ChangesEntryDoubt), .Changes(.Log(.Doubt(info.id.clone())))) }
+        seven.log_link(mut v, look, "code", i18n.t(loc, .ChangesEntryCode), .Changes(.Look(info.id.clone(), .Code)))
+        if info.status is .Checking | .Fixing { seven.quiet_button(mut v, look, on, "checks", info.status.name(loc), true, .None) }
+    }
+}
+
+/// Changes in one line each, which lead to all that is known about them.
+priv fn log_lanes(mut v: ui.View<Msg>, s: App, list: ChangeList, rows: [u64], today: bool) {
+    for at in rows {
+        let info = list.changes[at]
+        seven.change_lane(mut v, s.look.own, "change/${info.id}", seven.ChangeLane { title: info.name(), face: .Some(s.face(info.author)), note: if today { time_of_day(info.updated_at, s.inbox.zone) } else { when_came(info.updated_at, s.now, s.inbox.zone) } }, .Changes(.Open(info.id.clone())))
+    }
+}
+
+/// The same, once someone wants to see them.
+priv fn log_fold(mut v: ui.View<Msg>, s: App, list: ChangeList, key: str, words: str, rows: [u64]) {
+    let open = has(s.changes.log.unfolded, key) || std.text.trim(s.changes.log.query.value).len() > 0
+    v.col(key, ui.Box { gap: 4.0 }) { v =>
+        v.row("fold", ui.Box { pad: sides(12.0, 0.0) }) { v =>
+            seven.log_link(mut v, s.look.own, "turn", words, .Changes(.Log(.Fold(key.clone()))))
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        }
+        if open { log_lanes(mut v, s, list, rows, false) }
+    }
+}

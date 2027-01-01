@@ -1,0 +1,769 @@
+namespace voice.client
+
+// ============================================================================
+// Constants & Configuration
+// ============================================================================
+
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const FRAME_MS: u32 = 20u32
+pub const FRAME_SAMPLES: u32 = 960u32
+pub const OPUS_PAYLOAD_TYPE: u8 = 111u8
+
+pub const DEFAULT_BITRATE_BPS: i32 = 48000i32
+pub const DEFAULT_PACKET_LOSS_PERC: i32 = 10i32
+pub const VAD_ENERGY_DBFS_THRESHOLD: f64 = -45.0f64
+pub const VAD_HANGOVER_FRAMES: u32 = 15u32
+pub const JITTER_MIN_DEPTH_FRAMES: u32 = 1u32
+pub const JITTER_MAX_DEPTH_FRAMES: u32 = 8u32
+pub const JITTER_BUFFER_CAP: u64 = 16u64
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = voice.proto.MAX_UDP_DATAGRAM_BYTES
+pub const MAX_CLIENT_MEDIA_DATAGRAM_BYTES: u64 = voice.client.turn_client.MAX_CLIENT_MEDIA_DATAGRAM_BYTES
+pub const DEFAULT_AI_AZIMUTH_DEG: f64 = 45.0f64
+pub const DEFAULT_DRED_DURATION_10MS: i32 = 20i32
+pub const DRED_MAX_RECOVERY_LOOKAHEAD: u16 = 10u16
+pub const BINAURAL_ITD_RING_LEN: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum ClientError {
+    NotConnected
+    InvalidChannels { channels: u8 }
+    Ffi(voice.client.ffi.FfiError)
+    Proto(voice.proto.ProtoError)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VoiceClientConfig {
+    pub sample_rate: u32 = SAMPLE_RATE
+    pub channels: u8 = 1u8
+    pub bitrate_bps: i32 = DEFAULT_BITRATE_BPS
+    pub enable_dtx: bool = true
+    pub enable_inband_fec: bool = true
+    pub expected_packet_loss_perc: i32 = DEFAULT_PACKET_LOSS_PERC
+    pub vad_dbfs_threshold: f64 = VAD_ENERGY_DBFS_THRESHOLD
+    pub vad_threshold: f64 = 0.50f64
+    pub vad_hangover_frames: u32 = VAD_HANGOVER_FRAMES
+    pub enable_proximity_gate: bool = false
+    pub proximity_threshold: f64 = 0.66f64
+    pub enable_aec3: bool = true
+    pub enable_ns: bool = true
+    pub enable_neural_ns: bool = true
+    pub enable_agc2: bool = false
+    pub stream_delay_ms: i32 = 20i32
+    pub dred_duration_10ms: i32 = DEFAULT_DRED_DURATION_10MS
+    pub enable_turn_ext: bool = true
+    pub ai_default_azimuth_deg: f64 = DEFAULT_AI_AZIMUTH_DEG
+    pub voice_profile: voice.dsp.VoiceProfile = voice.dsp.VoiceProfile.Studio
+    pub enable_rx_loudness_leveling: bool = true
+    pub rx_target_lufs: f64 = -18.0f64
+    pub enable_cng: bool = true
+}
+
+// ============================================================================
+// Command API & Telemetry Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum InputSource {
+    Microphone { device_id: str }
+    SyntheticTone { freq_hz: u32 }
+    ExternalPcm
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Join {
+        channel_id: str
+        ssrc: u32
+        dave_epoch: u32
+        key: [u8; 32]
+    }
+    Leave
+    SetMute { muted: bool }
+    SetDeafen { deafened: bool }
+    SetInputSource { source: InputSource }
+}
+
+@derive(Copy, Show)
+pub enum TelemetryEvent {
+    SpeakingChanged {
+        ssrc: u32
+        speaking: bool
+        rms_dbfs: f64
+    }
+    AudioLevel {
+        ssrc: u32
+        rms: f64
+        dbfs: f64
+    }
+    NetworkStats {
+        rtt_ms: f64
+        jitter_ms: f64
+        packet_loss_pct: f64
+    }
+    DtxStats {
+        frames_encoded: u64
+        dtx_frames_skipped: u64
+        bandwidth_reduction_pct: f64
+    }
+    StateChanged {
+        connected: bool
+        muted: bool
+        deafened: bool
+    }
+}
+
+@derive(Show)
+pub struct TelemetrySnapshot {
+    pub connected: bool
+    pub muted: bool
+    pub deafened: bool
+    pub local_speaking: bool
+    pub local_rms_dbfs: f64
+    pub rtt_ms: f64
+    pub jitter_ms: f64
+    pub packet_loss_pct: f64
+    pub frames_captured: u64
+    pub frames_encoded: u64
+    pub dtx_frames_skipped: u64
+    pub muted_frames_skipped: u64
+    pub tx_bytes: u64
+    pub rx_packets: u64
+    pub rx_packets_lost: u64
+    pub fec_recovered_frames: u64
+    pub dred_recovered_frames: u64
+    pub plc_frames: u64
+    pub decrypt_failures: u64
+    pub active_speakers: u64
+    pub dave_epoch: u32
+    pub prev_epoch_rx_packets: u64
+    pub sonora_capture_frames_10ms: u64
+    pub sonora_render_frames_10ms: u64
+    pub pmtu_clamped_packets: u64
+}
+
+@derive(Eq, Show)
+pub struct EncodedMediaPacket {
+    pub seq: u16
+    pub timestamp: u32
+    pub datagram: Vec<u8>
+    pub opus_bytes: u64
+    pub is_dtx: bool
+}
+
+// ============================================================================
+// Headless VoiceClient Engine
+// ============================================================================
+
+@derive(Copy, Show)
+priv struct SpeakerSpatialConfig {
+    ssrc: u32
+    is_ai: bool
+    azimuth_deg: f64
+}
+
+pub linear struct VoiceClient {
+    pub config: VoiceClientConfig
+    encoder: voice.client.ffi.OpusEncoder
+    sonora: Vec<voice.client.ffi.SonoraProcessor>
+    gtcrn: Vec<voice.client.ffi.GtcrnDenoiser>
+    ten_vad: Vec<voice.client.ffi.TenVad>
+    neural_ns_bypass: bool
+    studio_dsp: voice.dsp.StudioVoiceChain
+    drr_proximity: voice.dsp.DrrProximity
+    personal_vad: voice.voiceprint.PersonalVad
+    enroller: voice.voiceprint.Enroller
+    turn_fsm: voice.turn_fsm.TurnFsm
+    last_vad_prob: f64
+    last_vad_open: bool
+    last_proximity: f64
+    last_speaker_class: voice.voiceprint.SpeakerClass
+    last_speaker_sim: f64
+    cng_lfsr: u32
+    cng_lp: f64
+    cng_gain: f64
+    active_dred_duration_10ms: i32
+    connected: bool
+    channel_id: str
+    local_ssrc: u32
+    dave_epoch: u32
+    local_sender_slot: voice.dave.SenderKeySlot
+    current_senders: Vec<voice.dave.SenderKeySlot>
+    previous_epoch: u32
+    previous_expires_at_ms: u64
+    previous_senders: Vec<voice.dave.SenderKeySlot>
+    active_turn_id: u32
+    active_addressee: u32
+    muted: bool
+    deafened: bool
+    input_source: InputSource
+    next_tx_seq: u16
+    next_tx_ts: u32
+    local_speaking: bool
+    local_rms_dbfs: f64
+    noise_floor_dbfs: f64
+    vad_onset_frames: u32
+    vad_hangover_left: u32
+    talkspurt_start: bool
+    rtt_ms: f64
+    frames_captured: u64
+    frames_encoded: u64
+    dtx_frames_skipped: u64
+    muted_frames_skipped: u64
+    tx_bytes: u64
+    decrypt_failures: u64
+    prev_epoch_rx_packets: u64
+    sonora_capture_frames_10ms: u64
+    sonora_render_frames_10ms: u64
+    pmtu_clamped_packets: u64
+    spatial_configs: Vec<SpeakerSpatialConfig>
+    speakers: Vec<SpeakerStream>
+    telemetry: Vec<TelemetryEvent>
+}
+
+pub fn VoiceClient.create(
+    config: VoiceClientConfig,
+) -> VoiceClient needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    if config.channels != 1u8 && config.channels != 2u8 {
+        fail ClientError.InvalidChannels { channels: config.channels }
+    }
+    try {
+        voice.client.ffi.init_sodium()?
+    } catch {
+        e => fail ClientError.Ffi(e)
+    }
+    let encoder = try {
+        voice.client.ffi.OpusEncoder.create(
+            config.sample_rate,
+            config.channels,
+            voice.client.ffi.OPUS_APPLICATION_VOIP,
+        )?
+    } catch {
+        e => fail ClientError.Ffi(e)
+    }
+    try {
+        voice.client.ffi.OpusEncoder.configure_voice(
+            encoder,
+            voice.client.ffi.OpusVoiceOptions {
+                bitrate_bps: config.bitrate_bps,
+                dtx: config.enable_dtx,
+                inband_fec: config.enable_inband_fec,
+                packet_loss_perc: config.expected_packet_loss_perc,
+            },
+        )?
+    } catch {
+        e => {
+            voice.client.ffi.OpusEncoder.destroy(move encoder)
+            fail ClientError.Ffi(e)
+        }
+    }
+
+    let active_dred: i32 = 0i32
+    if config.dred_duration_10ms > 0i32 {
+        let dred_res = try voice.client.ffi.OpusEncoder.set_dred_duration(encoder, config.dred_duration_10ms)
+        if dred_res is .Ok(_) {
+            active_dred = config.dred_duration_10ms
+        }
+    }
+
+    let gtcrn_list: Vec<voice.client.ffi.GtcrnDenoiser> = if config.enable_ns && config.enable_neural_ns && config.channels == 1u8 && config.sample_rate == SAMPLE_RATE {
+        match voice.client.ffi.GtcrnDenoiser.create("") {
+            .Some(g) => {
+                let gx: Vec<voice.client.ffi.GtcrnDenoiser> = []
+                gx.push(move g)
+                move gx
+            }
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let effective_classical_ns = config.enable_ns && gtcrn_list.is_empty()
+
+    let ten_vad_list: Vec<voice.client.ffi.TenVad> = if config.channels == 1u8 && config.sample_rate == SAMPLE_RATE {
+        match voice.client.ffi.TenVad.create(config.vad_threshold) {
+            .Some(v) => {
+                let vx: Vec<voice.client.ffi.TenVad> = []
+                vx.push(move v)
+                move vx
+            }
+            .None => [],
+        }
+    } else {
+        []
+    }
+
+    let sonora_list: Vec<voice.client.ffi.SonoraProcessor> = if config.enable_aec3 || effective_classical_ns || config.enable_agc2 {
+        let sp = try {
+            voice.client.ffi.SonoraProcessor.create(
+                config.sample_rate,
+                config.channels,
+                voice.client.ffi.SonoraOptions {
+                    enable_aec3: config.enable_aec3,
+                    enable_ns: effective_classical_ns,
+                    enable_agc2: config.enable_agc2,
+                },
+            )?
+        } catch {
+            e => {
+                for v in move ten_vad_list {
+                    voice.client.ffi.TenVad.destroy(move v)
+                }
+                for g in move gtcrn_list {
+                    voice.client.ffi.GtcrnDenoiser.destroy(move g)
+                }
+                voice.client.ffi.OpusEncoder.destroy(move encoder)
+                fail ClientError.Ffi(e)
+            }
+        }
+        let xs: Vec<voice.client.ffi.SonoraProcessor> = []
+        xs.push(move sp)
+        move xs
+    } else {
+        []
+    }
+
+    VoiceClient {
+        config,
+        encoder,
+        sonora: move sonora_list,
+        gtcrn: move gtcrn_list,
+        ten_vad: move ten_vad_list,
+        neural_ns_bypass: false,
+        studio_dsp: voice.dsp.StudioVoiceChain.new(config.sample_rate, config.voice_profile),
+        drr_proximity: voice.dsp.DrrProximity.new(config.sample_rate),
+        personal_vad: voice.voiceprint.PersonalVad.new(),
+        enroller: voice.voiceprint.Enroller.new(voice.voiceprint.ENROLL_TARGET_FRAMES),
+        turn_fsm: voice.turn_fsm.TurnFsm.new(voice.turn_fsm.TurnConfig.for_preset(.Balanced)),
+        last_vad_prob: 0.0f64,
+        last_vad_open: false,
+        last_proximity: 0.0f64,
+        last_speaker_class: .Silence,
+        last_speaker_sim: 0.0f64,
+        cng_lfsr: 0xACE1u32,
+        cng_lp: 0.0f64,
+        cng_gain: 0.0f64,
+        active_dred_duration_10ms: active_dred,
+        connected: false,
+        channel_id: "",
+        local_ssrc: 0u32,
+        dave_epoch: 1u32,
+        local_sender_slot: voice.dave.SenderKeySlot {
+            leaf_index: 0u32,
+            ssrc: 0u32,
+            epoch: 1u32,
+            sender_key: [0u8; 32],
+            base_nonce: [0u8; 12],
+            expires_at_ms: 0u64,
+        },
+        current_senders: [],
+        previous_epoch: 0u32,
+        previous_expires_at_ms: 0u64,
+        previous_senders: [],
+        active_turn_id: 0u32,
+        active_addressee: 0u32,
+        muted: false,
+        deafened: false,
+        input_source: InputSource.ExternalPcm,
+        next_tx_seq: 1u16,
+        next_tx_ts: 0u32,
+        local_speaking: false,
+        local_rms_dbfs: -96.0f64,
+        noise_floor_dbfs: -60.0f64,
+        vad_onset_frames: 0u32,
+        vad_hangover_left: 0u32,
+        talkspurt_start: true,
+        rtt_ms: 0.0f64,
+        frames_captured: 0u64,
+        frames_encoded: 0u64,
+        dtx_frames_skipped: 0u64,
+        muted_frames_skipped: 0u64,
+        tx_bytes: 0u64,
+        decrypt_failures: 0u64,
+        prev_epoch_rx_packets: 0u64,
+        sonora_capture_frames_10ms: 0u64,
+        sonora_render_frames_10ms: 0u64,
+        pmtu_clamped_packets: 0u64,
+        spatial_configs: [],
+        speakers: [],
+        telemetry: [],
+    }
+}
+
+pub fn VoiceClient.destroy(move c: VoiceClient) needs { voice.client.ffi.VoiceNativeFfi } {
+    let VoiceClient { encoder, sonora, gtcrn, ten_vad, speakers, .. } = move c
+    for s in move speakers {
+        speaker_stream_destroy(move s)
+    }
+    for v in move ten_vad {
+        voice.client.ffi.TenVad.destroy(move v)
+    }
+    for g in move gtcrn {
+        voice.client.ffi.GtcrnDenoiser.destroy(move g)
+    }
+    for sp in move sonora {
+        voice.client.ffi.SonoraProcessor.destroy(move sp)
+    }
+    voice.client.ffi.OpusEncoder.destroy(move encoder)
+}
+
+// ----------------------------------------------------------------------------
+// Command API & DAVE Per-Leaf Sender Key Management
+// ----------------------------------------------------------------------------
+
+priv fn upsert_sender_slot(mut list: Vec<voice.dave.SenderKeySlot>, slot: voice.dave.SenderKeySlot) {
+    for i in 0..list.len() {
+        if list[i].ssrc == slot.ssrc {
+            list[i] = slot
+            return
+        }
+    }
+    list.push(slot)
+}
+
+pub fn VoiceClient.join(
+    mut c: VoiceClient,
+    channel_id: str,
+    ssrc: u32,
+    dave_epoch: u32,
+    key: [u8; 32],
+) {
+    c.connected = true
+    c.channel_id = channel_id.clone()
+    c.local_ssrc = ssrc
+    c.dave_epoch = dave_epoch
+    let local_slot = voice.dave.SenderKeySlot {
+        leaf_index: 0u32,
+        ssrc,
+        epoch: dave_epoch,
+        sender_key: key,
+        base_nonce: [0u8; 12],
+        expires_at_ms: 0u64,
+    }
+    c.local_sender_slot = local_slot
+    c.current_senders = []
+    c.current_senders.push(local_slot)
+    c.previous_epoch = 0u32
+    c.previous_expires_at_ms = 0u64
+    c.previous_senders = []
+    c.talkspurt_start = true
+    c.telemetry.push(TelemetryEvent.StateChanged {
+        connected: c.connected,
+        muted: c.muted,
+        deafened: c.deafened,
+    })
+}
+
+/// Whether we're already in the room with this SSRC and key, as after resuming a broken connection.
+/// Joining again would start the packet counters over and repeat nonces.
+pub fn VoiceClient.is_member(c: VoiceClient, ssrc: u32, key: [u8; 32]) -> bool {
+    c.connected && c.local_ssrc == ssrc && c.local_sender_slot.sender_key == key
+}
+
+pub fn VoiceClient.ssrc(c: VoiceClient) -> u32 { c.local_ssrc }
+
+/// Registers or updates a remote peer's `SenderKeySlot` in the active epoch.
+pub fn VoiceClient.install_peer_sender_key(
+    mut c: VoiceClient,
+    ssrc: u32,
+    epoch: u32,
+    sender_key: [u8; 32],
+    base_nonce: [u8; 12],
+) {
+    let slot = voice.dave.SenderKeySlot {
+        leaf_index: 0u32,
+        ssrc,
+        epoch,
+        sender_key,
+        base_nonce,
+        expires_at_ms: 0u64,
+    }
+    if epoch == c.dave_epoch {
+        upsert_sender_slot(mut c.current_senders, slot)
+    } else if c.previous_epoch != 0u32 && epoch == c.previous_epoch {
+        upsert_sender_slot(mut c.previous_senders, slot)
+    }
+}
+
+/// Synchronizes per-leaf sender keys and dual-epoch grace window from `voice.dave.Group`.
+pub fn VoiceClient.install_dave_group(
+    mut c: VoiceClient,
+    grp: voice.dave.Group,
+    now_ms: u64,
+    grace_window_ms: u64,
+) {
+    if c.connected && c.dave_epoch != grp.epoch {
+        let prev: Vec<voice.dave.SenderKeySlot> = Vec.with_capacity<voice.dave.SenderKeySlot>(c.current_senders.len())
+        for s in c.current_senders {
+            prev.push(voice.dave.SenderKeySlot {
+                leaf_index: s.leaf_index,
+                ssrc: s.ssrc,
+                epoch: s.epoch,
+                sender_key: s.sender_key,
+                base_nonce: s.base_nonce,
+                expires_at_ms: now_ms + grace_window_ms,
+            })
+        }
+        c.previous_epoch = c.dave_epoch
+        c.previous_expires_at_ms = now_ms + grace_window_ms
+        c.previous_senders = prev
+    } else if !c.connected {
+        c.previous_epoch = 0u32
+        c.previous_expires_at_ms = 0u64
+        c.previous_senders = []
+    }
+    c.dave_epoch = grp.epoch
+    c.local_sender_slot = grp.local_sender_slot
+    c.current_senders = grp.sender_keys()
+}
+
+pub fn VoiceClient.clear_grace_window(mut c: VoiceClient) {
+    c.previous_epoch = 0u32
+    c.previous_expires_at_ms = 0u64
+    c.previous_senders = []
+}
+
+/// Sets per-SSRC turn metadata (`turn_id`, `addressee`) carried in RTP extensions and
+/// authenticated in DAVE SFrame AAD v2.
+pub fn VoiceClient.set_turn_context(mut c: VoiceClient, turn_id: u32, addressee: u32) {
+    c.active_turn_id = turn_id
+    c.active_addressee = addressee
+}
+
+/// Configures client-side binaural spatial panning for a remote SSRC
+/// (`0.0°` centered for humans; `+45.0°` peripheral azimuth for AI SSRCs by default).
+pub fn VoiceClient.set_speaker_spatial(
+    mut c: VoiceClient,
+    ssrc: u32,
+    is_ai: bool,
+    azimuth_deg: f64,
+) {
+    let found = false
+    for i in 0..c.spatial_configs.len() {
+        if c.spatial_configs[i].ssrc == ssrc {
+            c.spatial_configs[i] = SpeakerSpatialConfig { ssrc, is_ai, azimuth_deg }
+            found = true
+        }
+    }
+    if !found {
+        c.spatial_configs.push(SpeakerSpatialConfig { ssrc, is_ai, azimuth_deg })
+    }
+    for i in 0..c.speakers.len() {
+        if c.speakers[i].ssrc == ssrc {
+            c.speakers[i].is_ai = is_ai
+            c.speakers[i].azimuth_deg = azimuth_deg
+        }
+    }
+}
+
+priv fn lookup_spatial_config(c: VoiceClient, ssrc: u32) -> (bool, f64) {
+    for sc in c.spatial_configs {
+        if sc.ssrc == ssrc {
+            return (sc.is_ai, sc.azimuth_deg)
+        }
+    }
+    (false, 0.0f64)
+}
+
+pub fn VoiceClient.leave(mut c: VoiceClient) needs { voice.client.ffi.VoiceNativeFfi } {
+    c.connected = false
+    c.channel_id = ""
+    c.local_speaking = false
+    c.vad_hangover_left = 0u32
+    for s in move std.mem.take(mut c.speakers) {
+        speaker_stream_destroy(move s)
+    }
+    c.telemetry.push(TelemetryEvent.StateChanged {
+        connected: c.connected,
+        muted: c.muted,
+        deafened: c.deafened,
+    })
+}
+
+pub fn VoiceClient.set_mute(mut c: VoiceClient, muted: bool) {
+    c.muted = muted
+    if muted && c.local_speaking {
+        c.local_speaking = false
+        c.vad_hangover_left = 0u32
+        c.telemetry.push(TelemetryEvent.SpeakingChanged {
+            ssrc: c.local_ssrc,
+            speaking: false,
+            rms_dbfs: -96.0f64,
+        })
+    }
+    c.telemetry.push(TelemetryEvent.StateChanged {
+        connected: c.connected,
+        muted: c.muted,
+        deafened: c.deafened,
+    })
+}
+
+pub fn VoiceClient.set_deafen(mut c: VoiceClient, deafened: bool) {
+    c.deafened = deafened
+    c.telemetry.push(TelemetryEvent.StateChanged {
+        connected: c.connected,
+        muted: c.muted,
+        deafened: c.deafened,
+    })
+}
+
+pub fn VoiceClient.set_voice_profile(mut c: VoiceClient, profile: voice.dsp.VoiceProfile) {
+    c.config.voice_profile = profile
+    c.studio_dsp.set_profile(profile)
+}
+
+pub fn VoiceClient.set_stream_delay_ms(mut c: VoiceClient, delay_ms: i32) {
+    c.config.stream_delay_ms = std.num.clamp<i32>(delay_ms, 0i32, 250i32)
+}
+
+pub fn VoiceClient.set_neural_ns_bypass(mut c: VoiceClient, bypass: bool) {
+    c.neural_ns_bypass = bypass
+}
+
+pub fn VoiceClient.set_bitrate_bps(mut c: VoiceClient, bitrate_bps: i32) needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let clamped = std.num.clamp<i32>(bitrate_bps, 16000i32, 128000i32)
+    c.config.bitrate_bps = clamped
+    try {
+        voice.client.ffi.OpusEncoder.set_bitrate(c.encoder, clamped)?
+    } catch {
+        e => fail ClientError.Ffi(e)
+    }
+}
+
+pub fn VoiceClient.local_rms_dbfs(c: VoiceClient) -> f64 {
+    c.local_rms_dbfs
+}
+
+pub fn VoiceClient.set_vad_threshold(mut c: VoiceClient, threshold: f64) {
+    let clamped = std.f64.clamp(threshold, 0.15f64, 0.85f64)
+    c.config.vad_threshold = clamped
+    c.turn_fsm.config.vad_open_threshold = clamped
+    c.turn_fsm.config.vad_close_threshold = std.f64.max(clamped * 0.65f64, 0.10f64)
+}
+
+pub fn VoiceClient.set_voiceprint(mut c: VoiceClient, raw: [f64], ignore_other: bool) {
+    let vp = voice.voiceprint.Voiceprint.from_vec(raw)
+    c.personal_vad.set_voiceprint(move vp)
+    c.personal_vad.set_enabled(ignore_other)
+}
+
+pub fn VoiceClient.set_ignore_other_voices(mut c: VoiceClient, ignore_other: bool) { c.personal_vad.set_enabled(ignore_other) }
+pub fn VoiceClient.start_enrollment(mut c: VoiceClient) { c.enroller.start() }
+pub fn VoiceClient.cancel_enrollment(mut c: VoiceClient) { c.enroller.cancel() }
+pub fn VoiceClient.enrollment_active(c: VoiceClient) -> bool { c.enroller.is_active() }
+pub fn VoiceClient.enrollment_progress(c: VoiceClient) -> f64 { c.enroller.progress() }
+
+pub fn VoiceClient.take_enrolled_voiceprint(mut c: VoiceClient) -> Option<Vec<f64>> {
+    if !c.enroller.is_complete() { return .None }
+    let .Some(vp) = c.enroller.finish() else { return .None }
+    let out = vp.vec.clone()
+    c.personal_vad.set_voiceprint(.Some(move vp))
+    .Some(out)
+}
+
+pub fn VoiceClient.set_barge_in_preset(mut c: VoiceClient, preset: voice.turn_fsm.BargeInPreset) { c.turn_fsm.set_preset(preset) }
+pub fn VoiceClient.last_vad_prob(c: VoiceClient) -> f64 { c.last_vad_prob }
+pub fn VoiceClient.last_vad_open(c: VoiceClient) -> bool { c.last_vad_open }
+pub fn VoiceClient.last_speaker_class(c: VoiceClient) -> voice.voiceprint.SpeakerClass { c.last_speaker_class }
+pub fn VoiceClient.last_speaker_sim(c: VoiceClient) -> f64 { c.last_speaker_sim }
+pub fn VoiceClient.set_studio_tuning(mut c: VoiceClient, tuning: voice.dsp.StudioTuning) { c.studio_dsp.set_tuning(tuning) }
+
+pub fn VoiceClient.set_proximity_gate(mut c: VoiceClient, enabled: bool, threshold: f64) {
+    c.config.enable_proximity_gate = enabled
+    c.config.proximity_threshold = std.f64.clamp(threshold, 0.35f64, 0.92f64)
+}
+
+pub fn VoiceClient.last_proximity(c: VoiceClient) -> f64 { c.last_proximity }
+pub fn VoiceClient.vad_neural_active(c: VoiceClient) -> bool { !c.ten_vad.is_empty() }
+
+pub fn VoiceClient.set_input_source(mut c: VoiceClient, move source: InputSource) {
+    c.input_source = move source
+}
+
+pub fn VoiceClient.apply_command(
+    mut c: VoiceClient,
+    move cmd: Command,
+) needs { voice.client.ffi.VoiceNativeFfi } {
+    match move cmd {
+        .Join { channel_id, ssrc, dave_epoch, key } => {
+            c.join(channel_id, ssrc, dave_epoch, key)
+        }
+        .Leave => c.leave(),
+        .SetMute { muted } => c.set_mute(muted),
+        .SetDeafen { deafened } => c.set_deafen(deafened),
+        .SetInputSource { source } => c.set_input_source(move source),
+    }
+}
+
+pub fn VoiceClient.record_rtt_ms(mut c: VoiceClient, rtt_ms: f64) {
+    c.rtt_ms = if c.rtt_ms <= 0.0f64 {
+        rtt_ms
+    } else {
+        c.rtt_ms * 0.75f64 + rtt_ms * 0.25f64
+    }
+    let snap = c.telemetry_snapshot()
+    c.telemetry.push(TelemetryEvent.NetworkStats {
+        rtt_ms: snap.rtt_ms,
+        jitter_ms: snap.jitter_ms,
+        packet_loss_pct: snap.packet_loss_pct,
+    })
+}
+
+pub fn VoiceClient.drain_telemetry(mut c: VoiceClient) -> Vec<TelemetryEvent> {
+    std.mem.take(mut c.telemetry)
+}
+
+pub fn VoiceClient.telemetry_snapshot(c: VoiceClient) -> TelemetrySnapshot {
+    let total_rx: u64 = 0u64
+    let total_lost: u64 = 0u64
+    let total_fec: u64 = 0u64
+    let total_dred: u64 = 0u64
+    let total_plc: u64 = 0u64
+    let max_jitter: f64 = 0.0f64
+    let active_speakers: u64 = 0u64
+    for s in c.speakers {
+        total_rx = total_rx + s.packets_rx
+        total_lost = total_lost + s.packets_lost
+        total_fec = total_fec + s.fec_recovered
+        total_dred = total_dred + s.dred_recovered
+        total_plc = total_plc + s.plc_generated
+        if s.jitter_ms > max_jitter {
+            max_jitter = s.jitter_ms
+        }
+        if s.speaking {
+            active_speakers = active_speakers + 1u64
+        }
+    }
+    let denom = total_rx + total_lost
+    let loss_pct = if denom == 0u64 {
+        0.0f64
+    } else {
+        (total_lost.to_f64() * 100.0f64) / denom.to_f64()
+    }
+    TelemetrySnapshot {
+        connected: c.connected,
+        muted: c.muted,
+        deafened: c.deafened,
+        local_speaking: c.local_speaking,
+        local_rms_dbfs: c.local_rms_dbfs,
+        rtt_ms: c.rtt_ms,
+        jitter_ms: max_jitter,
+        packet_loss_pct: loss_pct,
+        frames_captured: c.frames_captured,
+        frames_encoded: c.frames_encoded,
+        dtx_frames_skipped: c.dtx_frames_skipped,
+        muted_frames_skipped: c.muted_frames_skipped,
+        tx_bytes: c.tx_bytes,
+        rx_packets: total_rx,
+        rx_packets_lost: total_lost,
+        fec_recovered_frames: total_fec,
+        dred_recovered_frames: total_dred,
+        plc_frames: total_plc,
+        decrypt_failures: c.decrypt_failures,
+        active_speakers,
+        dave_epoch: c.dave_epoch,
+        prev_epoch_rx_packets: c.prev_epoch_rx_packets,
+        sonora_capture_frames_10ms: c.sonora_capture_frames_10ms,
+        sonora_render_frames_10ms: c.sonora_render_frames_10ms,
+        pmtu_clamped_packets: c.pmtu_clamped_packets,
+    }
+}

@@ -1,0 +1,89 @@
+/// The keys that work without a field. Single letters belong to the inbox and the issues, and C
+/// starts an issue anywhere: more of them would surprise a person who writes while no field has the keyboard.
+namespace desktop
+
+/// How long G waits for the key after it, and how long O still opens the last mention.
+priv const GOING: i64 = 1500
+priv const STILL_RECENT: i64 = 120_000
+
+pub fn is_macos() -> bool { std.os.target() is .MacOs }
+
+pub fn primary_mod_label(locale: i18n.Locale = .En) -> str { if is_macos() { "⌘" } else { i18n.t(locale, .ShortcutsCtrlMod) } }
+
+@derive(Copy)
+pub enum KeyAct {
+    /// G. The next key says which part of the inbox.
+    GoPrefix
+    /// Opens what the last notice was about.
+    Recent
+}
+
+fn char(ch: str) -> ui.KeyIn { .Char { ch: ch.byte(0).to_u32() } }
+
+/// Nothing is open over the page.
+pub fn App.menu_open(s: App) -> bool { !(s.menu is .None) || s.searching || !(s.deleting is .Nothing) || !(s.inviting is .Closed) || s.connect is .Some(_) || !(s.model_menu is .Closed) || !(s.inbox.menu is .None) || s.diagram is .Some(_) || s.reaction_picker.len() > 0 || s.person_card is .Some(_) || s.profiles.photo is .Some(_) || s.issues_cover() }
+
+/// On every page.
+pub fn global_keys(mut v: ui.View<Msg>, s: App) {
+    if s.menu_open() { return }
+    let cmd = ui.Mods { cmd: true }
+    if s.place == "Settings" { v.key(.Escape, ui.Mods {}, s.out_of_settings()) }
+    v.key(char("i"), cmd, .Go(INBOX_PLACE))
+    new_issue_keys(mut v, s)
+    if s.inbox.alert.len() > 0 && s.now < s.inbox.alert_at + STILL_RECENT { v.key(char("o"), cmd, .Key(.Recent)) }
+    if s.profiles.undo != (ProfileUndo.Nothing) { v.key(char("z"), cmd, .Profile(.Undo)) } else if s.inbox.undo is .Some(_) { v.key(char("z"), cmd, .Inbox(.Undo)) }
+    if s.waiting_wish() is .Some(turn) {
+        v.key(char("1"), cmd, .Decide(turn, .Once))
+        v.key(char("2"), cmd, .Decide(turn, .Reject))
+    }
+}
+
+/// Escape goes one step out: of a sign-in, of the page of a provider, and then of the settings.
+priv fn App.out_of_settings(s: App) -> Msg {
+    if s.voice_ptt.is_recording() { .VoiceSettings(.CancelRecord) } else if s.signing is .Some(_) { .Sign(.Cancel) } else if s.setting == "Models" && s.models_of.len() > 0 { .Model(.Provider("")) } else { .LeaveSettings }
+}
+
+/// The answer in the open room that waits for a yes or a no.
+priv fn App.waiting_wish(s: App) -> Option<u64> {
+    let room = s.room()
+    for x in s.sent { if x.place == room && x.reply is .Some(r) && r.stage is .Needs && r.wishes.len() > 0 { return .Some(r.turn) } }
+    .None
+}
+
+/// On the inbox.
+pub fn inbox_keys(mut v: ui.View<Msg>, s: App) {
+    let none = ui.Mods {}
+    v.key(char("j"), none, .Inbox(.Step(1)))
+    v.key(char("k"), none, .Inbox(.Step(-1)))
+    v.key(.Down, none, .Inbox(.Step(1)))
+    v.key(.Up, none, .Inbox(.Step(-1)))
+    let going = s.now < s.inbox.going + GOING
+    if going {
+        for (key, part) in [("i", 0u64), ("p", 1), ("l", 2), ("d", 3)] { v.key(char(key), none, .Inbox(.Part(part))) }
+    } else { v.key(char("g"), none, .Key(.GoPrefix)) }
+    if s.inbox.undo is .Some(_) { v.key(char("z"), none, .Inbox(.Undo)) }
+    let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+    if !s.inbox_reads() {
+        // Only its row or its card shows.
+        v.key(char("e"), none, .Inbox(.Row(item.id.clone(), .Done)))
+        if !going { v.key(char("l"), none, .Inbox(.Row(item.id.clone(), .Later))) }
+        return
+    }
+    if !s.inbox_is_both() { v.key(.Escape, none, .Inbox(.Letter(.Back))) }
+    v.key(char("e"), none, .Inbox(.Letter(.Done)))
+    if !going { v.key(char("l"), none, .Inbox(.Letter(.Later))) }
+    v.key(char("h"), none, .Inbox(.Letter(.More)))
+    v.key(char("r"), none, .Inbox(.Reply))
+    v.key(.Enter, ui.Mods { cmd: true }, .Inbox(.Send))
+    for i in 0..std.num.min(item.options.len(), 9) { v.key(.Char { ch: 49u32 + i.to_u32() }, none, .Inbox(.Pick(i))) }
+}
+
+pub fn App.key_act(mut s: App, act: KeyAct) {
+    match act {
+        .GoPrefix => s.inbox.going = s.now
+        .Recent => {
+            let item = Posted { id: "", turn: s.multiplayer.turn, place: std.mem.replace(mut s.inbox.alert, "") }
+            if item.allowed(s) { s.open_mention(item) }
+        }
+    }
+}

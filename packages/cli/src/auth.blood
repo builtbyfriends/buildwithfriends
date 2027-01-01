@@ -1,0 +1,346 @@
+/// Credential persistence (`~/.config/bwf/credentials.json`) and OpenAuth email-code login (`bwf login` / `bwf logout`).
+/// Supports `--local` (auto-reads the 6-digit OTP from `.cloudflare/dev-backend/auth.log` and wires local TLS),
+/// `--token` (saves an existing `bwf_agent_*` token), and interactive email-code login for production.
+namespace cli
+
+priv const PROD_AUTH_URL: str = "https://auth.bwf.chat"
+priv const PROD_HOST_URL: str = "https://app.bwf.chat"
+priv const LOCAL_AUTH_URL: str = "http://localhost:5173"
+priv const LOCAL_HOST_URL: str = "https://localhost:8787"
+priv const OAUTH_CLIENT_ID: str = "bwf-desktop"
+priv const OAUTH_REDIRECT: str = "http://127.0.0.1/callback"
+
+pub struct SavedCredentials {
+    host: str
+    token: str
+    ca_cert: str
+}
+
+pub fn credentials_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some("${trim_trailing_slash(xdg)}/bwf")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some("${trim_trailing_slash(home)}/.config/bwf")
+    }
+    .None
+}
+
+pub fn credentials_path() -> Option<str> needs { std.sys.Env } {
+    match credentials_dir() {
+        .Some(dir) => .Some("${dir}/credentials.json")
+        .None => .None
+    }
+}
+
+pub fn load_ket_token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = credentials_dir() ?? return .None
+    let raw = try { std.sys.Fs.read_text("${dir}/ket-token")? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let token = raw.trim()
+    if token.len() > 0 { .Some(token) } else { .None }
+}
+
+pub fn load_saved_credentials() -> Option<SavedCredentials> needs { std.sys.Env, std.sys.Fs } {
+    let path = credentials_path() ?? return .None
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let parsed = json_parse(raw) ?? return .None
+    let host = json_text_at(parsed, ["host"])
+    let token = json_text_at(parsed, ["token"])
+    let ca_cert = json_text_at(parsed, ["ca_cert"])
+    if token.len() == 0 && host.len() == 0 {
+        return .None
+    }
+    .Some(SavedCredentials { host, token, ca_cert })
+}
+
+pub fn save_credentials(host: str, token: str, ca_cert: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = credentials_dir() ?? return false
+    let path = credentials_path() ?? return false
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
+    let body = "${json_obj([
+        ("host", json_str(trim_trailing_slash(host))),
+        ("token", json_str(token)),
+        ("ca_cert", json_str(ca_cert)),
+    ])}\n"
+    let bytes = std.bytes.of_str(body)
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_logout_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliLogoutHelp))
+        return 0
+    }
+    let path = match credentials_path() {
+        .Some(p) => p
+        .None => return fail_msg(1, i18n.t(locale, .CliLogoutErrorNoHome), json_mode)
+    }
+    let existed = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if existed {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => return fail_msg(1, i18n.fmt(locale, .CliLogoutErrorRemoveFailed, [("path", path)]), json_mode)
+        }
+    }
+    if json_mode {
+        write_stdout("${json_obj([("ok", "true"), ("removed", if existed { "true" } else { "false" }), ("path", json_str(path))])}\n")
+    } else if existed {
+        write_stdout(i18n.fmt(locale, .CliLogoutRemoved, [("path", path)]))
+    } else {
+        write_stdout(i18n.fmt(locale, .CliLogoutNotFound, [("path", path)]))
+    }
+    0
+}
+
+pub fn run_login_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliLoginHelp))
+        return 0
+    }
+
+    let is_local = has_flag(args, "--local")
+    let host = trim_trailing_slash(
+        flag_value(args, "--host")
+            ?? if is_local { LOCAL_HOST_URL } else { PROD_HOST_URL }
+    )
+    let auth_url = trim_trailing_slash(
+        flag_value(args, "--auth-url")
+            ?? if is_local { LOCAL_AUTH_URL } else { PROD_AUTH_URL }
+    )
+    let ca_cert = match flag_value(args, "--ca-cert") {
+        .Some(c) => c
+        .None => if is_local || host.starts_with("https://localhost") || host.starts_with("https://127.0.0.1") {
+            match repo_root.clone() {
+                .Some(root) => {
+                    let candidate = "${root}/.cloudflare/dev-backend/tls.crt"
+                    let ok = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+                    if ok { candidate } else { "" }
+                }
+                .None => ""
+            }
+        } else {
+            ""
+        }
+    }
+
+    if flag_value(args, "--token") is .Some(direct_token) {
+        if direct_token.len() == 0 {
+            return fail_msg(2, i18n.t(locale, .CliLoginErrorEmptyToken), json_mode)
+        }
+        if !save_credentials(host, direct_token, ca_cert) {
+            return fail_msg(1, i18n.t(locale, .CliLoginErrorWriteCredentials), json_mode)
+        }
+        let path = credentials_path() ?? ""
+        if json_mode {
+            write_stdout("${json_obj([("ok", "true"), ("host", json_str(host)), ("ca_cert", json_str(ca_cert)), ("path", json_str(path))])}\n")
+        } else {
+            write_stdout(i18n.fmt(locale, .CliLoginSavedCredentials, [("host", host), ("path", path)]))
+        }
+        return 0
+    }
+
+    let email = match flag_value(args, "--email") {
+        .Some(e) => e
+        .None => if is_local {
+            "dev@bwf.example"
+        } else {
+            return fail_msg(2, i18n.t(locale, .CliLoginErrorEmailRequired), json_mode)
+        }
+    }
+    let name = flag_value(args, "--name") ?? "BWF Dev"
+
+    // Step 1: Start PKCE authorize flow
+    let verifier_bytes = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => return fail_msg(1, i18n.t(locale, .CliLoginErrorRngUnavailable), json_mode)
+    }
+    let state_bytes = try {
+        std.sys.Random.bytes(24)?
+    } catch {
+        std.os.Errno { .. } => return fail_msg(1, i18n.t(locale, .CliLoginErrorRngUnavailable), json_mode)
+    }
+    let verifier = std.enc.base64_str(verifier_bytes.view_of(), .UrlNoPad)
+    let state = std.enc.base64_str(state_bytes.view_of(), .UrlNoPad)
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+
+    let cookies: Vec<(str, str)> = []
+    let auth_query = "provider=email&client_id=${OAUTH_CLIENT_ID}&response_type=code&redirect_uri=${url_encode(OAUTH_REDIRECT)}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256"
+    let step1 = match http_request("GET", "${auth_url}/authorize?${auth_query}", [], "", ca_cert, 30) {
+        .Some(a) => a
+        .None => return fail_msg(
+            1,
+            if is_local {
+                i18n.fmt(locale, .CliLoginErrorAuthUnreachableLocal, [("url", auth_url)])
+            } else {
+                i18n.fmt(locale, .CliLoginErrorAuthUnreachable, [("url", auth_url)])
+            },
+            json_mode,
+        )
+    }
+    collect_set_cookies(step1, mut cookies)
+    if step1.status != 302 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorAuthorizeHttp, [("status", "${step1.status}")]), json_mode)
+    }
+
+    // Step 2: Request 6-digit email code
+    let code_headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let ck1 = cookie_header_value(cookies)
+    if ck1.len() > 0 { code_headers.push(("Cookie", ck1)) }
+    let step2 = match http_request("POST", "${auth_url}/email/code", code_headers, json_obj([("email", json_str(email))]), ca_cert, 30) {
+        .Some(a) => a
+        .None => return fail_msg(1, i18n.fmt(locale, .CliLoginErrorCodeRequestFailed, [("url", auth_url)]), json_mode)
+    }
+    collect_set_cookies(step2, mut cookies)
+    if step2.status >= 400 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorCodeHttp, [("status", "${step2.status}"), ("body", step2.body.trim())]), json_mode)
+    }
+
+    // Step 3: Obtain 6-digit code (--code, local dev-backend auth.log, or stdin prompt)
+    let otp = match flag_value(args, "--code") {
+        .Some(c) => c.trim()
+        .None => if is_local {
+            match repo_root.clone() {
+                .Some(root) => match read_local_dev_code(root) {
+                    .Some(c) => c
+                    .None => return fail_msg(1, i18n.t(locale, .CliLoginErrorLocalCodeUnreadable), json_mode)
+                }
+                .None => return fail_msg(2, i18n.t(locale, .CliLoginErrorLocalRequiresCheckout), json_mode)
+            }
+        } else {
+            if !json_mode {
+                write_stdout(i18n.fmt(locale, .CliLoginPromptCode, [("email", email.clone())]))
+            }
+            read_stdin_line().trim()
+        }
+    }
+    if otp.len() == 0 {
+        return fail_msg(2, i18n.t(locale, .CliLoginErrorEmptyCode), json_mode)
+    }
+
+    // Step 4: Verify code -> extract OAuth authorization code from Location header
+    let verify_headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let ck2 = cookie_header_value(cookies)
+    if ck2.len() > 0 { verify_headers.push(("Cookie", ck2)) }
+    let verify_body = json_obj([
+        ("code", json_str(otp)),
+        ("name", json_str(name)),
+    ])
+    let step3 = match http_request("POST", "${auth_url}/email/verify", verify_headers, verify_body, ca_cert, 30) {
+        .Some(a) => a
+        .None => return fail_msg(1, i18n.fmt(locale, .CliLoginErrorVerifyFailed, [("url", auth_url)]), json_mode)
+    }
+    collect_set_cookies(step3, mut cookies)
+    let loc = header_value(step3, "location")
+    if step3.status >= 400 || loc.len() == 0 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorVerifyHttp, [("status", "${step3.status}"), ("body", step3.body.trim())]), json_mode)
+    }
+    if query_value(loc, "state") != state {
+        return fail_msg(1, i18n.t(locale, .CliLoginErrorStateMismatch), json_mode)
+    }
+    let auth_code = query_value(loc, "code")
+    if auth_code.len() == 0 {
+        return fail_msg(1, i18n.t(locale, .CliLoginErrorMissingAuthCode), json_mode)
+    }
+
+    // Step 5: Exchange authorization code for access_token
+    let form = "grant_type=authorization_code&client_id=${OAUTH_CLIENT_ID}&redirect_uri=${url_encode(OAUTH_REDIRECT)}&code=${url_encode(auth_code)}&code_verifier=${url_encode(verifier)}"
+    let token_headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let step4 = match http_request("POST", "${auth_url}/token", token_headers, form, ca_cert, 30) {
+        .Some(a) => a
+        .None => return fail_msg(1, i18n.fmt(locale, .CliLoginErrorTokenExchangeFailed, [("url", auth_url)]), json_mode)
+    }
+    if step4.status >= 400 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorTokenExchangeHttp, [("status", "${step4.status}"), ("body", step4.body.trim())]), json_mode)
+    }
+    let token_json = match json_parse(step4.body) {
+        .Some(v) => v
+        .None => return fail_msg(1, i18n.fmt(locale, .CliLoginErrorTokenInvalidJson, [("url", auth_url)]), json_mode)
+    }
+    let access_token = json_text_at(token_json, ["access_token"])
+    if access_token.len() == 0 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorMissingAccessToken, [("url", auth_url)]), json_mode)
+    }
+
+    // Step 6: Mint durable bwf_agent_* token via POST /api/mcp/tokens
+    let mint_headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer ${access_token}"),
+    ]
+    let mint_res = match http_request("POST", "${host}/api/mcp/tokens", mint_headers, json_obj([("name", json_str("bwf-cli"))]), ca_cert, 30) {
+        .Some(a) => a
+        .None => return fail_msg(1, i18n.fmt(locale, .CliLoginErrorMintFailed, [("host", host)]), json_mode)
+    }
+    if mint_res.status >= 400 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorMintHttp, [("status", "${mint_res.status}"), ("body", mint_res.body.trim())]), json_mode)
+    }
+    let mint_json = match json_parse(mint_res.body) {
+        .Some(v) => v
+        .None => return fail_msg(1, i18n.fmt(locale, .CliLoginErrorMintInvalidJson, [("host", host)]), json_mode)
+    }
+    let agent_token = json_text_at(mint_json, ["token"])
+    if agent_token.len() == 0 {
+        return fail_msg(1, i18n.fmt(locale, .CliLoginErrorMissingAgentToken, [("host", host)]), json_mode)
+    }
+
+    if !save_credentials(host, agent_token, ca_cert) {
+        return fail_msg(1, i18n.t(locale, .CliLoginErrorSaveCredentials), json_mode)
+    }
+
+    let path = credentials_path() ?? ""
+    if json_mode {
+        write_stdout("${json_obj([
+            ("ok", "true"),
+            ("host", json_str(host)),
+            ("email", json_str(email)),
+            ("ca_cert", json_str(ca_cert)),
+            ("credentials_path", json_str(path)),
+        ])}\n")
+    } else {
+        write_stdout(i18n.fmt(locale, .CliLoginSuccess, [("email", email), ("host", host)]))
+        write_stdout(i18n.fmt(locale, .CliLoginSavedToken, [("path", path)]))
+    }
+    0
+}
+
+priv fn read_local_dev_code(root: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "${root}/script/dev-backend.sh")
+    std.sys.arg(mut cmd, "code")
+    std.sys.in_dir(mut cmd, root)
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Null
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) ?? return .None
+    let done = (move child).close() ?? return .None
+    let code = done.stdout.trim()
+    if code.len() == 6 { .Some(code) } else { .None }
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf) ?? 0
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let lines = std.text.split(text, "\n")
+    if lines.is_empty() { "" } else { lines[0].trim() }
+}

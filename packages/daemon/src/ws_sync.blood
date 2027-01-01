@@ -1,0 +1,753 @@
+/// Persistent background WebSocket sync coordinator for the User Hub (`/u/ws`) and per-space
+/// Social sockets (`/t/:tenantID/social/ws`).
+namespace daemon
+
+pub struct WsSyncConfig {
+    server_url: str
+    access_token: str
+    /// Certificates to trust in place of the system's, as PEM.
+    authorities: str = ""
+    ping_interval_ms: i64 = 25_000
+    reconnect_ms: i64 = 1_000
+}
+
+pub enum WsCommand {
+    ConnectSpace { tenant_id: str }
+    VoiceJoin { tenant_id: str, channel_id: str }
+    VoiceLeave { tenant_id: str }
+    CloseSpace { tenant_id: str }
+    CloseAll
+    Shutdown
+}
+
+pub linear struct WsThreadArgs {
+    config: WsSyncConfig
+    engine: std.sync.Shared<std.sync.Mutex<SyncEngine>>
+    rx: std.sync.Receiver<WsCommand>
+}
+
+priv linear struct HubConn {
+    ws: Option<WsClient> = .None
+    connected: bool = false
+    live: bool = false
+    reconnects: u64 = 0
+    pings_sent: u64 = 0
+    pongs_received: u64 = 0
+    last_pong_at: i64 = 0
+    last_ping_at: i64 = 0
+    last_close_code: u16 = 0
+    last_error: str = ""
+    next_connect_at: i64 = 0
+    reconnect_backoff_ms: i64 = 0
+    ever_connected: bool = false
+}
+
+priv linear struct SocialConn {
+    tenant_id: str
+    ws: Option<WsClient> = .None
+    captured_epoch: i64 = 0
+    connected: bool = false
+    reconnects: u64 = 0
+    events_received: u64 = 0
+    last_close_code: u16 = 0
+    last_error: str = ""
+    next_connect_at: i64 = 0
+    ever_connected: bool = false
+    pending_outbound: Vec<str> = []
+}
+
+priv linear struct WsSyncRuntime {
+    config: WsSyncConfig
+    engine: std.sync.Shared<std.sync.Mutex<SyncEngine>>
+    rx: std.sync.Receiver<WsCommand>
+    hub: HubConn
+    socials: Vec<SocialConn>
+    active_tenant_id: str = ""
+    voice_tenant_id: str = ""
+    voice_channel_id: str = ""
+    signed_out: bool = false
+    stopped: bool = false
+}
+
+priv fn close_ws_opt(move ws_opt: Option<WsClient>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match move ws_opt {
+        .Some(ws) => (move ws).close()
+        .None => ()
+    }
+}
+
+priv fn close_hub_conn(
+    mut rt: WsSyncRuntime,
+    close_code: u16,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let old = std.mem.replace(mut rt.hub.ws, .None)
+    match move old {
+        .Some(client) => (move client).close(close_code)
+        .None => ()
+    }
+    rt.hub.connected = false
+    rt.hub.live = false
+    if close_code > 0 {
+        rt.hub.last_close_code = close_code
+    }
+}
+
+priv fn close_social_conn(move conn: SocialConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let SocialConn { ws, .. } = move conn
+    match move ws {
+        .Some(client) => (move client).close()
+        .None => ()
+    }
+}
+
+priv fn encode_resume_frame(cursor: HubCursor) -> str {
+    if cursor.epoch.len() > 0 {
+        "{\"type\":\"resume\",\"epoch\":${std.json.encode(cursor.epoch)},\"after\":${cursor.seq}}"
+    } else {
+        "{\"type\":\"resume\",\"after\":${cursor.seq}}"
+    }
+}
+
+priv fn encode_voice_join(channel_id: str) -> str {
+    "{\"type\":\"voice.join\",\"channelID\":${std.json.encode(channel_id)}}"
+}
+
+priv fn publish_sockets_status(rt: WsSyncRuntime) {
+    let social_list: Vec<SocialSocketStatus> = []
+    for i in 0..rt.socials.len() {
+        let tid = rt.socials[i].tenant_id.clone()
+        social_list.push(SocialSocketStatus {
+            tenant_id: tid.clone()
+            connected: rt.socials[i].connected
+            pinned_active: tid == rt.active_tenant_id
+            pinned_voice: tid == rt.voice_tenant_id
+            reconnects: rt.socials[i].reconnects
+            events_received: rt.socials[i].events_received
+            last_close_code: rt.socials[i].last_close_code
+            last_error: rt.socials[i].last_error.clone()
+        })
+    }
+    let snapshot = SocketsStatus {
+        hub: HubSocketStatus {
+            connected: rt.hub.connected
+            live: rt.hub.live
+            reconnects: rt.hub.reconnects
+            pings_sent: rt.hub.pings_sent
+            pongs_received: rt.hub.pongs_received
+            last_pong_at: rt.hub.last_pong_at
+            last_close_code: rt.hub.last_close_code
+            last_error: rt.hub.last_error.clone()
+        }
+        active_tenant_id: rt.active_tenant_id.clone()
+        voice_tenant_id: rt.voice_tenant_id.clone()
+        voice_channel_id: rt.voice_channel_id.clone()
+        social: social_list
+    }
+    rt.engine.with_mutex(|mut engine| {
+        engine.ephemeral.sockets = snapshot.clone()
+    })
+}
+
+priv fn remove_social_space(
+    mut rt: WsSyncRuntime,
+    tenant_id: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if rt.active_tenant_id == tenant_id {
+        rt.active_tenant_id = ""
+    }
+    if rt.voice_tenant_id == tenant_id {
+        rt.voice_tenant_id = ""
+        rt.voice_channel_id = ""
+    }
+    let kept: Vec<SocialConn> = Vec.new_linear<SocialConn>()
+    while !rt.socials.is_empty() {
+        let conn = try { rt.socials.pop()? } catch { std.NotFound { .. } => break }
+        if conn.tenant_id == tenant_id {
+            close_social_conn(move conn)
+        } else {
+            kept.push(move conn)
+        }
+    }
+    for conn in move kept {
+        rt.socials.push(move conn)
+    }
+}
+
+priv fn prune_unpinned_socials(
+    mut rt: WsSyncRuntime,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let kept: Vec<SocialConn> = Vec.new_linear<SocialConn>()
+    while !rt.socials.is_empty() {
+        let conn = try { rt.socials.pop()? } catch { std.NotFound { .. } => break }
+        let keep = (rt.active_tenant_id.len() > 0 && conn.tenant_id == rt.active_tenant_id)
+            || (rt.voice_tenant_id.len() > 0 && conn.tenant_id == rt.voice_tenant_id)
+        if keep {
+            kept.push(move conn)
+        } else {
+            close_social_conn(move conn)
+        }
+    }
+    for conn in move kept {
+        rt.socials.push(move conn)
+    }
+}
+
+priv fn ensure_social_entry(mut rt: WsSyncRuntime, tenant_id: str) {
+    if tenant_id.len() == 0 { return }
+    for i in 0..rt.socials.len() {
+        if rt.socials[i].tenant_id == tenant_id {
+            return
+        }
+    }
+    rt.socials.push(SocialConn { tenant_id: tenant_id.clone() })
+}
+
+priv fn send_or_queue_social(
+    mut rt: WsSyncRuntime,
+    tenant_id: str,
+    frame_json: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for i in 0..rt.socials.len() {
+        if rt.socials[i].tenant_id == tenant_id {
+            let ws_opt = std.mem.replace(mut rt.socials[i].ws, .None)
+            match move ws_opt {
+                .Some(client) => {
+                    let sent = client.send_text(frame_json)
+                    if !sent {
+                        rt.socials[i].pending_outbound.push(frame_json.clone())
+                    }
+                    let prev = std.mem.replace(mut rt.socials[i].ws, .Some(move client))
+                    match move prev {
+                        .Some(c) => (move c).close()
+                        .None => ()
+                    }
+                }
+                .None => {
+                    rt.socials[i].pending_outbound.push(frame_json.clone())
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn handle_command(
+    mut rt: WsSyncRuntime,
+    cmd: WsCommand,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match cmd {
+        WsCommand.ConnectSpace { tenant_id } => {
+            rt.active_tenant_id = tenant_id.clone()
+            if tenant_id.len() > 0 {
+                ensure_social_entry(mut rt, tenant_id)
+            }
+            prune_unpinned_socials(mut rt)
+        }
+        WsCommand.VoiceJoin { tenant_id, channel_id } => {
+            if rt.voice_tenant_id.len() > 0 && rt.voice_tenant_id != tenant_id {
+                let prev = rt.voice_tenant_id.clone()
+                send_or_queue_social(mut rt, prev, "{\"type\":\"voice.leave\"}")
+            }
+            rt.voice_tenant_id = tenant_id.clone()
+            rt.voice_channel_id = channel_id.clone()
+            ensure_social_entry(mut rt, tenant_id)
+            send_or_queue_social(mut rt, tenant_id, encode_voice_join(channel_id))
+            prune_unpinned_socials(mut rt)
+        }
+        WsCommand.VoiceLeave { tenant_id } => {
+            let target = if tenant_id.len() > 0 { tenant_id } else { rt.voice_tenant_id.clone() }
+            if target.len() > 0 {
+                send_or_queue_social(mut rt, target, "{\"type\":\"voice.leave\"}")
+            }
+            if target == rt.voice_tenant_id || tenant_id.len() == 0 {
+                rt.voice_tenant_id = ""
+                rt.voice_channel_id = ""
+            }
+            prune_unpinned_socials(mut rt)
+        }
+        WsCommand.CloseSpace { tenant_id } => {
+            remove_social_space(mut rt, tenant_id)
+        }
+        WsCommand.CloseAll => {
+            close_hub_conn(mut rt, 1000u16)
+            rt.signed_out = true
+            rt.active_tenant_id = ""
+            rt.voice_tenant_id = ""
+            rt.voice_channel_id = ""
+            prune_unpinned_socials(mut rt)
+        }
+        WsCommand.Shutdown => {
+            rt.stopped = true
+        }
+    }
+}
+
+priv fn sync_hub_and_resume(
+    mut rt: WsSyncRuntime,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let snap_res: std.Result<HubSnapshotSync, str> = rt.engine.with_mutex(|mut engine| {
+        try {
+            .Ok(engine.sync_hub_snapshot()?)
+        } catch {
+            err => .Err(bsqlite.error_text(err))
+        }
+    })
+    let snap = match snap_res {
+        .Ok(s) => s
+        .Err(msg) => {
+            rt.hub.last_error = msg
+            HubSnapshotSync { ok: false }
+        }
+    }
+    if snap.account_revoked {
+        close_hub_conn(mut rt, 1000u16)
+        rt.signed_out = true
+        rt.active_tenant_id = ""
+        rt.voice_tenant_id = ""
+        rt.voice_channel_id = ""
+        prune_unpinned_socials(mut rt)
+        return false
+    }
+    for rtid in snap.revoked_tenants {
+        remove_social_space(mut rt, rtid)
+    }
+    let cursor = if snap.ok {
+        snap.cursor
+    } else {
+        let cur_res: std.Result<HubCursor, str> = rt.engine.with_mutex(|mut engine| {
+            try {
+                .Ok(engine.store.hub_cursor(engine.config.server_url, engine.config.account_id)?)
+            } catch {
+                err => .Err(bsqlite.error_text(err))
+            }
+        })
+        match cur_res {
+            .Ok(c) => c
+            .Err(msg) => {
+                rt.hub.last_error = msg
+                HubCursor {}
+            }
+        }
+    }
+    let resume_json = encode_resume_frame(cursor)
+    let ws_opt = std.mem.replace(mut rt.hub.ws, .None)
+    match move ws_opt {
+        .Some(client) => {
+            let ok = client.send_text(resume_json)
+            let prev = std.mem.replace(mut rt.hub.ws, .Some(move client))
+            close_ws_opt(move prev)
+            ok
+        }
+        .None => false
+    }
+}
+
+priv fn drop_hub_connection(
+    mut rt: WsSyncRuntime,
+    close_code: u16,
+    error: str,
+    now: i64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let old = std.mem.replace(mut rt.hub.ws, .None)
+    close_ws_opt(move old)
+    rt.hub.connected = false
+    rt.hub.live = false
+    if close_code > 0 {
+        rt.hub.last_close_code = close_code
+    }
+    if error.len() > 0 {
+        rt.hub.last_error = error.clone()
+    }
+    if rt.hub.ever_connected {
+        rt.hub.reconnects += 1
+    }
+    rt.hub.next_connect_at = now + rt.config.reconnect_ms
+}
+
+priv fn tick_hub(
+    mut rt: WsSyncRuntime,
+    now: i64,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if rt.signed_out {
+        return false
+    }
+    let changed = false
+    if rt.hub.ws is .None {
+        if rt.config.server_url.len() == 0 || rt.config.access_token.len() == 0 || now < rt.hub.next_connect_at {
+            return false
+        }
+        match WsClient.connect(WsConnectOptions {
+            base_url: rt.config.server_url.clone()
+            path: "/u/ws"
+            access_token: rt.config.access_token.clone()
+            authorities: rt.config.authorities.clone()
+        }) {
+            .Ok(client) => {
+                let old = std.mem.replace(mut rt.hub.ws, .Some(move client))
+                close_ws_opt(move old)
+                rt.hub.connected = true
+                rt.hub.live = false
+                rt.hub.ever_connected = true
+                rt.hub.reconnect_backoff_ms = 0
+                rt.hub.last_error = ""
+                rt.hub.last_ping_at = now
+                let resumed = sync_hub_and_resume(mut rt)
+                if !resumed && !rt.signed_out {
+                    drop_hub_connection(mut rt, 0u16, "Failed to send Hub resume frame", now)
+                }
+                changed = true
+            }
+            .Err(msg) => {
+                rt.hub.connected = false
+                rt.hub.live = false
+                let auth_failed = std.text.contains(msg, "401") || std.text.contains(msg, "403")
+                let next_delay = if auth_failed {
+                    60_000
+                } else if rt.hub.reconnect_backoff_ms <= 0 {
+                    rt.config.reconnect_ms
+                } else if rt.hub.reconnect_backoff_ms >= 30_000 {
+                    60_000
+                } else {
+                    rt.hub.reconnect_backoff_ms * 2
+                }
+                rt.hub.reconnect_backoff_ms = next_delay
+                rt.hub.last_error = msg
+                rt.hub.next_connect_at = now + next_delay
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    let ws_opt = std.mem.replace(mut rt.hub.ws, .None)
+    let poll_res = match move ws_opt {
+        .Some(client) => {
+            let res = client.poll_messages()
+            let prev = std.mem.replace(mut rt.hub.ws, .Some(move client))
+            close_ws_opt(move prev)
+            res
+        }
+        .None => WsPollResult {}
+    }
+
+    if poll_res.pong_received {
+        rt.hub.pongs_received += 1
+        rt.hub.last_pong_at = now
+        changed = true
+    }
+
+    for msg in poll_res.messages {
+        let root = json_parse(msg) ?? continue
+        let kind = json_str_at(root, ["type"])
+        if kind == "pong" {
+            rt.hub.pongs_received += 1
+            rt.hub.last_pong_at = now
+            changed = true
+            continue
+        }
+        if kind == "live" {
+            rt.hub.live = true
+            changed = true
+            continue
+        }
+        if kind == "resync" {
+            rt.hub.live = false
+            let ok = sync_hub_and_resume(mut rt)
+            if !ok && !rt.signed_out {
+                drop_hub_connection(mut rt, 0u16, "Failed to resync Hub snapshot", now)
+                return true
+            }
+            changed = true
+            continue
+        }
+        if kind == "events" {
+            let left_tenants: Vec<str> = []
+            for ev in json_array_at(root, ["events"]) {
+                let left_res: std.Result<Option<str>, str> = rt.engine.with_mutex(|mut engine| {
+                    try {
+                        .Ok(engine.apply_hub_event(ev)?)
+                    } catch {
+                        err => .Err(bsqlite.error_text(err))
+                    }
+                })
+                match left_res {
+                    .Ok(.Some(tid)) => left_tenants.push(tid)
+                    .Ok(.None) => ()
+                    .Err(msg) => {
+                        rt.hub.last_error = msg
+                    }
+                }
+            }
+            for tid in left_tenants {
+                remove_social_space(mut rt, tid)
+            }
+            changed = true
+            continue
+        }
+    }
+
+    if poll_res.closed {
+        drop_hub_connection(mut rt, poll_res.close_code, poll_res.error, now)
+        return true
+    }
+
+    if rt.hub.connected && now - rt.hub.last_ping_at >= rt.config.ping_interval_ms {
+        let ws_opt2 = std.mem.replace(mut rt.hub.ws, .None)
+        let ping_ok = match move ws_opt2 {
+            .Some(client) => {
+                let ok = client.send_text("{\"type\":\"ping\"}")
+                let prev = std.mem.replace(mut rt.hub.ws, .Some(move client))
+                close_ws_opt(move prev)
+                ok
+            }
+            .None => false
+        }
+        rt.hub.last_ping_at = now
+        if ping_ok {
+            rt.hub.pings_sent += 1
+            changed = true
+        } else {
+            drop_hub_connection(mut rt, 0u16, "Failed to send Hub ping", now)
+            return true
+        }
+    }
+
+    changed
+}
+
+priv fn tick_socials(
+    mut rt: WsSyncRuntime,
+    now: i64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if rt.signed_out {
+        return false
+    }
+    let changed = false
+    let revoked_tenants: Vec<str> = []
+
+    for i in 0..rt.socials.len() {
+        let tid = rt.socials[i].tenant_id.clone()
+        if rt.socials[i].ws is .None {
+            if now < rt.socials[i].next_connect_at {
+                continue
+            }
+            let acc_res: std.Result<AccessState, str> = rt.engine.with_mutex(|mut engine| {
+                try {
+                    .Ok(engine.store.access_state(engine.config.server_url, engine.config.account_id, tid)?)
+                } catch {
+                    err => .Err(bsqlite.error_text(err))
+                }
+            })
+            let acc = match acc_res {
+                .Ok(a) => a
+                .Err(msg) => {
+                    rt.socials[i].last_error = msg
+                    AccessState { epoch: 1, revoked: false, verified_at: 0 }
+                }
+            }
+            if acc.revoked {
+                revoked_tenants.push(tid)
+                changed = true
+                continue
+            }
+            match WsClient.connect(WsConnectOptions {
+                base_url: rt.config.server_url.clone()
+                path: "/t/${tid}/social/ws"
+                access_token: rt.config.access_token.clone()
+                authorities: rt.config.authorities.clone()
+            }) {
+                .Ok(client) => {
+                    rt.socials[i].captured_epoch = acc.epoch
+                    rt.socials[i].connected = true
+                    rt.socials[i].ever_connected = true
+                    rt.socials[i].last_error = ""
+                    let queued = rt.socials[i].pending_outbound.clone()
+                    rt.socials[i].pending_outbound = []
+                    if queued.len() == 0 && tid == rt.voice_tenant_id && rt.voice_channel_id.len() > 0 {
+                        let _ = client.send_text(encode_voice_join(rt.voice_channel_id))
+                    } else {
+                        for out_frame in queued {
+                            let _ = client.send_text(out_frame)
+                        }
+                    }
+                    let old = std.mem.replace(mut rt.socials[i].ws, .Some(move client))
+                    close_ws_opt(move old)
+                    changed = true
+                }
+                .Err(msg) => {
+                    rt.socials[i].connected = false
+                    rt.socials[i].last_error = msg
+                    rt.socials[i].next_connect_at = now + rt.config.reconnect_ms
+                    changed = true
+                }
+            }
+            continue
+        }
+
+        let ws_opt = std.mem.replace(mut rt.socials[i].ws, .None)
+        let poll_res = match move ws_opt {
+            .Some(client) => {
+                let res = client.poll_messages()
+                let prev = std.mem.replace(mut rt.socials[i].ws, .Some(move client))
+                close_ws_opt(move prev)
+                res
+            }
+            .None => WsPollResult {}
+        }
+
+        let captured_epoch = rt.socials[i].captured_epoch
+        for msg in poll_res.messages {
+            let root = json_parse(msg) ?? continue
+            let events = json_array_at(root, ["events"])
+            if events.len() > 0 {
+                for ev in events {
+                    let apply_err = rt.engine.with_mutex(|mut engine| {
+                        try {
+                            engine.apply_social_event(tid, captured_epoch, ev)?
+                            ""
+                        } catch {
+                            err => bsqlite.error_text(err)
+                        }
+                    })
+                    if apply_err.len() > 0 {
+                        rt.socials[i].last_error = apply_err
+                    }
+                    rt.socials[i].events_received += 1
+                }
+                changed = true
+            } else {
+                let kind = json_str_at(root, ["type"])
+                if kind.len() > 0 && kind != "batch" {
+                    let apply_err = rt.engine.with_mutex(|mut engine| {
+                        try {
+                            engine.apply_social_event(tid, captured_epoch, root)?
+                            ""
+                        } catch {
+                            err => bsqlite.error_text(err)
+                        }
+                    })
+                    if apply_err.len() > 0 {
+                        rt.socials[i].last_error = apply_err
+                    }
+                    rt.socials[i].events_received += 1
+                    changed = true
+                }
+            }
+        }
+
+        if poll_res.closed {
+            let old = std.mem.replace(mut rt.socials[i].ws, .None)
+            close_ws_opt(move old)
+            rt.socials[i].connected = false
+            if poll_res.close_code > 0 {
+                rt.socials[i].last_close_code = poll_res.close_code
+            }
+            if poll_res.error.len() > 0 {
+                rt.socials[i].last_error = poll_res.error
+            }
+            if poll_res.close_code == 4003u16 {
+                let rev_err = rt.engine.with_mutex(|mut engine| {
+                    try {
+                        let _ = engine.revoke(tid, false)?
+                        ""
+                    } catch {
+                        err => bsqlite.error_text(err)
+                    }
+                })
+                if rev_err.len() > 0 {
+                    rt.socials[i].last_error = rev_err
+                }
+                revoked_tenants.push(tid)
+            } else {
+                if rt.socials[i].ever_connected {
+                    rt.socials[i].reconnects += 1
+                }
+                rt.socials[i].next_connect_at = now + rt.config.reconnect_ms
+            }
+            changed = true
+        }
+    }
+
+    for rtid in revoked_tenants {
+        remove_social_space(mut rt, rtid)
+    }
+
+    changed
+}
+
+/// Entry point for the dedicated background WebSocket sync thread.
+pub fn run_ws_sync_thread(
+    move args: WsThreadArgs,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let WsThreadArgs { config, engine, rx } = move args
+    let rt = WsSyncRuntime {
+        config
+        engine: move engine
+        rx: move rx
+        hub: HubConn {}
+        socials: Vec.new_linear<SocialConn>()
+    }
+    while !rt.stopped {
+        let dirty = false
+        while true {
+            match rt.rx.try_recv() {
+                .Ok(cmd) => {
+                    handle_command(mut rt, cmd)
+                    dirty = true
+                    if rt.stopped { break }
+                }
+                .Err(std.sync.TryRecvError.Closed) => {
+                    rt.stopped = true
+                    break
+                }
+                .Err(std.sync.TryRecvError.Empty) => break
+            }
+        }
+        if rt.stopped { break }
+
+        let engine_signed_out = rt.engine.with_mutex(|engine| engine.ephemeral.signed_out)
+        if engine_signed_out && !rt.signed_out {
+            close_hub_conn(mut rt, 1000u16)
+            rt.signed_out = true
+            rt.active_tenant_id = ""
+            rt.voice_tenant_id = ""
+            rt.voice_channel_id = ""
+            prune_unpinned_socials(mut rt)
+            dirty = true
+        } else if !engine_signed_out && rt.signed_out {
+            rt.signed_out = false
+            rt.hub.next_connect_at = 0
+            dirty = true
+        }
+
+        let now = now_ms()
+        if tick_hub(mut rt, now) {
+            dirty = true
+        }
+        if tick_socials(mut rt, now) {
+            dirty = true
+        }
+        if dirty {
+            publish_sockets_status(rt)
+        }
+
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+
+    // Clean shutdown of all open sockets and linear handles.
+    let WsSyncRuntime { engine, rx, hub, socials, .. } = move rt
+    let HubConn { ws, .. } = move hub
+    match move ws {
+        .Some(c) => {
+            (move c).close(1000u16)
+        }
+        .None => ()
+    }
+    for conn in move socials {
+        close_social_conn(move conn)
+    }
+    (move rx).release()
+    std.sync.Shared.release_mutex_with(move engine, |move eng| {
+        (move eng.store.db).close()
+    })
+}

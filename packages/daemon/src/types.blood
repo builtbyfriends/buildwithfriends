@@ -1,0 +1,523 @@
+/// Shared domain records, recovery cursors, and JSON decoding helpers for the BWF local daemon.
+namespace daemon
+
+@derive(Eq)
+pub struct ChannelScope {
+    server_url: str
+    account_id: str
+    tenant_id: str
+    channel_id: str
+}
+
+@derive(Eq)
+pub struct SendMessageInput {
+    tenant_id: str
+    channel_id: str
+    body: str
+    client_message_id: str
+}
+
+@derive(std.Json, Eq)
+pub struct SpaceRecord {
+    id: str
+    slug: str
+    name: str
+    plan: str
+    role: str
+    landing_channel_id: str = ""
+    created_at: i64 = 0
+    updated_at: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct ChannelRecord {
+    id: str
+    tenant_id: str
+    slug: str
+    name: str
+    kind: str = "text"
+    open_code_session_id: str = ""
+    last_message_id: str = ""
+    last_created_at: i64 = 0
+    updated_at: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct InviteRecord {
+    id: str
+    tenant_id: str
+    tenant_name: str = ""
+    email: str = ""
+    role: str = "member"
+    created_at: i64 = 0
+    expires_at: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct MessageRecord {
+    id: str
+    channel_id: str
+    tenant_id: str
+    author_user_id: str
+    author_name: str
+    author_avatar_url: str = ""
+    body: str
+    client_message_id: str = ""
+    created_at: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct HubCursor {
+    epoch: str = ""
+    seq: i64 = 0
+    updated_at: i64 = 0
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct AccessState {
+    epoch: i64 = 1
+    revoked: bool = false
+    verified_at: i64 = 0
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct CommitResult {
+    accepted: bool = false
+    stale_rejected: bool = false
+    inserted: i64 = 0
+    deduplicated: i64 = 0
+    access_epoch: i64 = 0
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct RevokeResult {
+    new_access_epoch: i64 = 0
+    deleted_messages: i64 = 0
+    deleted_channels: i64 = 0
+    deleted_invites: i64 = 0
+    deleted_spaces: i64 = 0
+    deleted_attention: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct AttentionRecord {
+    id: str
+    dedup_key: str
+    source_kind: str = "decision"
+    source_provider: str = ""
+    space_id: str = ""
+    project_id: str = ""
+    thread_id: str = ""
+    decision_id: str = ""
+    bucket: str = "needs_you"
+    urgency: i64 = 5
+    human_urgency_override: bool = false
+    placed_score: Option<f64> = .None
+    snoozed_until: Option<i64> = .None
+    claimed_by_user_id: str = ""
+    claimed_by_name: str = ""
+    title: str = ""
+    sender_name: str = ""
+    summary_context: str = ""
+    summary_done_json: str = "[]"
+    options_json: str = "[]"
+    draft_text: str = ""
+    hidden: bool = false
+    hidden_reason: str = ""
+    human_visibility_override: bool = false
+    autonomy_mode: str = "review_when_done"
+    agent_epoch: i64 = 0
+    expires_at: Option<i64> = .None
+    updated_at: i64 = 0
+}
+
+/// Ephemeral in-memory pending send (never persisted to SQLite until confirmed by server).
+@derive(std.Json, Eq)
+pub struct PendingSend {
+    client_message_id: str
+    tenant_id: str
+    channel_id: str
+    body: str
+    access_epoch: i64
+    queued_at: i64
+}
+
+/// Ephemeral in-memory presence per space (never persisted to SQLite).
+@derive(std.Json, Eq)
+pub struct PresenceEntry {
+    tenant_id: str
+    online_user_ids: Vec<str> = []
+}
+
+/// Ephemeral in-memory voice participant (never persisted to SQLite).
+@derive(std.Json, Eq)
+pub struct VoiceParticipant {
+    user_id: str
+    name: str
+}
+
+/// Ephemeral in-memory voice roster per channel (never persisted to SQLite).
+@derive(std.Json, Eq)
+pub struct VoiceRosterEntry {
+    tenant_id: str
+    channel_id: str
+    participants: Vec<VoiceParticipant> = []
+}
+
+/// Ephemeral in-memory per-project revision counter bumped on live project updates.
+@derive(std.Json, Eq)
+pub struct ProjectRevision {
+    tenant_id: str
+    project_id: str
+    revision: i64 = 0
+    last_resource: str = ""
+    updated_at: i64 = 0
+}
+
+/// Live health and telemetry for the persistent User Hub WebSocket (`/u/ws`).
+@derive(std.Json, Eq)
+pub struct HubSocketStatus {
+    connected: bool = false
+    live: bool = false
+    reconnects: u64 = 0
+    pings_sent: u64 = 0
+    pongs_received: u64 = 0
+    last_pong_at: i64 = 0
+    last_close_code: u16 = 0
+    last_error: str = ""
+}
+
+/// Live health and telemetry for one per-space Social WebSocket (`/t/:tenantID/social/ws`).
+@derive(std.Json, Eq)
+pub struct SocialSocketStatus {
+    tenant_id: str
+    connected: bool = false
+    pinned_active: bool = false
+    pinned_voice: bool = false
+    reconnects: u64 = 0
+    events_received: u64 = 0
+    last_close_code: u16 = 0
+    last_error: str = ""
+}
+
+/// Combined live socket status exposed on `GET /sync/status`.
+@derive(std.Json, Eq)
+pub struct SocketsStatus {
+    hub: HubSocketStatus = HubSocketStatus {}
+    active_tenant_id: str = ""
+    voice_tenant_id: str = ""
+    voice_channel_id: str = ""
+    social: Vec<SocialSocketStatus> = []
+}
+
+@derive(std.Json, Eq)
+pub struct MemoryGateMetrics {
+    mem_available_mb: i64 = 0
+    psi_some_avg10: f64 = 0.0
+    pressure: str = "normal"
+    queued_count: u64 = 0
+    admitted_count: u64 = 0
+    fail_open_count: u64 = 0
+    paused_count: u64 = 0
+    running_count: u64 = 0
+    sock_path: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct MemoryGateResponse {
+    admit: bool = true
+    queued_ms: i64 = 0
+    pressure: str = "normal"
+    fail_open: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct MemberRecord {
+    tenant_id: str
+    user_id: str
+    role: str = "member"
+    email: str = ""
+    name: str = ""
+    avatar_url: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct OutboundActionEntry {
+    id: str
+    tenant_id: str
+    actor_user_id: str = ""
+    action_kind: str = ""
+    status: str = "pending"
+    execute_at: i64 = 0
+    created_at: i64 = 0
+    cancelled_at: Option<i64> = .None
+    executed_at: Option<i64> = .None
+    draft_snapshot: str = ""
+    attention_id: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ViewPreferencePayload {
+    ok: bool = true
+    view: str = "inbox"
+}
+pub fn json_parse(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.decode<std.json.Value>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_str_at(v: std.json.Value, path: [str]) -> str {
+    if path.len() == 0 {
+        return v.as_str() ?? ""
+    }
+    match v.get_view(path[0]) {
+        .Some(next) => json_str_at(next, path[1..])
+        .None => ""
+    }
+}
+
+pub fn json_i64_at(v: std.json.Value, path: [str]) -> Option<i64> {
+    if path.len() == 0 {
+        if v.as_i64() is .Some(n) { return .Some(n) }
+        if v.as_u64() is .Some(n) { return .Some(n.to_i64()) }
+        return .None
+    }
+    match v.get_view(path[0]) {
+        .Some(next) => json_i64_at(next, path[1..])
+        .None => .None
+    }
+}
+
+pub fn json_f64_at(v: std.json.Value, path: [str]) -> Option<f64> {
+    if path.len() == 0 {
+        if v.as_f64() is .Some(n) { return .Some(n) }
+        if v.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+        if v.as_u64() is .Some(n) { return .Some(n.to_f64()) }
+        return .None
+    }
+    match v.get_view(path[0]) {
+        .Some(next) => json_f64_at(next, path[1..])
+        .None => .None
+    }
+}
+
+pub fn json_bool_at(v: std.json.Value, path: [str]) -> Option<bool> {
+    if path.len() == 0 {
+        return v.as_bool()
+    }
+    match v.get_view(path[0]) {
+        .Some(next) => json_bool_at(next, path[1..])
+        .None => .None
+    }
+}
+
+pub fn json_array_at(v: std.json.Value, path: [str]) -> Vec<std.json.Value> {
+    if path.len() == 0 {
+        return match v {
+            .List { items } => {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() { out.push(items[i].clone()) }
+                out
+            }
+            _ => []
+        }
+    }
+    match v.get_view(path[0]) {
+        .Some(next) => json_array_at(next, path[1..])
+        .None => []
+    }
+}
+
+pub fn decode_space_value(v: std.json.Value) -> Option<SpaceRecord> {
+    let id = json_str_at(v, ["id"])
+    let slug = json_str_at(v, ["slug"])
+    let name = json_str_at(v, ["name"])
+    let plan = json_str_at(v, ["plan"])
+    let role = json_str_at(v, ["role"])
+    if id.len() == 0 || name.len() == 0 { return .None }
+    .Some(SpaceRecord {
+        id
+        slug: if slug.len() > 0 { slug } else { id.clone() }
+        name
+        plan: if plan.len() > 0 { plan } else { "free" }
+        role: if role.len() > 0 { role } else { "member" }
+        landing_channel_id: json_str_at(v, ["landingChannelID"])
+        created_at: json_i64_at(v, ["createdAt"]) ?? 0
+        updated_at: json_i64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+pub fn decode_channel_value(v: std.json.Value, fallback_tenant_id: str) -> Option<ChannelRecord> {
+    let id = json_str_at(v, ["id"])
+    let tenant_id = json_str_at(v, ["tenantID"])
+    let resolved_tenant = if tenant_id.len() > 0 { tenant_id } else { fallback_tenant_id.clone() }
+    let name = json_str_at(v, ["name"])
+    let slug = json_str_at(v, ["slug"])
+    if id.len() == 0 || resolved_tenant.len() == 0 { return .None }
+    let kind = json_str_at(v, ["kind"])
+    .Some(ChannelRecord {
+        id
+        tenant_id: resolved_tenant
+        slug: if slug.len() > 0 { slug } else { id.clone() }
+        name: if name.len() > 0 { name } else { id.clone() }
+        kind: if kind.len() > 0 { kind } else { "text" }
+        open_code_session_id: json_str_at(v, ["openCodeSessionID"])
+        last_message_id: ""
+        last_created_at: 0
+        updated_at: json_i64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+pub fn decode_invite_value(v: std.json.Value) -> Option<InviteRecord> {
+    let id = json_str_at(v, ["id"])
+    let tenant_id = json_str_at(v, ["tenantID"])
+    if id.len() == 0 || tenant_id.len() == 0 { return .None }
+    let role = json_str_at(v, ["role"])
+    .Some(InviteRecord {
+        id
+        tenant_id
+        tenant_name: json_str_at(v, ["tenantName"])
+        email: json_str_at(v, ["email"])
+        role: if role.len() > 0 { role } else { "member" }
+        created_at: json_i64_at(v, ["createdAt"]) ?? 0
+        expires_at: json_i64_at(v, ["expiresAt"]) ?? 0
+    })
+}
+
+pub fn decode_message_value(v: std.json.Value, fallback_tenant_id: str, fallback_channel_id: str) -> Option<MessageRecord> {
+    let id = json_str_at(v, ["id"])
+    if id.len() == 0 { return .None }
+    let tenant_raw = json_str_at(v, ["tenantID"])
+    let tenant_id = if tenant_raw.len() > 0 { tenant_raw } else { fallback_tenant_id.clone() }
+    let channel_raw = json_str_at(v, ["channelID"])
+    let channel_id = if channel_raw.len() > 0 { channel_raw } else { fallback_channel_id.clone() }
+    let author_user_id = {
+        let nested = json_str_at(v, ["author", "userID"])
+        if nested.len() > 0 { nested } else { json_str_at(v, ["authorUserID"]) }
+    }
+    let author_name = {
+        let nested = json_str_at(v, ["author", "name"])
+        if nested.len() > 0 { nested } else { json_str_at(v, ["authorName"]) }
+    }
+    let author_avatar_url = {
+        let nested = json_str_at(v, ["author", "avatarURL"])
+        if nested.len() > 0 { nested } else { json_str_at(v, ["authorAvatarURL"]) }
+    }
+    let body = json_str_at(v, ["body"])
+    let client_message_id = json_str_at(v, ["clientMessageID"])
+    let created_at = json_i64_at(v, ["createdAt"]) ?? 0
+    .Some(MessageRecord {
+        id
+        channel_id
+        tenant_id
+        author_user_id
+        author_name
+        author_avatar_url
+        body
+        client_message_id
+        created_at
+    })
+}
+
+pub fn decode_attention_value(v: std.json.Value) -> Option<AttentionRecord> {
+    let id = json_str_at(v, ["id"])
+    let dedup_key = json_str_at(v, ["dedup_key"])
+    if id.len() == 0 || dedup_key.len() == 0 { return .None }
+    let source_kind_raw = json_str_at(v, ["source_kind"])
+    let bucket_raw = json_str_at(v, ["bucket"])
+    let summary_done_raw = json_str_at(v, ["summary_done_json"])
+    let options_raw = json_str_at(v, ["options_json"])
+    let autonomy_raw = json_str_at(v, ["autonomy_mode"])
+    .Some(AttentionRecord {
+        id
+        dedup_key
+        source_kind: if source_kind_raw.len() > 0 { source_kind_raw } else { "decision" }
+        source_provider: json_str_at(v, ["source_provider"])
+        space_id: json_str_at(v, ["space_id"])
+        project_id: json_str_at(v, ["project_id"])
+        thread_id: json_str_at(v, ["thread_id"])
+        decision_id: json_str_at(v, ["decision_id"])
+        bucket: if bucket_raw.len() > 0 { bucket_raw } else { "needs_you" }
+        urgency: json_i64_at(v, ["urgency"]) ?? 5
+        human_urgency_override: json_bool_at(v, ["human_urgency_override"]) ?? false
+        placed_score: json_f64_at(v, ["placed_score"])
+        snoozed_until: json_i64_at(v, ["snoozed_until"])
+        claimed_by_user_id: json_str_at(v, ["claimed_by_user_id"])
+        claimed_by_name: json_str_at(v, ["claimed_by_name"])
+        title: json_str_at(v, ["title"])
+        sender_name: json_str_at(v, ["sender_name"])
+        summary_context: json_str_at(v, ["summary_context"])
+        summary_done_json: if summary_done_raw.len() > 0 { summary_done_raw } else { "[]" }
+        options_json: if options_raw.len() > 0 { options_raw } else { "[]" }
+        draft_text: json_str_at(v, ["draft_text"])
+        hidden: json_bool_at(v, ["hidden"]) ?? false
+        hidden_reason: json_str_at(v, ["hidden_reason"])
+        human_visibility_override: json_bool_at(v, ["human_visibility_override"]) ?? false
+        autonomy_mode: if autonomy_raw.len() > 0 { autonomy_raw } else { "review_when_done" }
+        agent_epoch: json_i64_at(v, ["agent_epoch"]) ?? 0
+        expires_at: json_i64_at(v, ["expires_at"])
+        updated_at: json_i64_at(v, ["updated_at"]) ?? 0
+    })
+}
+
+pub fn decode_member_value(v: std.json.Value, fallback_tenant_id: str) -> Option<MemberRecord> {
+    let uid_camel = json_str_at(v, ["userID"])
+    let user_id = if uid_camel.len() > 0 { uid_camel } else { json_str_at(v, ["user_id"]) }
+    if user_id.len() == 0 { return .None }
+    let tid_camel = json_str_at(v, ["tenantID"])
+    let tid_snake = json_str_at(v, ["tenant_id"])
+    let tenant_id = if tid_camel.len() > 0 {
+        tid_camel
+    } else if tid_snake.len() > 0 {
+        tid_snake
+    } else {
+        fallback_tenant_id.clone()
+    }
+    let role_raw = json_str_at(v, ["role"])
+    let avatar_camel = json_str_at(v, ["avatarURL"])
+    let avatar_url = if avatar_camel.len() > 0 { avatar_camel } else { json_str_at(v, ["avatar_url"]) }
+    .Some(MemberRecord {
+        tenant_id
+        user_id
+        role: if role_raw.len() > 0 { role_raw } else { "member" }
+        email: json_str_at(v, ["email"])
+        name: json_str_at(v, ["name"])
+        avatar_url
+    })
+}
+
+pub fn decode_outbound_value(
+    v: std.json.Value,
+    fallback_tenant_id: str,
+    fallback_status: str,
+) -> Option<OutboundActionEntry> {
+    let id = json_str_at(v, ["id"])
+    if id.len() == 0 { return .None }
+    let tid_raw = json_str_at(v, ["tenant_id"])
+    let tenant_id = if tid_raw.len() > 0 { tid_raw } else { fallback_tenant_id.clone() }
+    let status_raw = json_str_at(v, ["status"])
+    let status = if status_raw.len() > 0 { status_raw } else { fallback_status.clone() }
+    let draft_raw = json_str_at(v, ["draft_snapshot"])
+    let restored_raw = json_str_at(v, ["restored_draft"])
+    let draft_snapshot = if draft_raw.len() > 0 { draft_raw } else { restored_raw }
+    .Some(OutboundActionEntry {
+        id
+        tenant_id
+        actor_user_id: json_str_at(v, ["actor_user_id"])
+        action_kind: json_str_at(v, ["action_kind"])
+        status
+        execute_at: json_i64_at(v, ["execute_at"]) ?? 0
+        created_at: json_i64_at(v, ["created_at"]) ?? 0
+        cancelled_at: json_i64_at(v, ["cancelled_at"])
+        executed_at: json_i64_at(v, ["executed_at"])
+        draft_snapshot
+        attention_id: json_str_at(v, ["attention_id"])
+    })
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}

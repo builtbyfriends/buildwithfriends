@@ -1,0 +1,481 @@
+/// BWF Local Daemon (`bwf-daemon`): standalone local loopback IPC server (`127.0.0.1:<port>`)
+/// with SQLite multiplayer sync store, persistent User Hub & per-space Social WebSocket sync,
+/// and the memory-pressure gate.
+namespace daemon
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_SYNC_STATUS: u32 = 2
+priv const ROUTE_SYNC_MESSAGES: u32 = 3
+priv const ROUTE_SYNC_CATCHUP: u32 = 4
+priv const ROUTE_SYNC_SEND: u32 = 5
+priv const ROUTE_SYNC_APPLY: u32 = 6
+priv const ROUTE_SYNC_REVOKE: u32 = 7
+priv const ROUTE_SYNC_EPHEMERAL: u32 = 8
+priv const ROUTE_CLI_PROXY_STATUS: u32 = 9
+priv const ROUTE_SYNC_SOCKETS_CONNECT: u32 = 11
+priv const ROUTE_SYNC_SOCKETS_VOICE: u32 = 12
+priv const ROUTE_SYNC_ATTENTION: u32 = 13
+priv const ROUTE_SYNC_ATTENTION_ACTION: u32 = 14
+priv const ROUTE_SYNC_ATTENTION_REORDER: u32 = 15
+priv const ROUTE_SYNC_SIGNOUT: u32 = 16
+priv const ROUTE_SYNC_OUTBOUND: u32 = 17
+priv const ROUTE_SYNC_OUTBOUND_CANCEL: u32 = 18
+priv const ROUTE_SYNC_ATTENTION_HANDOFF: u32 = 19
+priv const ROUTE_SYNC_MEMBERS: u32 = 20
+priv const ROUTE_SYNC_PREF_VIEW_GET: u32 = 21
+priv const ROUTE_SYNC_PREF_VIEW_PUT: u32 = 22
+priv const ROUTE_SYNC_MEMORY_PERSONAL_GET: u32 = 23
+priv const ROUTE_SYNC_MEMORY_PERSONAL_PUT: u32 = 24
+priv const ROUTE_SYNC_MEMORY_TEACH: u32 = 25
+priv const ROUTE_SYNC_MEMORY_PROJECT_GET: u32 = 26
+priv const ROUTE_SYNC_MEMORY_PROJECT_PUT: u32 = 27
+priv const ROUTE_CLI_PROXY_GATE: u32 = 28
+priv const ROUTE_CLI_PROXY_GATE_SYNTHETIC: u32 = 29
+priv const ROUTE_CLI_PROXY_GATE_RESET: u32 = 30
+priv const ROUTE_SYNC_VOICE_TRANSCRIBE: u32 = 31
+
+@derive(std.Json)
+priv struct HealthPayload {
+    ok: bool = true
+    port: u16
+    db: str
+    server_url: str
+    account_id: str
+}
+
+@derive(std.Json)
+priv struct ErrorPayload {
+    ok: bool = false
+    error: str
+}
+
+@derive(std.Json)
+priv struct RevokePayload {
+    ok: bool = true
+    tenant_id: str
+    sign_out: bool
+    result: RevokeResult
+}
+
+@derive(std.Json, Copy)
+priv struct EphemeralPayload {
+    ok: bool = true
+    presence_count: u64
+    voice_roster_count: u64
+}
+
+@derive(std.Json)
+priv struct SocketCommandPayload {
+    ok: bool = true
+    action: str
+    tenant_id: str
+    channel_id: str = ""
+    sockets: SocketsStatus
+}
+
+@derive(std.Json)
+priv struct AttentionListPayload {
+    ok: bool = true
+    items: Vec<AttentionRecord> = []
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0 { v } else { fallback }
+        .None => fallback
+    }
+}
+
+priv fn json_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorPayload { error: message.clone() })
+}
+
+priv fn raw_json_response(status: u16, body: str) -> http.Response {
+    let payload = if body.len() > 0 { body.clone() } else { "{}" }
+    http.Response.text(status, payload).with_content_type("application/json")
+}
+
+priv fn req_body_str(req: http.Request) -> str {
+    std.text.from_utf8_lossy(req.body_bytes())
+}
+
+priv fn req_query_str(req: http.Request) -> str {
+    std.text.from_utf8_lossy(req.query())
+}
+
+priv fn collect_voice_headers(req: http.Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let names = [
+        "x-bwf-space-id",
+        "x-bwf-tenant-id",
+        "x-bwf-project-id",
+        "x-bwf-attention-id",
+        "x-bwf-mode",
+        "x-bwf-style-hint",
+        "x-bwf-active-voice-call",
+        "x-e2e-transcript",
+        "x-e2e-prompt",
+        "x-e2e-style",
+    ]
+    for name in names {
+        if req.header(name) is .Some(val) {
+            if val.len() > 0 {
+                out.push((name.clone(), val.clone()))
+            }
+        }
+    }
+    out
+}
+
+layer DaemonWorkerHandler(
+    state: std.sync.Shared<std.sync.Mutex<SyncEngine>>,
+    gate: MemoryGate,
+): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let _ = body
+        let route = meta.route_id
+        if route == ROUTE_CLI_PROXY_STATUS {
+            return http.Outcome.Reply(http.Response.json(200, gate.snapshot()))
+        }
+        if route == ROUTE_CLI_PROXY_GATE {
+            let (code, resp_body) = handle_gate_json(gate, req_body_str(req))
+            return http.Outcome.Reply(raw_json_response(code, resp_body))
+        }
+        if route == ROUTE_SYNC_VOICE_TRANSCRIBE {
+            let (signed_out, server_url, access_token) = state.with_mutex(|engine| {
+                (
+                    engine.ephemeral.signed_out,
+                    engine.config.server_url.clone(),
+                    engine.config.access_token.clone(),
+                )
+            })
+            if signed_out {
+                return http.Outcome.Reply(json_error(401, "Account signed out"))
+            }
+            let content_type = req.header("content-type") ?? "application/octet-stream"
+            let extra_headers = collect_voice_headers(req)
+            let query = req_query_str(req)
+            let res = transcribe_voice_upstream(
+                VoiceTranscribeForwardInput {
+                    server_url
+                    access_token
+                    query
+                    content_type
+                    extra_headers
+                },
+                req.body_bytes(),
+            )
+            if res.status == 401 {
+                let _ = state.with_mutex(|mut engine| {
+                    try {
+                        let _ = engine.revoke("", true)?
+                        ""
+                    } catch {
+                        err => bsqlite.error_text(err)
+                    }
+                })
+            }
+            return http.Outcome.Reply(raw_json_response(res.status, res.body))
+        }
+        http.Outcome.Reply(json_error(404, "Not found"))
+    }
+}
+
+layer DaemonApp(
+    state: std.sync.Shared<std.sync.Mutex<SyncEngine>>,
+    cmd_sink: std.sync.Sink<WsCommand>,
+    gate: MemoryGate,
+    port: u16,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/sync/status", ROUTE_SYNC_STATUS)?
+        b.add(http.Method.Get, "/sync/messages", ROUTE_SYNC_MESSAGES)?
+        b.add(http.Method.Post, "/sync/catchup", ROUTE_SYNC_CATCHUP)?
+        b.add(http.Method.Post, "/sync/send", ROUTE_SYNC_SEND)?
+        b.add(http.Method.Post, "/sync/apply", ROUTE_SYNC_APPLY)?
+        b.add(http.Method.Post, "/sync/revoke", ROUTE_SYNC_REVOKE)?
+        b.add(http.Method.Post, "/sync/signout", ROUTE_SYNC_SIGNOUT)?
+        b.add(http.Method.Post, "/sync/ephemeral", ROUTE_SYNC_EPHEMERAL)?
+        b.add(http.Method.Post, "/sync/sockets/connect", ROUTE_SYNC_SOCKETS_CONNECT)?
+        b.add(http.Method.Post, "/sync/sockets/voice", ROUTE_SYNC_SOCKETS_VOICE)?
+        b.add(http.Method.Get, "/sync/attention", ROUTE_SYNC_ATTENTION)?
+        b.add(http.Method.Post, "/sync/attention/action", ROUTE_SYNC_ATTENTION_ACTION)?
+        b.add(http.Method.Post, "/sync/attention/reorder", ROUTE_SYNC_ATTENTION_REORDER)?
+        b.add(http.Method.Post, "/sync/outbound", ROUTE_SYNC_OUTBOUND)?
+        b.add(http.Method.Post, "/sync/outbound/cancel", ROUTE_SYNC_OUTBOUND_CANCEL)?
+        b.add(http.Method.Post, "/sync/attention/handoff", ROUTE_SYNC_ATTENTION_HANDOFF)?
+        b.add(http.Method.Get, "/sync/members", ROUTE_SYNC_MEMBERS)?
+        b.add(http.Method.Get, "/sync/preferences/view", ROUTE_SYNC_PREF_VIEW_GET)?
+        b.add(http.Method.Put, "/sync/preferences/view", ROUTE_SYNC_PREF_VIEW_PUT)?
+        b.add(http.Method.Get, "/sync/memory/personal", ROUTE_SYNC_MEMORY_PERSONAL_GET)?
+        b.add(http.Method.Put, "/sync/memory/personal", ROUTE_SYNC_MEMORY_PERSONAL_PUT)?
+        b.add(http.Method.Post, "/sync/memory/teach", ROUTE_SYNC_MEMORY_TEACH)?
+        b.add(http.Method.Get, "/sync/memory/project", ROUTE_SYNC_MEMORY_PROJECT_GET)?
+        b.add(http.Method.Put, "/sync/memory/project", ROUTE_SYNC_MEMORY_PROJECT_PUT)?
+        b.add_with_plan(
+            http.Method.Post,
+            "/sync/voice/transcribe",
+            ROUTE_SYNC_VOICE_TRANSCRIBE,
+            http.BodyPlan.Worker { max_bytes: .Some(16 * 1024 * 1024) },
+        )?
+        b.add_with_plan(http.Method.Get, "/cli-proxy/status", ROUTE_CLI_PROXY_STATUS, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/cli-proxy/gate", ROUTE_CLI_PROXY_GATE, http.BodyPlan.Worker {})?
+        b.add(http.Method.Post, "/cli-proxy/gate/synthetic-pressure", ROUTE_CLI_PROXY_GATE_SYNTHETIC)?
+        b.add(http.Method.Post, "/cli-proxy/gate/reset", ROUTE_CLI_PROXY_GATE_RESET)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(unmatched) {
+            return unmatched
+        }
+        let route = req.route_id()
+        if route == ROUTE_CLI_PROXY_GATE_SYNTHETIC {
+            let root = json_parse(req_body_str(req)) ?? return json_error(400, "Invalid JSON body")
+            let pressure: Option<str> = if root.get_view("pressure") is .Some(_) {
+                .Some(json_str_at(root, ["pressure"]))
+            } else {
+                .None
+            }
+            let patch = SyntheticPressurePatch {
+                pressure
+                max_concurrent: json_i64_at(root, ["max_concurrent"])
+                simulate_unreadable_meminfo: json_bool_at(root, ["simulate_unreadable_meminfo"])
+            }
+            let resp = gate.set_synthetic_pressure(patch)
+            return http.Response.json(200, resp)
+        }
+        if route == ROUTE_CLI_PROXY_GATE_RESET {
+            let resp = gate.reset()
+            return http.Response.json(200, resp)
+        }
+        if route == ROUTE_SYNC_STATUS {
+            let gate_metrics = gate.snapshot()
+            return state.with_mutex(|mut engine| {
+                try {
+                    let report = engine.status(gate_metrics)?
+                    http.Response.json(200, report)
+                } catch {
+                    err => json_error(500, bsqlite.error_text(err))
+                }
+            })
+        }
+        let body = req_body_str(req)
+        let query = req_query_str(req)
+        state.with_mutex(|mut engine| {
+            handle_sync_route(mut engine, cmd_sink, port, route, query, body)
+        })
+    }
+}
+
+priv struct WorkerPoolThreadArgs {
+    pool: http.WorkerPool
+    state: std.sync.Shared<std.sync.Mutex<SyncEngine>>
+    gate: MemoryGate
+}
+
+priv fn run_worker_pool_thread(
+    move pargs: WorkerPoolThreadArgs,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let WorkerPoolThreadArgs { pool: p, state: st, gate: g } = move pargs
+    provide {
+        http.SseHub.None
+        DaemonWorkerHandler(st, g)
+    } {
+        p.run()
+    }
+    (move p).release()
+    (move g).release()
+    std.sync.Shared.release_mutex_with(move st, |move eng| {
+        (move eng.store.db).close()
+    })
+}
+
+priv fn run_server(
+    state: std.sync.Shared<std.sync.Mutex<SyncEngine>>,
+    cmd_sink: std.sync.Sink<WsCommand>,
+    gate: MemoryGate,
+    port: u16,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    provide { std.tasks.PoolTasks } {
+        let pool_res: Result<http.WorkerPool, ()> = try {
+            .Ok(http.WorkerPool.new(http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 128 }
+                workers: 16
+            })?)
+        } catch {
+            _ => .Err(())
+        }
+        match move pool_res {
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bwf-daemon failed to start HTTP worker pool")
+                return
+            }
+            .Ok(pool) => {
+                let pool_args = WorkerPoolThreadArgs {
+                    pool: pool.share()
+                    state: state.share()
+                                gate: gate.share()
+                }
+                let pool_thread = std.sys.Thread.spawn(
+                    move pool_args,
+                    std.sys.Thread.Options { name: .Some("bwf-http-workers") },
+                    |move pargs| {
+                        provide { std.tasks.PoolTasks } {
+                            run_worker_pool_thread(move pargs)
+                        }
+                    },
+                )
+
+                provide {
+                    DaemonApp(state, cmd_sink, gate, port)
+                    http.Exchange.FromApp
+                    http.Ticker.None
+                    http.SseHub.None
+                    http.PipeLane.None
+                    http.WorkerLane.FromPool(pool)
+                } {
+                    try {
+                        http.serve_exchange(port)?
+                    } catch {
+                        err => {
+                            std.sys.Stdio.eprintln("bwf-daemon server error")
+                            let _ = err
+                        }
+                    }
+                }
+
+                pool.close()
+                match move pool_thread {
+                    .Ok(handle) => std.sys.Thread.join(move handle)
+                    .Err(err) => {
+                        let WorkerPoolThreadArgs { pool: ep, state: est, gate: eg, .. } = move err.arg
+                        (move ep).release()
+                        (move eg).release()
+                        std.sync.Shared.release_mutex_with(move est, |move eng| {
+                            (move eng.store.db).close()
+                        })
+                    }
+                }
+                (move pool).release()
+            }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Host, std.sys.Threads } {
+    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.tasks.PoolTasks } { serve() }
+}
+
+priv fn serve() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let port_str = env_or("BWF_DAEMON_PORT", "4210")
+    let port_u64 = std.text.parse_u64(port_str) ?? 4210
+    let port: u16 = port_u64.to_u16()
+
+    let db_path = env_or("BWF_DAEMON_DB", "bwf-daemon.sqlite")
+    let server_url = env_or("BWF_SERVER_URL", "https://app.bwf.chat")
+    let account_id = env_or("BWF_ACCOUNT_ID", "default")
+    let access_token = env_or("BWF_ACCESS_TOKEN", "")
+
+    let authority_file = env_or("SSL_CERT_FILE", "")
+    let authorities = if authority_file.len() > 0 { std.sys.Fs.read_text(authority_file) ?? "" } else { "" }
+
+    let ping_ms = (std.text.parse_u64(env_or("BWF_WS_PING_INTERVAL_MS", "25000")) ?? 25000).to_i64()
+    let reconnect_ms = (std.text.parse_u64(env_or("BWF_WS_RECONNECT_MS", "1000")) ?? 1000).to_i64()
+
+    let meminfo_env = env_or("BWF_MEMINFO_PATH", "")
+    let psi_env = env_or("BWF_PSI_PATH", "")
+    let tmp_dir = env_or("TMPDIR", "/tmp")
+    let clean_tmp = if tmp_dir.ends_with("/") && tmp_dir.len() > 1 { tmp_dir[..tmp_dir.len() - 1].clone() } else { tmp_dir }
+    let default_sock = "${clean_tmp}/bwf-memory-gate.sock"
+    let gate_sock_path = env_or("BWF_MEMORY_GATE_SOCK", default_sock)
+    let gate_min_avail = (std.text.parse_u64(env_or("BWF_GATE_MIN_AVAILABLE_MB", "1536")) ?? 1536).to_i64()
+    let gate_psi_thresh = std.num.parse_f64(env_or("BWF_GATE_PSI_THRESHOLD", "20.0")) ?? 20.0
+    let gate_timeout_ms = (std.text.parse_u64(env_or("BWF_GATE_TIMEOUT_MS", "1200")) ?? 1200).to_i64()
+    let gate_lease_ms = (std.text.parse_u64(env_or("BWF_GATE_LEASE_MS", "5000")) ?? 5000).to_i64()
+
+    let gate_cfg = MemoryGateConfig {
+        meminfo_path: if meminfo_env.len() > 0 { meminfo_env.clone() } else { "/proc/meminfo" }
+        meminfo_explicit: meminfo_env.len() > 0
+        psi_path: if psi_env.len() > 0 { psi_env.clone() } else { "/proc/pressure/memory" }
+        psi_explicit: psi_env.len() > 0
+        sock_path: gate_sock_path
+        min_available_mb: gate_min_avail
+        psi_threshold: gate_psi_thresh
+        wait_timeout_ms: gate_timeout_ms
+        lease_ttl_ms: gate_lease_ms
+    }
+
+    let sync_cfg = SyncConfig {
+        server_url: server_url.clone()
+        account_id
+        access_token: access_token.clone()
+        db_path
+    }
+
+    let engine = try {
+        SyncEngine.open(sync_cfg)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bwf-daemon failed to open SQLite store: ${bsqlite.error_text(err)}")
+            return
+        }
+    }
+
+    let gate = MemoryGate.new(gate_cfg)
+    let unix_stop = std.sync.Shared.new_mutex(false)
+    let unix_args = UnixGateServerArgs {
+        gate: gate.share()
+        stop: unix_stop.share()
+    }
+    let unix_thread = std.sys.Thread.spawn(
+        move unix_args,
+        std.sys.Thread.Options { name: .Some("bwf-memory-gate-unix") },
+        |move uargs| {
+            run_unix_gate_server_entry(move uargs)
+        },
+    )
+
+    std.sys.Stdio.write_out("bwf-daemon listening on http://127.0.0.1:${port} (db=${engine.config.db_path}, account=${engine.config.account_id}, gate_sock=${gate.config.sock_path})\n") ?? ()
+    let state = std.sync.Shared.new_mutex(move engine)
+    let cmd_ch = std.sync.Channel.unbounded<WsCommand>()
+    let cmd_sink = cmd_ch.sink()
+    let ws_config = WsSyncConfig {
+        server_url
+        access_token
+        authorities
+        ping_interval_ms: ping_ms
+        reconnect_ms
+    }
+    scope {
+        let ws_task = fork {
+            let ws_args = WsThreadArgs {
+                config: ws_config.clone()
+                engine: state.share()
+                rx: cmd_ch.with_receiver(|r| r.share())
+            }
+            run_ws_sync_thread(move ws_args)
+        }
+        run_server(state, cmd_sink, gate, port)
+
+        unix_stop.with_mutex(|mut s| { s = true })
+        match move unix_thread {
+            .Ok(handle) => std.sys.Thread.join(move handle)
+            .Err(err) => {
+                let UnixGateServerArgs { gate: eg, stop: es, .. } = move err.arg
+                std.sync.Shared.release_mutex(move es)
+                (move eg).release()
+            }
+        }
+        std.sync.Shared.release_mutex(move unix_stop)
+        (move gate).release()
+
+        let _ = cmd_sink.try_send(WsCommand.Shutdown)
+        (move cmd_sink).release()
+        let _ = ws_task.join()
+    }
+    (move cmd_ch).release()
+    std.sync.Shared.release_mutex_with(move state, |move eng| {
+        (move eng.store.db).close()
+    })
+}

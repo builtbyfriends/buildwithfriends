@@ -1,0 +1,350 @@
+/// Repo workflow helpers in pure Blood: `bwf feedback` (compiler friction ledger),
+/// `bwf check hygiene` (AGENTS.md size, zero-Python, folder/file hygiene, compat expiry),
+/// and `bwf dev watch` (hot-reload desktop app + live shader reload).
+namespace cli
+
+priv const MAX_AGENTS_MD_BYTES: u64 = 8192
+priv const WARN_FILE_LINES: u64 = 800
+
+// ── feedback ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn run_feedback_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout("usage: bwf feedback <log|audit> [args...]\n\n  log <refusal|slow|ergonomics> <ms> \"<note>\"   Append an entry to .blood/feedback.jsonl\n  audit                                         Summarize logged Blood compiler feedback\n")
+        return 0
+    }
+    let root = match require_repo_root(cli_locale(), repo_root, "feedback", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let log_dir = "${root}/.blood"
+    let log_path = "${log_dir}/feedback.jsonl"
+    let sub = args[0]
+
+    if sub == "log" {
+        if args.len() < 4 {
+            return fail_msg(2, "usage: bwf feedback log <refusal|slow|ergonomics> <ms> \"<note>\"", has_flag(args, "--json"))
+        }
+        let kind = args[1]
+        if kind != "refusal" && kind != "slow" && kind != "ergonomics" {
+            return fail_msg(2, "kind must be refusal, slow, or ergonomics (got '${kind}')", has_flag(args, "--json"))
+        }
+        let ms = std.num.parse_u64(args[2]) catch {
+            std.Malformed { .. } | std.Overflow => return fail_msg(2, "invalid ms value: ${args[2]}", has_flag(args, "--json"))
+        }
+        let note = args[3]
+        let blood = resolve_blood_bin()
+        let ver = match run_capture(blood, ["--version"], root) {
+            .Some((0, out)) => out.trim()
+            _ => "unknown"
+        }
+        std.sys.Fs.make_dir_all(log_dir) catch {
+            std.sys.IoError { kind, path } => return fail_msg(1, "failed to create ${path}: ${kind}", has_flag(args, "--json"))
+        }
+        let entry = json_obj([
+            ("kind", json_str(kind)),
+            ("ms", "${ms}"),
+            ("blood", json_str(ver)),
+            ("note", json_str(note)),
+        ])
+        let line_bytes = std.bytes.of_str("${entry}\n")
+        try {
+            let fd = std.sys.Fs.open(log_path, .Append)?
+            let write_res = try { std.sys.Fs.write_all(fd, line_bytes.view_of())? }
+            std.sys.Fs.close_quiet(move fd)
+            write_res?
+        } catch {
+            std.sys.IoError { kind, path } => return fail_msg(1, "failed to append ${path}: ${kind}", has_flag(args, "--json"))
+        }
+        write_stdout("logged ${kind} (${ms}ms) -> .blood/feedback.jsonl\n")
+        return 0
+    }
+
+    if sub == "audit" {
+        let raw = try { std.sys.Fs.read_text(log_path)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                write_stdout("no entries in .blood/feedback.jsonl\n")
+                return 0
+            }
+        }
+        let refusals: u64 = 0
+        let slows: u64 = 0
+        let ergo: u64 = 0
+        let total: u64 = 0
+        for line in raw.lines() {
+            let trimmed = line.trim()
+            if trimmed.len() == 0 { continue }
+            total += 1
+            if trimmed.contains("\"kind\":\"refusal\"") { refusals += 1 }
+            if trimmed.contains("\"kind\":\"slow\"") { slows += 1 }
+            if trimmed.contains("\"kind\":\"ergonomics\"") { ergo += 1 }
+        }
+        write_stdout("Blood feedback audit (.blood/feedback.jsonl): total=${total} refusal=${refusals} slow=${slows} ergonomics=${ergo}\n")
+        for line in raw.lines() {
+            let trimmed = line.trim()
+            if trimmed.len() > 0 { write_stdout("  ${trimmed}\n") }
+        }
+        return 0
+    }
+
+    fail_msg(2, "unknown feedback subcommand: ${sub}", has_flag(args, "--json"))
+}
+
+// ── check hygiene ─────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct HygieneStats {
+    failures: u64 = 0
+    large_files: u64 = 0
+    checked_files: u64 = 0
+}
+
+priv fn is_banned_dir_name(name: str) -> bool {
+    name == "util" || name == "helpers" || name == "common" || name == "misc"
+}
+
+priv fn is_skipped_dir(name: str) -> bool {
+    name == "node_modules"
+        || name == ".git"
+        || name == "target"
+        || name == "dist"
+        || name == ".blood"
+        || name == ".turbo"
+        || name == ".cloudflare"
+        || name == ".cache"
+}
+
+priv const MAX_HYGIENE_DEPTH: u64 = 32
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Strictly validates a `YYYY-MM-DD` date string (digits, `-` separators, month 01..12, day 01..31).
+pub fn is_valid_iso_date(date: str) -> bool {
+    if date.len() != 10 { return false }
+    let bytes: [u8] = date
+    if bytes[4] != '-' || bytes[7] != '-' { return false }
+    for idx in [0u64, 1, 2, 3, 5, 6, 8, 9] {
+        if !is_ascii_digit(bytes[idx]) { return false }
+    }
+    let month = (bytes[5] - 48u8).to_u64() * 10 + (bytes[6] - 48u8).to_u64()
+    let day = (bytes[8] - 48u8).to_u64() * 10 + (bytes[9] - 48u8).to_u64()
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+/// The expiry date of the compat shim marked on `line`. A marker that opens a comment is always a shim, even with
+/// a malformed date. Anywhere else (code, strings, prose) it is a shim only when a valid date follows.
+pub fn compat_expiry(line: str) -> Option<str> {
+    let parts = line.split("compat: expires:")
+    if parts.len() < 2 { return .None }
+    let after = parts[1].trim()
+    let date = if after.len() >= 10 { slice_str(after, 0, 10) } else { after }
+    let before = parts[0].trim()
+    let opens_comment = before.ends_with("//") || before.ends_with("#") || before.ends_with("*")
+    if opens_comment || is_valid_iso_date(date) { .Some(date) } else { .None }
+}
+
+priv fn scan_hygiene_dir(dir: str, check_banned_dirs: bool, today: str, depth: u64, mut stats: HygieneStats) needs { std.sys.Fs, std.sys.Stdio } {
+    if depth > MAX_HYGIENE_DEPTH { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let name = entry.name
+        if is_skipped_dir(name) { continue }
+        if entry.kind is .Symlink { continue }
+        let full = "${dir}/${name}"
+        if entry.kind is .Dir {
+            if check_banned_dirs && is_banned_dir_name(name) {
+                std.sys.Stdio.eprintln("hygiene: banned directory name '${name}' at ${full}")
+                stats.failures += 1
+            }
+            scan_hygiene_dir(full, check_banned_dirs, today, depth + 1, mut stats)
+            continue
+        }
+        if (name.ends_with(".py") || name.ends_with(".pyw") || name.ends_with(".pyi")) && !full.contains("/packages/seven/tools/") {
+            std.sys.Stdio.eprintln("hygiene: Python file forbidden: ${full}")
+            stats.failures += 1
+            continue
+        }
+        if !name.ends_with(".blood") && !name.ends_with(".ts") && !name.ends_with(".sh") {
+            continue
+        }
+        stats.checked_files += 1
+        let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let is_self = full.ends_with("/packages/cli/src/workflow.blood")
+        let is_test = name.ends_with(".test.ts") || name.ends_with("_tests.blood") || name == "tests.blood" || full.contains("/test/")
+        let is_cf_config = name == "cloudflare.config.ts"
+        let line_count: u64 = 0
+        for line in text.lines() {
+            line_count += 1
+            if !is_self {
+                if !is_test && (line.contains("/Users/") || line.contains("/home/antigravity/")) {
+                    std.sys.Stdio.eprintln("hygiene: hardcoded local machine path at ${full}:${line_count}")
+                    stats.failures += 1
+                }
+                if !is_test && line.contains("op://Private/") {
+                    std.sys.Stdio.eprintln("hygiene: hardcoded 1Password Private vault reference at ${full}:${line_count}")
+                    stats.failures += 1
+                }
+                if is_cf_config && line.contains("accountId: \"") {
+                    std.sys.Stdio.eprintln("hygiene: hardcoded Cloudflare accountId at ${full}:${line_count}")
+                    stats.failures += 1
+                }
+            }
+            if compat_expiry(line) is .Some(date) {
+                if !is_valid_iso_date(date) {
+                    std.sys.Stdio.eprintln("hygiene: invalid compat expiry date '${date}' (expected YYYY-MM-DD) at ${full}:${line_count}")
+                    stats.failures += 1
+                } else if today.len() == 10 && date < today {
+                    std.sys.Stdio.eprintln("hygiene: expired compat shim (${date} < ${today}) at ${full}:${line_count}")
+                    stats.failures += 1
+                }
+            }
+        }
+        if name.ends_with(".blood") && line_count > WARN_FILE_LINES {
+            stats.large_files += 1
+        }
+    }
+}
+
+pub fn check_hygiene(root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    stage_banner("check: hygiene")
+    let stats = HygieneStats {}
+
+    let agents_path = "${root}/AGENTS.md"
+    let agents_bytes = try { std.sys.Fs.read(agents_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("hygiene: missing AGENTS.md")
+            return EXIT_LINT
+        }
+    }
+    if agents_bytes.len() > MAX_AGENTS_MD_BYTES {
+        std.sys.Stdio.eprintln("hygiene: AGENTS.md is ${agents_bytes.len()} bytes (max ${MAX_AGENTS_MD_BYTES})")
+        stats.failures += 1
+    }
+
+    let today = match run_capture("date", ["+%Y-%m-%d"], root) {
+        .Some((0, out)) => out.trim()
+        _ => ""
+    }
+
+    scan_hygiene_dir("${root}/packages", true, today, 0, mut stats)
+    scan_hygiene_dir("${root}/services", true, today, 0, mut stats)
+    scan_hygiene_dir("${root}/script", false, today, 0, mut stats)
+
+    write_stdout("hygiene: AGENTS.md=${agents_bytes.len()}B/${MAX_AGENTS_MD_BYTES}B files=${stats.checked_files} blood_over_${WARN_FILE_LINES}L=${stats.large_files} failures=${stats.failures}\n")
+    if stats.failures > 0 { EXIT_LINT } else { 0 }
+}
+
+// ── dev watch ─────────────────────────────────────────────────────────────────────────────────
+
+pub fn run_dev_watch(locale: i18n.Locale, root: str, app_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let blood = resolve_blood_bin()
+    let desktop_dir = "${root}/packages/desktop"
+    let sock_dir = match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(rt) => "${rt}/bwf-dev-watch"
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => "${home}/.cache/bwf/run"
+            .None => "/tmp/bwf-dev-watch-private"
+        }
+    }
+    std.sys.Fs.make_dir_all(sock_dir) catch {
+        std.sys.IoError { kind, path } => return fail_msg(1, "failed to create ${path}: ${kind}", false)
+    }
+    let sock = "${sock_dir}/bwf-dev-watch.sock"
+    let watch_script = r#"
+set -euo pipefail
+ROOT="$1"
+BLOOD="$2"
+SOCK="$3"
+shift 3
+mkdir -p -m 0700 "$(dirname "$SOCK")"
+chmod 0700 "$(dirname "$SOCK")"
+DESKTOP="$ROOT/packages/desktop"
+APP_PID=""
+
+cleanup() {
+  if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
+    "$DESKTOP/app" --inspect "$SOCK" quit '{"confirm":true}' >/dev/null 2>&1 || kill "$APP_PID" 2>/dev/null || true
+  fi
+  rm -f "$SOCK"
+}
+trap cleanup EXIT INT TERM
+
+fingerprint_blood() {
+  find "$ROOT/packages/desktop/src" "$ROOT/packages/seven" -name '*.blood' -exec stat -f '%m %N' {} + 2>/dev/null | sort | shasum
+}
+
+fingerprint_shaders() {
+  find "$ROOT/packages/seven/shaders" -type f -exec stat -f '%m %N' {} + 2>/dev/null | sort | shasum
+}
+
+build_and_start() {
+  echo "==> building desktop.main (--dev)"
+  if (cd "$DESKTOP" && "$BLOOD" build desktop.main --dev -o app); then
+    if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
+      "$DESKTOP/app" --inspect "$SOCK" quit '{"confirm":true}' >/dev/null 2>&1 || kill "$APP_PID" 2>/dev/null || true
+      wait "$APP_PID" 2>/dev/null || true
+    fi
+    rm -f "$SOCK"
+    echo "==> launching ./app (--inspect-socket $SOCK)"
+    if command -v bwf >/dev/null 2>&1; then
+      (cd "$DESKTOP" && bwf secret run --local --name AXIOM_API_TOKEN --allow-missing -- ./app --inspect-socket "$SOCK" "$@") &
+    else
+      (cd "$DESKTOP" && ./app --inspect-socket "$SOCK" "$@") &
+    fi
+    APP_PID=$!
+  else
+    echo "==> build failed; waiting for next edit"
+  fi
+}
+
+LAST_BLOOD="$(fingerprint_blood)"
+LAST_SHADERS="$(fingerprint_shaders)"
+build_and_start "$@"
+
+while true; do
+  sleep 1
+  CUR_SHADERS="$(fingerprint_shaders)"
+  if [ "$CUR_SHADERS" != "$LAST_SHADERS" ]; then
+    LAST_SHADERS="$CUR_SHADERS"
+    echo "==> shader changed; live reloading via $SOCK"
+    "$DESKTOP/app" --inspect "$SOCK" shaders.reload '{}' || true
+  fi
+  CUR_BLOOD="$(fingerprint_blood)"
+  if [ "$CUR_BLOOD" != "$LAST_BLOOD" ]; then
+    LAST_BLOOD="$CUR_BLOOD"
+    build_and_start "$@"
+  fi
+done
+"#
+    let argv: Vec<str> = ["-c", watch_script, "bwf-dev-watch", root.clone(), blood, sock]
+    for a in app_args { argv.push(a.clone()) }
+    run_passthrough(locale, "bash", argv.view_of(), desktop_dir)
+}
+
+// ── setup & validate ──────────────────────────────────────────────────────────────────────────
+
+pub fn run_setup_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout("usage: bwf setup\n\nBootstrap or update pinned Blood, Bun, Blood CLI tools, native deps (Linux), bwf CLI, and Blood store.\n")
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "setup", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    run_passthrough(locale, "bash", ["${root}/script/setup.sh"], root)
+}
+
+pub fn run_validate_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout("usage: bwf validate\n\nFast (<1s) environment and repository readiness check.\n")
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "validate", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    run_passthrough(locale, "sh", ["${root}/script/validate.sh"], root)
+}

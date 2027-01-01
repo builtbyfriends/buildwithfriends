@@ -1,0 +1,437 @@
+/// A build channel as the app knows it: what was asked about it, what came back, and what a person does with it.
+namespace desktop
+
+/// The tabs that every build channel has beside its chat. The others are `output_tab`, and the one with the instructions.
+pub const BUILD_TABS: [str; 2] = ["app", "code"]
+pub const TOLD_TAB: str = "instructions"
+priv const OUTPUT: str = "out:"
+
+/// How much of the page the chat keeps next to its details.
+priv const CHAT_LEAST: f32 = 340.0
+
+/// How often the state is read when nothing says that it changed: while the app starts, while the bot works, and otherwise.
+priv const STARTING: i64 = 2_000
+priv const WORKING: i64 = 5_000
+priv const RESTING: i64 = 30_000
+/// An app that isn't there after so long doesn't come any more, and neither does an answer.
+priv const START_MOST: i64 = 90_000
+priv const NO_APP: i64 = 20_000
+/// So long the panel has to be as big as before until the app is drawn for that.
+priv const STEADY: i64 = 150
+pub const PHONE_WIDTH: f32 = 390.0
+
+/// The lines of an answer's files, each read once.
+pub struct TurnLines { id: str, files: Vec<FileChange>, codes: Vec<seven.Code> }
+
+pub struct AppScreen {
+    phone: bool = false
+    image: Option<ui.ImageId> = .None
+    /// Of the view, in points. The picture can have more pixels.
+    width: f32 = 0.0
+    height: f32 = 0.0
+    path: str = ""
+    error: str = ""
+}
+
+pub struct BuildRoom {
+    session: str = ""
+    state: Option<BuildState> = .None
+    lines: Vec<TurnLines> = []
+    /// When the state was asked for last, if an answer is still on its way, and which news of the server it knows.
+    asked: i64 = 0
+    asking: bool = false
+    heard: u64 = 0
+    /// Since when the app starts, or zero.
+    starting: i64 = 0
+    /// Which answer is being taken back or put back, or "push".
+    busy: str = ""
+    /// What is asked for already, by answer.
+    awaited: Vec<str> = []
+    screen: AppScreen = AppScreen {}
+    /// The instructions for the bots, as they are and as someone changes them.
+    told: Option<str> = .None
+    told_draft: ui.TextField = ui.TextField {}
+    /// The space is connected to GitHub, and when that was read.
+    github: Option<bool> = .None
+    github_read: i64 = 0
+    asks: Vec<BuildAsk> = []
+    deeds: Vec<AppDeed> = []
+    /// What came for the screen and isn't a picture of the window yet.
+    picture: Option<AppPicture> = .None
+    /// The room for it, and since when that is the same.
+    room: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// The page has the room for the details beside a chat that can still be read.
+    wide: bool = true
+    room_since: i64 = 0
+    gone: Vec<ui.ImageId> = []
+    watched: Option<AppView> = .None
+}
+
+pub enum BuildAct {
+    /// Shows the details beside the chat, or takes them away.
+    Column
+    /// Opens a tab beside the chat.
+    Show(str)
+    /// Opens the lines of one file.
+    File { turn: str, path: str }
+    Undo(str)
+    Restore(str)
+    Push
+    /// The bot looks into why the app doesn't open, or makes one.
+    Fix
+    AskForApp
+    Phone(bool)
+    Reload
+    Click { x: f32, y: f32 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32 }
+    Key(str)
+    Write(str)
+    Tell(seven.LinesEdit)
+    SaveTold
+    /// Goes to where the space is connected to this.
+    Connect(str)
+}
+
+pub fn output_tab(path: str) -> str { "${OUTPUT}${path}" }
+pub fn output_path(key: str) -> Option<str> { if key.starts_with(OUTPUT) { .Some(key[OUTPUT.len()..].clone()) } else { .None } }
+
+pub fn is_build_tab(key: str) -> bool { BUILD_TABS.any({ x => x == key }) || key == TOLD_TAB || key.starts_with(OUTPUT) }
+
+/// Only the chat and the details beside it.
+pub fn first_build_layout() -> seven.Panes {
+    let panes = seven.Panes.new([], BUILD_TABS, false)
+    let _ = panes.take(.ToggleSide)
+    panes
+}
+
+/// The page is a build channel's.
+pub fn App.in_build(s: App) -> bool { !s.in_chat() && s.active_channel() is .Some(ch) && ch.kind is .Build }
+
+/// The details are beside the chat. The panel takes their place while it is open.
+pub fn App.shows_column(s: App) -> bool { s.in_build() && s.column && s.build.wide && !s.panes.is_open(.Side) }
+
+/// How much of the main pane the details take.
+pub fn App.column_width(s: App) -> f32 { if s.shows_column() { seven.COLUMN_WIDTH } else { 0.0 } }
+
+/// Whoever can write in the channel can change what is in it, and not while the bot does.
+pub fn App.can_change_files(s: App) -> bool { s.can_send(s.main) && !s.main.bot_works() && s.build.busy.len() == 0 }
+
+priv fn App.build_ask(mut s: App, move wish: BuildWish) {
+    if s.active_local_build() is .Some(lb) {
+        s.build.asks.push(BuildAsk {
+            session: lb.id.clone()
+            at: "local:${lb.driver.id()}:${lb.cwd}"
+            space: ""
+            token: "local"
+            wish
+        })
+        return
+    }
+    let token = s.tokens().access_token
+    if s.build.session.len() == 0 || token.len() == 0 { return }
+    let space = "${s.gateway_url}/api/tenants/${escaped(s.active_space_id)}"
+    s.build.asks.push(BuildAsk { session: s.build.session.clone(), at: s.build_url(), space, token, wish })
+}
+
+priv fn App.build_url(s: App) -> str { "${s.gateway_url}/t/${escaped(s.active_space_id)}/api/build/session/${escaped(s.build.session)}" }
+
+/// Where a file of the channel is, for `App.request_media`.
+pub fn App.output_url(s: App, path: str) -> str { "/t/${escaped(s.active_space_id)}/api/build/session/${escaped(s.build.session)}/file?path=${escaped(path)}" }
+
+/// Keeps what is known about the open build channel up to date, and the app awake for whoever looks at it.
+/// `room` is as big as the picture of the app can be, and `page` is how wide the whole page is.
+pub fn App.follow_build(mut s: App, room: ui.Size, page: f32) {
+    if s.in_build() && s.active_channel() is .Some(ch) { s.open_layout(ch.id) }
+    let session = if s.in_build() { s.main.view.session.clone() } else { "" }
+    if session != s.build.session {
+        let phone = s.build.screen.phone
+        let old = std.mem.replace(mut s.build, BuildRoom { session: session.clone(), screen: AppScreen { phone }, wide: s.build.wide })
+        if old.session.len() > 0 {
+            if old.screen.image is .Some(image) { old.gone.push(image) }
+            s.build.gone = old.gone.clone()
+            if old.state is .Some(state) {
+                s.builds_before.retain({ x => x.0 != old.session })
+                s.builds_before.push((old.session.clone(), state.clone()))
+            }
+        }
+        if s.builds_before.find_index({ x => x.0 == session }) is .Some(at) { s.build.state = .Some(s.builds_before[at].1.clone()) }
+    }
+    s.build.wide = page >= seven.COLUMN_WIDTH + CHAT_LEAST
+    if session.len() == 0 || (!s.in_local_build() && !(s.multiplayer.view.link is .Live)) {
+        s.build.watched = .None
+        return
+    }
+    let app = if s.build.state is .Some(x) { x.app } else { AppHealth.Asleep }
+    let looks = s.panes.shows("app")
+    // Whoever opens the app wants to see it.
+    if looks && s.build.starting == 0 && s.build.asked > 0 && app is .Asleep { s.wake_app() }
+    if s.build.starting > 0 && (app is .Open | .Broken || s.now - s.build.starting > if app is .Off { NO_APP } else { START_MOST }) && !s.build.asking { s.build.starting = 0 }
+    let pause = if s.build.starting > 0 { STARTING } else if s.main.bot_works() { WORKING } else { RESTING }
+    if s.build.asking && s.now - s.build.asked > START_MOST { s.build.asking = false }
+    if !s.build.asking && (s.build.asked == 0 || s.build.heard != s.main.view.changes || s.now - s.build.asked > pause) {
+        s.build.heard = s.main.view.changes
+        s.read_build()
+    }
+    if s.now - s.build.github_read > 2 * RESTING || s.build.github_read == 0 {
+        s.build.github_read = s.now
+        s.build_ask(.GitHub)
+    }
+    if s.panes.shows("code") && s.build.state is .Some(state) {
+        for turn in state.turns { if s.shows_files(turn.id) { s.want_lines(turn.id) } }
+        if state.other.len() > 0 { s.want_lines("other") }
+    }
+    if s.panes.shows(TOLD_TAB) && s.build.told is .None && !has(s.build.awaited, TOLD_TAB) {
+        s.build.awaited.push(TOLD_TAB.clone())
+        s.build_ask(.ReadInstructions)
+    }
+    if s.build.state is .Some(state) { for one in state.outputs() { if s.panes.shows(output_tab(one.path)) { s.open_output(one, false) } } }
+    if room != s.build.room {
+        s.build.room = room
+        s.build.room_since = s.now
+    }
+    let sees = looks && app is .Open && room.w >= 1.0 && room.h >= 1.0
+    // While the panel opens or its edge is pulled, the picture that is there is good enough.
+    if sees && s.now - s.build.room_since < STEADY { return }
+    s.build.watched = if sees {
+        let width = if s.build.screen.phone { std.f32.min(PHONE_WIDTH, room.w) } else { room.w }
+        .Some(AppView { session: session.clone(), at: s.build_url(), token: s.tokens().access_token, width: width.to_u64(), height: room.h.to_u64(), phone: s.build.screen.phone, dark: s.is_dark() })
+    } else { .None }
+}
+
+priv fn App.read_build(mut s: App) {
+    s.build.asked = s.now
+    s.build.asking = true
+    s.build_ask(.State { wake: s.build.starting > 0 })
+}
+
+priv fn App.wake_app(mut s: App) {
+    s.build.starting = s.now
+    s.read_build()
+}
+
+priv fn App.want_lines(mut s: App, id: str) {
+    if s.build.lines.any({ x => x.id == id }) || has(s.build.awaited, id) { return }
+    s.build.awaited.push(id.clone())
+    s.build_ask(.Lines(id.clone()))
+}
+
+/// What a worker found out. Another channel can be open by then.
+pub fn App.hear_build(mut s: App, move heard: BuildHeard) {
+    if heard.session != s.build.session { return }
+    match move heard.news {
+        .State(state) => {
+            s.build.asking = false
+            // What someone undid or changed has other lines now.
+            let old = s.build.state.clone()
+            s.build.lines.retain({ x => old is .Some(old) && state.keeps_lines(old, x.id) })
+            s.build.state = .Some(move state)
+            // The card of an answer comes after its last words.
+            s.main.reel.grew = true
+        }
+        .Lines { id, files } => {
+            s.build.awaited.retain({ x => x != id })
+            s.build.lines.retain({ x => x.id != id })
+            s.build.lines.push(TurnLines { codes: [seven.Code.changed(seven.read_patch(x.patch, x.file.path)) for x in files], files: [x.file.clone() for x in files], id })
+        }
+        .Instructions(text) => {
+            s.build.awaited.retain({ x => x != TOLD_TAB })
+            seven.set_lines(mut s.build.told_draft, text)
+            s.build.told = .Some(move text)
+        }
+        .GitHub(connected) => s.build.github = .Some(connected)
+        .Done(wish) => {
+            s.build.busy = ""
+            if wish is .Push { .. } { s.say_later(i18n.fmt(s.locale, .BuildCodePushed, [("branch", s.base_branch())])) }
+            if wish is .WriteInstructions(text) {
+                s.build.told = .Some(text.clone())
+                s.say_later(i18n.t(s.locale, .BuildInstructionsSaved))
+            }
+            s.read_build()
+        }
+        .Refused { wish, reason } => {
+            match wish {
+                .State { .. } => s.build.asking = false
+                .Lines(id) => s.build.awaited.retain({ x => x != id })
+                .ReadInstructions => s.build.awaited.retain({ x => x != TOLD_TAB })
+                .GitHub => ()
+                _ => {
+                    s.build.busy = ""
+                    s.say_later(i18n.t(s.locale, match reason { "conflict" => .BuildErrorConflict, "rejected" => .BuildErrorRejected, "working" => .BuildErrorWorking, _ => .BuildErrorOffline }))
+                    s.read_build()
+                }
+            }
+        }
+        .Picture(picture) => s.build.picture = .Some(move picture)
+    }
+}
+
+pub fn App.base_branch(s: App) -> str { if s.build.state is .Some(x) && x.base.len() > 0 { x.base.clone() } else { "main" } }
+
+/// The lines of this answer are the same as in `old`.
+priv fn BuildState.keeps_lines(state: BuildState, old: BuildState, id: str) -> bool {
+    let before = old.turns.find_index({ x => x.id == id }) ?? return false
+    let now = state.turns.find_index({ x => x.id == id }) ?? return false
+    old.turns[before].undone_by == state.turns[now].undone_by && old.turns[before].files.len() == state.turns[now].files.len()
+}
+
+/// Something that Claude made and that is for looking at, not a part of the code.
+pub fn BuildState.outputs(state: BuildState) -> Vec<Output> {
+    let all: Vec<Output> = []
+    for turn in state.turns {
+        if turn.undone_by.len() > 0 { continue }
+        for file in turn.files {
+            all.retain({ x => x.path != file.path })
+            if !file.gone && is_output(file.path) { all.push(Output { path: file.path.clone(), turn: turn.id.clone() }) }
+        }
+    }
+    all.reverse()
+    all
+}
+
+/// `turn` is the answer that made it last, so another picture has another name.
+@derive(Eq)
+pub struct Output { path: str, turn: str }
+
+pub fn Output.id(x: Output) -> str { "build-${x.turn}-${std.text.replace(x.path, "/", "_")}" }
+
+priv fn is_output(path: str) -> bool {
+    // What the app itself is made of has its own folders.
+    let dir = "/${std.text.lower(path)}"
+    if ["/src/", "/public/", "/assets/", "/static/", "/node_modules/"].any({ x => std.text.contains(dir, x) }) { return false }
+    let mime = mime_of_path(path)
+    ["image/", "video/", "audio/", "application/pdf", "text/csv"].any({ x => mime.starts_with(x) }) || ["docx", "xlsx", "pptx"].any({ x => dir.ends_with(".${x}") })
+}
+
+/// Loads an output to show it, and one that has no picture opens in its own program with `open`.
+priv fn App.open_output(mut s: App, one: Output, open: bool) {
+    let name = file_basename(one.path)
+    s.request_media(MediaRef { id: one.id(), name: name.clone(), url: s.output_url(one.path), kind: kind_of_mime(mime_of_path(name), name) }, open)
+}
+
+/// What `App.folded` has while the lines of a file are open.
+pub fn lines_key(turn: str, path: str) -> str { "lines/${turn}/${path}" }
+
+/// The files of an answer are open in the code. Those that aren't on the main branch yet start like that.
+pub fn App.shows_files(s: App, turn: str) -> bool { s.is_open("files/${turn}") == (turn == "other" || s.build.state is .Some(state) && has(state.waiting, turn)) }
+
+/// The window has the newest picture of the app as `image` now.
+pub fn App.show_app(mut s: App, image: ui.ImageId, picture: AppPicture) {
+    let view = s.build.watched.clone()
+    if s.build.screen.image is .Some(old) { s.build.gone.push(old) }
+    s.build.screen.image = .Some(image)
+    if view is .Some(view) {
+        s.build.screen.width = view.width.to_f32()
+        s.build.screen.height = view.height.to_f32()
+    }
+    s.build.screen.path = picture.path.clone()
+    s.build.screen.error = picture.error.clone()
+    // Something broke since the state was read.
+    if picture.error.len() > 0 && !s.build.asking { s.build.asked = 1 }
+}
+
+/// The last answer whose changes are still there.
+pub fn BuildState.last_turn(state: BuildState) -> Option<str> {
+    let at = state.turns.len()
+    while at > 0 {
+        at -= 1
+        if state.turns[at].undone_by.len() == 0 { return .Some(state.turns[at].id.clone()) }
+    }
+    .None
+}
+
+/// The message that an answer was for.
+pub fn App.ask_for(s: App, turn: str) -> Option<SharedRow> {
+    let rows = s.main.view.rows
+    let at = rows.find_index({ x => x.has_message(turn) }) ?? return .None
+    while at > 0 {
+        at -= 1
+        if !rows[at].answer && !rows[at].event { return .Some(rows[at].clone()) }
+    }
+    .None
+}
+
+pub fn SharedRow.has_message(row: SharedRow, id: str) -> bool { row.id == id || row.steps.any({ x => x.message == id }) }
+
+pub fn App.build_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: BuildAct) {
+    match move act {
+        .Column => {
+            let was = s.shows_column()
+            s.close_panel()
+            s.column = !was
+        }
+        .Show(key) => {
+            s.show_beside(key)
+            if output_path(key) is .Some(path) && s.build.state is .Some(state) { for one in state.outputs() { if one.path == path { s.open_output(one, !mime_of_path(path).starts_with("image/")) } } }
+        }
+        .File { turn, path } => {
+            s.show_beside("code")
+            s.want_lines(turn)
+            if !s.shows_files(turn) { toggle(mut s.folded, "files/${turn}") }
+            let key = lines_key(turn, path)
+            if s.is_open(key) { s.folded.push(move key) }
+        }
+        .Undo(id) => if s.can_change_files() {
+            s.build.busy = id.clone()
+            s.build_ask(.Undo(id))
+        }
+        .Restore(id) => if s.can_change_files() {
+            s.build.busy = id.clone()
+            s.build_ask(.Restore(id))
+        }
+        .Push => if s.can_change_files() {
+            let first = if s.build.state is .Some(state) && state.waiting.len() > 0 && s.ask_for(state.waiting[0]) is .Some(row) { row.text.split("\n")[0].clone() } else { "" }
+            s.build.busy = "push"
+            s.build_ask(.Push { message: first })
+        }
+        .Fix => {
+            let error = if s.build.state is .Some(state) { state.error.clone() } else { "" }
+            let text = i18n.t(s.locale, .BuildAppFixText)
+            s.say_in_channel(if error.len() > 0 { "${text}\n\n```\n${error}\n```" } else { text })
+        }
+        .AskForApp => s.say_in_channel(i18n.t(s.locale, .BuildAppAskForOneText))
+        .Phone(phone) => s.build.screen.phone = phone
+        .Reload => if s.build.watched is .Some(_) { s.do_in_app("{\"type\":\"reload\"}") } else { s.wake_app() }
+        .Click { x, y } => s.do_in_app("{\"type\":\"click\",\"x\":${x},\"y\":${y}}")
+        .Wheel { x, y, dx, dy } => s.build.deeds.push(AppDeed { at: s.build_url(), token: s.tokens().access_token, body: "", x, y, dx, dy })
+        .Key(key) => s.do_in_app("{\"type\":\"key\",\"key\":${std.json.encode(key)}}")
+        .Write(text) => s.do_in_app("{\"type\":\"text\",\"text\":${std.json.encode(text)}}")
+        .Tell(change) => {
+            if change is .Paste { s.pasting = true }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let copied = seven.edit_lines(mut s.build.told_draft, move change)
+            if copied.len() > 0 { s.copied = move copied }
+        }
+        .SaveTold => if s.can_change_files() {
+            s.build.busy = TOLD_TAB.clone()
+            s.build_ask(.WriteInstructions(seven.lines_text(s.build.told_draft)))
+        }
+        .Connect(what) => if what == "linear" {
+            s.go("Settings")
+            s.open_setting(LINEAR)
+        } else if !s.changes.connecting {
+            s.changes.connecting = true
+            s.gateway_turn += 1
+            s.gateway_asks.push(.ConnectGitHub { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+        }
+    }
+}
+
+/// Opens a tab beside the chat. After that the chat has the whole page again when the panel closes.
+priv fn App.show_beside(mut s: App, key: str) {
+    s.panes.open(key)
+    s.column = false
+    s.main.reel.grew = true
+}
+
+priv fn App.close_panel(mut s: App) { if s.panes.is_open(.Side) { let _ = s.panes.take(.ToggleSide) } }
+
+priv fn App.say_in_channel(mut s: App, text: str) {
+    if !s.can_send(s.main) { return }
+    let draft = std.mem.replace(mut s.main.draft, ui.TextField {})
+    let files = std.mem.replace(mut s.main.attachments, [])
+    s.submit_shared(text)
+    s.main.draft = move draft
+    s.main.attachments = move files
+}
+
+priv fn App.do_in_app(mut s: App, body: str) { s.build.deeds.push(AppDeed { at: s.build_url(), token: s.tokens().access_token, body: body.clone() }) }

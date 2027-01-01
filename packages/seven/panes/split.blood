@@ -1,0 +1,155 @@
+/// How the panes of a page share its room, and the edges between them, which a person can drag.
+namespace seven
+
+/// Where tabs are, next to the main pane: at its side, in the lower half of that, and below everything.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Pane { Side, Split, Bottom }
+
+fn Pane.at(pane: Pane) -> u64 { match pane { .Side => 0, .Split => 1, .Bottom => 2 } }
+
+fn Pane.key(pane: Pane) -> str { match pane { .Side => "side", .Split => "split", .Bottom => "bottom" } }
+
+/// An edge that can be dragged: beside the main pane, above the lower half of the side, and above the bottom.
+@derive(Copy, Eq, Show)
+pub enum Edge { Main, Split, Bottom }
+
+/// What the person dragged the edges to. An edge that nobody has moved has none, and then the panes fit the window.
+@derive(std.Json, Copy, Eq, Show)
+pub struct PaneSizes {
+    /// The width of the main pane. The side takes the rest, so it grows with the window.
+    main: Option<f32> = .None
+    /// The part of the side that its upper half has.
+    split: Option<f32> = .None
+    /// The height of the bottom.
+    bottom: Option<f32> = .None
+}
+
+fn PaneSizes.of(sizes: PaneSizes, edge: Edge) -> Option<f32> { match edge { .Main => sizes.main, .Split => sizes.split, .Bottom => sizes.bottom } }
+
+fn PaneSizes.with(sizes: PaneSizes, edge: Edge, size: Option<f32>) -> PaneSizes {
+    match edge {
+        .Main => PaneSizes { main: size, ..sizes }
+        .Split => PaneSizes { split: size, ..sizes }
+        .Bottom => PaneSizes { bottom: size, ..sizes }
+    }
+}
+
+/// The line between two panes.
+const EDGE: f32 = 1.0
+priv const MAIN_WIDTH: f32 = 600.0
+priv const MAIN_LEAST: f32 = 400.0
+priv const SIDE_LEAST: f32 = 360.0
+/// What both get at least while nobody has dragged the edge between them.
+priv const MAIN_FIT: f32 = 450.0
+priv const SIDE_FIT: f32 = 480.0
+priv const PANE_HEIGHT: f32 = 280.0
+priv const PANE_LEAST: f32 = 120.0
+/// The part of the page that the bottom can take.
+priv const BOTTOM_MOST: f32 = 0.7
+
+/// The smallest and the largest size that an edge can have, and the one it has now.
+@derive(Copy, Eq, Show)
+struct Reach { least: f32, most: f32, now: f32 }
+
+fn Reach.hold(span: Reach, size: f32) -> f32 { std.f32.max(span.least, std.f32.min(size, span.most)) }
+
+/// How wide the main pane is on a page of this width, beside an open side.
+fn main_span(width: f32, dragged: Option<f32>) -> Reach {
+    let room = std.f32.max(width - EDGE, 0.0)
+    let floor = if dragged is .Some(_) { MAIN_LEAST } else { MAIN_FIT }
+    // Too little for both, so each gets its share.
+    if room < floor + SIDE_LEAST {
+        let share = room * floor / (floor + SIDE_LEAST)
+        return Reach { least: share, most: share, now: share }
+    }
+    let most = std.f32.max(floor, room - if dragged is .Some(_) { SIDE_LEAST } else { SIDE_FIT })
+    let span = Reach { least: MAIN_LEAST, most, now: 0.0 }
+    Reach { now: span.hold(dragged ?? MAIN_WIDTH), ..span }
+}
+
+/// How high the bottom is on a page of this height.
+fn bottom_span(height: f32, dragged: Option<f32>) -> Reach {
+    let most = std.f32.max(height * BOTTOM_MOST, 0.0)
+    let span = Reach { least: std.f32.min(PANE_LEAST, most), most, now: 0.0 }
+    Reach { now: span.hold(dragged ?? PANE_HEIGHT), ..span }
+}
+
+/// The part that the upper half of the side has, when the side is this high.
+fn split_span(height: f32, dragged: Option<f32>) -> Reach {
+    let least = if height > 2.0 * PANE_LEAST { PANE_LEAST / height } else { 0.5 }
+    let span = Reach { least, most: 1.0 - least, now: 0.0 }
+    Reach { now: span.hold(dragged ?? 0.5), ..span }
+}
+
+/// Where every pane is, from the top left of the page. A pane that isn't open has no size.
+@derive(Copy, Eq)
+struct Plan { main: ui.Rect, side: ui.Rect, split: ui.Rect, bottom: ui.Rect }
+
+fn Plan.of(plan: Plan, pane: Pane) -> ui.Rect { match pane { .Side => plan.side, .Split => plan.split, .Bottom => plan.bottom } }
+
+/// `side` and `bottom` say how far these two are open, from 0 to 1. A pane on its way in keeps its size and slides.
+fn pane_plan(sizes: PaneSizes, width: f32, height: f32, side: f32, split: bool, bottom: f32) -> Plan {
+    let none = ui.Rect.zero()
+    let low = std.f32.round(bottom_span(height, sizes.bottom).now)
+    let upper = std.f32.round(height - (low + EDGE) * bottom)
+    let beside = std.f32.max(width - EDGE - std.f32.round(main_span(width, sizes.main).now), 0.0)
+    let main_width = std.f32.round(width - (beside + EDGE) * side)
+    let half = if split { std.f32.round((upper - EDGE) * split_span(upper - EDGE, sizes.split).now) } else { upper }
+    Plan {
+        main: ui.Rect { x: 0.0, y: 0.0, w: main_width, h: upper }
+        side: if side > 0.0 { ui.Rect { x: main_width + EDGE, y: 0.0, w: beside, h: half } } else { none }
+        split: if side > 0.0 && split { ui.Rect { x: main_width + EDGE, y: half + EDGE, w: beside, h: upper - half - EDGE } } else { none }
+        bottom: if bottom > 0.0 { ui.Rect { x: 0.0, y: upper + EDGE, w: width, h: low } } else { none }
+    }
+}
+
+/// How far from the line a press still takes hold of it (1 + 2*8 = 17pt >= 16pt hit-target minimum).
+priv const GRIP: f32 = 8.0
+/// How far an arrow moves an edge, and how far it does with Shift.
+priv const NUDGE: f32 = 10.0
+priv const PUSH: f32 = 50.0
+
+/// The line between two panes. `line` is where it is. `whole` is how many points one unit of its size is, which is less
+/// than nothing for an edge that makes its pane larger on the way up.
+fn edge_of<Msg>(mut v: ui.View<Msg>, look: Look, edge: Edge, line: ui.Rect, span: Reach, whole: f32, hand: Hand, send: |move PanesAct| -> Msg) {
+    let upright = edge is .Main
+    let (key, label): (str, str) = match edge {
+        .Main => ("edge main", i18n.t(look.locale, .UiPanesResizeMain))
+        .Split => ("edge split", i18n.t(look.locale, .UiPanesResizeLower))
+        .Bottom => ("edge bottom", i18n.t(look.locale, .UiPanesResizeBottom))
+    }
+    let (over_x, over_y): (f32, f32) = if upright { (GRIP, 0.0) } else { (0.0, GRIP) }
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: insets(line.x - over_x, line.y - over_y, 0.0, 0.0) }) { v =>
+        v.stack("in", ui.Box { w: .Fixed(line.w + 2.0 * over_x), h: .Fixed(line.h + 2.0 * over_y) }) { v =>
+            let id = v.scope_id().child("press")
+            let held = if hand is .Edge { edge: other, .. } { other == edge } else { false }
+            let keyed = look.live.focus == id
+            press_flat(mut v, look, label, Press { radius: 0.0, ring: ui.Color.clear() }, .Some(send(.Even(edge))))
+            v.on_drag { ev =>
+                match ev.kind {
+                    .Start => .Some(send(.Grab { edge, size: span.now }))
+                    .Move => if hand is .Edge { from, .. } { .Some(send(.Pull { edge, size: span.hold(from + (if upright { ev.dx } else { ev.dy }) / whole) })) } else { .None }
+                    .End => .Some(send(.Release))
+                    .Cancel => .Some(send(.Undo))
+                }
+            }
+            v.on_input { move ev => if ev.kind is .Down { clicks: 2, .. } { .Send(send(.Even(edge))) } else { .Pass } }
+            v.describe_u64(0u8, std.f32.round(span.now * std.f32.abs(whole)).to_u64())
+            // The arrows move the line the way they point.
+            let (less, more): (ui.KeyIn, ui.KeyIn) = if upright { (.Left, .Right) } else { (.Up, .Down) }
+            for (shift, by) in [(false, NUDGE), (true, PUSH)] {
+                v.on_key(less, ui.Mods { shift }, send(.Size { edge, size: span.hold(span.now - by / whole) }))
+                v.on_key(more, ui.Mods { shift }, send(.Size { edge, size: span.hold(span.now + by / whole) }))
+            }
+            v.on_key(.Home, ui.Mods {}, send(.Size { edge, size: if whole > 0.0 { span.least } else { span.most } }))
+            v.on_key(.End, ui.Mods {}, send(.Size { edge, size: if whole > 0.0 { span.most } else { span.least } }))
+            let lit = v.spring("thick", if held || keyed || v.is_hovered(id) { 1.0 } else { 0.0 }, motion.INSTANT)
+            v.row("line", ui.Box { h: .Fill, ..middle() }) { v =>
+                let thick = EDGE + 2.0 * lit
+                let ink = ui.Color.mix_srgb(look.page.line, if held || keyed { look.page.third } else { look.page.fourth }, lit)
+                v.rect("ink", ui.Box { style: v.style(ui.Style { bg: .Some(ink) }), w: if upright { .Fixed(thick) } else { .Fill }, h: if upright { .Fill } else { .Fixed(thick) } })
+            }
+            v.decorative()
+        }
+    }
+}

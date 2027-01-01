@@ -1,0 +1,126 @@
+namespace voice_gateway
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn refuse(why: str) -> voice_gateway.gateway.Config
+needs { std.sys.Stdio }
+fails { std.Malformed } {
+    std.sys.Stdio.eprintln("voice-gateway: $why")
+    fail std.Malformed { at: 0u64 }
+}
+
+priv fn parse_config() -> voice_gateway.gateway.Config
+needs { std.sys.Env, std.sys.Stdio }
+fails { std.Malformed } {
+    let host = std.sys.Env.var("BWF_VOICE_HOST") ?? "127.0.0.1"
+    let port_str = std.sys.Env.var("BWF_VOICE_PORT") ?? "7880"
+    let port = parse_u64_or(port_str, 7880u64).to_u16()
+    let secret = std.sys.Env.var("BWF_VOICE_TOKEN_SECRET") ?? ""
+    let node_id = std.sys.Env.var("BWF_VOICE_NODE_ID") ?? "gw-local-1"
+    let social_url = std.sys.Env.var("BWF_SOCIAL_URL") ?? ""
+    let social_secret = std.sys.Env.var("BWF_SOCIAL_SECRET") ?? ""
+    let turn_url = std.sys.Env.var("BWF_TURN_URL") ?? ""
+    let sfu_text = std.sys.Env.var("BWF_VOICE_SFUS") ?? ""
+    let heartbeat_ms: u32 = 5000u32
+    let timeout_ms: u64 = 15000u64
+    let shards: u64 = 4u64
+    let shed_threshold: u64 = 32u64
+    let max_capacity: u64 = 64u64
+
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            port = parse_u64_or(args[i + 1u64], 7880u64).to_u16()
+            i = i + 2u64
+        } else if a == "--secret" && i + 1u64 < args.len() {
+            secret = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--node-id" && i + 1u64 < args.len() {
+            node_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--social-url" && i + 1u64 < args.len() {
+            social_url = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--social-secret" && i + 1u64 < args.len() {
+            social_secret = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--turn-url" && i + 1u64 < args.len() {
+            turn_url = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--sfus" && i + 1u64 < args.len() {
+            sfu_text = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--heartbeat-ms" && i + 1u64 < args.len() {
+            heartbeat_ms = parse_u64_or(args[i + 1u64], 5000u64).to_u32()
+            i = i + 2u64
+        } else if a == "--timeout-ms" && i + 1u64 < args.len() {
+            timeout_ms = parse_u64_or(args[i + 1u64], 15000u64)
+            i = i + 2u64
+        } else if a == "--shards" && i + 1u64 < args.len() {
+            shards = parse_u64_or(args[i + 1u64], 4u64)
+            i = i + 2u64
+        } else if a == "--shed-threshold" && i + 1u64 < args.len() {
+            shed_threshold = parse_u64_or(args[i + 1u64], 32u64)
+            i = i + 2u64
+        } else if a == "--max-queue" && i + 1u64 < args.len() {
+            max_capacity = parse_u64_or(args[i + 1u64], 64u64)
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let sfus: Vec<voice_gateway.gateway.SfuNode> = []
+    if !sfu_text.is_empty() {
+        let .Some(parsed) = voice_gateway.gateway.parse_sfu_list(sfu_text) else {
+            return refuse("--sfus must look like sfu-1=203.0.113.7:50000")?
+        }
+        sfus = move parsed
+    }
+    // Anyone can reach a public address, so it needs its own secret and real SFUs, and no admin routes.
+    let local = host.starts_with("127.")
+    if secret.is_empty() {
+        return refuse("BWF_VOICE_TOKEN_SECRET must be set")?
+    }
+    if !local && sfus.is_empty() {
+        return refuse("BWF_VOICE_SFUS must be set to listen on $host")?
+    }
+
+    voice_gateway.gateway.Config {
+        node_id,
+        host,
+        port,
+        jwt_secret: secret,
+        heartbeat_interval_ms: heartbeat_ms,
+        heartbeat_timeout_ms: timeout_ms,
+        resume_ttl_ms: 300000u64,
+        social_url,
+        social_secret,
+        turn_url,
+        max_peers: 6u64,
+        queue_shed_threshold: shed_threshold,
+        queue_max_capacity: max_capacity,
+        shard_count: shards,
+        sfus: move sfus,
+        admin: local,
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = parse_config()?
+        voice_gateway.gateway.run_gateway_server(move cfg)?
+    }
+}

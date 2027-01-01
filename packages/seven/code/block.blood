@@ -1,0 +1,173 @@
+/// The places that code is shown in: a block in a message, lines that lie on a page, and a file to read.
+namespace seven
+
+/// What code lies on. `Raised` is a card of its own, `Sunk` lies in a card, and `Bare` is part of one.
+@derive(Copy, Eq)
+pub enum CodeGround { Raised, Sunk, Bare }
+
+/// Code in a message or a card, laid out for its width. While the pointer or the keyboard is on it, a button shows that copies all of it;
+/// on a phone it always does. With `Look.folds_code` it starts with only its types and signatures.
+pub fn code_block<Msg>(mut v: ui.View<Msg>, look: Look, key: str, code: Code, width: f32, ground: CodeGround, act: |move CodeAct| -> Msg) {
+    let kind = if look.phone { Type.PhoneCode } else { Type.CodeLine }
+    let on = if ground is .Sunk { look.inset } else { look.card }
+    // Its colors reach the hairline of a card, and no further.
+    let edge = if ground is .Raised { HAIRLINE } else { 0.0 }
+    v.stack(key, ui.Box { style: v.style(match ground { .Raised => raised(look, PANEL_RADIUS), .Sunk => ui.Style { bg: .Some(look.inset.fill), radius: CONTROL_RADIUS }, .Bare => ui.Style {} }), w: .Fixed(width) }) { v =>
+        let block = v.scope_id()
+        let folds = code.folds.len() > 0 && look.folds_code
+        hover_zone(mut v, look)
+        // The name of a file has room of its own above it.
+        let top = if code.rows.len() > 0 && code.rows[0] is .File(_) { 2.0 } else { CODE_Y }
+        v.col("in", ui.Box { pad: insets(edge, top, edge, if folds { 0.0 } else { CODE_Y }) }) { v =>
+            let shape = CodeShape.of(mut v, kind, width - 2.0 * edge, code.rows, folds, 1)
+            let closed = if folds { look.hands.closed(block, code.folds.len(), true) } else { [] }
+            let sheet = Sheet.of(code.rows, code.folds.view_of()[..closed.len()], closed, CodeFit { layout: code.layout, most: shape.most, line: shape.line }, code.layout.brackets)
+            code_run(mut v, look, on, CodeColumn { block, shape }, code.rows, code.folds, sheet, 0, sheet.strips.len(), CodeMarks {}, act)
+            let shut = closed.any({ x => x })
+            if folds { fold_all(mut v, look, on, shape, code.rows.len(), shut, width - 2.0 * edge, act(CodeAct { block, does: .Whole(shut) })) }
+        }
+        // What is picked has a button of its own.
+        if !(look.hands.pick is .Some(pick) && pick.block == block) { copy_button(mut v, look, block, i18n.t(look.locale, .UiMarkdownCopyCode), .Some(act(CodeAct { block, does: .Copy(code.text.clone()) }))) }
+    }
+}
+
+/// The row at the end of a block that can be folded, which opens all of it or leaves only types and signatures.
+priv fn fold_all<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, shape: CodeShape, lines: u64, shut: bool, width: f32, move msg: Msg) {
+    let label = if shut { i18n.plural(look.locale, .UiCodeShowAll, lines) } else { i18n.t(look.locale, .UiCodeShowSignatures) }
+    let round = PANEL_RADIUS - HAIRLINE
+    v.row("all", ui.Box { w: .Fixed(width), pad: insets(0.0, 4.0, 0.0, 0.0) }) { v =>
+        row_of(mut v, look, "turn", label, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, out: RING_IN, radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: round, bl: round }) }, GAP_ROW, ui.Box { gap: 6.0, align: .Center, pad: sides(CODE_X - 4.0, CODE_X) }, .Some(move msg)) { v, over =>
+            icon(mut v, "arrow", if shut { .Expand } else { .Collapse }, if over { on.ink } else { on.third }, 12.0)
+            words(mut v, "text", label, .Meta, if over { on.ink } else { on.third })
+        }
+    }
+}
+
+/// Where the button that copies a block is.
+fn copy_id(block: ui.Id) -> ui.Id { block.child("at").child("plate").child("copy").child("press") }
+
+/// At the top end of a card, the stack `whole`. It shows while the pointer or the keyboard is on the card, and always on a phone.
+fn copy_button<Msg>(mut v: ui.View<Msg>, look: Look, whole: ui.Id, label: str, move copy: Option<Msg>) {
+    if copy is .None { return }
+    let shown = look.phone || v.hover_within(whole) || look.live.focus == copy_id(whole)
+    v.row("at", ui.Box { justify: .End, pad: ui.Insets.all(5.0), style: v.style(ui.Style { opacity: v.spring("shown", if shown { 1.0 } else { UNSEEN }, motion.SWIFT) }) }) { v =>
+        copy_plate(mut v, look, label, move copy)
+    }
+}
+
+/// It is solid, because it lies on what is there.
+fn copy_plate<Msg>(mut v: ui.View<Msg>, look: Look, label: str, move copy: Option<Msg>) {
+    v.row("plate", ui.Box { style: v.style(ui.Style { bg: .Some(look.card.fill), radius: CONTROL_RADIUS }), ..ui.Box.hug() }) { v => icon_button(mut v, look, look.card, "copy", label, .Copy, move copy, .Ghost, .Small) }
+}
+
+/// Below this width the two sides of a change have too little room next to each other.
+pub const SPLIT_LEAST: f32 = 700.0
+
+/// Lines from side to side, on what is behind them, in parts: each run of them is picked on its own, and so is each side. Between two
+/// runs is what the caller draws.
+struct CodeSpread {
+    shape: CodeShape
+    two: bool
+    left: Sheet
+    right: Sheet
+    runs: Vec<(u64, u64)>
+}
+
+/// With `opens` the caller also draws each `CodeRow.Unchanged`, which can be pressed there.
+priv fn code_spread<Msg>(mut v: ui.View<Msg>, rows: [CodeRow], layout: Layout, width: f32, split: bool, opens: bool) -> CodeSpread {
+    let two = split && width >= SPLIT_LEAST
+    let shape = CodeShape.of(mut v, .CodeLine, if two { (width - HAIRLINE) / 2.0 } else { width }, rows, false, if two { LEAST_LETTERS_SPLIT } else { LEAST_LETTERS })
+    let room = CodeFit { layout, most: shape.most, line: shape.line, after: LEAST_AFTER }
+    let (left, right) = if two { split_sheets(rows, room) } else { (Sheet.of(rows, [], [], room, false), Sheet {}) }
+    let runs = left.runs(rows, opens)
+    CodeSpread { shape, two, left, right, runs }
+}
+
+/// The row that the caller draws as this run, if it is one.
+fn CodeSpread.own(spread: CodeSpread, rows: [CodeRow], opens: bool, at: u64) -> Option<u64> {
+    let strip = spread.left.strips[spread.runs[at].0]
+    if strip.is_drawn_elsewhere(rows, opens) { .Some(strip.row) } else { .None }
+}
+
+/// Draws one of the runs in the column `block`.
+fn CodeSpread.draw<Msg>(spread: CodeSpread, mut v: ui.View<Msg>, look: Look, on: Ground, block: ui.Id, rows: [CodeRow], at: u64, marks: CodeMarks, act: |move CodeAct| -> Msg) {
+    let (from, end) = spread.runs[at]
+    let column = CodeColumn { block, shape: spread.shape, slid: look.hands.slid(block) }
+    v.row_ix(at, ui.Box {}) { v =>
+        v.col("before", ui.Box.hug()) { v => code_run(mut v, look, on, CodeColumn { side: if spread.two { .Before } else { .Both }, ..column }, rows, [], spread.left, from, end, marks, act) }
+        if spread.two {
+            v.rect("middle", ui.Box { style: v.style(ui.Style { bg: .Some(on.line) }), w: .Fixed(HAIRLINE), h: .Fill })
+            v.col("after", ui.Box.hug()) { v => code_run(mut v, look, on, CodeColumn { side: .After, ..column }, rows, [], spread.right, from, end, marks, act) }
+        }
+    }
+}
+
+/// Puts the two sides of changes next to each other. Draw it only where a change is at least `SPLIT_LEAST` wide.
+pub fn split_chip<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, act: |move CodeAct| -> Msg) {
+    toggle_chip(mut v, look, on, key, i18n.t(look.locale, .UiCodeSideBySide), look.hands.split, act(CodeAct { block: ui.Id.none(), does: .Split(!look.hands.split) }))
+}
+
+/// What there is below `diff_lines`.
+pub enum DiffEnd<Msg> {
+    None
+    /// Why there are no lines to see.
+    Note(str)
+    /// So many more lines, which a click shows.
+    More(u64, Msg)
+}
+
+/// Lines of a change that lie on the page itself, from side to side. `split` puts what was there before next to what is there now, if
+/// there is room. Only the first `shown` rows are drawn. `note` draws the row that is a `CodeRow.Note`, in a room as wide as `diff_lines_note_width`.
+@inline
+pub fn diff_lines<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, code: Code, shown: u64, width: f32, split: bool, move end: DiffEnd<Msg>, act: |move CodeAct| -> Msg, note: |mut ui.View<Msg>, u64| -> ()) {
+    let count = std.num.min(shown, code.rows.len())
+    v.col(key, ui.Box { w: .Fixed(width) }) { v =>
+        across(mut v, "above", look.page.line)
+        if count > 0 {
+            v.col("code", ui.Box {}) { v =>
+                let block = v.scope_id()
+                let rows = code.rows.view_of()[..count]
+                let spread = code_spread(mut v, rows, code.layout, width, split, false)
+                for n in 0..spread.runs.len() {
+                    if spread.own(rows, false, n) is .Some(i) {
+                        v.col_ix(n, ui.Box {}) { v =>
+                            across(mut v, "above", look.page.line)
+                            v.col("note", ui.Box { pad: insets(NOTE_START, 12.0, CODE_X, 16.0) }) { v => note(mut v, i) }
+                            if i + 1 < count { across(mut v, "below", look.page.line) }
+                        }
+                    } else { spread.draw(mut v, look, look.page, block, rows, n, CodeMarks {}, act) }
+                }
+            }
+            across(mut v, "below", look.page.line)
+        }
+        match move end {
+            .None => ()
+            .Note(text) => v.row("end", bar(28.0, 0.0, sides(24.0, 0.0))) { v => words(mut v, "text", text, .Meta, look.page.third) }
+            .More(more, msg) => v.row("more", ui.Box { pad: insets(0.0, 8.0, 0.0, 0.0) }) { v => button(mut v, look, look.page, "show", i18n.plural(look.locale, .UiDiffShowMoreLines, more), Button { kind: .Ghost, size: .Small }, .Some(move msg)) }
+        }
+    }
+}
+
+/// Where what is said about a line starts, about below its words.
+priv const NOTE_START: f32 = 52.0
+
+/// The room for a note in `diff_lines` that are this wide.
+pub fn diff_lines_note_width(lines: f32) -> f32 { lines - NOTE_START - CODE_X }
+
+/// A file to read, on the page. Give its code numbers with `Code.numbered`, and room for a note with `take_note`.
+@inline
+pub fn code_file<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, code: Code, width: f32, marks: CodeMarks, act: |move CodeAct| -> Msg, note: |mut ui.View<Msg>, u64| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(width) }) { v =>
+        let block = v.scope_id()
+        let spread = code_spread(mut v, code.rows, code.layout, width, false, false)
+        for n in 0..spread.runs.len() {
+            if spread.own(code.rows, false, n) is .Some(i) {
+                v.col_ix(n, ui.Box {}) { v =>
+                    across(mut v, "above", look.page.line)
+                    v.col("note", ui.Box { pad: insets(NOTE_START, 12.0, CODE_X, 16.0) }) { v => note(mut v, i) }
+                    across(mut v, "below", look.page.line)
+                }
+            } else { spread.draw(mut v, look, look.page, block, code.rows, n, marks, act) }
+        }
+    }
+}

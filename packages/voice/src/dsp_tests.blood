@@ -1,0 +1,83 @@
+namespace voice.dsp
+
+priv fn gen_sine(start: u64, n: u64, freq: f64, amp: f64) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity<i16>(n)
+    for i in 0..n {
+        let t = (start + i).to_f64() / 48000.0f64
+        let v = std.f64.sin(std.f64.TAU * freq * t) * amp
+        out.push(std.f64.clamp(std.f64.round(v), -32768.0f64, 32767.0f64).to_i64().to_i16())
+    }
+    out
+}
+
+priv fn rms_dbfs(pcm: [i16]) -> f64 {
+    let sq: f64 = 0.0f64
+    for s in pcm {
+        let x = s.to_f64() / 32768.0f64
+        sq = sq + x * x
+    }
+    let rms = std.f64.sqrt(sq / pcm.len().to_f64())
+    if rms <= 0.0000158489f64 { -96.0f64 } else { 20.0f64 * std.f64.log10(rms) }
+}
+
+test "StudioVoiceChain cuts sub-bass rumble, tames harsh 6.5kHz sibilance, and enforces -1 dBTP limiter" {
+    let chain = StudioVoiceChain.new(48000u32, VoiceProfile.Studio)
+
+    // 1. 35 Hz desk-thump / sub-rumble should be attenuated > 10 dB by 85 Hz HPF
+    let last_rumble: Vec<i16> = []
+    for f in 0..15u64 {
+        let rumble = gen_sine(f * 960u64, 960u64, 35.0f64, 16000.0f64)
+        last_rumble = chain.process_frame(rumble)
+    }
+    let rumble_in_db = rms_dbfs(gen_sine(0u64, 960u64, 35.0f64, 16000.0f64))
+    let rumble_out_db = rms_dbfs(last_rumble)
+    assert(rumble_out_db < rumble_in_db - 10.0f64)
+
+    // 2. Loud 6.5 kHz sibilant burst triggers de-esser gain reduction (> 1.5 dB)
+    let deess_chain = StudioVoiceChain.new(48000u32, VoiceProfile.Studio)
+    for f in 0..6u64 {
+        let sib = gen_sine(f * 960u64, 960u64, 6500.0f64, 12000.0f64)
+        let _ = deess_chain.process_frame(sib)
+    }
+    assert(deess_chain.last_deess_gr_db() >= 1.5f64)
+
+    // 3. Hot full-scale 1 kHz shout is compressed & limited below -0.5 dBFS peak (never clips)
+    let lim_chain = StudioVoiceChain.new(48000u32, VoiceProfile.Studio)
+    let hot_out: Vec<i16> = []
+    for f in 0..10u64 {
+        let hot = gen_sine(f * 960u64, 960u64, 1000.0f64, 32700.0f64)
+        hot_out = lim_chain.process_frame(hot)
+    }
+    let peak: i32 = 0i32
+    for s in hot_out {
+        let a = if s < 0i16 { -s.to_i32() } else { s.to_i32() }
+        if a > peak {
+            peak = a
+        }
+    }
+    assert(peak <= 30500i32)
+    assert(lim_chain.last_comp_gr_db() >= 4.0f64)
+}
+
+test "RxLoudnessLeveler boosts quiet speakers toward -18 LUFS and freezes gain during silence" {
+    let lvl = RxLoudnessLeveler.new(48000u32, -18.0f64)
+
+    // Quiet speaker (~ -30 dBFS 500 Hz tone) should receive positive gain boost (> +4 dB)
+    for f in 0..80u64 {
+        let quiet = gen_sine(f * 960u64, 960u64, 500.0f64, 1200.0f64)
+        let _ = lvl.process_frame(quiet)
+    }
+    let boosted_gain = lvl.current_gain_db()
+    assert(boosted_gain >= 4.0f64)
+
+    // Silence frames must NOT ramp gain further (noise floor stays un-pumped)
+    let zeros: Vec<i16> = Vec.with_capacity<i16>(960u64)
+    for _ in 0..960u64 {
+        zeros.push(0i16)
+    }
+    for _ in 0..40u64 {
+        let _ = lvl.process_frame(zeros)
+    }
+    let after_sil_gain = lvl.current_gain_db()
+    assert(std.f64.abs(after_sil_gain - boosted_gain) <= 0.5f64)
+}

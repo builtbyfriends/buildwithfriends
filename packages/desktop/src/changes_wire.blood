@@ -1,0 +1,215 @@
+/// Edge Gateway endpoints, JSON codecs, and unit tests for repository changes and Ket sources.
+namespace desktop
+
+// -- What bwf.chat says -----------------------------------------------------------------------
+
+/// Starts to connect a space to GitHub, and answers with the page that the person goes to (`POST /api/tenants/:tenantID/github/connect`).
+pub fn Gateway.connect_github(g: Gateway, mut tokens: Tokens, tenant_id: str) -> str needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/github/connect" })?
+    let root = parsed(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: i18n.t(.En, .ChangesErrorInvalidGithub) }
+    text_at(root, ["url"])
+}
+
+priv fn decode_ket_source(body: str) -> Option<KetSourceInfo> {
+    let root = parsed(body)?
+    let .Some(src) = root.get_view("source") else { return .None }
+    let url = text_at(src, ["url"])
+    if url.len() == 0 { return .None }
+    .Some(KetSourceInfo {
+        url
+        gate_url: text_at(src, ["gateUrl"])
+        gate_repo: text_at(src, ["gateRepo"])
+        repos: [x.as_str() ?? "" for x in list_at(root, ["repos"])]
+    })
+}
+
+pub struct KetConnectInput {
+    url: str
+    key: str
+    gate_url: str = ""
+    gate_key: str = ""
+    gate_repo: str = ""
+}
+
+priv fn encode_ket_connect(input: KetConnectInput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"url\":")
+    std.json.push_str(mut out, input.url)
+    out.push_str(",\"key\":")
+    std.json.push_str(mut out, input.key)
+    if input.gate_url.len() > 0 {
+        out.push_str(",\"gateUrl\":")
+        std.json.push_str(mut out, input.gate_url)
+    }
+    if input.gate_key.len() > 0 {
+        out.push_str(",\"gateKey\":")
+        std.json.push_str(mut out, input.gate_key)
+    }
+    if input.gate_repo.len() > 0 {
+        out.push_str(",\"gateRepo\":")
+        std.json.push_str(mut out, input.gate_repo)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn Gateway.get_ket_source(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Option<KetSourceInfo> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/ket" })?
+    decode_ket_source(answer.body)
+}
+
+pub fn Gateway.connect_ket(g: Gateway, mut tokens: Tokens, tenant_id: str, input: KetConnectInput) -> KetSourceInfo needs { std.sys.Process } fails { GatewayError } {
+    let body = encode_ket_connect(input)
+    let answer = g.call(mut tokens, GatewayRequest { method: "PUT", path: "/api/tenants/${escaped(tenant_id)}/ket", body })?
+    decode_ket_source(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid response from Ket connection." }
+}
+
+pub fn Gateway.disconnect_ket(g: Gateway, mut tokens: Tokens, tenant_id: str) -> bool needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/ket" })?
+    true
+}
+
+priv fn change_status(name: str) -> seven.ChangeStatus {
+    match name {
+        "open" => .Open
+        "ready" => .Ready
+        "checking" => .Checking
+        "passed" => .Passed
+        "failed" => .Failed
+        "fixing" => .Fixing
+        "blocked" => .Blocked
+        "parked" => .Parked
+        "closed" => .Closed
+        _ => .Merged
+    }
+}
+
+fn yes_at(v: std.json.Value, name: str) -> bool { v.get_view(name) is .Some(x) && (x.as_bool() ?? false) }
+
+priv fn time_at(v: std.json.Value, name: str) -> i64 { (u64_at(v, [name.clone()]) ?? 0).to_i64() }
+
+priv fn change_info(v: std.json.Value) -> Option<ChangeInfo> {
+    let id = text_at(v, ["id"])
+    if id.len() == 0 { return .None }
+    .Some(ChangeInfo {
+        id
+        repo: text_at(v, ["repo"])
+        title: text_at(v, ["title"])
+        status: change_status(text_at(v, ["status"]))
+        author: text_at(v, ["author"])
+        branch: text_at(v, ["branch"])
+        updated_at: time_at(v, "updatedAt")
+        added: u64_at(v, ["added"]) ?? 0
+        removed: u64_at(v, ["removed"]) ?? 0
+        files: u64_at(v, ["files"]) ?? 0
+        run: text_at(v, ["run"])
+        undone_by: text_at(v, ["undoneBy"])
+        picture: if v.get_view("picture") is .Some(x) { .Some(ChangeProof { label: text_at(x, ["label"]), url: text_at(x, ["url"]) }) } else { .None }
+        entry: if v.get_view("entry") is .Some(x) { .Some(change_entry(x)) } else { .None }
+    })
+}
+
+priv fn change_shown(v: std.json.Value) -> ChangeShown { ChangeShown { text: text_at(v, ["text"]), media: text_at(v, ["media"]), missing: text_at(v, ["missing"]) } }
+
+priv fn change_entry(v: std.json.Value) -> ChangeEntry {
+    ChangeEntry {
+        title: text_at(v, ["title"])
+        audience: match text_at(v, ["audience"]) { "people" => .People, "docs" => .Docs, _ => .Nobody }
+        words: text_at(v, ["why", "words"])
+        who: text_at(v, ["why", "who"])
+        link: text_at(v, ["why", "link"])
+        before: if v.get_view("before") is .Some(x) { .Some(change_shown(x)) } else { .None }
+        now: [change_shown(x) for x in list_at(v, ["now"])]
+        tried: [ChangeProof { label: text_at(x, ["text"]), url: text_at(x, ["evidence"]) } for x in list_at(v, ["tried"])]
+        spotlight: [ChangeStep { title: text_at(x, ["title"]), text: text_at(x, ["text"]), media: text_at(x, ["media"]) } for x in list_at(v, ["spotlight"])]
+        part_of: text_at(v, ["partOf"])
+    }
+}
+
+priv fn main_info(v: std.json.Value) -> MainInfo {
+    let status: MainStatus = match text_at(v, ["status"]) { "healthy" => .Healthy, "broken" => .Broken, "checking" => .Checking, _ => .Unknown }
+    MainInfo { repo: text_at(v, ["repo"]), status, since: time_at(v, "since"), broken_by: text_at(v, ["brokenBy"]) }
+}
+
+priv fn check_info(v: std.json.Value) -> ChangeCheck { ChangeCheck { name: text_at(v, ["name"]), command: text_at(v, ["command"]), passed: yes_at(v, "passed"), took: time_at(v, "durationMs"), log: text_at(v, ["log"]) } }
+
+priv fn part_info(v: std.json.Value) -> ChangePart {
+    let edit: seven.PartEdit = match text_at(v, ["change"]) { "added" => .Added, "renamed" => .Renamed, "moved" => .Moved, "removed" => .Removed, _ => .Changed }
+    let (name, file) = (text_at(v, ["previousName"]), text_at(v, ["previousPath"]))
+    ChangePart { edit, kind: text_at(v, ["kind"]), name: text_at(v, ["name"]), old: if name.len() > 0 { name } else { file }, file: text_at(v, ["path"]), first: u64_at(v, ["line"]) ?? 0, last: u64_at(v, ["endLine"]) ?? 0 }
+}
+
+pub fn decode_change_list(body: str) -> Option<ChangeList> {
+    let root = parsed(body)?
+    if root.get_view("changes") is .None { return .None }
+    let changes: Vec<ChangeInfo> = []
+    for item in list_at(root, ["changes"]) { changes.push(change_info(item)?) }
+    .Some(ChangeList { connected: yes_at(root, "connected"), repos: [x.as_str() ?? "" for x in list_at(root, ["repos"])], changes, main: [main_info(x) for x in list_at(root, ["main"])] })
+}
+
+pub fn decode_change(body: str) -> Option<ChangeDetail> {
+    let root = parsed(body)?
+    .Some(ChangeDetail {
+        info: change_info(root)?
+        sha: text_at(root, ["sha"])
+        description: text_at(root, ["description"])
+        commits: [ChangeCommit { sha: text_at(x, ["sha"]), title: text_at(x, ["title"]), created_at: time_at(x, "createdAt") } for x in list_at(root, ["commits"])]
+        checks: [check_info(x) for x in list_at(root, ["checks"])]
+        files: [ChangeFile { path: text_at(x, ["path"]), added: u64_at(x, ["added"]) ?? 0, removed: u64_at(x, ["removed"]) ?? 0, created: yes_at(x, "created"), patch: text_at(x, ["patch"]) } for x in list_at(root, ["patches"])]
+        guide: chapters_in(root, "guide")
+        discussions: [Discussion {
+            id: text_at(x, ["id"])
+            path: text_at(x, ["path"])
+            line: u64_at(x, ["line"]) ?? 0
+            title: text_at(x, ["problem", "title"])
+            priority: text_at(x, ["problem", "priority"])
+            resolved: if x.get_view("problem") is .Some(problem) { yes_at(problem, "resolved") } else { false }
+            comments: [ChangeComment { author: text_at(y, ["author"]), text: text_at(y, ["text"]), created_at: time_at(y, "createdAt") } for y in list_at(x, ["comments"])]
+        } for x in list_at(root, ["discussions"])]
+        proof: [ChangeProof { label: text_at(x, ["label"]), url: text_at(x, ["url"]) } for x in list_at(root, ["proof"])]
+        conversation: text_at(root, ["conversation"])
+        session: text_at(root, ["session"])
+        parts: [part_info(x) for x in list_at(root, ["parts"])]
+        landing: if root.get_view("landing") is .Some(x) { .Some(ChangeLanding { reason: text_at(x, ["reason"]), agent: text_at(x, ["agent"]), landed_at: time_at(x, "landedAt"), checks: [check_info(y) for y in list_at(x, ["checks"])] }) } else { .None }
+        failure: if root.get_view("failure") is .Some(x) { .Some(ChangeFailure { check: text_at(x, ["check"]), error: text_at(x, ["error"]), issue: text_at(x, ["issue", "key"]), issue_url: text_at(x, ["issue", "url"]) }) } else { .None }
+    })
+}
+
+/// The parts of a guide, from Ket or from a model.
+pub fn chapters_in(v: std.json.Value, name: str) -> Vec<GuideChapter> {
+    [GuideChapter { title: text_at(x, ["title"]), text: text_at(x, ["text"]), files: [y.as_str() ?? "" for y in list_at(x, ["files"])] } for x in list_at(v, [name.clone()])]
+}
+
+test "a failed change waits until something makes up for it" {
+    let one: fn(str, str, seven.ChangeStatus, str) -> ChangeInfo = { id, title, status, undone => ChangeInfo { id: id.clone(), repo: "r", title: title.clone(), status, author: "a", updated_at: 1_000, undone_by: undone.clone() } }
+    let failed = one("a", "feat: a", .Failed, "")
+    let alone = ChangeList { connected: true, repos: ["r"], changes: [failed.clone()] }
+    assert alone.waits(failed, 2_000)
+    assert !alone.waits(failed, 1_000 + WAITS + 1)
+    let fixed = ChangeList { connected: true, repos: ["r"], changes: [one("b", "fix: b", .Passed, ""), failed.clone()] }
+    assert !fixed.waits(failed, 2_000)
+    // What was taken out is still missing after others landed, until it comes again.
+    let out = one("a", "feat: a", .Failed, "u")
+    let undone = ChangeList { connected: true, repos: ["r"], changes: [one("b", "fix: b", .Passed, ""), one("u", "revert(quarantine): a", .Passed, ""), out.clone()] }
+    assert undone.waits(out, 2_000)
+    assert undone.is_undo(undone.changes[1])
+    let again = ChangeList { connected: true, repos: ["r"], changes: [one("c", "feat: a", .Passed, ""), one("u", "revert(quarantine): a", .Passed, ""), out.clone()] }
+    assert !again.waits(out, 2_000)
+    // The same one failed twice: only the last time waits.
+    let twice = ChangeList { connected: true, repos: ["r"], changes: [one("c", "feat: a", .Failed, "v"), out.clone()] }
+    assert !twice.waits(out, 2_000)
+    assert twice.waits(twice.changes[0], 2_000)
+}
+
+test "a conversation in plain text falls into its messages" {
+    let said = read_talk("user: Rename it\nand its tests\nassistant: Done.\n\n- one: two")
+    assert said.len() == 2
+    assert said[0].0 == .Author
+    assert said[0].1 == "Rename it\nand its tests"
+    assert said[1].0 == .Agent
+    assert said[1].1 == "Done.\n\n- one: two"
+    let plain = read_talk("Nobody says who wrote this")
+    assert plain.len() == 1
+    assert plain[0].0 == .Nobody
+    assert read_talk("").len() == 0
+}

@@ -1,0 +1,103 @@
+/// A changelog: what is different, day by day, and how it was before.
+namespace seven
+
+/// The round thing on the line of `compare`.
+priv const CUT_GRIP: f32 = 32.0
+/// How far an arrow key moves that line.
+priv const COMPARE_STEP: f32 = 0.05
+
+/// The name of a day, or of a part of it.
+pub fn log_head<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, large: bool) {
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center, pad: sides(12.0, 12.0) }) { v => cut_words(mut v, "text", text, if large { .PageTitle } else { .BodyStrong }, if large { look.page.ink } else { look.page.second }) }
+}
+
+/// A change that is told in two lines. Pressing it shows the rest below, which the caller draws.
+pub fn log_lane<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, line: str, note: str, open: bool, move msg: Msg) {
+    let on = look.page
+    v.stack(key, ui.Box { h: .Hug }) { v =>
+        v.col("under", ui.Box.fill()) { v => press(mut v, look, "row", title, Press { hover: on.hover, pressed: on.pressed, radius: PANEL_RADIUS, ring: on.ink, out: RING_IN }, .Fill, .Fill, ui.Box {}, .Some(move msg)) { _, _ => () } }
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        v.col("say", ui.Box { gap: 2.0, pad: insets(12.0, 10.0, 12.0, 10.0) }) { v =>
+            v.row("top", ui.Box { gap: 16.0 }) { v =>
+                paragraph(mut v, "title", title, .MessageMedium, on.ink)
+                words(mut v, "note", note, .BodyFigures, on.third)
+            }
+            if line.len() > 0 && !open { cut_words(mut v, "line", line, .Body, on.second) }
+        }
+    }
+}
+
+/// Something that is known about a change, with what it is at the left.
+pub fn log_fact<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, narrow: bool, body: |mut ui.View<Msg>| -> ()) {
+    if narrow { v.col(key, ui.Box { gap: 4.0 }) { v =>
+        words(mut v, "label", label, .Body, look.page.third)
+        v.col("is", ui.Box { gap: 6.0 }) { v => body(mut v) }
+    } } else { v.row(key, ui.Box { gap: 16.0 }) { v =>
+        v.row("name", ui.Box { w: .Fixed(96.0) }) { v => words(mut v, "label", label, .Body, look.page.third) }
+        v.col("is", ui.Box { gap: 6.0 }) { v => body(mut v) }
+    } }
+}
+
+/// One of several things that are different. Pressing it shows its picture, and the one that is seen is marked.
+pub fn log_point<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, shown: bool, move msg: Msg) {
+    let on = look.page
+    press(mut v, look, key, text, Press { radius: CONTROL_RADIUS, ..open_row(on, shown) }, .Fill, .Hug, ui.Box { h: .Hug, pad: insets(10.0, 4.0, 10.0, 4.0) }, .Some(move msg)) { v, _ =>
+        v.describe(if shown { ui.SELECTED } else { 0u8 }, text)
+        paragraph(mut v, "text", text, .Body, if shown { on.ink } else { on.second })
+    }
+}
+
+/// A button that is only words, so that they start where the words above them do.
+pub fn log_link<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, move msg: Msg) {
+    let on = look.page
+    press(mut v, look, key, label, Press { radius: 6.0, ring: on.ink, shrink: 0.97 }, .Hug, .Fixed(24.0), ui.Box { align: .Center }, .Some(move msg)) { v, over => words(mut v, "label", label, .Body, if over { on.ink } else { on.second }) }
+}
+
+@derive(Copy)
+pub struct Compare {
+    before: Option<ui.ImageId>
+    now: Option<ui.ImageId>
+    /// Of the picture of now. The one of before is drawn as wide.
+    natural: ui.Size
+    before_natural: ui.Size
+    /// How much of the width shows what was before, from 0 to 1.
+    cut: f32
+}
+
+/// Before and now in one large picture, with a line between them to drag. The arrow keys move it too. `apart` puts both next to each other again.
+pub fn compare<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: Compare, width: f32, move apart: Msg, pick: |f32| -> Msg) {
+    let on = look.page
+    let high = fitting(shape.natural, width)
+    let at = std.f32.round(std.f32.clamp(shape.cut, 0.0, 1.0) * width)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(high) }) { v =>
+        v.stack("pictures", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(look.inset.fill), radius: PANEL_RADIUS, clip_children: true }) }) { v =>
+            if shape.now is .Some(id) { v.image("now", ui.Size { w: width, h: high }, id) }
+            if at > 0.0 { v.stack("before", ui.Box { w: .Fixed(at), h: .Fill, style: v.style(ui.Style { bg: .Some(look.inset.fill), clip_children: true }) }) { v =>
+                if shape.before is .Some(id) { v.image("picture", ui.Size { w: width, h: fitting(shape.before_natural, width) }, id) }
+            } }
+            if at > 0.0 && at < width { v.row("cut", ui.Box { h: .Fill, pad: sides(at - 1.0, 0.0) }) { v => v.rect("line", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(on.ink) }) }) } }
+        }
+        v.rect("edge", ui.Box { h: .Fill, style: v.style(ui.Style { radius: PANEL_RADIUS, border_w: HAIRLINE, border: .Some(on.strong_line) }) })
+        let clear = ui.Color.clear()
+        let quiet = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), color: .Some(clear), hover_color: .Some(clear), pressed_color: .Some(clear), radius: PANEL_RADIUS })
+        v.button_box("press", "", .Fill, .Fill, quiet, pick(shape.cut))
+        v.describe_label(i18n.t(look.locale, .UiChangeCompare))
+        for (arrow, by) in [(ui.KeyIn.Left, -COMPARE_STEP), (ui.KeyIn.Right, COMPARE_STEP)] { v.on_key(arrow, ui.Mods {}, pick(std.f32.clamp(shape.cut + by, 0.0, 1.0))) }
+        v.on_drag({ e => .Some(pick(std.f32.clamp(e.ratio_x(), 0.0, 1.0))) })
+        if at > 0.0 && at < width { v.col("grip", ui.Box { h: .Fill, justify: .Center, pad: sides(at - CUT_GRIP / 2.0, 0.0) }) { v =>
+            v.row("round", ui.Box { w: .Fixed(CUT_GRIP), h: .Fixed(CUT_GRIP), style: v.style(ui.Style { bg: .Some(on.ink), radius: CUT_GRIP / 2.0 }), ..middle() }) { v =>
+                icon(mut v, "left", .ChevronLeft, on.fill, 12.0)
+                icon(mut v, "right", .ChevronRight, on.fill, 12.0)
+            }
+        } }
+        v.col("over", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(12.0) }) { v => v.row("end", ui.Box { justify: .SpaceBetween, align: .Center }) { v =>
+            button(mut v, look, on, "before", i18n.t(look.locale, .UiChangeBefore), Button { size: .Small }, .Some(pick(1.0)))
+            button(mut v, look, on, "apart", i18n.t(look.locale, .UiChangeApart), Button { size: .Small }, .Some(move apart))
+            button(mut v, look, on, "now", i18n.t(look.locale, .UiChangeNow), Button { size: .Small }, .Some(pick(0.0)))
+        } }
+        ring(mut v, look, v.scope_id().child("press"), on.ink, PANEL_RADIUS, RING_OUT)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fitting(natural: ui.Size, width: f32) -> f32 { if natural.w > 0.0 { std.f32.round(width * natural.h / natural.w) } else { std.f32.round(width * 0.6) } }

@@ -1,0 +1,103 @@
+/// Claude Code CLI (`claude`) headless stream-json driver.
+namespace local_agent
+
+pub fn claude_models() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "sonnet", name: "Claude Sonnet", provider_id: "anthropic" },
+        ModelInfo { id: "opus", name: "Claude Opus", provider_id: "anthropic" },
+        ModelInfo { id: "haiku", name: "Claude Haiku", provider_id: "anthropic" },
+    ]
+}
+
+pub fn claude_command(binary: str, req: TurnRequest) -> std.sys.Command {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = req.cwd.clone()
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, req.prompt)
+    std.sys.arg(mut cmd, "--output-format")
+    std.sys.arg(mut cmd, "stream-json")
+    std.sys.arg(mut cmd, "--verbose")
+    std.sys.arg(mut cmd, "--include-partial-messages")
+    if req.model.len() > 0 {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, req.model)
+    }
+    if req.session_id.len() > 0 {
+        std.sys.arg(mut cmd, "--resume")
+        std.sys.arg(mut cmd, req.session_id)
+    }
+    cmd
+}
+
+priv fn claude_tool_step(block: std.json.Value) -> Option<ToolStep> {
+    let tool = text_at(block, ["name"])
+    if tool.len() == 0 { return .None }
+    let path = text_at(block, ["input", "file_path"])
+    let file = if path.len() > 0 { file_basename(path) } else { file_basename(text_at(block, ["input", "path"])) }
+    let base = ToolStep { kind: .Used }
+    .Some(match tool {
+        "Read" => ToolStep { kind: .Read, name: file, ..base }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ToolStep { kind: .Changed, name: file, ..base }
+        "Grep" | "Glob" => ToolStep { kind: .Looked, name: short_label(text_at(block, ["input", "pattern"])), ..base }
+        "Bash" => {
+            let cmd = text_at(block, ["input", "command"])
+            let said = text_at(block, ["input", "description"])
+            ToolStep { kind: .Ran, name: short_label(cmd), said: short_label(said), ..base }
+        }
+        "WebSearch" | "WebFetch" => {
+            let q = text_at(block, ["input", "query"])
+            let u = if q.len() > 0 { q } else { text_at(block, ["input", "url"]) }
+            ToolStep { kind: .Web, name: short_label(u), ..base }
+        }
+        "Task" | "Agent" => ToolStep { kind: .Helped, name: short_label(text_at(block, ["input", "description"])), ..base }
+        _ => ToolStep { name: std.text.replace(tool, "_", " "), ..base }
+    })
+}
+
+pub fn parse_claude_line(req: TurnRequest, line: str, mut emitted: bool, out: std.sync.Channel<AgentEvent>) -> bool {
+    let .Some(json) = parsed(line) else { return false }
+    let kind = text_at(json, ["type"])
+    if kind == "system" && text_at(json, ["subtype"]) == "init" {
+        let sid = text_at(json, ["session_id"])
+        if sid.len() > 0 {
+            let _ = out.send(.Session { channel_id: req.channel_id.clone(), turn: req.turn, session_id: sid })
+        }
+        return false
+    }
+    if kind == "stream_event" {
+        let ev_type = text_at(json, ["event", "type"])
+        if ev_type == "content_block_delta" && text_at(json, ["event", "delta", "type"]) == "text_delta" {
+            let text = text_at(json, ["event", "delta", "text"])
+            if text.len() > 0 {
+                emitted = true
+                let _ = out.send(.TextDelta { channel_id: req.channel_id.clone(), turn: req.turn, text })
+            }
+        }
+        return false
+    }
+    if kind == "assistant" {
+        for block in list_at(json, ["message", "content"]) {
+            if text_at(block, ["type"]) == "tool_use" {
+                if claude_tool_step(block) is .Some(step) {
+                    let _ = out.send(.Step { channel_id: req.channel_id.clone(), turn: req.turn, step })
+                }
+            }
+        }
+        return false
+    }
+    if kind == "result" {
+        let sid = text_at(json, ["session_id"])
+        if sid.len() > 0 {
+            let _ = out.send(.Session { channel_id: req.channel_id.clone(), turn: req.turn, session_id: sid })
+        }
+        let is_err = bool_at(json, ["is_error"])
+        let raw_result = text_at(json, ["result"])
+        let response = if !is_err && !emitted { raw_result.clone() } else { "" }
+        let error = if is_err { raw_result } else { "" }
+        let input_tokens = number_at(json, ["usage", "input_tokens"])
+        let output_tokens = number_at(json, ["usage", "output_tokens"])
+        let _ = out.send(.Done { channel_id: req.channel_id.clone(), turn: req.turn, response, error, input_tokens, output_tokens })
+        return true
+    }
+    false
+}

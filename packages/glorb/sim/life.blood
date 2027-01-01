@@ -1,0 +1,174 @@
+namespace glorb.sim
+
+// What a lively character does on top of Glim's motion. It likes being
+// stroked, giggles when tickled and huffs when that goes on, flinches when
+// something rushes at it, gathers itself before it changes shape, glances at a
+// neighbour that reacts, and dozes off when nobody has touched it for a while.
+// All of it is off until `lively` is set, and then Glim's motion stays underneath.
+
+/// How far from its middle a character still feels a hand on it.
+const SKIN: f64 = 0.56
+
+/// What a lively character remembers between ticks.
+struct Life {
+    /// Where the pointer was last, how far out, and how long ago.
+    px: f64 = 0.0,
+    py: f64 = 0.0,
+    pr: f64 = 9.0,
+    near: bool = false,
+    idle: f64 = 9.0,
+    /// How much it is being stroked right now, and for how long it has been.
+    stroke: f64 = 0.0,
+    petted: f64 = 0.0,
+    pleased: Spring = Spring {},
+    loved: f64 = 99.0,
+    /// Recent taps. One is forgotten every two and a half seconds.
+    taps: f64 = 0.0,
+    /// Seconds since something rushed at it, and from where.
+    flinch: f64 = 9.0,
+    fx: f64 = 0.0,
+    fy: f64 = 0.0,
+    /// Seconds since it woke, since it began to change shape, and since a
+    /// neighbour caught its eye. A glance can start late, so it starts below zero.
+    woke: f64 = 9.0,
+    morph: f64 = 9.0,
+    glance: f64 = 9.0,
+    gx: f64 = 0.0,
+    gy: f64 = 0.0,
+    /// Seconds it has rested without being touched.
+    bored: f64 = 0.0,
+    yawned: bool = false,
+    /// It fell asleep by itself, so a touch may wake it.
+    napping: bool = false,
+    /// A reaction to play on the next tick.
+    next: Option<Cue> = .None,
+}
+
+/// How the mood of the moment bends the pose. All zero for a plain character.
+@derive(Copy)
+struct Feel {
+    pleased: f64 = 0.0,
+    /// Pulling away, and the wide eyes that follow.
+    away: f64 = 0.0,
+    wide: f64 = 0.0,
+    fx: f64 = 0.0,
+    fy: f64 = 0.0,
+    /// Drawing in before a new shape, and bursting into it.
+    gather: f64 = 0.0,
+    burst: f64 = 0.0,
+}
+
+fn Life.feel(l: Life) -> Feel {
+    Feel {
+        pleased: unit(l.pleased.v),
+        away: hump(l.flinch, 0.07, 0.075),
+        wide: max(hump(l.flinch, 0.21, 0.2), 0.8 * hump(l.woke, 0.3, 0.26)),
+        fx: l.fx,
+        fy: l.fy,
+        gather: hump(l.morph, 0.05, 0.055),
+        burst: hump(l.morph, 0.23, 0.11),
+    }
+}
+
+/// How hard a neighbour pulls its eye, from 0 to 1.
+fn Life.peek(l: Life) -> f64 { 0.92 * hold(l.glance, 0.0, 0.1, 0.95, 1.5) }
+
+/// Feels a touch before the body answers it.
+fn Body.sense(mut b: Body, kind: Touch, x: f64, y: f64) {
+    let r = hypot(x, y)
+    match kind {
+        .Release => {
+            b.life.near = false
+            return
+        }
+        .Tap => {
+            if !b.inviting() && b.gesture != .Some(.Pearl) && !b.life.napping {
+                b.life.taps += 1.0
+                if b.life.taps >= 4.8 {
+                    b.life.taps = 0.0
+                    b.life.next = .Some(.Frustrated)
+                } else if b.life.taps >= 2.5 && b.gesture is .None {
+                    b.life.next = .Some(.Joy)
+                }
+            }
+        }
+        _ => {
+            // A pointer that is parked, or far away, is nobody paying attention.
+            let still = b.life.near && hypot(x - b.life.px, y - b.life.py) < 0.002
+            if kind == .Look && (still || r > 1.3) {
+                b.life.idle = 0.0
+                b.life.pr = r
+                return
+            }
+            if b.life.near && b.life.idle < 0.3 {
+                let d = hypot(x - b.life.px, y - b.life.py)
+                if kind == .Look && r < SKIN { b.life.stroke = min(1.5, b.life.stroke + 1.4 * d) }
+                let speed = d / max(b.life.idle, STEP)
+                let closing = (b.life.pr - r) / max(d, 0.0001)
+                if kind == .Look && speed > 5.0 && closing > 0.6 && r < 1.1 && b.life.pr > SKIN && b.life.flinch > 1.2 {
+                    b.life.flinch = 0.0
+                    b.life.fx = x / max(r, 0.05)
+                    b.life.fy = y / max(r, 0.05)
+                }
+            }
+            b.life.px = x
+            b.life.py = y
+            b.life.pr = r
+            b.life.near = true
+            b.life.idle = 0.0
+        }
+    }
+    b.life.bored = 0.0
+    b.life.yawned = false
+    if b.life.napping && (kind != .Look || r < 0.8) {
+        // A hand that comes near wakes it gently. A poke makes it jump.
+        b.play(.Ready)
+        b.life.napping = false
+        b.life.woke = 0.0
+        if kind == .Tap { b.life.next = .Some(.Startled) }
+    }
+}
+
+/// A neighbour did something `dx`, `dy` away, in this character's own widths.
+/// It looks over after `delay` seconds, unless it is busy with its own reaction.
+pub fn Body.notice(mut b: Body, dx: f64, dy: f64, delay: f64) {
+    if !b.lively || b.gesture is .Some(_) || b.task == .Asleep || b.life.glance < 1.2 { return }
+    let far = max(0.05, hypot(dx, dy))
+    b.life.glance = -delay
+    b.life.gx = dx / far
+    b.life.gy = dy / far
+}
+
+/// One tick of a lively character's own life.
+fn Body.live(mut b: Body) {
+    b.life.idle += STEP
+    b.life.flinch += STEP
+    b.life.woke += STEP
+    b.life.morph += STEP
+    b.life.glance += STEP
+    b.life.loved += STEP
+    b.life.taps = max(0.0, b.life.taps - 0.4 * STEP)
+    b.life.stroke *= 1.0 - STEP / 0.7
+    let _ = b.life.pleased.to(unit((b.life.stroke - 0.15) / 0.6), 9.0, 1.0)
+    b.life.petted = if b.life.stroke > 0.45 { b.life.petted + STEP } else { max(0.0, b.life.petted - 0.5 * STEP) }
+    if b.life.petted > 2.4 && b.life.loved > 9.0 && b.gesture is .None {
+        b.life.petted = 0.0
+        b.life.loved = 0.0
+        b.life.next = .Some(.Love)
+    }
+    if b.life.next is .Some(key) {
+        b.life.next = .None
+        b.play(key)
+    }
+    let resting = b.task == .Ready && b.gesture is .None && !b.held
+    if resting && b.nap_after > 0.0 {
+        b.life.bored += STEP
+        if !b.life.yawned && b.life.bored > 0.55 * b.nap_after {
+            b.life.yawned = true
+            b.play(.Drowsy)
+        } else if b.life.bored > b.nap_after {
+            b.play(.Asleep)
+            b.life.napping = true
+        }
+    }
+}

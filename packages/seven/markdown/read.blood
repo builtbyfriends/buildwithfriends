@@ -1,0 +1,368 @@
+/// Markdown, read into the parts that `markdown` draws.
+namespace seven
+
+pub enum Block {
+    Text { spans: Vec<Span> }
+    /// `level` counts from 1, the largest.
+    Heading { level: u64, spans: Vec<Span> }
+    /// In a loose list the points are as far apart as paragraphs.
+    List { points: Vec<Point>, loose: bool }
+    Quote { blocks: Vec<Block> }
+    Code { code: Code }
+    Table { columns: Vec<Column>, rows: Vec<Vec<Vec<Span>>> }
+    Drawing { diagram: Diagram }
+    /// A diagram that can't be drawn yet, because its text still arrives. Its card already has a height.
+    Coming { height: f32 }
+    Formula { formula: Formula }
+    Rule
+}
+
+pub struct Point {
+    /// The number and its dot, or empty for a point without one.
+    mark: str = ""
+    /// Whether a task is done, for a point that is one.
+    task: Option<bool> = .None
+    blocks: Vec<Block> = []
+}
+
+/// Reads all of `source`. `going` says that more of it is coming, so its last table may still change.
+pub fn read_markdown(source: str, going: bool = false) -> Vec<Block> { read_blocks(source, going, false) }
+
+/// What a person wrote in a chat. A new line is one, and "@" with one of the `names` is a mention.
+pub fn read_message(source: str, names: [str]) -> Vec<Block> {
+    let blocks = read_blocks(source, false, true)
+    if std.text.contains(source, "@") { name_people(move blocks, names) } else { blocks }
+}
+
+priv fn name_people(move blocks: Vec<Block>, names: [str]) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for block in move blocks {
+        out.push(match move block {
+            .Text { spans } => .Text { spans: with_mentions(spans, names) }
+            .Heading { level, spans } => .Heading { level, spans: with_mentions(spans, names) }
+            .List { points, loose } => {
+                let all: Vec<Point> = []
+                for point in move points { all.push(Point { mark: point.mark.clone(), task: point.task, blocks: name_people(point.blocks.clone(), names) }) }
+                .List { points: move all, loose }
+            }
+            .Quote { blocks: inner } => .Quote { blocks: name_people(move inner, names) }
+            other => move other
+        })
+    }
+    out
+}
+
+fn with_mentions(spans: [Span], names: [str]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for span in spans {
+        if !(span.mark is .Plain | .Strong) {
+            out.push(span.clone())
+            continue
+        }
+        let from = 0u64
+        for at in 0..span.text.len() {
+            if at < from || span.text.byte(at) != '@' || at > 0 && !is_space(span.text.byte(at - 1)) { continue }
+            let rest = span.text[at + 1..]
+            // The longest one, because "Sam" is also the start of "Samira".
+            let name = ""
+            for x in names { if x.len() > name.len() && rest.starts_with(x) && (rest.len() == x.len() || !goes_on(rest.byte(x.len()))) { name = x.clone() } }
+            if name.len() == 0 { continue }
+            if at > from { out.push(Span { text: span.text[from..at].clone(), ..span.clone() }) }
+            out.push(mention("@${name}"))
+            from = at + 1 + name.len()
+        }
+        if from < span.text.len() { out.push(Span { text: span.text[from..].clone(), ..span.clone() }) }
+    }
+    out
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '(' }
+
+/// A name with this after it is another one.
+priv fn goes_on(c: u8) -> bool { c >= 128 || is_digit(c) || (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+priv fn read_blocks(source: str, going: bool, breaks: bool) -> Vec<Block> {
+    let r = Reader { open: [Frame {}] }
+    let (text, held) = hold_formulas(if going { settled(source) } else { source.clone() })
+    let end = std.text.trim_end(text).len()
+    let growing = going && std.text.trim(last_line(std.text.trim_end(text))) != "```"
+    md.parse_events(text, .Gfm, { batch, mut inlines =>
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote { count } => { for _ in 0..count { r.open.push(Frame { kind: .Quote }) } }
+                .EndQuote { count } => { for _ in 0..count { r.close() } }
+                .Item { kind, position, task } => {
+                    if position is .First { fit } { r.open.push(Frame { kind: .List, loose: fit is .Loose }) }
+                    let mark = match kind { .Ordered { start } => "${start}.", .Bullet => "" }
+                    let task: Option<bool> = match task { .None => .None, .Checked => .Some(true), .Unchecked => .Some(false) }
+                    r.open.push(Frame { kind: .Point, mark, task })
+                }
+                .EndItem => r.close()
+                .EndList { count, .. } => {
+                    for _ in 0..count {
+                        r.close()
+                        r.close()
+                    }
+                }
+                .Heading { level, text } => r.add(.Heading { level, spans: spans_in(mut inlines, text.slice(batch.text), held, breaks) })
+                .Para { text, .. } => {
+                    let spans = spans_in(mut inlines, text.slice(batch.text), held, breaks)
+                    let alone = only_formulas(spans)
+                    if alone.len() == 0 { r.add(.Text { spans }) }
+                    for formula in move alone { r.add(.Formula { formula }) }
+                }
+                .Code { info, text } => r.add(read_code(first_word(std.text.from_utf8_lossy(info.slice(batch.text))), let_go(std.text.trim_end(std.text.from_utf8_lossy(text.slice(batch.text))), held), growing && batch.sources[i].end >= end))
+                .Raw { text } => r.add(.Text { spans: [plain(let_go(std.text.trim_end(std.text.from_utf8_lossy(text.slice(batch.text))), held))] })
+                .Table { text, layout } => r.add(read_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, held, going && batch.sources[i].end >= end))
+                .Rule => r.add(.Rule)
+            }
+        }
+    })
+    while r.open.len() > 1 { r.close() }
+    std.mem.replace(mut r.open[0].blocks, [])
+}
+
+/// A block of code, or what it draws. What can't be drawn shows as it was written. `open` says that more of it may come.
+priv fn read_code(language: str, move text: str, open: bool) -> Block {
+    match std.text.lower(language) {
+        "mermaid" => {
+            if open { if Diagram.coming(text) is .Some(height) { return .Coming { height } } }
+            if (if open { Diagram.growing(text) } else { Diagram.new(text) }) is .Some(diagram) { return .Drawing { diagram } }
+        }
+        "math" | "latex" => if Formula.new(text, true) is .Some(formula) { return .Formula { formula } }
+        _ => ()
+    }
+    .Code { code: Code.new(language, text) }
+}
+
+/// What can be read of a text that still arrives. A table or a formula on lines of its own is only signs until enough of it is there.
+priv fn settled(source: str) -> str {
+    let from = source.len()
+    while from > 0 && !(source.byte(from - 1) == '\n' && (from == 1 || source.byte(from - 2) == '\n')) { from -= 1 }
+    let (at, lines) = (from, 0u64)
+    let formula: Option<u64> = .None
+    while at < source.len() {
+        let end = at
+        while end < source.len() && source.byte(end) != '\n' { end += 1 }
+        let line = std.text.trim(source[at..end])
+        if formula is .Some(_) { if line.ends_with("$$$$") { formula = .None } } else if line.starts_with("$$$$") && !(line.len() > 4 && line.ends_with("$$$$")) { formula = .Some(at) }
+        if end < source.len() { lines += 1 }
+        at = end + 1
+    }
+    if formula is .Some(start) { return source[..start].clone() }
+    // The second line of a table says that it is one.
+    if lines < 2 && std.text.trim(source[from..]).starts_with("|") { return source[..from].clone() }
+    source.clone()
+}
+
+priv fn last_line(text: str) -> str {
+    let from = text.len()
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    text[from..].clone()
+}
+
+priv fn first_word(text: str) -> str {
+    let trimmed = std.text.trim(text)
+    let end = 0u64
+    while end < trimmed.len() && trimmed.byte(end) != ' ' && trimmed.byte(end) != ',' && trimmed.byte(end) != '{' { end += 1 }
+    trimmed[..end].clone()
+}
+
+@derive(Copy, Eq)
+priv enum FrameKind { Page, Quote, List, Point }
+
+/// Something that holds blocks and isn't closed yet.
+priv struct Frame { kind: FrameKind = .Page, loose: bool = false, mark: str = "", task: Option<bool> = .None, blocks: Vec<Block> = [], points: Vec<Point> = [] }
+
+priv struct Reader { open: Vec<Frame> }
+
+/// What is deeper than this lies in the last one that isn't: there is no room to draw it, and each level is a call inside a call.
+priv const DEEPEST: u64 = 16
+
+priv fn Reader.add(mut r: Reader, move block: Block) {
+    let last = r.open.len() - 1
+    r.open[last].blocks.push(move block)
+}
+
+priv fn Reader.close(mut r: Reader) {
+    if r.open.len() < 2 { return }
+    let frame = r.open.pop() ?? Frame {}
+    let last = r.open.len() - 1
+    if last >= DEEPEST && !(frame.kind is .Point) {
+        for block in move std.mem.take(mut frame.blocks) { r.open[last].blocks.push(move block) }
+        for point in move std.mem.take(mut frame.points) { for block in move point.blocks { r.open[last].blocks.push(move block) } }
+        return
+    }
+    match frame.kind {
+        .Point => r.open[last].points.push(Point { mark: move frame.mark, task: frame.task, blocks: move frame.blocks })
+        .List => r.open[last].blocks.push(.List { points: move frame.points, loose: frame.loose })
+        .Quote => r.open[last].blocks.push(.Quote { blocks: move frame.blocks })
+        .Page => ()
+    }
+}
+
+priv fn read_table(mut inlines: md.Inlines, text: [u8], heads: [md.TableColumn], body: u64, held: [Held], open: bool) -> Block {
+    let columns: Vec<Column> = []
+    for head in heads {
+        let title = cell_in(mut inlines, head.cell.slice(text), held)
+        for i in 0..title.len() { if title[i].mark is .Plain { title[i].mark = .Strong } }
+        columns.push(Column { title, side: match head.align { .Right => .End, .Center => .Middle, .None | .Left => .Start } })
+    }
+    let rows: Vec<Vec<Vec<Span>>> = []
+    let at = body
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 10u8)
+        let line = text[at..end]
+        let places: Vec<md.Span> = []
+        md.split_table_row(line, mut places)
+        let row: Vec<Vec<Span>> = []
+        for i in 0..std.num.min<u64>(columns.len(), places.len()) { row.push(cell_in(mut inlines, places[i].slice(line), held)) }
+        rows.push(move row)
+        at = end + 1
+    }
+    // Numbers read best with their ends below each other. A table that still grows would jump from one side to the other.
+    if !open { for i in 0..columns.len() { if heads[i].align is .None && is_numeric(rows, i) { columns[i].side = .End } } }
+    for i in 0..columns.len() {
+        if !(columns[i].side is .End) { continue }
+        columns[i].figures = true
+        for n in 0..rows.len() { if i < rows[n].len() && is_figure(words_of(rows[n][i])) { for k in 0..rows[n][i].len() { rows[n][i][k].text = std.text.replace(rows[n][i][k].text, " ", "\u{a0}") } } }
+    }
+    .Table { columns, rows }
+}
+
+fn words_of(spans: [Span]) -> str {
+    let all = ""
+    for span in spans { all.push(span.text) }
+    all
+}
+
+/// Whether two of three cells that say something are numbers.
+priv fn is_numeric(rows: [Vec<Vec<Span>>], column: u64) -> bool {
+    let (full, figures) = (0u64, 0u64)
+    for row in rows {
+        if column >= row.len() { continue }
+        let text = words_of(row[column])
+        if std.text.trim(text).len() == 0 { continue }
+        full += 1
+        if is_figure(text) { figures += 1 }
+    }
+    full > 0 && figures * 3 >= full * 2
+}
+
+/// A number with what may be around it: a sign or a currency before it, and a percent sign or a short unit after it.
+fn is_figure(text: str) -> bool {
+    let all = std.text.trim(text)
+    let at = 0u64
+    while at < all.len() && !is_digit(all.byte(at)) { at += 1 }
+    if at == all.len() || at > 4 || is_letter_in(all[..at]) { return false }
+    while at < all.len() && (is_digit(all.byte(at)) || all.byte(at) == ',' || all.byte(at) == '.') { at += 1 }
+    let unit = std.text.trim(all[at..])
+    if unit.len() > 5 { return false }
+    for i in 0..unit.len() { if is_digit(unit.byte(i)) || unit.byte(i) == ' ' || unit.byte(i) == '-' || unit.byte(i) == ':' { return false } }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_letter_in(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i) | 32
+        if c >= 'a' && c <= 'z' { return true }
+    }
+    false
+}
+
+/// The words of a paragraph, while they are read.
+priv struct Reading {
+    spans: Vec<Span> = []
+    strong: u64 = 0
+    slanted: u64 = 0
+    struck: u64 = 0
+    /// The link that is open.
+    url: str = ""
+    /// How many spans there were before the picture that is open, and where it is.
+    picture: Option<u64> = .None
+    source: str = ""
+    /// Each new line is one, and not only a space.
+    breaks: bool = false
+}
+
+priv fn Reading.add(mut r: Reading, text: str, url: str, code: bool = false) {
+    if text.len() == 0 { return }
+    let mark: Mark = if code { .Code } else if url.len() > 0 { .Link } else if r.strong > 0 { .Strong } else { .Plain }
+    let span = Span { text: text.clone(), mark, heavy: r.strong > 0, slanted: r.slanted > 0, struck: r.struck > 0, url: url.clone() }
+    let n = r.spans.len()
+    // The parser gives a text in pieces.
+    if n > 0 && !code && r.spans[n - 1].is_like(span) { r.spans[n - 1].text.push(text) } else { r.spans.push(move span) }
+}
+
+priv fn Span.is_like(a: Span, b: Span) -> bool { a.mark == b.mark && a.heavy == b.heavy && a.slanted == b.slanted && a.struck == b.struck && a.url == b.url }
+
+priv fn Reading.see(mut r: Reading, event: md.Inline) {
+    // A picture is a link to it, unless it lies in a link.
+    let url = if r.url.len() > 0 { r.url.clone() } else { r.source.clone() }
+    match event {
+        .Text { text } => r.add(std.text.from_utf8_lossy(text), url)
+        .Html { text } => {
+            let tag = std.text.from_utf8_lossy(text)
+            r.add(if is_line_break(tag) { "\n" } else { tag }, url)
+        }
+        .Code { text } => {
+            let words = std.text.from_utf8_lossy(text)
+            r.add(words, if url.len() > 0 { url } else if is_address(words) { words.clone() } else { "" }, true)
+        }
+        .Autolink { kind, text, safe } => {
+            let words = std.text.from_utf8_lossy(text)
+            r.add(words, if !safe { "" } else { match kind { .Email => "mailto:${words}", .Www => "https://${words}", _ => words.clone() } })
+        }
+        .Open { tag } => match tag {
+            .Strong => r.strong += 1
+            .Em => r.slanted += 1
+            .Del => r.struck += 1
+        }
+        .Close { tag } => match tag {
+            .Strong => r.strong = r.strong.saturating_sub(1)
+            .Em => r.slanted = r.slanted.saturating_sub(1)
+            .Del => r.struck = r.struck.saturating_sub(1)
+        }
+        .Link { dest, safe, .. } => r.url = if safe { std.text.from_utf8_lossy(dest) } else { "" }
+        .EndLink => r.url = ""
+        .Image { dest, safe, .. } => {
+            r.picture = .Some(r.spans.len())
+            r.source = if safe { std.text.from_utf8_lossy(dest) } else { "" }
+        }
+        .EndImage => {
+            // Without a description it has the name of its file.
+            if r.picture is .Some(n) && r.spans.len() == n { r.add(file_name(r.source), url) }
+            r.picture = .None
+            r.source = ""
+        }
+        .Break { kind } => r.add(if kind is .Hard || r.breaks { "\n" } else { " " }, url)
+    }
+}
+
+priv fn is_line_break(tag: str) -> bool { tag == "<br>" || tag == "<br/>" || tag == "<br />" || tag == "<BR>" }
+
+/// Whether all of it is the address of a web page.
+fn is_address(text: str) -> bool {
+    let rest = if std.text.starts_with(text, "https://") { text[8..] } else if std.text.starts_with(text, "http://") { text[7..] } else { "" }
+    rest.len() > 0 && !std.text.contains(rest, " ")
+}
+
+priv fn file_name(url: str) -> str {
+    let from = url.len()
+    while from > 0 && url.byte(from - 1) != '/' { from -= 1 }
+    if from < url.len() { url[from..].clone() } else { url.clone() }
+}
+
+priv fn spans_in(mut inlines: md.Inlines, text: [u8], held: [Held], breaks: bool) -> Vec<Span> {
+    let r = Reading { breaks }
+    inlines.parse(text, { event => r.see(event) })
+    with_formulas(move r.spans, held)
+}
+
+priv fn cell_in(mut inlines: md.Inlines, text: [u8], held: [Held]) -> Vec<Span> {
+    let r = Reading {}
+    inlines.parse_cell(text, { event => r.see(event) })
+    with_formulas(move r.spans, held)
+}

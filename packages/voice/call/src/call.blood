@@ -1,0 +1,551 @@
+/// One voice call, from the app's `join` to its `leave`.
+///
+/// The app writes an [[Order]] per line and reads a [[News]] per line. The call ends when the app
+/// says so or closes the pipe, so a crashed app never leaves a microphone open.
+namespace voice.call
+
+@derive(std.Json)
+priv struct Order {
+    /// `join`, `preview`, `mute`, `deafen`, `profile`, `monitor`, `vad`, `voiceprint`, `enroll_start`, `enroll_cancel`, `barge_in`, `dsp_tune`, `rebind` or `leave`.
+    action: str
+    on: bool = false
+    url: str = ""
+    token: str = ""
+    tenant: str = ""
+    channel: str = ""
+    person: str = ""
+    profile: str = ""
+    muted: bool = false
+    deafened: bool = false
+    vad_threshold: f64 = 0.50
+    barge_in: str = ""
+    voiceprint: Vec<f64> = []
+    proximity_gate: bool = false
+    proximity_threshold: f64 = 0.66
+    gtcrn: bool = true
+    expander_depth: f64 = 0.65
+    exciter_amount: f64 = 0.45
+    comp_ratio: f64 = 2.5
+    deesser_amount: f64 = 0.55
+    limiter_ceil_db: f64 = -1.0
+    eq_warmth_db: f64 = 1.0
+    eq_mud_db: f64 = -2.0
+    eq_presence_db: f64 = 1.8
+}
+
+@derive(std.Json)
+priv struct News {
+    /// `connected`, `reconnecting`, `expired`, `failed`, `microphone`, `speakers`, `mic_health`, `speaking`, `person`, `quality`, `level`, or `enroll_done`.
+    kind: str
+    on: bool = false
+    note: str = ""
+    /// Someone else in the room, whose `on` says that they talk.
+    person: str = ""
+    muted: bool = false
+    rtt_ms: f64 = 0.0
+    jitter_ms: f64 = 0.0
+    packet_loss_pct: f64 = 0.0
+    /// Live mic preview levels (`0.0..1.0`) for raw input vs profile-processed output.
+    raw: f64 = 0.0
+    proc: f64 = 0.0
+    /// Neural TEN-VAD probability (`0.0..1.0`), gate state, and 3-class Personal VAD status.
+    vad_prob: f64 = 0.0
+    vad_open: bool = false
+    vad_neural: bool = false
+    proximity: f64 = 0.0
+    speaker_class: str = "silence"
+    speaker_sim: f64 = 0.0
+    enroll_pct: f64 = 0.0
+    voiceprint: Vec<f64> = []
+}
+
+priv const FRAME: u64 = 960
+priv const MS: u64 = 1_000_000
+/// How often we tell the audio server that we're here. It forgets us after 30 seconds of silence.
+priv const BIND_EVERY: u64 = 2_000 * MS
+/// Fast STUN retry interval while establishing the initial media binding.
+priv const BIND_CONNECT_EVERY: u64 = 200 * MS
+/// Without an answer for this long, our name or the server is gone: ask the gateway again.
+priv const BIND_LOST: u64 = 4_500 * MS
+/// What waits for the speakers: one 20 ms frame for snappy conversational latency.
+priv const AHEAD: u32 = 960
+priv const UDP: u64 = 1
+priv const STDIN: u64 = 2
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { voice.client.ffi.VoiceNativeFfi, Audio, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try { run()? } catch {
+            std.sys.IoError { kind, .. } => {
+                tell(News { kind: "failed", note: "Voice couldn’t use the network (${kind})." })
+                return 1
+            }
+            voice.client.ClientError.NotConnected
+            | voice.client.ClientError.InvalidChannels { .. }
+            | voice.client.ClientError.Ffi(_)
+            | voice.client.ClientError.Proto(_) => {
+                tell(News { kind: "failed", note: "The sound couldn’t be prepared." })
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn tell(news: News) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(news)}\n")) ?? {}
+}
+
+/// The orders in the lines that have arrived, or `.None` once the app closed the pipe.
+priv fn orders(mut input: std.bytes.Bytes) -> Option<Vec<Order>> needs { std.sys.Stdio } {
+    if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { return .None }
+    let text = std.text.from_utf8_lossy(input.view_of())
+    let lines = text.split("\n")
+    let rest = lines.pop() ?? ""
+    input.clear()
+    input.push_str(rest)
+    let out: Vec<Order> = []
+    for line in lines {
+        if (try std.json.decode<Order>(line)) is .Ok(order) { out.push(move order) }
+    }
+    .Some(out)
+}
+
+/// Where the sound goes, and the name the audio server lets us in by.
+priv struct Place { addr: std.sys.SocketAddr, name: str }
+
+priv fn run() needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio,
+    http.HostLookup, tls.Tls, std.tasks.Tasks, voice.client.ffi.VoiceNativeFfi, Audio
+} fails { std.sys.IoError, voice.client.ClientError } {
+    let input = std.bytes.Bytes.new()
+    let join = loop {
+        let arrived = orders(mut input) ?? return
+        if arrived.find_index({ o => o.action == "join" || o.action == "preview" }) is .Some(i) { break arrived.swap_remove(i) ?? continue }
+    }
+    if join.action == "preview" {
+        run_preview(join, mut input)?
+        Audio.close()
+        return
+    }
+    let any = std.sys.SocketAddr.parse("0.0.0.0:0") ?? return
+    let udp = std.sys.bind_udp(any)?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? {}
+    std.sys.Poll.register(mut poller, udp.borrow().raw_fd(), std.sys.Token { raw: UDP }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: STDIN }, std.sys.Interest.of(.Readable))?
+
+    let again = std.sync.Channel.new<()>(1)
+    let own = std.sync.Channel.unbounded<Talk>()
+    let signals = std.sync.Channel.unbounded<Signal>()
+    let room = Room { url: join.url, token: join.token, tenant: join.tenant, channel: join.channel, person: join.person }
+    let result: Result<(), voice.client.ClientError> = .Ok(())
+    scope {
+        // Dial signaling in parallel with Opus/AEC3/GTCRN engine creation to minimize time-to-first-audio.
+        let gateway = fork { stay(room, again, own, signals) }
+        result = try {
+            let engine = voice.client.VoiceClient.create(voice.client.VoiceClientConfig {})?
+            defer voice.client.VoiceClient.destroy(move engine)
+            engine.set_mute(join.muted)
+            engine.set_deafen(join.deafened)
+            carry(mut engine, room.channel, Talk { muted: join.muted || join.deafened }, udp, mut poller, mut input, again, own, signals)?
+        }
+        gateway.cancel()
+    }
+    Audio.close()
+    (move again).release()
+    (move own).release()
+    (move signals).release()
+    result?
+}
+
+/// Moves sound both ways until the call ends.
+priv fn carry(
+    mut engine: voice.client.VoiceClient,
+    channel: str,
+    move me: Talk,
+    udp: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut input: std.bytes.Bytes,
+    again: std.sync.Channel<()>,
+    own: std.sync.Channel<Talk>,
+    signals: std.sync.Channel<Signal>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, voice.client.ffi.VoiceNativeFfi, Audio } fails { voice.client.ClientError } {
+    let place: Option<Place> = .None
+    let media: Option<([u8; 32], u32)> = .None
+    let (sound_open, was_in, connected) = (false, false, false)
+    let (bound, answered) = (0u64, 0u64)
+    let bind_tx: Option<[u8; 12]> = .None
+    let bind_sent_at = 0u64
+    let (mic, speakers) = (true, true)
+    let (clip_streak, quiet_streak) = (0u32, 0u32)
+    let mic_health = 0u8
+    let _ = own.send(me)
+    let opened = 0u64
+    let microphone = std.buf.filled<i16>(FRAME, 0)
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        std.sys.Poll.wait(mut poller, mut events, .Some(5 * MS)) ?? 0
+        let now = std.sys.Clock.now()
+        if events.any({ e => e.token.raw == STDIN }) {
+            let arrived = orders(mut input) ?? return
+            for order in arrived {
+                match order.action {
+                    "mute" => {
+                        engine.set_mute(order.on)
+                        me.muted = order.on
+                        let _ = own.send(me)
+                    }
+                    "deafen" => engine.set_deafen(order.on)
+                    "profile" => apply_profile(mut engine, order.profile)?
+                    "vad" => engine.set_vad_threshold(order.vad_threshold)
+                    "voiceprint" => engine.set_voiceprint(order.voiceprint.view_of(), order.on)
+                    "barge_in" => apply_barge_in(mut engine, order.barge_in)
+                    "dsp_tune" => apply_dsp_tune(mut engine, order)
+                    "rebind" => {
+                        bound = 0
+                        if connected {
+                            connected = false
+                            tell(News { kind: "reconnecting" })
+                        }
+                    }
+                    "leave" => return
+                    _ => ()
+                }
+            }
+        }
+        while signals.try_recv() is .Ok(signal) {
+            match move signal {
+                .Ready(ready) => {
+                    let .Some(key) = room_key(ready.media_key) else {
+                        tell(News { kind: "failed", note: "The voice server is too old for this app." })
+                        return
+                    }
+                    let .Some(addr) = address(ready.sfu_endpoint) else {
+                        tell(News { kind: "failed", note: "The voice server gave no address for the sound." })
+                        return
+                    }
+                    if engine.is_member(ready.ssrc, key) {
+                        // The same place again: the counters go on, so no nonce repeats.
+                    } else {
+                        engine.leave()
+                        engine.join(channel, ready.ssrc, ready.dave_epoch, key)
+                    }
+                    media = .Some((key, ready.dave_epoch))
+                    place = .Some(Place { addr, name: ready.ice_ufrag.clone() })
+                    bound = 0
+                    answered = now
+                    if !sound_open {
+                        sound_open = true
+                        opened = now
+                        if Audio.open() != 0 {
+                            tell(News { kind: "failed", note: "Your microphone and speakers couldn’t be opened." })
+                            return
+                        }
+                    }
+                }
+                .Moved { endpoint, name } => {
+                    if address(endpoint) is .Some(addr) {
+                        place = .Some(Place { addr, name })
+                        bound = 0
+                    answered = now
+                    }
+                }
+                .Person(who) => {
+                    if media is .Some((key, epoch)) && who.ssrc != engine.ssrc() {
+                        engine.install_peer_sender_key(who.ssrc, epoch, key, [0u8; 12])
+                    }
+                    tell(News { kind: "person", person: who.participant_id, on: who.speaking, muted: who.muted })
+                }
+                // Sound keeps going: the audio server doesn't need the gateway.
+                .Lost => ()
+                .Refused(why) => {
+                    tell(News { kind: if was_in { "expired" } else { "failed" }, note: "The voice server didn’t let you in (${why})." })
+                    return
+                }
+            }
+        }
+        if place is .Some(at) {
+            let bind_interval = if connected { BIND_EVERY } else { BIND_CONNECT_EVERY }
+            if now >= bound + bind_interval {
+                bound = now
+                let (tx, bytes) = hello(at.name)
+                bind_tx = .Some(tx)
+                bind_sent_at = now
+                let _ = std.sys.Net.send_to(udp, at.addr, bytes) ?? 0
+            }
+            if now >= answered + BIND_LOST {
+                answered = now
+                if connected {
+                    connected = false
+                    tell(News { kind: "reconnecting" })
+                }
+                let _ = again.try_send(())
+            }
+            loop {
+                packet.clear()
+                let from = std.sys.Net.recv_from(udp, mut packet, 2048) ?? break
+                if from.len == 0 || from.addr != at.addr { continue }
+                // RFC 7983: a first byte below 4 is STUN, 128 and up is RTP.
+                if packet.byte(0) < 4 {
+                    let answer = voice.proto.decode_stun(packet.view_of()) ?? continue
+                    if !(answer.kind is .BindingSuccess) { continue }
+                    if bind_tx is .Some(expected) && answer.tx_id == expected && now >= bind_sent_at {
+                        engine.record_rtt_ms((now - bind_sent_at).to_f64() / MS.to_f64())
+                        bind_tx = .None
+                    }
+                    answered = now
+                    if !connected {
+                        connected = true
+                        was_in = true
+                        tell(News { kind: "connected" })
+                    }
+                } else {
+                    // Drop malformed/corrupt UDP datagrams without tearing down the live call.
+                    let _ = try { engine.ingest_packet(packet.view_of(), now / MS)? } catch {
+                        voice.client.ClientError.Proto(_) => false
+                        e => fail e
+                    }
+                }
+            }
+            while Audio.hear(mut std.buf.slice_mut<i16>(mut microphone, 0, FRAME)) == 1 {
+                engine.set_stream_delay_ms(Audio.stream_delay_ms())
+                if engine.capture_and_encode(std.buf.slice<i16>(microphone, 0, FRAME))? is .Some(sound) {
+                    let _ = std.sys.Net.send_to(udp, at.addr, sound.datagram) ?? 0
+                    let rms_db = engine.local_rms_dbfs()
+                    if rms_db >= -2.0f64 {
+                        clip_streak += 1
+                        quiet_streak = 0
+                    } else if rms_db <= -35.0f64 && rms_db > -50.0f64 {
+                        quiet_streak += 1
+                        clip_streak = 0
+                    } else {
+                        clip_streak = 0
+                        quiet_streak = 0
+                    }
+                    let next_health: u8 = if clip_streak >= 15 {
+                        1u8
+                    } else if quiet_streak >= 30 {
+                        2u8
+                    } else {
+                        0u8
+                    }
+                    if next_health != mic_health {
+                        mic_health = next_health
+                        let note = match next_health {
+                            1u8 => "clipping"
+                            2u8 => "quiet"
+                            _ => "ok"
+                        }
+                        tell(News { kind: "mic_health", on: next_health == 0u8, note })
+                    }
+                }
+            }
+            while Audio.waiting() < AHEAD { Audio.speak(engine.playout_tick()?) }
+        }
+        for event in engine.drain_telemetry() {
+            match event {
+                .SpeakingChanged { ssrc, speaking: talks, .. } => {
+                    if ssrc == engine.ssrc() && talks != me.speaking {
+                        me.speaking = talks
+                        let _ = own.send(me)
+                        tell(News { kind: "speaking", on: talks })
+                    }
+                }
+                .NetworkStats { rtt_ms, jitter_ms, packet_loss_pct } => {
+                    tell(News { kind: "quality", rtt_ms, jitter_ms, packet_loss_pct })
+                }
+                _ => ()
+            }
+        }
+        // The devices open on their own threads, so give them a moment before saying one is missing.
+        if sound_open && now >= opened + 1_500 * MS {
+            if (Audio.mic_works() == 1) != mic {
+                mic = !mic
+                tell(News { kind: "microphone", on: mic })
+            }
+            if (Audio.speaker_works() == 1) != speakers {
+                speakers = !speakers
+                tell(News { kind: "speakers", on: speakers })
+            }
+        }
+    }
+}
+
+/// A STUN binding request with our name, which tells the audio server where to send our sound.
+priv fn hello(name: str) -> ([u8; 12], Vec<u8>) needs { std.sys.Random } {
+    let id: [u8; 12] = [0u8; 12]
+    if (try std.sys.Random.bytes(12)) is .Ok(raw) {
+        for i in 0..12 { id[i] = raw[i] }
+    }
+    (id, voice.proto.encode_stun(voice.proto.StunMessage { kind: .BindingRequest, tx_id: id, username: .Some(name.clone()), xor_mapped: .None }))
+}
+
+priv fn room_key(text: str) -> Option<[u8; 32]> {
+    // 43 characters are 32 bytes.
+    if text.len() != 43 { return .None }
+    let raw = std.buf.filled<u8>(36, 0)
+    let size = std.enc.base64_decode(std.bytes.of_str(text), std.enc.Base64.UrlNoPad, mut raw) ?? return .None
+    if size != 32 { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = raw[i] }
+    .Some(key)
+}
+
+/// `host:port`, where the host is an IPv4 address or a name that has one.
+priv fn address(endpoint: str) -> Option<std.sys.SocketAddr> needs { http.HostLookup } {
+    if (try std.sys.SocketAddr.parse(endpoint)) is .Ok(addr) { return .Some(addr) }
+    let parts = std.text.split_once(endpoint, ":") ?? return .None
+    let port = std.text.parse_u64(parts.after) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    let found = http.HostLookup.resolve(parts.before) ?? return .None
+    for ip in found {
+        if std.text.contains(ip, ":") { continue }
+        if (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())) is .Ok(addr) { return .Some(addr) }
+    }
+    .None
+}
+
+priv fn apply_profile(mut engine: voice.client.VoiceClient, profile: str) needs { voice.client.ffi.VoiceNativeFfi } fails { voice.client.ClientError } {
+    match profile {
+        "raw" => {
+            engine.set_voice_profile(.Raw)
+            engine.set_neural_ns_bypass(false)
+            engine.set_bitrate_bps(48000)?
+        }
+        "natural" => {
+            engine.set_voice_profile(.Natural)
+            engine.set_neural_ns_bypass(false)
+            engine.set_bitrate_bps(48000)?
+        }
+        "music" => {
+            engine.set_voice_profile(.Raw)
+            engine.set_neural_ns_bypass(true)
+            engine.set_bitrate_bps(96000)?
+        }
+        _ => {
+            engine.set_voice_profile(.Studio)
+            engine.set_neural_ns_bypass(false)
+            engine.set_bitrate_bps(48000)?
+        }
+    }
+}
+
+priv fn apply_barge_in(mut engine: voice.client.VoiceClient, preset: str) {
+    match preset {
+        "responsive" => engine.set_barge_in_preset(.Responsive)
+        "patient" => engine.set_barge_in_preset(.Patient)
+        _ => engine.set_barge_in_preset(.Balanced)
+    }
+}
+
+priv fn apply_dsp_tune(mut engine: voice.client.VoiceClient, order: Order) {
+    engine.set_vad_threshold(order.vad_threshold)
+    engine.set_proximity_gate(order.proximity_gate, order.proximity_threshold)
+    engine.set_neural_ns_bypass(!order.gtcrn)
+    engine.set_studio_tuning(voice.dsp.StudioTuning {
+        eq_warmth_db: order.eq_warmth_db,
+        eq_mud_db: order.eq_mud_db,
+        eq_presence_db: order.eq_presence_db,
+        deesser_amount: order.deesser_amount,
+        comp_ratio: order.comp_ratio,
+        expander_depth: order.expander_depth,
+        exciter_amount: order.exciter_amount,
+        limiter_ceil_db: order.limiter_ceil_db,
+    })
+}
+
+/// Runs a local microphone preview: captures live mic PCM, runs the selected voice profile DSP,
+/// streams raw & processed levels, neural TEN-VAD & Personal VAD status to stdout,
+/// handles voiceprint enrollment, and optionally plays the processed audio to speakers.
+priv fn run_preview(
+    start: Order,
+    mut input: std.bytes.Bytes,
+) needs { std.sys.Poll, std.sys.Stdio, voice.client.ffi.VoiceNativeFfi, Audio } fails { std.sys.IoError, voice.client.ClientError } {
+    if Audio.open() != 0 {
+        tell(News { kind: "failed", note: "Your microphone and speakers couldn’t be opened." })
+        return
+    }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? {}
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: STDIN }, std.sys.Interest.of(.Readable))?
+
+    let engine = voice.client.VoiceClient.create(voice.client.VoiceClientConfig {})?
+    defer voice.client.VoiceClient.destroy(move engine)
+    apply_profile(mut engine, start.profile)?
+    if start.vad_threshold > 0.05f64 {
+        engine.set_vad_threshold(start.vad_threshold)
+    }
+    if start.barge_in.len() > 0 {
+        apply_barge_in(mut engine, start.barge_in)
+    }
+    if start.voiceprint.len() > 0 {
+        engine.set_voiceprint(start.voiceprint.view_of(), start.muted)
+    }
+
+    let monitor = start.on
+    let microphone = std.buf.filled<i16>(FRAME, 0)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        std.sys.Poll.wait(mut poller, mut events, .Some(5 * MS)) ?? 0
+        if events.any({ e => e.token.raw == STDIN }) {
+            let arrived = orders(mut input) ?? return
+            for order in arrived {
+                match order.action {
+                    "profile" => apply_profile(mut engine, order.profile)?
+                    "monitor" => { monitor = order.on }
+                    "vad" => engine.set_vad_threshold(order.vad_threshold)
+                    "voiceprint" => engine.set_voiceprint(order.voiceprint.view_of(), order.on)
+                    "enroll_start" => engine.start_enrollment()
+                    "enroll_cancel" => engine.cancel_enrollment()
+                    "barge_in" => apply_barge_in(mut engine, order.barge_in)
+                    "dsp_tune" => apply_dsp_tune(mut engine, order)
+                    "leave" => return
+                    _ => ()
+                }
+            }
+        }
+        while Audio.hear(mut std.buf.slice_mut<i16>(mut microphone, 0, FRAME)) == 1 {
+            engine.set_stream_delay_ms(Audio.stream_delay_ms())
+            let raw_slice = std.buf.slice<i16>(microphone, 0, FRAME)
+            let raw_lvl = pcm_level(raw_slice)
+            let processed = engine.process_mic_preview(raw_slice)?
+            let proc_lvl = pcm_level(processed.view_of())
+            if monitor && Audio.waiting() < AHEAD * 2 {
+                Audio.speak(processed.view_of())
+                engine.feed_preview_render(processed.view_of())?
+            }
+            if engine.take_enrolled_voiceprint() is .Some(vp_vec) {
+                tell(News { kind: "enroll_done", voiceprint: move vp_vec })
+            }
+            tell(News {
+                kind: "level",
+                raw: raw_lvl,
+                proc: proc_lvl,
+                vad_prob: engine.last_vad_prob(),
+                vad_open: engine.last_vad_open(),
+                vad_neural: engine.vad_neural_active(),
+                proximity: engine.last_proximity(),
+                speaker_class: engine.last_speaker_class().wire(),
+                speaker_sim: engine.last_speaker_sim(),
+                enroll_pct: engine.enrollment_progress(),
+            })
+        }
+    }
+}
+
+/// Perceptually scaled RMS level (`0.0..1.0`) from a 16-bit mono PCM frame (`-58 dBFS`..`-1 dBFS`).
+priv fn pcm_level(pcm: [i16]) -> f64 {
+    if pcm.len() == 0 { return 0.0f64 }
+    let sum_sq: f64 = 0.0f64
+    for s in pcm {
+        let f = s.to_f64() / 32768.0f64
+        sum_sq += f * f
+    }
+    let rms = std.f64.sqrt(sum_sq / pcm.len().to_f64())
+    if rms <= 0.0001f64 { return 0.0f64 }
+    let db = 20.0f64 * std.f64.log10(rms)
+    std.f64.clamp((db + 58.0f64) / 57.0f64, 0.0f64, 1.0f64)
+}

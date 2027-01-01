@@ -1,0 +1,644 @@
+/// Additional desktop behavioral checks (providers, multiplayer, gateway, and live checks).
+namespace desktop.checks
+
+priv const PROVIDERS: str = "{\"data\":[{\"id\":\"zephyr\",\"name\":\"Zephyr API key\",\"methods\":[{\"type\":\"key\"},{\"type\":\"env\",\"names\":[\"X\"]}],\"connections\":[]},{\"id\":\"openai\",\"name\":\"OpenAI\",\"methods\":[{\"type\":\"key\"},{\"id\":\"new\",\"type\":\"oauth\",\"label\":\"Sign in with ChatGPT\"},{\"id\":\"old\",\"type\":\"oauth\",\"label\":\"Codex (legacy)\"}],\"connections\":[{\"type\":\"credential\",\"id\":\"cred_1\",\"label\":\"Work\"}]},{\"id\":\"github-copilot\",\"name\":\"GitHub Copilot\",\"methods\":[{\"id\":\"device\",\"type\":\"oauth\",\"label\":\"Login\",\"form\":[{\"key\":\"kind\",\"required\":true,\"options\":[{\"value\":\"github.com\"},{\"value\":\"own\"}]},{\"key\":\"url\",\"required\":true,\"when\":[{\"key\":\"kind\",\"op\":\"eq\",\"value\":\"own\"}]}]}],\"connections\":[]},{\"id\":\"needy\",\"name\":\"Needy\",\"methods\":[{\"type\":\"key\",\"form\":[{\"key\":\"account\",\"required\":true}]}],\"connections\":[]}]}"
+
+/// The ways into a model that the app offers, including providers with required form fields and all plan providers.
+priv fn check_28() {
+    let all = desktop.providers_in(desktop.parsed(PROVIDERS) ?? .Null)
+    assert all.len() == 4 && all[0].name == "Zephyr" && all[0].ways.len() == 1 && all[0].ways[0].key
+    assert all[1].ways.len() == 2 && all[1].ways[1].id == "new" && all[1].accounts == [desktop.Account { id: "cred_1", label: "Work" }]
+    assert all[2].ways[0].answers == "{\"kind\":\"github.com\"}"
+    assert all[3].id == "needy" && all[3].ways.len() == 1 && all[3].ways[0].fields.len() == 1 && all[3].ways[0].fields[0].key == "account"
+    let plans = ""
+    for id in ["claude-agent", "google-ai-plan", "zai-coding-plan", "alibaba-token-plan", "new-coding-plan-x", "minimax-coding-plan", "opencode-go"] { plans.push("{\"id\":\"${id}\",\"name\":\"${id}\",\"methods\":[{\"type\":\"key\"}],\"connections\":[]},") }
+    let offered = desktop.providers_in(desktop.parsed("{\"data\":[${plans}{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"methods\":[{\"type\":\"key\"}],\"connections\":[]}]}") ?? .Null)
+    assert offered.len() == 8 && offered[0].id == "claude-agent" && offered[7].id == "anthropic"
+    assert desktop.code_in("Enter code: 750A-4F9E") == .Some("750A-4F9E") && desktop.code_in("Finish in the browser") is .None
+    assert desktop.is_web_page("https://github.com/login/device") && !desktop.is_web_page("file:///etc/passwd") && !desktop.is_web_page("http://example.com")
+}
+
+/// A key goes to opencode and nowhere else, and then the message that waited for it goes out.
+priv fn check_29() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "Hello")
+    let first = asked(mut s)
+    hears(mut w, mut s, [.Refused { turn: 1, trouble: .NoModel, why: "" }, .Providers { all: desktop.providers_in(desktop.parsed(PROVIDERS) ?? .Null) }])
+    tap(mut w, mut s, "Connect a model")
+    assert s.connect == .Some("") && sees(w, "OpenAI")
+    write(mut w, mut s, "Search", "zeph")
+    assert !sees(w, "OpenAI")
+    tap(mut w, mut s, "Zephyr")
+    tap(mut w, mut s, "With an API key")
+    tap(mut w, mut s, "Paste a key")
+    assert s.wants_secret
+    s.take_secret("two words")
+    assert !s.wants_secret && asked(mut s).len() == 0
+    w.invalidate()
+    show(mut w, s)
+    tap(mut w, mut s, "Paste a key")
+    s.take_secret(" sk-very-secret-9876\n")
+    w.invalidate()
+    show(mut w, s)
+    assert !sees(w, "sk-very")
+    assert asked(mut s) == [.Key { provider: "zephyr", answers: "", key: "sk-very-secret-9876" }]
+    assert !std.text.contains(std.json.encode(s.saved()), "secret")
+    hears(mut w, mut s, [.Signs { provider: "zephyr", news: .No { why: "Not today" } }])
+    assert sees(w, "Sign-in failed: Not today")
+    hears(mut w, mut s, [.Signs { provider: "zephyr", news: .In }])
+    assert s.signing is .None && s.connect is .None && s.place == "chat/1" && asked(mut s) == first
+}
+
+/// The browser opens once, the app asks how it goes, and gives up when the person does.
+priv fn check_30() {
+    let s = there()
+    let w = open(s)
+    hears(mut w, mut s, [.Providers { all: desktop.providers_in(desktop.parsed(PROVIDERS) ?? .Null) }])
+    tap(mut w, mut s, "Settings")
+    tap(mut w, mut s, "Models")
+    tap(mut w, mut s, "Connect a model")
+    tap(mut w, mut s, "GitHub Copilot")
+    tap(mut w, mut s, "Sign in with GitHub")
+    let asks = asked(mut s)
+    assert asks.len() == 1
+    if asks[0] is .Visit { provider, way } { assert provider == "github-copilot" && way.id == "device" } else { assert false }
+    let page = desktop.Visit { attempt: "con_1", url: "https://github.com/login/device", text: "Enter code: 750A-4F9E", paste: false }
+    hears(mut w, mut s, [.Signs { provider: "github-copilot", news: .Page { visit: page.clone() } }])
+    assert s.opens == page.url && sees(w, "Enter code: 750A-4F9E")
+    s.opens = ""
+    tap(mut w, mut s, "Copy code")
+    assert s.copied == "750A-4F9E"
+    s.now += 5000
+    s.look_at_models()
+    s.look_at_models()
+    assert asked(mut s) == [.Look { provider: "github-copilot", attempt: "con_1" }]
+    tap(mut w, mut s, "Close")
+    assert asked(mut s) == [.Leave { provider: "github-copilot", attempt: "con_1" }] && s.signing is .None
+    // It comes too late.
+    hears(mut w, mut s, [.Signs { provider: "github-copilot", news: .Page { visit: page.clone() } }])
+    assert s.opens == ""
+    tap(mut w, mut s, "OpenAI")
+    tap(mut w, mut s, "Accounts")
+    tap(mut w, mut s, "Sign out")
+    assert asked(mut s) == [.SignOut { account: "cred_1" }] && s.models_of == ""
+}
+
+priv fn knocked(mut s: desktop.App) -> Vec<desktop.Knock> { std.mem.replace(mut s.knocks, []) }
+
+/// The answer to the last question for bwf.chat.
+priv fn door(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, move news: desktop.Welcome) { hears(mut w, mut s, [.Door { turn: s.knocked, news }]) }
+
+/// The answer to the last question for the gateway from the pages before the app.
+priv fn gateway(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, move news: desktop.GatewayNews) { hears(mut w, mut s, [.Gateway { turn: s.newcomer.asked, tokens: desktop.Tokens {}, news }]) }
+
+priv fn own_space() -> desktop.Space { desktop.Space { id: "ten_robin", slug: "robins-space", name: "Robin’s space", plan: "free", role: "owner" } }
+
+/// The first project is made, in a space of their own.
+priv fn first_project(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, name: str) {
+    write(mut w, mut s, "Project name", name)
+    tap(mut w, mut s, "Create project")
+    gateway(mut w, mut s, .SpaceCreated { space: own_space() })
+    gateway(mut w, mut s, .ProjectCreated { tenant_id: "ten_robin", project: desktop.ProjectInfo { id: "prj_first", tenant_id: "ten_robin", slug: desktop.project_slug(name), name: name.clone(), coordinator_session_id: "ses_first" } })
+}
+
+/// The email comes, and its code is right.
+priv fn lets_in(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, name: str, spaces: Vec<desktop.Space>) {
+    door(mut w, mut s, .Sent)
+    write(mut w, mut s, "Code", "123456")
+    door(mut w, mut s, .Session { name: name.clone(), email: "robin@example.com", ticket: desktop.Ticket { user: "usr_robin", access: "acc_robin", refresh: "ref_robin" } })
+    gateway(mut w, mut s, .Spaces { spaces: spaces.clone() })
+}
+
+/// Someone new, from the first page to their first project.
+priv fn check_31() {
+    let s = stranger()
+    let w = open(s)
+    assert sees(w, "Build with your friends") && !sees(w, "New chat")
+    // The window's loop puts the keyboard in the first field like this, and Enter goes on.
+    does(mut w, mut s, .Key { key: .Tab })
+    does(mut w, mut s, .Commit { text: "Robin" })
+    assert s.newcomer.name.value == "Robin"
+    does(mut w, mut s, .Key { key: .Enter })
+    assert sees(w, "That isn’t an email address.") && s.gate is .Some(.Start)
+    does(mut w, mut s, .Commit { text: "Robin@Example.com" })
+    assert !sees(w, "That isn’t an email address.")
+    does(mut w, mut s, .Key { key: .Enter })
+    assert sees(w, "Sending a 6-digit code to robin@example.com…")
+    assert knocked(mut s) == [.Send { turn: s.knocked, email: "robin@example.com" }]
+    door(mut w, mut s, .Sent)
+    assert sees(w, "Enter the 6-digit code we sent to robin@example.com.")
+    does(mut w, mut s, .Commit { text: "12 34a" })
+    does(mut w, mut s, .Key { key: .Enter })
+    assert s.newcomer.code.value == "1234" && sees(w, "Enter all 6 digits.")
+    does(mut w, mut s, .Commit { text: "56" })
+    does(mut w, mut s, .Key { key: .Enter })
+    // A second press while bwf.chat thinks asks nothing.
+    does(mut w, mut s, .Key { key: .Enter })
+    assert knocked(mut s) == [.Try { turn: s.knocked, code: "123456", name: "Robin" }]
+    door(mut w, mut s, .Session { name: "Robin", email: "robin@example.com", ticket: desktop.Ticket { user: "usr_robin", access: "acc_new", refresh: "ref_new" } })
+    gateway(mut w, mut s, .Spaces { spaces: [] })
+    assert sees(w, "What are you making?") && s.to_first
+    tap(mut w, mut s, "Create project")
+    assert sees(w, "The project needs a name.")
+    // The name of a page is a fine name for a project.
+    first_project(mut w, mut s, "Settings")
+    assert s.gate is .None && s.place == "project/prj_first" && s.coordinator() == "Settings"
+    assert sees(w, "Robin’s space") && sees(w, "0 of 3 done")
+}
+
+/// The first-steps checklist in a server project tracks asking, connecting a model, and inviting.
+priv fn check_32() {
+    let s = fresh()
+    s.main.view.writable = true
+    let w = open(s)
+    assert sees(w, "0 of 3 done")
+    tap(mut w, mut s, "Ask")
+    does(mut w, mut s, .Commit { text: "Plan it" })
+    does(mut w, mut s, .Key { key: .Enter })
+    s.main.view.rows.push(desktop.SharedRow { id: "msg_1", name: "Robin", text: "" })
+    w.invalidate()
+    show(mut w, s)
+    assert sees(w, "1 of 3 done")
+    s.signing = .Some(desktop.Signing { provider: "openai", name: "OpenAI", step: .Busy })
+    hears(mut w, mut s, [.Signs { provider: "openai", news: .In }, .Providers { all: [desktop.Provider { id: "openai", name: "OpenAI", ways: [], accounts: [desktop.Account { id: "a", label: "Robin" }] }] }])
+    assert s.place == "project/prj_habit" && sees(w, "2 of 3 done")
+}
+
+/// Logging out keeps what was written, for the one who comes back, and nobody else sees it.
+priv fn check_33() {
+    let s = fresh_chat()
+    let w = open(s)
+    write(mut w, mut s, CHAT_FIELD, "A plan please")
+    does(mut w, mut s, .Key { key: .Enter })
+    let _ = desktop.on(mut s, .Theme(.Dark), ui.Cmds.new<desktop.Msg>())
+    tap(mut w, mut s, "Robin")
+    tap(mut w, mut s, "Sign out")
+    assert sees(w, "Welcome back") && s.account is .None && s.sent.len() == 0 && s.theme is .Dark
+    // The app closes and opens again.
+    let again = stranger()
+    again.restore(std.json.decode<desktop.Saved>(std.json.encode(s.saved())) ?? desktop.Saved {})
+    let w = open(again)
+    assert sees(w, "Welcome back") && !sees(w, "A plan please")
+    tap(mut w, mut again, "Robin, robin@example.com")
+    lets_in(mut w, mut again, "Robin", [own_space()])
+    assert again.gate is .None && again.others.len() == 1 && sees(w, "A plan please")
+    tap(mut w, mut again, "A plan please")
+    assert again.place == "chat/1" && sees(w, "A plan please")
+}
+
+/// A file from when the app had a sample server opens on pages that are still there, and loses nothing that was written.
+priv fn check_34() {
+    let sample = stranger()
+    sample.restore(std.json.decode<desktop.Saved>("{\"place\":\"Threads\",\"approved\":true,\"sent\":[{\"place\":\"Launch Pad\",\"text\":\"From the sample\",\"reply\":null}],\"chats\":[{\"id\":1,\"title\":\"Rivers\"}]}") ?? desktop.Saved {})
+    assert sample.gate is .Some(.Start) && !sample.newcomer.returning && sample.sent.len() == 1
+    sample.add_account(desktop.Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+    assert sample.sent.len() == 0 && sample.chats.len() == 0
+    assert sample.others.len() == 1 && std.text.contains(sample.others[0].state, "From the sample") && std.text.contains(sample.others[0].state, "Rivers")
+    let own = stranger()
+    own.restore(std.json.decode<desktop.Saved>("{\"place\":\"Bots\",\"past\":[\"general\",\"Settings\"],\"setting\":\"Account\",\"account\":{\"name\":\"Robin\",\"email\":\"robin@example.com\",\"project\":\"Habit tracker\",\"joined\":true,\"at_own\":false,\"looked\":false,\"model\":true}}") ?? desktop.Saved {})
+    assert own.gate is .None && own.place == "" && own.past == ["Settings"] && own.setting == "Account"
+    // Someone who only joined the sample server has no project yet.
+    let joined = "{\\\"account\\\":{\\\"name\\\":\\\"Robin\\\",\\\"email\\\":\\\"robin@example.com\\\",\\\"joined\\\":true,\\\"at_own\\\":false}}"
+    let guest = stranger()
+    guest.restore(std.json.decode<desktop.Saved>("{\"others\":[{\"email\":\"robin@example.com\",\"state\":\"${joined}\"}]}") ?? desktop.Saved {})
+    assert guest.others.len() == 1 && guest.newcomer.returning
+    let w = open(guest)
+    // That version saved too little to be picked from the list, so the email gets typed.
+    write(mut w, mut guest, "Email", "robin@example.com")
+    tap(mut w, mut guest, "Email me a code")
+    lets_in(mut w, mut guest, "Robin", [])
+    assert sees(w, "What are you making?")
+    first_project(mut w, mut guest, "Habit tracker")
+    assert guest.gate is .None && guest.coordinator() == "Habit tracker"
+    assert desktop.is_email("a@b.co") && !desktop.is_email("a@b") && !desktop.is_email("a b@c.de") && !desktop.is_email("@c.de") && !desktop.is_email("a@c.")
+    assert desktop.folder_name("  My App 2! ") == "my-app-2" && desktop.folder_name("…") == "project"
+}
+
+/// What bwf.chat refuses, and what comes too late.
+priv fn check_35() {
+    let s = stranger()
+    let w = open(s)
+    tap(mut w, mut s, "Sign in")
+    write(mut w, mut s, "Email", "robin@example.com")
+    tap(mut w, mut s, "Email me a code")
+    door(mut w, mut s, .No { why: .Offline })
+    assert sees(w, "bwf.chat doesn’t answer. Is this computer online?") && sees(w, "Nothing was sent to robin@example.com.")
+    let _ = knocked(mut s)
+    tap(mut w, mut s, "Send another code")
+    assert knocked(mut s) == [.Send { turn: s.knocked, email: "robin@example.com" }] && !sees(w, "bwf.chat doesn’t answer. Is this computer online?")
+    // This was for the code before.
+    let last = s.knocked
+    hears(mut w, mut s, [.Door { turn: last - 1, news: .No { why: .TooMany } }])
+    assert s.newcomer.busy && s.newcomer.refusal is .None
+    door(mut w, mut s, .Sent)
+    write(mut w, mut s, "Code", "111111")
+    // Someone who signs in is not asked for a name, so none goes out.
+    assert knocked(mut s) == [.Try { turn: s.knocked, code: "111111", name: "" }]
+    door(mut w, mut s, .No { why: .WrongCode })
+    assert sees(w, "That isn’t the code from the email.") && s.gate is .Some(.Code)
+    write(mut w, mut s, "Code", "222222")
+    assert !sees(w, "That isn’t the code from the email.")
+    let late = s.knocked
+    tap(mut w, mut s, "Use another email")
+    hears(mut w, mut s, [.Door { turn: late, news: .Session { name: "Robin", email: "robin@example.com", ticket: desktop.Ticket { user: "usr_robin", access: "acc_late", refresh: "ref_late" } } }])
+    assert s.gate is .Some(.Start) && s.account is .None && !s.newcomer.busy
+    tap(mut w, mut s, "Email me a code")
+    lets_in(mut w, mut s, "Robin the Second", [])
+    assert sees(w, "What are you making?")
+    // The code was for another address than they wanted.
+    tap(mut w, mut s, "Use another email")
+    assert s.gate is .Some(.Start) && s.account is .None
+}
+
+/// What `curl` gives back, and what is in it.
+priv fn check_36() {
+    let .Some(answer) = desktop.answer_in("HTTP/2 302 \r\nLocation: http://127.0.0.1/callback?code=a-b&state=x_y\r\nset-cookie: email=; Max-Age=0; Path=/\r\nSet-Cookie: authorization=e30.x=; HttpOnly\r\n\r\n{\"a\":1}\r\n\r\n") else { assert false }
+    assert answer.status == 302 && answer.body == "{\"a\":1}\r\n\r\n" && answer.headers[0].0 == "location"
+    assert desktop.query_value(answer.headers[0].1, "code") == "a-b" && desktop.query_value(answer.headers[0].1, "state") == "x_y" && desktop.query_value("", "code") == ""
+    let cookies: Vec<(str, str)> = [("email", "old")]
+    for (name, value) in answer.headers { if name == "set-cookie" { desktop.keep_cookie(mut cookies, value) } }
+    assert cookies == [("authorization", "e30.x=")]
+    assert desktop.answer_in("") is .None && desktop.answer_in("curl: (6)\r\n\r\n") is .None
+    assert desktop.quoted("{\"code\":\"a\\\"b\"}") == "\"{\\\"code\\\":\\\"a\\\\\\\"b\\\"}\""
+    let token = "h.${std.enc.base64_str(std.bytes.of_str("{\"properties\":{\"name\":\"Zoë\",\"email\":\"z@b.co\"}}"), .UrlNoPad)}.s"
+    assert desktop.person_in(token) == .Some(("Zoë", "z@b.co")) && desktop.person_in("a.b.c") is .None && desktop.person_in("") is .None
+    assert desktop.refusal_in(desktop.Answer { status: 429, headers: [], body: "{\"error\":\"too_many_codes\"}" }) is .TooMany
+    assert desktop.refusal_in(desktop.Answer { status: 404, headers: [], body: "404 Not Found" }) is .NotOn
+}
+
+/// A chat starts with its first message, gets an answer, and is in the sidebar and the search after that.
+priv fn check_37() {
+    let s = fresh()
+    s.online = true
+    s.engine = .Connected
+    let w = open(s)
+    assert !sees(w, "Chats")
+    tap(mut w, mut s, "New chat")
+    assert s.place == desktop.NEW_CHAT && sees(w, "What can I help with?") && s.chats.len() == 0
+    let _ = desktop.on(mut s, .Type(.Put("@Scout, name three rivers\nin Peru")), ui.Cmds.new<desktop.Msg>())
+    w.invalidate()
+    show(mut w, s)
+    does(mut w, mut s, .Key { key: .Enter })
+    assert s.chats.len() == 1 && s.chats[0].title == "@Scout, name three rivers" && s.place == "chat/1" && s.past == ["project/prj_habit"]
+    let asks = asked(mut s)
+    assert asks.len() == 1 && (if asks[0] is .Say { title, about, .. } { title == s.chats[0].title && std.text.contains(about, "private chat") } else { false })
+    // Another place waits for nobody here, and this chat is no work of the project.
+    let _ = desktop.on(mut s, .NewChat, ui.Cmds.new<desktop.Msg>())
+    seven.set_lines(mut s.main.draft, "Second")
+    let _ = desktop.on(mut s, .Send, ui.Cmds.new<desktop.Msg>())
+    assert asked(mut s).len() == 1 && stage(s, 1) is .Sending
+    hears(mut w, mut s, taken(1))
+    hears(mut w, mut s, taken(2, "ses_second"))
+    hears(mut w, mut s, [.Asks { session: TALK, request: "per_1", call: "c", action: "webfetch", on: ["https://example.com"] }])
+    assert !s.needs_you() && !sees(w, "wants to open a web page")
+    hears(mut w, mut s, [.Decided { session: TALK, request: "per_1" }, .Words { session: TALK, part: "a/0", text: "The Amazon", whole: true }, .Ended { session: TALK, end: .Done, trouble: .None, why: "" }])
+    assert s.chats[0].fresh && !s.chats[1].fresh
+    tap(mut w, mut s, "@Scout, name three rivers")
+    assert s.place == "chat/1" && !s.chats[0].fresh && sees(w, "The Amazon") && sees(w, "in Peru") && !sees(w, "Second message")
+    // The one with the newest message comes first.
+    ask_in_chat(mut w, mut s, "And one more")
+    assert s.chats[1].id == 1 && (if asked(mut s)[0] is .Say { session, .. } { session == TALK } else { false })
+    let _ = desktop.on(mut s, .Search(true), ui.Cmds.new<desktop.Msg>())
+    let _ = desktop.on(mut s, .Searched(.Type("second")), ui.Cmds.new<desktop.Msg>())
+    assert s.found().len() == 1 && s.found()[0].heading == "Chats"
+    let _ = desktop.on(mut s, .Searched(.Pick(0)), ui.Cmds.new<desktop.Msg>())
+    assert s.place == "chat/2"
+}
+
+priv fn ask_in_chat(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, text: str) {
+    write(mut w, mut s, "Ask anything, or type / for commands", text)
+    does(mut w, mut s, .Key { key: .Enter })
+}
+
+/// A chat is still there after a start, and goes for good only after a question. opencode deletes it too.
+priv fn check_38() {
+    let s = there()
+    let _ = desktop.on(mut s, .NewChat, ui.Cmds.new<desktop.Msg>())
+    let w = open(s)
+    write(mut w, mut s, "Ask anything, or type / for commands", "Hello")
+    does(mut w, mut s, .Key { key: .Enter })
+    hears(mut w, mut s, taken(1))
+    hears(mut w, mut s, [.Words { session: TALK, part: "a/0", text: "Good morning", whole: true }, .Ended { session: TALK, end: .Done, trouble: .None, why: "" }])
+    let again = fresh()
+    again.restore(std.json.decode<desktop.Saved>(std.json.encode(s.saved())) ?? desktop.Saved {})
+    let w = open(again)
+    assert again.place == "chat/1" && sees(w, "Good morning")
+    tap(mut w, mut again, "More")
+    tap(mut w, mut again, "Delete chat", menu_at("more"))
+    assert again.deleting is .Chat && sees(w, "Delete this chat?")
+    // The keys no longer write in the chat, and Escape keeps it.
+    does(mut w, mut again, .Commit { text: "x" })
+    assert seven.lines_text(again.main.draft) == ""
+    key(mut w, mut again, .Escape)
+    assert again.deleting is .Nothing && again.chats.len() == 1
+    tap(mut w, mut again, "More")
+    tap(mut w, mut again, "Delete chat", menu_at("more"))
+    tap(mut w, mut again, "Delete chat", .Some(ui.key("window").child("delete chat").child("place").child("frame")))
+    assert again.chats.len() == 0 && again.sent.len() == 0 && again.sessions.len() == 0 && again.place == desktop.NEW_CHAT && !sees(w, "Good morning")
+    // opencode isn't there yet, so it hears of it later, also after another start.
+    assert asked(mut again).len() == 0 && again.saved().forgets == [TALK]
+    hears(mut w, mut again, [.Open])
+    assert asked(mut again).any({ x => x == .Forget { session: TALK } })
+    hears(mut w, mut again, [.Forgotten { session: TALK }])
+    assert again.forgets.len() == 0
+}
+
+/// A chat that is deleted while its message is on the way doesn't go on in secret.
+priv fn check_39() {
+    let s = there()
+    s.online = true
+    for msg in [desktop.Msg.NewChat, .Type(.Put("Hello")), .Send, .AskDelete, .Delete(true)] { let _ = desktop.on(mut s, msg.clone(), ui.Cmds.new<desktop.Msg>()) }
+    let _ = asked(mut s)
+    assert s.sent.len() == 0
+    s.hear(.Made { turn: 1, session: TALK })
+    assert asked(mut s) == [.Forget { session: TALK }]
+    s.hear(.Taken { turn: 1, message: "msg_1" })
+    assert s.sent.len() == 0 && s.chats.len() == 0
+    s.hear(.Forgotten { session: TALK })
+    assert s.forgets.len() == 0
+}
+
+/// Each account has only its own chats.
+priv fn check_40() {
+    let s = fresh()
+    let w = open(s)
+    tap(mut w, mut s, "New chat")
+    write(mut w, mut s, "Ask anything, or type / for commands", "Mine alone")
+    does(mut w, mut s, .Key { key: .Enter })
+    assert s.place == "chat/1" && sees(w, "Mine alone")
+    let _ = desktop.on(mut s, .Gate(.LogOut), ui.Cmds.new<desktop.Msg>())
+    assert s.chats.len() == 0
+    s.add_account(desktop.Profile { name: "Alex", email: "alex@example.com", project: "Garden" })
+    assert s.chats.len() == 0
+    assert s.open_account("robin@example.com") && s.chats.len() == 1 && s.place == "chat/1"
+    let long = desktop.title_of("  ü${std.text.repeat("ü", 60)}\nmore")
+    assert long.ends_with("…") && long.len() <= 83
+}
+
+/// The login ticket goes to the sync worker and stays out of saved profiles.
+priv fn check_41() {
+    // Parsing `/token` response and building refresh form.
+    let .Some(parsed_tokens) = desktop.tokens_in("{\"access_token\":\"eyJ.abc.sig\",\"refresh_token\":\"rt_123\",\"token_type\":\"Bearer\"}") else { assert false }
+    assert parsed_tokens == desktop.Tokens { access_token: "eyJ.abc.sig", refresh_token: "rt_123" }
+    assert desktop.tokens_in("{\"access_token\":\"only_acc\"}") == .Some(desktop.Tokens { access_token: "only_acc", refresh_token: "" })
+    assert desktop.tokens_in("{\"refresh_token\":\"rt_only\"}") is .None && desktop.tokens_in("bad json") is .None
+    assert desktop.refresh_form("rt+a/b=c") == "grant_type=refresh_token&client_id=bwf-desktop&refresh_token=rt%2Ba%2Fb%3Dc"
+
+    let s = stranger()
+    let w = open(s)
+    write(mut w, mut s, "Your name", "Robin")
+    write(mut w, mut s, "Email", "robin@example.com")
+    tap(mut w, mut s, "Email me a code")
+    door(mut w, mut s, .Sent)
+    write(mut w, mut s, "Code", "123456")
+    door(mut w, mut s, .Session { name: "Robin", email: "robin@example.com", ticket: desktop.Ticket { user: "usr_robin", access: "acc_1", refresh: "ref_1" } })
+    gateway(mut w, mut s, .Spaces { spaces: [] })
+    first_project(mut w, mut s, "Habit tracker")
+    assert s.multiplayer.queue.any({ request => request.ticket == .Some(desktop.Ticket { user: "usr_robin", access: "acc_1", refresh: "ref_1" }) })
+
+    let encoded = std.json.encode(s.saved())
+    let restored = stranger()
+    restored.restore(std.json.decode<desktop.Saved>(encoded) ?? desktop.Saved {})
+    assert restored.tokens() == desktop.Tokens {} && !encoded.contains("acc_1") && !encoded.contains("ref_1")
+
+    restored.add_account(desktop.Profile { name: "Alex", email: "alex@example.com", project: "Garden" })
+    assert restored.tokens() == desktop.Tokens {}
+    assert restored.open_account("robin@example.com") && restored.tokens() == desktop.Tokens {}
+
+    // Logging out clears tokens on the logged-out account, and signing back in stores the new tokens.
+    let w2 = open(restored)
+    let _ = desktop.on(mut restored, .Gate(.LogOut), ui.Cmds.new<desktop.Msg>())
+    assert restored.tokens() == desktop.Tokens {}
+    assert restored.open_account("robin@example.com") && restored.tokens() == desktop.Tokens {}
+    let _ = desktop.on(mut restored, .Gate(.LogOut), ui.Cmds.new<desktop.Msg>())
+    w2 = open(restored)
+    tap(mut w2, mut restored, "Robin, robin@example.com")
+    lets_in(mut w2, mut restored, "Robin", [own_space()])
+    assert restored.multiplayer.queue.any({ request => request.action == "login" && request.ticket is .Some(ticket) && ticket.access == "acc_robin" })
+}
+
+/// Edge Gateway request builders, curl config, error mapping, and JSON codecs match the protocol schemas.
+priv fn check_42() {
+    // Curl config passes Bearer token and JSON body via stdin config.
+    let cfg = desktop.gateway_curl_config("https://app.bwf.chat", "tok_secret", desktop.GatewayRequest { method: "POST", path: "/api/tenants", body: "{\"name\":\"Lab\",\"slug\":\"lab\"}" })
+    assert std.text.contains(cfg, "url = \"https://app.bwf.chat/api/tenants\"")
+    assert std.text.contains(cfg, "request = \"POST\"")
+    assert std.text.contains(cfg, "header = \"Authorization: Bearer tok_secret\"")
+    assert std.text.contains(cfg, "header = \"Content-Type: application/json\"")
+    assert std.text.contains(cfg, "data-raw = ")
+
+    // Error status mapping.
+    assert desktop.gateway_error_in(desktop.Answer { status: 401, headers: [], body: "{\"_tag\":\"Bwf.UnauthorizedError\",\"message\":\"Expired\"}" }) == desktop.GatewayError { fault: .Unauthorized, status: 401, message: "Expired" }
+    assert desktop.gateway_error_in(desktop.Answer { status: 403, headers: [], body: "{\"message\":\"Denied\"}" }).fault is .Forbidden
+    assert desktop.gateway_error_in(desktop.Answer { status: 409, headers: [], body: "{\"message\":\"Taken\"}" }).fault is .Conflict
+    assert desktop.gateway_error_in(desktop.Answer { status: 503, headers: [], body: "{}" }).fault is .Unavailable
+
+    // Spaces: encode + decode.
+    assert desktop.encode_create_space(desktop.CreateSpaceInput { name: "Build Lab", slug: "build-lab" }) == "{\"name\":\"Build Lab\",\"slug\":\"build-lab\"}"
+    let space_json = "{\"id\":\"ten_abc123\",\"slug\":\"build-lab\",\"name\":\"Build Lab\",\"plan\":\"pro\",\"role\":\"owner\",\"landingChannelID\":\"chn_1\",\"createdAt\":1700000000,\"updatedAt\":1700000001}"
+    let .Some(spaces) = desktop.decode_spaces("[${space_json}]") else { assert false }
+    assert spaces.len() == 1 && spaces[0] == desktop.Space { id: "ten_abc123", slug: "build-lab", name: "Build Lab", plan: "pro", role: "owner", landing_channel_id: "chn_1", created_at: 1700000000, updated_at: 1700000001 }
+    assert desktop.decode_space_json(space_json) == .Some(spaces[0].clone())
+    assert desktop.decode_spaces("{}") is .None && desktop.decode_space_json("{\"id\":\"ten_1\"}") is .None
+
+    // Channels: encode + decode.
+    assert desktop.encode_create_channel(desktop.CreateChannelInput { name: "App", slug: "app", kind: .Build }) == "{\"name\":\"App\",\"slug\":\"app\",\"kind\":\"build\"}"
+    assert desktop.encode_create_channel(desktop.CreateChannelInput { name: "General", slug: "general", kind: .Text, open_code_session_id: "ses_9" }) == "{\"name\":\"General\",\"slug\":\"general\",\"kind\":\"text\",\"openCodeSessionID\":\"ses_9\"}"
+    let ch_json = "{\"id\":\"chn_xyz\",\"tenantID\":\"ten_abc123\",\"slug\":\"app\",\"name\":\"App\",\"kind\":\"build\",\"openCodeSessionID\":\"ses_1\",\"previewURL\":\"https://xyz-abc123.preview.bwf.chat\",\"repo\":\"acme/web\",\"createdAt\":100,\"updatedAt\":200}"
+    let .Some(channels) = desktop.decode_channels("[${ch_json}]") else { assert false }
+    assert channels.len() == 1 && channels[0] == desktop.ChannelInfo { id: "chn_xyz", tenant_id: "ten_abc123", slug: "app", name: "App", kind: .Build, open_code_session_id: "ses_1", preview_url: "https://xyz-abc123.preview.bwf.chat", repo: "acme/web", created_at: 100, updated_at: 200 }
+    assert desktop.decode_channel_json(ch_json) == .Some(channels[0].clone())
+    assert desktop.decode_channel_json("{\"id\":\"chn_1\",\"tenantID\":\"ten_1\",\"slug\":\"x\",\"name\":\"X\",\"kind\":\"unknown\"}") is .None
+
+    // Invite links: encode + decode.
+    assert desktop.encode_create_invite_link(desktop.CreateInviteLinkInput {}) == "{}"
+    assert desktop.encode_create_invite_link(desktop.CreateInviteLinkInput { channel_id: "chn_xyz", role: .Some(.Viewer), expires_in: .Never, max_uses: .Some(5) }) == "{\"channelID\":\"chn_xyz\",\"role\":\"viewer\",\"expiresIn\":null,\"maxUses\":5}"
+    assert desktop.encode_create_invite_link(desktop.CreateInviteLinkInput { expires_in: .Seconds(3600) }) == "{\"expiresIn\":3600}"
+    let inv_json = "{\"code\":\"23456789ab\",\"tenantID\":\"ten_abc123\",\"channelID\":\"chn_xyz\",\"role\":\"member\",\"createdBy\":\"usr_1\",\"createdByName\":\"Robin\",\"expiresAt\":1700099999,\"maxUses\":10,\"uses\":2,\"createdAt\":1700000000}"
+    let .Some(inv) = desktop.decode_invite_link_json(inv_json) else { assert false }
+    assert inv == desktop.InviteLinkInfo { code: "23456789ab", tenant_id: "ten_abc123", channel_id: "chn_xyz", role: .Member, created_by: "usr_1", created_by_name: "Robin", expires_at: .Some(1700099999), max_uses: .Some(10), uses: 2, cancelled_at: .None, created_at: 1700000000 }
+    assert desktop.decode_invite_link_json("{\"code\":\"23456789ab\",\"tenantID\":\"ten_1\",\"role\":\"owner\",\"createdBy\":\"usr_1\",\"createdByName\":\"Robin\"}") is .None
+}
+
+/// Project JSON codecs, slug generation, gateway worker state updates, and token refresh persistence.
+priv fn check_43() {
+    // Slug generation matches `Bwf.Slug`.
+    assert desktop.project_slug("Habit tracker") == "habit-tracker"
+    assert desktop.project_slug("  Edge Gateway 2.0! ") == "edge-gateway-2-0"
+    assert desktop.project_slug("...") == "project"
+    assert desktop.project_slug(std.text.repeat("a", 80)).len() == 63
+
+    // Project encode + decode matching `packages/schema/src/project.ts`.
+    assert desktop.encode_create_project(desktop.CreateProjectInput { name: "Roadmap", slug: "roadmap" }) == "{\"name\":\"Roadmap\",\"slug\":\"roadmap\"}"
+    assert desktop.encode_create_project(desktop.CreateProjectInput { name: "API", slug: "api", repo: "acme/api", instructions: "Ship fast" }) == "{\"name\":\"API\",\"slug\":\"api\",\"repo\":\"acme/api\",\"instructions\":\"Ship fast\"}"
+    let prj_json = "{\"id\":\"prj_01abc\",\"tenantID\":\"ten_lab\",\"slug\":\"roadmap\",\"name\":\"Roadmap\",\"instructions\":\"Ship fast\",\"repo\":\"acme/web\",\"coordinatorSessionID\":\"ses_coord1\",\"createdAt\":1700000010,\"updatedAt\":1700000020}"
+    let .Some(projects) = desktop.decode_projects("[${prj_json}]") else { assert false }
+    assert projects.len() == 1 && projects[0] == desktop.ProjectInfo {
+        id: "prj_01abc"
+        tenant_id: "ten_lab"
+        slug: "roadmap"
+        name: "Roadmap"
+        instructions: "Ship fast"
+        repo: "acme/web"
+        coordinator_session_id: "ses_coord1"
+        created_at: 1700000010
+        updated_at: 1700000020
+    }
+    assert desktop.decode_project_json(prj_json) == .Some(projects[0].clone())
+    assert desktop.decode_projects("{}") is .None && desktop.decode_project_json("{\"id\":\"prj_1\"}") is .None
+
+    let s = stranger()
+    s.add_account(desktop.Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+    assert s.gateway_asks.len() == 0 && s.tokens() == desktop.Tokens {}
+
+    let rotated = desktop.Tokens { access_token: "acc_new" }
+    s.multiplayer.tokens = rotated.clone()
+    let lab = desktop.Space { id: "ten_lab", slug: "build-lab", name: "Build Lab", plan: "pro", role: "owner" }
+    let side = desktop.Space { id: "ten_side", slug: "weekend", name: "Weekend Hacks", plan: "free", role: "member" }
+    s.hear(.Gateway { turn: s.gateway_turn, tokens: rotated.clone(), news: .Spaces { spaces: [lab, side] } })
+    assert s.tokens() == rotated
+    assert s.active_space_id == "ten_lab" && s.server_name() == "Build Lab"
+    assert s.multiplayer.view.place == "shared/ten_lab"
+
+    let p1 = desktop.ProjectInfo { id: "prj_1", tenant_id: "ten_lab", slug: "alpha", name: "Alpha", coordinator_session_id: "ses_1" }
+    let p2 = desktop.ProjectInfo { id: "prj_2", tenant_id: "ten_lab", slug: "beta", name: "Beta", coordinator_session_id: "ses_2" }
+    s.hear(.Gateway { turn: s.gateway_turn, tokens: rotated.clone(), news: .Projects { tenant_id: "ten_lab", projects: [p1, p2] } })
+    assert s.server_projects.len() == 2 && s.place == "project/prj_1" && s.coordinator() == "Alpha"
+
+    // Stale turns are ignored for space/project state.
+    s.hear(.Gateway { turn: s.gateway_turn - 1, tokens: rotated.clone(), news: .Projects { tenant_id: "ten_lab", projects: [] } })
+    assert s.server_projects.len() == 2
+
+    let encoded = std.json.encode(s.saved())
+    let again = stranger()
+    again.restore(std.json.decode<desktop.Saved>(encoded) ?? desktop.Saved {})
+    assert again.spaces.len() == 0 && again.active_space_id == "" && again.server_projects.len() == 0 && again.place == ""
+
+    s.naming = .NewProject
+    s.naming_turn = s.gateway_turn
+    s.hear(.Gateway { turn: s.gateway_turn, tokens: rotated, news: .Failed { action: .Project, error: desktop.GatewayError { fault: .Conflict, status: 409, message: "Slug already taken." } } })
+    assert s.naming_turn == 0 && s.naming_trouble == "That name is already taken. Choose another."
+}
+
+/// Multi-space & multi-project sidebar rendering, switching spaces/projects, and creating a server project.
+priv fn check_44() {
+    let s = stranger()
+    s.add_account(desktop.Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+    s.multiplayer.tokens = desktop.Tokens { access_token: "acc_1" }
+    let _ = std.mem.replace(mut s.gateway_asks, [])
+    let tok = s.tokens()
+    let lab = desktop.Space { id: "ten_lab", slug: "build-lab", name: "Build Lab", plan: "pro", role: "owner" }
+    let side = desktop.Space { id: "ten_side", slug: "weekend", name: "Weekend Hacks", plan: "free", role: "member" }
+    let p1 = desktop.ProjectInfo { id: "prj_1", tenant_id: "ten_lab", slug: "alpha", name: "Alpha", coordinator_session_id: "ses_1" }
+    let p2 = desktop.ProjectInfo { id: "prj_2", tenant_id: "ten_lab", slug: "beta", name: "Beta", coordinator_session_id: "ses_2" }
+
+    let w = open(s)
+    hears(mut w, mut s, [.Gateway { turn: s.gateway_turn, tokens: tok.clone(), news: .Spaces { spaces: [lab, side] } }])
+    let _ = std.mem.replace(mut s.gateway_asks, [])
+    hears(mut w, mut s, [.Gateway { turn: s.gateway_turn, tokens: tok.clone(), news: .Projects { tenant_id: "ten_lab", projects: [p1, p2] } }])
+
+    assert sees(w, "Build Lab") && sees(w, "Alpha") && sees(w, "Beta")
+    assert s.place == "project/prj_1" && s.coordinator() == "Alpha"
+
+    // Switch to the second project in the sidebar.
+    tap(mut w, mut s, "Beta")
+    assert s.place == "project/prj_2" && s.coordinator() == "Beta" && s.workspace.loading
+
+    // Search lists all server projects.
+    let _ = desktop.on(mut s, .Search(true), ui.Cmds.new<desktop.Msg>())
+    let _ = desktop.on(mut s, .Searched(.Type("alpha")), ui.Cmds.new<desktop.Msg>())
+    assert s.found().len() == 1 && s.found()[0].label == "Alpha"
+    let _ = desktop.on(mut s, .Search(false), ui.Cmds.new<desktop.Msg>())
+
+    // Create a new server project via inline sidebar form.
+    let _ = desktop.on(mut s, .Name(.Start(.NewProject)), ui.Cmds.new<desktop.Msg>())
+    w.invalidate()
+    show(mut w, s)
+    assert s.naming is .NewProject
+    write(mut w, mut s, "Project name", "Gamma App")
+    let _ = desktop.on(mut s, .Name(.Save), ui.Cmds.new<desktop.Msg>())
+    let create_asks = std.mem.replace(mut s.gateway_asks, [])
+    assert create_asks.len() == 1
+    assert create_asks[0] == .CreateProject {
+        turn: s.gateway_turn
+        tokens: tok.clone()
+        tenant_id: "ten_lab"
+        input: desktop.CreateProjectInput { name: "Gamma App", slug: "gamma-app" }
+    }
+    let p3 = desktop.ProjectInfo { id: "prj_3", tenant_id: "ten_lab", slug: "gamma-app", name: "Gamma App", coordinator_session_id: "ses_3" }
+    hears(mut w, mut s, [.Gateway { turn: s.gateway_turn, tokens: tok.clone(), news: .ProjectCreated { tenant_id: "ten_lab", project: p3 } }])
+    assert s.naming is .Nothing && s.server_projects.len() == 3 && s.place == "project/prj_3" && sees(w, "Gamma App")
+
+    tap(mut w, mut s, "Build Lab")
+    tap(mut w, mut s, "Weekend Hacks")
+    assert s.active_space_id == "ten_side" && s.server_name() == "Weekend Hacks" && s.server_projects.len() == 0
+    assert s.multiplayer.view.place == "shared/ten_side"
+    let p_side = desktop.ProjectInfo { id: "prj_side", tenant_id: "ten_side", slug: "arcade", name: "Arcade", coordinator_session_id: "ses_side" }
+    hears(mut w, mut s, [.Gateway { turn: s.gateway_turn, tokens: tok, news: .Projects { tenant_id: "ten_side", projects: [p_side] } }])
+    assert s.place == "project/prj_side" && sees(w, "Arcade")
+}
+
+/// Live HTTP verification of `gateway_worker` against `BWF_GATEWAY_URL` + `BWF_AUTH_URL`.
+priv fn check_live_gateway() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let gw_url = std.sys.Env.var("BWF_GATEWAY_URL") ?? ""
+    let auth_url = std.sys.Env.var("BWF_AUTH_URL") ?? ""
+    assert gw_url.len() > 0 && auth_url.len() > 0
+    let reqs = std.sync.Channel.unbounded<desktop.GatewayAsk>()
+    let out = std.sync.Channel.unbounded<desktop.Heard>()
+    scope {
+        let worker = fork { desktop.gateway_worker(desktop.Gateway { url: gw_url.clone(), auth_url: auth_url.clone() }, reqs, out) }
+        // 1. ListSpaces with expired token -> triggers 401 -> POST /token -> retry with rotated token.
+        let _ = reqs.send(.ListSpaces { turn: 1, tokens: desktop.Tokens { access_token: "expired_acc", refresh_token: "valid_ref" } })
+        let h1 = out.recv() ?? {
+            assert false
+            return
+        }
+        let fresh = desktop.Tokens {}
+        let tenant_id = ""
+        if h1 is .Gateway { turn, tokens, news } {
+            assert turn == 1
+            assert tokens == desktop.Tokens { access_token: "rotated_acc", refresh_token: "rotated_ref" }
+            fresh = tokens
+            if news is .Spaces { spaces } {
+                assert spaces.len() == 1 && spaces[0].id == "ten_live1"
+                tenant_id = spaces[0].id.clone()
+            } else { assert false }
+        } else { assert false }
+
+        // 2. ListProjects with rotated token.
+        let _ = reqs.send(.ListProjects { turn: 2, tokens: fresh.clone(), tenant_id: tenant_id.clone() })
+        let h2 = out.recv() ?? {
+            assert false
+            return
+        }
+        if h2 is .Gateway { turn, news, .. } {
+            assert turn == 2
+            if news is .Projects { projects, .. } {
+                assert projects.len() == 1 && projects[0].id == "prj_live1"
+            } else { assert false }
+        } else { assert false }
+
+        // 3. CreateProject with rotated token.
+        let _ = reqs.send(.CreateProject {
+            turn: 3
+            tokens: fresh
+            tenant_id: tenant_id.clone()
+            input: desktop.CreateProjectInput { name: "Live Demo", slug: "live-demo", repo: "bwf/demo" }
+        })
+        let h3 = out.recv() ?? {
+            assert false
+            return
+        }
+        if h3 is .Gateway { turn, news, .. } {
+            assert turn == 3
+            if news is .ProjectCreated { project, .. } {
+                assert project.id == "prj_live2" && project.name == "Live Demo" && project.slug == "live-demo"
+            } else { assert false }
+        } else { assert false }
+
+        worker.cancel()
+    }
+    (move reqs).release()
+    (move out).release()
+}

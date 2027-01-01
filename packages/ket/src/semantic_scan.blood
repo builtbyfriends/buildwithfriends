@@ -1,0 +1,549 @@
+/// Reads source code line by line and says which lines belong together: one function, one type, one import. It only
+/// follows brackets, strings and comments, so it needs no compiler and works on code that doesn't build.
+namespace ket
+
+/// What the scanner is inside of.
+@derive(Copy, Eq)
+priv enum ScanMode {
+    Code,
+    /// Code between `${` and `}`. It began at this depth.
+    Inserted { floor: i64 },
+    BlockComment,
+    DoubleQuoted,
+    SingleQuoted,
+    RawString { hashes: u64 },
+    /// A TypeScript string between backticks.
+    Template,
+    Pattern { in_class: bool },
+}
+
+/// Where a line begins and ends.
+@derive(Copy)
+priv struct LineInfo {
+    /// How many brackets are open before its first letter.
+    before: i64,
+    after: i64,
+    /// It begins outside of strings and comments.
+    starts_in_code: bool,
+    ends_in_code: bool,
+    /// The last byte of code on it, or 0 without any.
+    last: u8,
+}
+
+@derive(Eq)
+priv struct DeclHeader {
+    kind: EntityKind,
+    name: str,
+}
+
+/// Neighboring lines that belong together. Every line of a file is in exactly one unit, so all units in a row are the file.
+@derive(Eq)
+priv struct Unit {
+    kind: EntityKind,
+    /// With its owner in front, such as "App.open".
+    name: str,
+    /// Where it begins, with the blank lines and comments above it. Lines count from 0.
+    from: u64,
+    /// Where its own comments and attributes begin.
+    start: u64,
+    /// The line with its name.
+    line: u64,
+    /// The first line after it.
+    end: u64,
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 36 || b >= 128
+}
+
+/// Goes through all of the source once, and says for each line where it begins and ends.
+priv fn scan_lines(lines: [str], lang: SemanticLang) -> Vec<LineInfo> {
+    let out: Vec<LineInfo> = []
+    let modes: Vec<ScanMode> = [.Code]
+    let depth: i64 = 0
+    let script = lang == .TypeScript
+    // What stood before a slash decides if it divides or begins a pattern.
+    let previous: u8 = 0
+    for line in lines {
+        let before = depth
+        let starts_in_code = modes.len() == 1
+        let last: u8 = 0
+        let i: u64 = 0
+        let n = line.len()
+        while i < n {
+            let b = line.byte(i)
+            let next: u8 = if i + 1 < n { line.byte(i + 1) } else { 0 }
+            match modes[modes.len() - 1] {
+                .BlockComment => {
+                    if lang == .Rust && b == 47 && next == 42 {
+                        modes.push(.BlockComment)
+                        i += 1
+                    } else if b == 42 && next == 47 {
+                        let _ = modes.pop() ?? .Code
+                        i += 1
+                    }
+                }
+                .RawString { hashes } => {
+                    if b == 34 && has_hashes_after(line, i, hashes) {
+                        let _ = modes.pop() ?? .Code
+                        i += hashes
+                        last = 34
+                        previous = 34
+                    }
+                }
+                .DoubleQuoted => {
+                    if b == 92 || (lang == .Blood && b == 36 && next == 36) {
+                        i += 1
+                    } else if b == 34 {
+                        let _ = modes.pop() ?? .Code
+                        last = b
+                        previous = b
+                    } else if lang == .Blood && b == 36 && next == 123 {
+                        modes.push(.Inserted { floor: depth })
+                        i += 1
+                    }
+                }
+                .SingleQuoted => {
+                    if b == 92 {
+                        i += 1
+                    } else if b == 39 {
+                        let _ = modes.pop() ?? .Code
+                        last = b
+                        previous = b
+                    }
+                }
+                .Template => {
+                    if b == 92 {
+                        i += 1
+                    } else if b == 96 {
+                        let _ = modes.pop() ?? .Code
+                        last = b
+                        previous = b
+                    } else if b == 36 && next == 123 {
+                        modes.push(.Inserted { floor: depth })
+                        i += 1
+                    }
+                }
+                .Pattern { in_class } => {
+                    if b == 92 {
+                        i += 1
+                    } else if b == 91 || b == 93 {
+                        let _ = modes.pop() ?? .Code
+                        modes.push(.Pattern { in_class: b == 91 })
+                    } else if b == 47 && !in_class {
+                        let _ = modes.pop() ?? .Code
+                        // As after a value, so that a slash behind it divides.
+                        last = 41
+                        previous = 41
+                    }
+                }
+                mode => {
+                    if b == 47 && next == 47 { break }
+                    let ends_inserted = match mode {
+                        .Inserted { floor } => b == 125 && depth == floor
+                        _ => false
+                    }
+                    if b == 47 && next == 42 && lang != .Blood {
+                        modes.push(.BlockComment)
+                        i += 1
+                    } else if ends_inserted {
+                        let _ = modes.pop() ?? .Code
+                    } else if (lang == .Blood || lang == .Rust) && raw_string_start(line, i, lang) is .Some((hashes, quote_idx)) {
+                        modes.push(.RawString { hashes })
+                        i = quote_idx
+                    } else if b == 34 {
+                        modes.push(.DoubleQuoted)
+                    } else if b == 39 && opens_quote(line, i, lang) {
+                        modes.push(.SingleQuoted)
+                    } else if b == 96 && script {
+                        modes.push(.Template)
+                    } else if b == 47 && script && begins_pattern(line, i, previous) {
+                        modes.push(.Pattern { in_class: false })
+                    } else {
+                        if b == 40 || b == 91 || b == 123 { depth += 1 }
+                        if (b == 41 || b == 93 || b == 125) && depth > 0 { depth -= 1 }
+                        if !is_ws(b) {
+                            last = b
+                            previous = b
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        // Only templates, comments and Blood's strings go on in the next line.
+        while modes.len() > 1 && !goes_on(modes[modes.len() - 1], lang) {
+            let _ = modes.pop() ?? .Code
+        }
+        out.push(LineInfo { before, after: depth, starts_in_code, ends_in_code: modes.len() == 1, last })
+    }
+    out
+}
+
+priv fn goes_on(mode: ScanMode, lang: SemanticLang) -> bool {
+    match mode {
+        .DoubleQuoted => lang != .TypeScript
+        .SingleQuoted => false
+        .RawString { .. } => true
+        .Pattern { .. } => false
+        _ => true
+    }
+}
+
+priv fn has_hashes_after(line: str, quote_idx: u64, hashes: u64) -> bool {
+    if quote_idx + hashes >= line.len() { return false }
+    let k: u64 = 0
+    while k < hashes {
+        if line.byte(quote_idx + 1 + k) != 35 { return false }
+        k += 1
+    }
+    true
+}
+
+/// Detects Blood/Rust raw strings (`r"..."`, `r#"..."#`, and Rust `br"..."`, `br#"..."#`).
+/// Returns `(hash_count, index_of_opening_quote)` if `at` begins a raw string literal.
+priv fn raw_string_start(line: str, at: u64, lang: SemanticLang) -> Option<(u64, u64)> {
+    if at > 0 && is_ident_byte(line.byte(at - 1)) { return .None }
+    let n = line.len()
+    let b = line.byte(at)
+    let j: u64 = if b == 114 {
+        at + 1
+    } else if lang == .Rust && b == 98 && at + 1 < n && line.byte(at + 1) == 114 {
+        at + 2
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while j < n && line.byte(j) == 35 {
+        hashes += 1
+        j += 1
+    }
+    if j < n && line.byte(j) == 34 {
+        .Some((hashes, j))
+    } else {
+        .None
+    }
+}
+
+/// In Rust, `'a` names a lifetime, and only `'a'` is a letter.
+priv fn opens_quote(line: str, at: u64, lang: SemanticLang) -> bool {
+    match lang {
+        .TypeScript => true
+        .Rust | .Blood => at + 2 < line.len() && (line.byte(at + 1) == 92 || line.byte(at + 2) == 39)
+        _ => false
+    }
+}
+
+priv fn begins_pattern(line: str, at: u64, previous: u8) -> bool {
+    if previous == 0 { return true }
+    if "(,=:[!&|?{;+-*%~^".contains(ascii(previous)) { return true }
+    let head = line[0..at].trim()
+    for word in ["return", "typeof", "case", "in", "of", "await", "yield"] {
+        if head == word || head.ends_with(" ${word}") { return true }
+    }
+    false
+}
+
+priv fn ascii(b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if b < 128 { b } else { 32 })
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The words in front of a declaration that don't say what it is.
+priv fn strip_modifiers(line: str, lang: SemanticLang, member: bool) -> str {
+    let words: Vec<str> = match lang {
+        .Blood => ["pub", "priv", "linear", "shareable", "extern", "distinct"]
+        .Rust => ["pub", "pub(crate)", "pub(super)", "async", "unsafe", "default"]
+        .TypeScript => if member {
+            ["public", "private", "protected", "static", "readonly", "override", "abstract", "async", "get", "set", "declare", "accessor"]
+        } else {
+            ["export", "default", "declare", "async", "abstract"]
+        }
+        .Unknown => []
+    }
+    let rest = line.trim()
+    let again = true
+    while again {
+        again = false
+        for word in words {
+            // A member can have such a name itself, as in `get(key)`, and then no space follows.
+            if rest.starts_with("${word} ") {
+                rest = rest[word.len()..rest.len()].trim()
+                again = true
+                break
+            }
+        }
+    }
+    rest
+}
+
+/// The name at the start of this, which has dots for a method of Blood.
+priv fn leading_name(text: str, dotted: bool) -> str {
+    let rest = text.trim()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        let joins = b == 35 || (dotted && b == 46 && i > 0 && i + 1 < rest.len() && is_ident_byte(rest.byte(i + 1)))
+        if !is_ident_byte(b) && !joins { break }
+        i += 1
+    }
+    rest[0..i].clone()
+}
+
+/// The words in the first quotes, or "" without any.
+priv fn quoted_name(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let quote = text.byte(i)
+        if quote == 34 || quote == 39 || quote == 96 {
+            let end = i + 1
+            while end < text.len() && text.byte(end) != quote {
+                end += if text.byte(end) == 92 { 2 } else { 1 }
+            }
+            return if end < text.len() { text[i + 1..end].clone() } else { "" }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv struct Word {
+    text: str,
+    kind: EntityKind,
+}
+
+priv fn words_of(lang: SemanticLang) -> Vec<Word> {
+    match lang {
+        .Blood => [
+            Word { text: "fn", kind: .Function }, Word { text: "struct", kind: .Struct }, Word { text: "enum", kind: .Enum },
+            Word { text: "effect", kind: .Effect }, Word { text: "handler", kind: .Handler }, Word { text: "service", kind: .Service },
+            Word { text: "layer", kind: .Layer }, Word { text: "bundle", kind: .Bundle }, Word { text: "trait", kind: .Trait },
+            Word { text: "impl", kind: .Impl }, Word { text: "type", kind: .TypeAlias }, Word { text: "const", kind: .Const },
+            Word { text: "test", kind: .Test }, Word { text: "namespace", kind: .Import },
+        ]
+        .TypeScript => [
+            Word { text: "function", kind: .Function }, Word { text: "function*", kind: .Function }, Word { text: "class", kind: .Class },
+            Word { text: "interface", kind: .Interface }, Word { text: "type", kind: .TypeAlias }, Word { text: "enum", kind: .Enum },
+            Word { text: "const", kind: .Const }, Word { text: "let", kind: .Const }, Word { text: "var", kind: .Const },
+            Word { text: "namespace", kind: .Struct }, Word { text: "import", kind: .Import },
+        ]
+        .Rust => [
+            Word { text: "fn", kind: .Function }, Word { text: "struct", kind: .Struct }, Word { text: "enum", kind: .Enum },
+            Word { text: "trait", kind: .Trait }, Word { text: "impl", kind: .Impl }, Word { text: "type", kind: .TypeAlias },
+            Word { text: "const", kind: .Const }, Word { text: "static", kind: .Const }, Word { text: "mod", kind: .Struct },
+            Word { text: "use", kind: .Import },
+        ]
+        .Unknown => []
+    }
+}
+
+/// What a line declares. `text` is the whole declaration, which can go on for more lines.
+priv fn header_of(text: str, lang: SemanticLang) -> DeclHeader {
+    let body = strip_modifiers(text, lang, false)
+    let exported = text.trim().starts_with("export ")
+    if lang == .TypeScript && exported && (body.starts_with("{") || body.starts_with("*") || body.starts_with("type {")) {
+        return DeclHeader { kind: .Import, name: quoted_name(body) }
+    }
+    for word in words_of(lang) {
+        if !body.starts_with("${word.text} ") && !(body.starts_with("${word.text}<") && word.kind == .Impl) { continue }
+        let rest = body[word.text.len()..body.len()].trim()
+        if word.kind == .Import {
+            let from = quoted_name(rest)
+            return DeclHeader { kind: .Import, name: if from.is_empty() { first_line(rest) } else { from } }
+        }
+        if word.kind == .Test { return DeclHeader { kind: .Test, name: quoted_name(rest) } }
+        if word.kind == .Impl { return DeclHeader { kind: .Impl, name: impl_name(rest) } }
+        let name = leading_name(rest, lang == .Blood)
+        if name.is_empty() { break }
+        let method = lang == .Blood && word.kind == .Function && name.contains(".")
+        let calls = lang == .TypeScript && word.kind == .Const && is_function_value(rest)
+        return DeclHeader { kind: if method { .Method } else if calls { .Function } else { word.kind }, name }
+    }
+    if lang == .TypeScript {
+        for test_word in ["test(", "it(", "describe(", "test.", "it.", "describe."] {
+            if body.starts_with(test_word) { return DeclHeader { kind: .Test, name: quoted_name(body) } }
+        }
+    }
+    DeclHeader { kind: .Statement, name: statement_name(body) }
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { "" } else { lines[0].trim() }
+}
+
+/// `app.get("/health", …)` goes by its call and first word in quotes, everything else by how it begins.
+priv fn statement_name(text: str) -> str {
+    let line = first_line(text)
+    let call = leading_name(line, true)
+    if !call.is_empty() && line.len() > call.len() && line.byte(call.len()) == 40 {
+        let word = quoted_name(line)
+        return if word.is_empty() { "${call}()" } else { "${call}(\"${word}\")" }
+    }
+    let short = line[0..line.floor_char_boundary(std.num.min(line.len(), 60))].trim()
+    if short.ends_with(" {") { short[0..short.len() - 2].clone() } else { short }
+}
+
+/// The type that an `impl` is for.
+priv fn impl_name(rest: str) -> str {
+    let head = first_line(rest)
+    let end = head.find("{") ?? head.len()
+    let whole = head[0..end].trim()
+    let named = match try whole.find(" for ") {
+        .Ok(at) => whole[at + 5..whole.len()].trim()
+        .Err(_) => whole.clone()
+    }
+    // Without a name, as in `impl<T> Box<T>`, all of it has to do.
+    let owner = leading_name(named, true)
+    if owner.is_empty() { whole } else { owner }
+}
+
+/// `const open = async (id) => …` is a function, and so is what Effect makes of one.
+priv fn is_function_value(rest: str) -> bool {
+    let at = rest.find("=") ?? return false
+    let value = rest[at + 1..rest.len()].trim()
+    if value.starts_with("async ") || value.starts_with("function") { return true }
+    if value.starts_with("Effect.fn") { return true }
+    if !value.starts_with("(") && !value.starts_with("<") { return false }
+    // An arrow behind the brackets that the value begins with.
+    let depth: i64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 40 || b == 123 || b == 91 { depth += 1 }
+        if b == 41 || b == 125 || b == 93 { depth -= 1 }
+        if depth == 0 && b == 41 {
+            let after = value[i + 1..value.len()].trim()
+            return after.starts_with("=>") || after.starts_with(":")
+        }
+    }
+    false
+}
+
+/// What a line in a class, an `impl` or a trait declares.
+priv fn member_of(text: str, lang: SemanticLang) -> DeclHeader {
+    let body = strip_modifiers(text, lang, true)
+    if lang != .TypeScript {
+        let header = header_of(text, lang)
+        return if header.kind == .Function { DeclHeader { kind: .Method, name: header.name } } else { header }
+    }
+    let rest = if body.starts_with("*") { body[1..body.len()].trim() } else { body.clone() }
+    let name = leading_name(rest, false)
+    if name.is_empty() { return DeclHeader { kind: .Statement, name: statement_name(body) } }
+    let after = rest[name.len()..rest.len()].trim()
+    let method = after.starts_with("(") || after.starts_with("<") || is_function_value(after)
+    DeclHeader { kind: if method { .Method } else { .Property }, name }
+}
+
+/// Lines that belong to what stands below them.
+priv fn is_attribute(line: str, lang: SemanticLang) -> bool {
+    let text = line.trim()
+    text.starts_with("@") || text.starts_with("//") || text.starts_with("/*") || (lang == .Rust && text.starts_with("#["))
+}
+
+/// The line after this one still belongs to the same declaration, although no bracket is open.
+priv fn continues(lines: [str], infos: [LineInfo], at: u64, to: u64, lang: SemanticLang) -> bool {
+    let last = infos[at].last
+    // = | & , + ? : < . -
+    if last == 61 || last == 124 || last == 38 || last == 44 || last == 43 || last == 63 || last == 58 || last == 46 { return true }
+    if lines[at].trim().ends_with("=>") || lines[at].trim().ends_with("->") { return true }
+    let next = at + 1
+    if next >= to { return false }
+    let text = lines[next].trim()
+    if text.is_empty() || !infos[next].starts_in_code { return false }
+    let words: Vec<str> = match lang {
+        .TypeScript => ["|", "&", ".", "?", ":", "=", "extends ", "implements ", "satisfies ", "as "]
+        _ => ["needs ", "fails ", "requires ", "ensures ", "where ", "->", "{"]
+    }
+    for word in words {
+        if text.starts_with(word) { return true }
+    }
+    false
+}
+
+/// Splits the lines from `from` up to `to` into units. `depth` is how many brackets are open around them, and `owner` whose
+/// members they are, or "" for a whole file.
+priv fn units_in(lines: [str], infos: [LineInfo], lang: SemanticLang, from: u64, to: u64, depth: i64, owner: str) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let begin = from
+    let i = from
+    while i < to {
+        let text = lines[i].trim()
+        let skipped = text.is_empty() || !infos[i].starts_in_code || infos[i].before != depth
+        if skipped || (infos[i].last == 0 && is_attribute(lines[i], lang)) || only_closes(text) {
+            i += 1
+            continue
+        }
+        // An attribute can go on for more lines, and what it is about follows.
+        if text.starts_with("@") && !names_something(text) {
+            while i < to && (infos[i].after > depth || !infos[i].ends_in_code) { i += 1 }
+            i += 1
+            continue
+        }
+        let line = i
+        while i < to {
+            let whole = infos[i].after <= depth && infos[i].ends_in_code
+            if whole && !continues(lines, infos, i, to, lang) { break }
+            i += 1
+        }
+        let end = std.num.min(i + 1, to)
+        let header_end = std.num.min(line + 12, end)
+        let declared = std.text.join(lines[line..header_end].to_vec(), "\n")
+        let header = if owner.is_empty() { header_of(declared, lang) } else { member_of(declared, lang) }
+        let start = line
+        while start > begin && !lines[start - 1].trim().is_empty() { start -= 1 }
+        out.push(Unit {
+            kind: header.kind,
+            name: if owner.is_empty() || header.kind == .Statement { header.name } else { "${owner}.${header.name}" },
+            from: begin,
+            start,
+            line,
+            end,
+        })
+        begin = end
+        i = end
+    }
+    if begin < to {
+        out.push(Unit { kind: .Statement, name: "", from: begin, start: to, line: to, end: to })
+    }
+    out
+}
+
+/// `@inline pub fn …` stands on one line with what it is about.
+priv fn names_something(text: str) -> bool {
+    for word in [" fn ", " struct ", " enum ", " const ", " class ", " service "] {
+        if text.contains(word) { return true }
+    }
+    false
+}
+
+priv fn only_closes(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // } ) ] ; ,
+        if b != 125 && b != 41 && b != 93 && b != 59 && b != 44 { return false }
+    }
+    true
+}
+
+/// Its members have names of their own.
+priv fn has_members(kind: EntityKind) -> bool { kind == .Class || kind == .Impl || kind == .Trait || kind == .Service || kind == .Layer }
+
+@derive(Copy)
+priv struct Inside {
+    from: u64,
+    to: u64,
+}
+
+/// The lines between the brackets of a declaration. A class can open other brackets first, so this is the last pair.
+priv fn inside_of(infos: [LineInfo], unit: Unit, depth: i64) -> Option<Inside> {
+    if unit.end < unit.line + 3 { return .None }
+    let to = unit.end - 1
+    if infos[to].before != depth + 1 { return .None }
+    let from = to
+    while from > unit.line && infos[from].before > depth { from -= 1 }
+    if from + 1 >= to || infos[from].after != depth + 1 { return .None }
+    .Some(Inside { from: from + 1, to })
+}

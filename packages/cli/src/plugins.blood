@@ -1,0 +1,345 @@
+/// CLI plugin registry and dispatch (`bwf plugin <list|add|remove>` and `bwf <plugin> [args...]`).
+/// Built-in commands always take precedence over external plugins.
+namespace cli
+
+@derive(std.Json)
+pub struct RegisteredPlugin {
+    pub name: str
+    pub path: str
+}
+
+pub fn plugin_help_text() -> str {
+    "Usage:\n  bwf plugin list [--json]\n  bwf plugin add <name> <path> [--json]\n  bwf plugin remove <name> [--json]\n\nResolution order for `bwf <cmd> [args...]`:\n  1. Built-in `bwf` commands (never shadowed)\n  2. Registered plugins in `$$BWF_PLUGIN_DIR/plugins.json` (default: `~/.config/bwf/plugins/plugins.json`)\n  3. `bwf-<cmd>` executables on `PATH` or `~/.local/bin`\n"
+}
+
+pub fn is_valid_plugin_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    let bytes = std.bytes.of_str(name)
+    let first = bytes[0]
+    if first < 97u8 || first > 122u8 { return false }
+    for b in bytes {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok { return false }
+    }
+    !name.ends_with("-")
+}
+
+pub fn is_builtin_command(name: str) -> bool {
+    name == "help"
+        || name == "version"
+        || name == "login"
+        || name == "logout"
+        || name == "status"
+        || name == "mcp"
+        || name == "account"
+        || name == "space"
+        || name == "spaces"
+        || name == "project"
+        || name == "projects"
+        || name == "issue"
+        || name == "issues"
+        || name == "change"
+        || name == "changes"
+        || name == "run"
+        || name == "runs"
+        || name == "decision"
+        || name == "decisions"
+        || name == "checklist"
+        || name == "prefs"
+        || name == "secret"
+        || name == "secrets"
+        || name == "setup"
+        || name == "validate"
+        || name == "dev"
+        || name == "check"
+        || name == "verify"
+        || name == "snap"
+        || name == "ket"
+        || name == "sync"
+        || name == "merge-file"
+        || name == "find-break"
+        || name == "sem"
+        || name == "land"
+        || name == "git-credential"
+        || name == "deploy"
+        || name == "feedback"
+        || name == "plugin"
+        || name == "plugins"
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+pub fn plugins_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BWF_PLUGIN_DIR") is .Some(dir) {
+        return .Some(dir)
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+    .Some("${home}/.config/bwf/plugins")
+}
+
+pub fn plugins_file_path() -> Option<str> needs { std.sys.Env } {
+    let dir = plugins_dir() ?? return .None
+    .Some("${dir}/plugins.json")
+}
+
+pub fn parse_registered_plugins(text: str) -> Vec<RegisteredPlugin> {
+    let out: Vec<RegisteredPlugin> = []
+    let items: Vec<RegisteredPlugin> = try { std.json.decode(text)? } catch { std.json.Bad { .. } => return out }
+    for item in items {
+        let name = item.name.trim()
+        let path = item.path.trim()
+        if is_valid_plugin_name(name) && !is_builtin_command(name) && !path.is_empty() && !has_control_byte(path) {
+            out.push(RegisteredPlugin { name, path })
+        }
+    }
+    out
+}
+
+pub fn encode_registered_plugins(items: [RegisteredPlugin]) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(json_obj([("name", json_str(item.name)), ("path", json_str(item.path))]))
+    }
+    "[${std.text.join(parts, ",")}]\n"
+}
+
+pub fn load_registered_plugins() -> Vec<RegisteredPlugin> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = plugins_file_path() else { return [] }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    parse_registered_plugins(raw)
+}
+
+pub fn save_registered_plugins(items: [RegisteredPlugin]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = plugins_dir() else { return false }
+    let .Some(path) = plugins_file_path() else { return false }
+    let tmp = "${path}.tmp"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let body = encode_registered_plugins(items)
+        if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?
+        let write_res = try { std.sys.Fs.write_all(fd, std.bytes.of_str(body))? }
+        std.sys.Fs.close_quiet(move fd)
+        write_res?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn search_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        dirs.push("${home}/.local/bin")
+    }
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for raw in std.text.split(path_env, ":") {
+            let clean = raw.trim()
+            if !clean.is_empty() && !dirs.contains(clean) {
+                dirs.push(clean)
+            }
+        }
+    }
+    dirs
+}
+
+priv fn find_path_plugin(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let bin = "bwf-${name}"
+    for dir in search_dirs() {
+        let candidate = std.path.join(dir, bin)
+        if is_regular_file(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn discover_path_plugins() -> Vec<RegisteredPlugin> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<RegisteredPlugin> = []
+    let seen: Vec<str> = []
+    for dir in search_dirs() {
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            let fname = entry.name
+            if !fname.starts_with("bwf-") { continue }
+            let name = slice_str(fname, 4, fname.len())
+            if !is_valid_plugin_name(name) || is_builtin_command(name) || seen.contains(name) { continue }
+            let full = std.path.join(dir, fname)
+            if !is_regular_file(full) { continue }
+            seen.push(name.clone())
+            out.push(RegisteredPlugin { name, path: full })
+        }
+    }
+    out
+}
+
+pub fn resolve_plugin_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !is_valid_plugin_name(name) || is_builtin_command(name) { return .None }
+    for item in load_registered_plugins() {
+        if item.name == name && is_regular_file(item.path) {
+            return .Some(item.path.clone())
+        }
+    }
+    find_path_plugin(name)
+}
+
+pub fn try_dispatch_plugin(cmd: str, rest: [str], repo_root: Option<str>) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(bin_path) = resolve_plugin_path(cmd) else { return .None }
+    let locale = cli_locale()
+    let root_val = (repo_root ?? "").clone()
+    let extra: Vec<(str, str)> = [
+        ("BWF_PLUGIN_HOST", "bwf"),
+        ("BWF_PLUGIN_NAME", cmd.clone()),
+        ("BWF_REPO_ROOT", root_val),
+    ]
+    .Some(run_passthrough_env(locale, extra, bin_path, rest, ""))
+}
+
+pub fn run_plugin_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let json_mode = has_flag(args, "--json")
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(plugin_help_text())
+        return 0
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+
+    if sub == "list" || sub == "ls" {
+        return run_plugin_list(json_mode)
+    }
+    if sub == "add" || sub == "register" {
+        return run_plugin_add(rest, json_mode)
+    }
+    if sub == "remove" || sub == "rm" || sub == "unregister" {
+        return run_plugin_remove(rest, json_mode)
+    }
+
+    fail_msg(2, "unknown plugin subcommand '${sub}' (run `bwf plugin --help`)", json_mode)
+}
+
+priv fn run_plugin_list(json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let registered = load_registered_plugins()
+    let discovered = discover_path_plugins()
+    let seen: Vec<str> = ["ket"]
+    let rows: Vec<str> = [
+        json_obj([("name", json_str("ket")), ("source", json_str("builtin")), ("path", json_str("builtin"))]),
+    ]
+    let lines: Vec<str> = ["ket\tbuiltin"]
+
+    for item in registered {
+        seen.push(item.name.clone())
+        let exists = is_regular_file(item.path)
+        rows.push(json_obj([
+            ("name", json_str(item.name)),
+            ("source", json_str("registered")),
+            ("path", json_str(item.path)),
+            ("present", if exists { "true" } else { "false" }),
+        ]))
+        let suffix = if exists { "" } else { " (missing)" }
+        lines.push("${item.name}\tregistered\t${item.path}${suffix}")
+    }
+    for item in discovered {
+        if seen.contains(item.name) { continue }
+        seen.push(item.name.clone())
+        rows.push(json_obj([
+            ("name", json_str(item.name)),
+            ("source", json_str("path")),
+            ("path", json_str(item.path)),
+            ("present", "true"),
+        ]))
+        lines.push("${item.name}\tpath\t${item.path}")
+    }
+
+    if json_mode {
+        write_stdout("${json_obj([("ok", "true"), ("plugins", "[${std.text.join(rows, ",")}]")])}\n")
+    } else {
+        write_stdout("${std.text.join(lines, "\n")}\n")
+    }
+    0
+}
+
+priv fn run_plugin_add(args: [str], json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let pos = positional_args(args)
+    if pos.len() < 2 {
+        return fail_msg(2, "usage: bwf plugin add <name> <path>", json_mode)
+    }
+    let name = pos[0]
+    let raw_path = pos[1]
+    if !is_valid_plugin_name(name) {
+        return fail_msg(2, "invalid plugin name '${name}' (use lowercase letters, digits, hyphens; 1-32 chars)", json_mode)
+    }
+    if is_builtin_command(name) {
+        return fail_msg(2, "cannot register '${name}': built-in bwf command", json_mode)
+    }
+    if raw_path.is_empty() || has_control_byte(raw_path) {
+        return fail_msg(2, "invalid plugin path", json_mode)
+    }
+    let resolved = try { std.sys.Fs.resolve(raw_path)? } catch {
+        std.sys.IoError { .. } => return fail_msg(2, "plugin executable not found: ${raw_path}", json_mode)
+    }
+    if !is_regular_file(resolved) {
+        return fail_msg(2, "plugin path is not a regular file: ${resolved}", json_mode)
+    }
+    let items = load_registered_plugins()
+    let updated: Vec<RegisteredPlugin> = []
+    for item in items {
+        if item.name != name {
+            updated.push(RegisteredPlugin { name: item.name.clone(), path: item.path.clone() })
+        }
+    }
+    updated.push(RegisteredPlugin { name: name.clone(), path: resolved.clone() })
+    if !save_registered_plugins(updated.view_of()) {
+        return fail_msg(1, "failed to save plugin registry", json_mode)
+    }
+    if json_mode {
+        write_stdout("${json_obj([("ok", "true"), ("name", json_str(name)), ("path", json_str(resolved))])}\n")
+    } else {
+        write_stdout("registered plugin '${name}' -> ${resolved}\n")
+    }
+    0
+}
+
+priv fn run_plugin_remove(args: [str], json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let pos = positional_args(args)
+    if pos.is_empty() {
+        return fail_msg(2, "usage: bwf plugin remove <name>", json_mode)
+    }
+    let name = pos[0]
+    let items = load_registered_plugins()
+    let updated: Vec<RegisteredPlugin> = []
+    let removed = false
+    for item in items {
+        if item.name == name {
+            removed = true
+        } else {
+            updated.push(RegisteredPlugin { name: item.name.clone(), path: item.path.clone() })
+        }
+    }
+    if !removed {
+        return fail_msg(2, "plugin '${name}' is not registered", json_mode)
+    }
+    if !save_registered_plugins(updated.view_of()) {
+        return fail_msg(1, "failed to save plugin registry", json_mode)
+    }
+    if json_mode {
+        write_stdout("${json_obj([("ok", "true"), ("removed", json_str(name))])}\n")
+    } else {
+        write_stdout("removed plugin '${name}'\n")
+    }
+    0
+}

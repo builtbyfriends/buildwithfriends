@@ -1,0 +1,105 @@
+/// The page before the app: a title, a few fields or people, and one button. It fills the window, and nothing in it has a frame around it.
+namespace seven
+
+/// How wide everything on the page is.
+pub const GATE_WIDTH: f32 = 340.0
+/// How large the mark of the app is. A person is as tall.
+priv const MARK: ui.Size = ui.Size { w: 100.0, h: 48.0 }
+/// In a window that is less wide, there is no picture next to the page.
+priv const PICTURE_FROM: f32 = 880.0
+/// How far the picture is from the edges of the window.
+priv const PICTURE_GAP: f32 = 10.0
+
+/// Who is above the title.
+@derive(Copy)
+pub enum GateFace {
+    None
+    /// The app, by its name in letters, of `MARK` or larger.
+    App { mark: Logo }
+    /// Someone who invites.
+    Person { face: Face }
+}
+
+/// How tall a page with two fields is, and some room below it.
+priv const USUAL_HEIGHT: f32 = 440.0
+
+/// One column in the middle of the window, with all of it at the same left edge. Its top stays where it is on every page.
+/// `foot` is for the other ways to go on, as `gate_link`s.
+@inline
+pub fn gate<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: GateFace, title: str, text: str, foot: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let on = look.page
+    v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(on.fill) }), h: .Fill, pad: insets(24.0, 44.0, 24.0, 24.0), ..middle() }) { v =>
+        // As tall on every page, so that nothing jumps when the next one has more on it.
+        v.col("in", ui.Box { w: .Fixed(GATE_WIDTH), h: .Fixed(USUAL_HEIGHT), gap: 24.0 }) { v =>
+            match face {
+                .None => ()
+                .App { mark } => v.image("mark", MARK, if look.dark { mark.dark } else { mark.light })
+                .Person { face: person_face } => avatar(mut v, look, on, "face", person_face, MARK.h)
+            }
+            v.col("intro", ui.Box { gap: 4.0 }) { v =>
+                paragraph(mut v, "title", title, .PageTitle, on.ink)
+                v.describe_heading()
+                if text.len() > 0 { paragraph(mut v, "text", text, .Message, on.second) }
+            }
+            v.col("body", ui.Box { gap: 16.0 }) { v => body(mut v) }
+            v.col("foot", ui.Box { gap: 4.0 }) { v => foot(mut v) }
+        }
+    }
+}
+
+/// A picture in the right half of the window, next to a `gate`. Scaled to cover the pane and clipped on the right and bottom.
+/// `shape` is the size of the picture itself.
+pub fn gate_picture<Msg>(mut v: ui.View<Msg>, look: Look, key: str, picture: ui.ImageId, shape: ui.Size) {
+    let window = v.vp()
+    if window.w < PICTURE_FROM { return }
+    let room = ui.Size { w: std.f32.round(window.w / 2.0) - PICTURE_GAP, h: window.h - PICTURE_GAP * 2.0 }
+    let by = std.f32.max(room.w / shape.w, room.h / shape.h)
+    v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill) }), h: .Fill, pad: insets(0.0, PICTURE_GAP, PICTURE_GAP, PICTURE_GAP) }) { v =>
+        v.stack("frame", ui.Box { style: v.style(ui.Style { radius: PANEL_RADIUS, clip_children: true }), w: .Fixed(room.w), h: .Fixed(room.h) }) { v => v.image("picture", ui.Size { w: shape.w * by, h: shape.h * by }, picture) }
+    }
+}
+
+/// Someone who used the app on this computer before. A press goes on as them.
+pub fn gate_person<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: Face, name: str, email: str, move msg: Msg) {
+    let on = look.card
+    let shape = Press { fill: on.fill, hover: on.hover, pressed: on.pressed, line: look.card_line, radius: PANEL_RADIUS, shadow: look.card_shadow, ring: on.ink, shrink: 0.985 }
+    press(mut v, look, key, "${name}, ${email}", shape, .Fill, .Fixed(60.0), ui.Box { gap: 12.0, align: .Center, pad: sides(14.0, 14.0) }, .Some(move msg)) { v, over =>
+        avatar(mut v, look, on, "face", face, 32.0)
+        v.col("words", ui.Box {}) { v =>
+            cut_words(mut v, "name", name, .BodyStrong, on.ink)
+            cut_words(mut v, "email", email, .Meta, on.second)
+        }
+        icon(mut v, "go", .ChevronRight, if over { on.ink } else { on.third })
+    }
+}
+
+/// What the page is doing now, where its button would be.
+pub fn gate_busy<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str) {
+    v.row(key, bar(20.0, 8.0)) { v =>
+        spinner(mut v, look, "spinner", look.page.second)
+        words(mut v, "text", text, .Body, look.page.second)
+    }
+}
+
+/// The place that someone is invited to.
+pub fn gate_place<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: Face, name: str, text: str) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { v =>
+        avatar(mut v, look, look.page, "face", face, 40.0)
+        v.col("words", ui.Box {}) { v =>
+            cut_words(mut v, "name", name, .MessageStrong, look.page.ink)
+            cut_words(mut v, "text", text, .Meta, look.page.second)
+        }
+    }
+}
+
+/// Why the button of a `gate` didn’t work, when no field is to blame.
+pub fn gate_trouble<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str) { paragraph(mut v, key, text, .Meta, look.tone(.Red).text) }
+
+/// Another way to go on, in the foot of a `gate`. `before` are plain words in front of the ones to press.
+pub fn gate_link<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, move msg: Option<Msg>, before: str = "") {
+    let on = look.page
+    v.row(key, tight(24.0, 5.0)) { v =>
+        if before.len() > 0 { words(mut v, "before", before, .Body, on.second) }
+        press(mut v, look, "go", label, Press { radius: 6.0, ring: on.ink, shrink: 0.98 }, .Hug, .Fixed(24.0), ui.Box { align: .Center }, move msg) { v, over => words(mut v, "label", label, .Body, if over || before.len() > 0 { on.ink } else { on.second }) }
+    }
+}

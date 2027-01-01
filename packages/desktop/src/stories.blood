@@ -1,0 +1,208 @@
+/// The components of the app, each alone on a stage with controls beside it.
+namespace desktop
+
+pub enum StoryControl {
+    /// One of several.
+    Pick { name: str, of: Vec<str> }
+    Turn { name: str }
+    Number { name: str, least: f32, most: f32, step: f32 }
+    Words { name: str }
+}
+
+pub fn StoryControl.name(c: StoryControl) -> str {
+    match c { .Pick { name, .. } | .Turn { name } | .Number { name, .. } | .Words { name } => name.clone() }
+}
+
+/// `value` is the number of the pick, 0 or 1 for a turn, and the number itself. Only `Words` has a text.
+pub struct StoryValue { control: StoryControl, value: f32 = 0.0, text: ui.TextField = ui.TextField {} }
+
+/// `draw_story` finds a story by its path.
+pub struct Story { path: str, values: Vec<StoryValue> }
+
+pub fn Story.group(x: Story) -> str { x.path.split("/")[0].clone() }
+
+pub fn Story.name(x: Story) -> str { x.path.split("/")[1].clone() }
+
+pub struct Stories {
+    /// They fill the window, with `--story`.
+    open: bool = false
+    /// Each as it was left.
+    all: Vec<Story> = []
+    /// Which one is on the stage, as it is now.
+    at: u64 = 0
+    story: Story = Story { path: "/", values: [] }
+    filter: ui.TextField = ui.TextField {}
+    /// The light or the dark theme, when it isn't that of the app.
+    dark: Option<bool> = .None
+    /// How wide the stage is. Zero is all there is.
+    width: f32 = 0.0
+    /// Counts up to put the component on the stage anew.
+    take: u64 = 0
+    /// What the component said last, and how often it said something.
+    heard: str = ""
+    times: u64 = 0
+    /// The list is open, where there is only room for it or the stage.
+    listing: bool = false
+}
+
+pub enum StoryAct {
+    Show(u64)
+    List
+    Filter(ui.FieldChange)
+    Set { name: str, value: f32 }
+    Write { name: str, change: ui.FieldChange }
+    Lines(seven.LinesEdit)
+    Replay
+    Reset
+    Dark(bool)
+    /// A press on the component, which goes nowhere else.
+    Heard(str)
+}
+
+priv fn pick(name: str, move of: Vec<str>, value: f32 = 0.0) -> StoryValue { StoryValue { control: .Pick { name: name.clone(), of }, value } }
+
+priv fn turn(name: str, on: bool = false) -> StoryValue { StoryValue { control: .Turn { name: name.clone() }, value: if on { 1.0 } else { 0.0 } } }
+
+priv fn number(name: str, value: f32, least: f32, most: f32, step: f32 = 1.0) -> StoryValue { StoryValue { control: .Number { name: name.clone(), least, most, step }, value } }
+
+priv fn text(name: str, start: str) -> StoryValue {
+    let field = ui.TextField {}
+    seven.set_lines(mut field, start)
+    StoryValue { control: .Words { name: name.clone() }, text: field }
+}
+
+priv fn story(path: str, move values: Vec<StoryValue>) -> Story { Story { path: path.clone(), values } }
+
+pub const STORY_HUES: [seven.Hue; 10] = [.Green, .Cyan, .Blue, .Purple, .Magenta, .Orange, .Yellow, .Red, .Accent, .Gray]
+pub const STORY_STATUS: [seven.Status; 5] = [.Needs, .Working, .Queued, .Done, .Failed]
+
+priv fn hues() -> Vec<str> { ["Green", "Cyan", "Blue", "Purple", "Magenta", "Orange", "Yellow", "Red", "Accent", "Gray"] }
+
+priv fn grounds() -> Vec<str> { ["Page", "Card", "Tray", "Menu", "Sidebar"] }
+
+priv fn states() -> Vec<str> { ["Needs you", "Working", "Queued", "Done", "Failed"] }
+
+pub fn stories() -> Vec<Story> {
+    [
+        story("Controls/Button", [pick("Kind", ["Raised", "Solid", "Accent", "Ghost", "Delete"]), pick("Size", ["Small", "Regular", "Large"], 1.0), text("Label", "Button"), pick("On", grounds()), turn("Icon"), turn("Loading"), turn("Wide"), turn("Disabled")])
+        story("Controls/Icon button", [pick("Kind", ["Ghost", "Raised", "Solid"]), pick("Size", ["Small", "Regular", "Large"], 1.0), pick("On", grounds()), turn("Disabled")])
+        story("Controls/Switch", [turn("Checked", true), pick("On", grounds()), turn("Disabled")])
+        story("Controls/Segmented control", [pick("Picked", ["First", "Second", "Third"]), pick("On", grounds()), turn("Icons"), turn("Unread")])
+        story("Controls/Tabs", [pick("Picked", ["First", "Second", "Third"]), pick("On", grounds()), turn("Icons"), number("Count", 2.0, 0.0, 120.0)])
+        story("Controls/Slider", [number("Value", 40.0, 0.0, 100.0), number("Width", 240.0, 80.0, 480.0, 4.0), pick("On", grounds())])
+        story("Controls/Text field", [text("Text", ""), text("Label", "Label"), text("Hint", "Hint"), pick("Below", ["Nothing", "Help", "Error"]), pick("On", grounds()), turn("Icon"), turn("Disabled")])
+        story("Controls/Code field", [text("Code", "47"), pick("Below", ["Nothing", "Help", "Error"])])
+        story("Parts/Avatar", [pick("Who", ["Person", "Bot", "Server", "Project", "Model"]), number("Size", 40.0, 16.0, 64.0, 4.0), pick("Presence", ["None", "Online", "Away", "Busy"]), pick("Hue", hues(), 1.0)])
+        story("Parts/Pill", [text("Text", "Pill"), turn("Dot", true), pick("Hue", hues())])
+        story("Parts/Chip", [text("Text", "Chip"), pick("Kind", ["Plain", "Icon", "File", "Changes"]), number("Added", 42.0, 0.0, 999.0), number("Removed", 7.0, 0.0, 999.0)])
+        story("Parts/Reaction", [text("Emoji", "👍"), number("Count", 3.0, 1.0, 120.0), turn("Mine", true)])
+        story("Parts/Status", [pick("Status", states(), 1.0), pick("On", grounds())])
+        story("Parts/Spinner", [number("Size", 16.0, 12.0, 48.0)])
+        story("Parts/Divider", [text("Text", "Today")])
+        story("Floating/Menu", [turn("Icons", true), turn("Keys", true), turn("Checked"), turn("Delete", true)])
+        story("Floating/Question", [turn("Open"), text("Title", "Delete this chat?"), text("Text", "Its messages are removed."), text("Button", "Delete")])
+        story("Floating/Notice", [turn("Shown", true), text("Text", "Chat deleted"), turn("Undo", true), turn("Sign")])
+        story("Floating/Problem", [text("Title", "Slow frames: 14 fps"), text("Text", "24 of the last 30 were too slow, 71 ms each. Most of it went to layout."), text("Button", "Copy")])
+        story("Floating/Tooltip", [text("Text", "Send"), text("Keys", "Enter")])
+        story("Chat/Your message", [text("Text", "A message that is long enough to take more than one line when the stage is narrow."), text("Time", "9:41 AM")])
+        story("Chat/Bot answer", [pick("Stage", ["Working", "Done"]), turn("Steps", true), number("Seconds", 12.0, 0.0, 600.0), text("Text", "The answer of a bot, with **strong words**, `code` and a list:\n\n- one\n- two")])
+        story("Chat/Message box", [text("Text", ""), text("Hint", "Write a message"), turn("Stops"), turn("Adds", true), pick("Note", ["None", "Info", "Warning", "Error"])])
+        story("Chat/Bot question", [pick("Picked", ["First", "Second", "Own words"]), text("Own", ""), turn("Later", true)])
+        story("Chat/Quick question", [text("Prompt", "What do you want?"), pick("Answers", ["Two", "Five", "None"]), turn("Several"), text("Own", ""), turn("Back")])
+        story("Chat/Helpers", [number("Count", 3.0, 1.0, 8.0), number("Done", 1.0, 0.0, 8.0), turn("Open")])
+        story("Chat/Steps", [text("Text", "Read 4 files and ran 1 command"), turn("Open"), turn("Failed")])
+        story("Chat/Changed files", [number("Added", 37.0, 0.0, 400.0), number("Removed", 10.0, 0.0, 400.0), turn("Open", true), turn("Undone"), turn("Busy"), turn("Disabled")])
+        story("Chat/Error of an app", [text("Text", "src/home.tsx: Unexpected token (10:52)")])
+        story("Chat/Side row", [text("Text", "Live app"), text("Detail", ""), text("Note", "Open"), turn("Broken"), turn("Busy"), turn("Menu")])
+        story("Chat/Replies", [number("Count", 2.0, 1.0, 40.0), turn("Open")])
+        story("Threads/Thread row", [text("Title", "Title of a thread"), pick("Status", states(), 1.0), pick("Priority", ["None", "Low", "Medium", "High", "Urgent"], 2.0), text("Parent", ""), turn("Open")])
+        story("Threads/Board card", [text("Title", "Title of a thread"), pick("Status", states()), pick("Priority", ["None", "Low", "Medium", "High", "Urgent"], 3.0), text("Parent", ""), turn("Foot", true)])
+        story("Threads/Setting", [text("Title", "Title"), text("Text", "What it does, in a few words"), turn("Checked", true), turn("Disabled")])
+        story("Sidebar/Row", [text("Label", "Label"), turn("Open"), pick("Unread", ["None", "New", "Needs you"]), turn("Nested")])
+        story("Sidebar/Section", [text("Label", "Section"), turn("Open", true)])
+    ]
+}
+
+pub fn Story.value(x: Story, name: str) -> f32 { if x.values.find_index({ y => y.control.name() == name }) is .Some(i) { x.values[i].value } else { 0.0 } }
+
+pub fn Story.on(x: Story, name: str) -> bool { x.value(name) > 0.5 }
+
+pub fn Story.pick(x: Story, name: str) -> u64 { x.value(name).to_u64() }
+
+pub fn Story.field(x: Story, name: str) -> ui.TextField { if x.values.find_index({ y => y.control.name() == name }) is .Some(i) { x.values[i].text.clone() } else { ui.TextField {} } }
+
+pub fn Story.text(x: Story, name: str) -> str { seven.lines_text(x.field(name)) }
+
+/// Which stories the filter leaves, by their place in `stories`.
+pub fn Stories.found(t: Stories, all: Vec<Story>) -> Vec<u64> {
+    let query = std.text.lower(std.text.trim(t.filter.value))
+    [i for i in 0..all.len() if std.text.contains(std.text.lower(all[i].path), query)]
+}
+
+pub fn Stories.show(mut t: Stories, at: u64) {
+    if t.all.len() == 0 { t.all = stories() } else { t.all[t.at] = t.story.clone() }
+    if at >= t.all.len() { return }
+    t.at = at
+    t.story = t.all[at].clone()
+    t.take += 1
+    t.heard = ""
+    t.times = 0
+}
+
+/// Opens the story with this path, or part of it, and sets `Name=value` for each of the words after it. False when there is none.
+pub fn Stories.open_at(mut t: Stories, path: str, words: [str]) -> bool {
+    let all = stories()
+    let at = all.find_index({ x => std.text.lower(x.path) == std.text.lower(path) }) ?? all.find_index({ x => std.text.contains(std.text.lower(x.path), std.text.lower(path)) }) ?? return false
+    t.show(at)
+    t.open = true
+    for word in words {
+        let pair = std.text.splitn(word, "=", 2)
+        if pair.len() == 2 { t.set_word(pair[0], pair[1]) }
+    }
+    true
+}
+
+priv fn Stories.set_word(mut t: Stories, name: str, value: str) {
+    if name == "theme" { t.dark = .Some(value == "dark") }
+    if name == "width" { t.width = (std.num.parse_f64(value) ?? 0.0).to_f32() }
+    let wanted = std.text.lower(name)
+    let i = t.story.values.find_index({ y => std.text.lower(y.control.name()) == wanted }) ?? return
+    match t.story.values[i].control.clone() {
+        .Pick { of, .. } => { t.story.values[i].value = (of.find_index({ x => std.text.lower(x) == std.text.lower(value) }) ?? 0).to_f32() }
+        .Turn { .. } => { t.story.values[i].value = if value == "true" || value == "1" || value == "on" { 1.0 } else { 0.0 } }
+        .Number { least, most, .. } => { t.story.values[i].value = std.f32.clamp((std.num.parse_f64(value) ?? 0.0).to_f32(), least, most) }
+        .Words { .. } => seven.set_lines(mut t.story.values[i].text, value)
+    }
+}
+
+pub fn App.story_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: StoryAct) {
+    match move act {
+        .Show(at) => {
+            s.stories.show(at)
+            s.stories.listing = false
+        }
+        .List => { s.stories.listing = !s.stories.listing }
+        .Filter(change) => { let _ = s.stories.filter.apply_change(change) }
+        .Set { name, value } => if s.stories.story.values.find_index({ y => y.control.name() == name }) is .Some(i) { s.stories.story.values[i].value = value }
+        .Write { name, change } => if s.stories.story.values.find_index({ y => y.control.name() == name }) is .Some(i) {
+            if name == "Code" { seven.edit_code(mut s.stories.story.values[i].text, change) } else { let _ = s.stories.story.values[i].text.apply_change(change) }
+        }
+        .Lines(change) => {
+            if change is .Paste { s.pasting = true }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            if s.stories.story.values.len() == 0 { return }
+            let copied = seven.edit_lines(mut s.stories.story.values[0].text, move change)
+            if copied.len() > 0 { s.copied = move copied }
+        }
+        .Replay => { s.stories.take += 1 }
+        .Reset => {
+            s.stories.story = stories()[s.stories.at].clone()
+            s.stories.show(s.stories.at)
+        }
+        .Dark(dark) => { s.stories.dark = if dark == s.is_dark() { .None } else { .Some(dark) } }
+        .Heard(what) => {
+            s.stories.times = if s.stories.heard == what { s.stories.times + 1 } else { 1 }
+            s.stories.heard = move what
+        }
+    }
+}

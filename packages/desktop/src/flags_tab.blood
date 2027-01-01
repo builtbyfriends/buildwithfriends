@@ -1,0 +1,130 @@
+/// The Flags tab: the switches that only we need, what is changed, and what is on at our servers.
+namespace desktop
+
+/// Where the code names begin, counted from the right end, and how wide the control at the end is.
+priv const FLAG_CODE: f32 = 240.0
+priv const FLAG_ROW: f32 = 52.0
+
+pub fn flags_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let on = s.look.own.page
+    let narrow = is_narrow(room)
+    v.row("flags", ui.Box { h: .Fill }) { v =>
+        if !narrow {
+            v.scroll("left", ui.Box { w: .Fixed(TOOL_LEFT), h: .Fill }) { v => flag_places(mut v, s) }
+            down(mut v, "left-line", on.line)
+        }
+        v.col("middle", ui.Box { h: .Fill }) { v =>
+            flags_bar(mut v, s, narrow)
+            across(mut v, "bar-line", on.line)
+            if narrow && s.flags.menu { return v.scroll("places", ui.Box { h: .Fill }) { v => flag_places(mut v, s) } }
+            flags_list(mut v, s, narrow)
+        }
+    }
+}
+
+priv fn FlagPlace.label(place: FlagPlace) -> str { match place { .All => "All", .Changed => "Changed", .Group(group) => group.label() } }
+
+priv fn flag_places(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let count = s.flags_changed()
+    let places: Vec<FlagPlace> = [.All, .Changed]
+    for group in FLAG_GROUPS { places.push(.Group(group)) }
+    v.col("rows", ui.Box { pad: insets(6.0, 8.0, 6.0, 8.0) }) { v => for place in places {
+        tool_row(mut v, look, place.label(), ToolRow { label: place.label(), note: if place is .Changed && count > 0 { "${count}" } else { "" }, picked: s.flags.place == place }, .Dev(.Flags(.Place(place))))
+    } }
+}
+
+priv fn flags_bar(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let f = s.flags
+    let waiting = f.waiting()
+    v.row("bar", bar(40.0, 6.0, sides(if narrow { 6.0 } else { TOOL_PAD }, 8.0))) { v =>
+        if narrow { tool_choice(mut v, look, f.place.label(), f.menu, .Dev(.Flags(.Menu(!f.menu)))) }
+        v.row("search-icon", ui.Box { w: .Hug, pad: sides(if narrow { 4.0 } else { 0.0 }, 0.0) }) { v => seven.icon(mut v, "glass", .Search, on.third) }
+        bar_field(mut v, look, "search", "Search", f.search, .None) { move change => .Dev(.Flags(.Search(move change))) } // i18n-scan: ok
+        if waiting > 0 {
+            if !narrow { seven.words(mut v, "waiting", if waiting == 1 { "1 needs a restart" } else { "${waiting} need a restart" }, .Body, look.tone(.Orange).text) } // i18n-scan: ok
+            seven.button(mut v, look, on, "restart", if narrow { "Restart" } else { "Restart now" }, seven.Button { size: .Small }, .Some(.Dev(.Flags(.Restart)))) // i18n-scan: ok
+        }
+        if s.flags_changed() > 0 { seven.button(mut v, look, on, "reset", "Reset all", seven.Button { size: .Small }, .Some(.Dev(.Flags(.ResetAll)))) } // i18n-scan: ok
+    }
+}
+
+priv fn goes_with(words: str, text: str) -> bool { words.len() == 0 || std.text.contains(std.text.lower(text), words) }
+
+priv fn flags_list(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let f = s.flags
+    let words = std.text.lower(std.text.trim(f.search.value))
+    let own = [x.clone() for x in flags() if goes_with(words, "${x.name} ${x.about} ${x.code}") && (f.place is .All || f.place is .Changed && s.is_flag_changed(x) || f.place == .Group(x.group))]
+    let servers = [ServerFlag { key: x.key.clone(), about: x.about.clone(), on: x.on } for x in f.servers if goes_with(words, "${x.key} ${x.about}") && (f.place is .All || f.place == .Group(.Servers))]
+    if own.len() + servers.len() == 0 { return tool_empty(mut v, look, if words.len() > 0 { "Nothing goes with this search." } else if f.place is .Changed { "Everything is as usual." } else { "Nothing here." }) }
+    v.scroll("list", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { pad: insets(TOOL_PAD, 4.0, TOOL_PAD, TOOL_PAD) }) { v =>
+        for group in FLAG_GROUPS {
+            let here = [x.clone() for x in own if x.group == group]
+            if here.len() == 0 && !(group is .Servers && servers.len() > 0) { continue }
+            flag_group(mut v, look, group, if group is .Servers { if f.is_local() { "Your own servers turn all of them on." } else { "As in this checkout. A deploy puts it on the servers." } } else { "" })
+            for flag in here { flag_row(mut v, s, flag, narrow) }
+            if group is .Servers { for x in servers { flag_line(mut v, look, FlagLine { key: x.key.clone(), name: flag_title(x.key), about: x.about.clone(), code: x.key.clone() }, narrow) { v => seven.words(mut v, "value", if x.on { "On for everyone" } else { "Off" }, .Body, look.page.second) } } } // i18n-scan: ok
+        }
+    } }
+}
+
+/// `email-sign-in` is "Email sign in".
+priv fn flag_title(key: str) -> str {
+    let text = std.text.join(key.split("-"), " ")
+    if text.len() == 0 { text } else { "${std.text.upper(text[0..1])}${text[1..]}" }
+}
+
+priv fn flag_group(mut v: ui.View<Msg>, look: seven.Look, group: FlagGroup, note: str) {
+    v.row("group/${group.label()}", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .End, pad: insets(0.0, 0.0, 0.0, 5.0) }) { v =>
+        seven.words(mut v, "text", group.label(), .MetaStrong, look.page.second)
+        if note.len() > 0 { seven.cut_words(mut v, "note", note, .Meta, look.page.third) }
+    }
+}
+
+priv fn flag_row(mut v: ui.View<Msg>, s: App, flag: Flag, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let f = s.flags
+    let value = s.flag_is(flag)
+    let set = f.is_set(flag)
+    let waits = if !f.waits(flag) { "" } else if narrow { "Restart" } else { "After a restart" }
+    flag_line(mut v, look, FlagLine { key: flag.code.clone(), name: flag.name.clone(), about: if set && !flag.fixed { "Set in the Terminal, so it can’t be changed here" } else { flag.about.clone() }, code: if flag.id is .Servers && !narrow { "BWF_GATEWAY_URL, BWF_AUTH_URL" } else { flag.code.clone() }, waits }, narrow) { v =>
+        if s.is_flag_changed(flag) { seven.button(mut v, look, on, "reset", "Reset", seven.Button { size: .Small, kind: .Ghost }, .Some(.Dev(.Flags(.Turn(flag.id))))) } // i18n-scan: ok
+        if flag.id is .Daemon { return if f.daemon.len() > 0 { seven.cut_words(mut v, "url", f.daemon, .Code, on.second) } else { seven.words(mut v, "value", "The usual one", .Body, on.second) } }
+        if flag.id is .Servers {
+            let names = [seven.Segment { label: "bwf.chat", disabled: set }, seven.Segment { label: here_name(), disabled: set }]
+            return seven.segmented(mut v, look, on, "value", names, if value { 0 } else { 1 }) { _ => .Dev(.Flags(.Turn(flag.id))) }
+        }
+        if flag.fixed { return seven.words(mut v, "value", if value { "On" } else { "Off" }, .Body, on.second) }
+        seven.switch(mut v, look, on, "value", flag.name, value, if set { .None } else { .Some(.Dev(.Flags(.Turn(flag.id)))) })
+    }
+}
+
+priv struct FlagLine {
+    key: str
+    name: str
+    about: str
+    code: str
+    waits: str = ""
+}
+
+/// One flag: its name with what it does below, the name in the code, and what it is.
+priv fn flag_line(mut v: ui.View<Msg>, look: seven.Look, row: FlagLine, narrow: bool, value: |mut ui.View<Msg>| -> ()) {
+    let on = look.page
+    across(mut v, "line/${row.key}/${row.name}", on.line)
+    v.row("flag/${row.key}/${row.name}", ui.Box { h: if narrow { .Hug } else { .Fixed(FLAG_ROW) }, gap: 16.0, align: .Center, pad: insets(0.0, if narrow { 9.0 } else { 0.0 }, 0.0, if narrow { 9.0 } else { 0.0 }) }) { v =>
+        v.col("text", ui.Box { gap: 1.0 }) { v =>
+            v.row("name", ui.Box { gap: 8.0, align: .Center }) { v =>
+                seven.words(mut v, "text", row.name, .BodyStrong, on.ink)
+                if row.waits.len() > 0 { seven.words(mut v, "waits", row.waits, .Meta, look.tone(.Orange).text) }
+            }
+            if narrow { seven.paragraph(mut v, "about", row.about, .Body, on.second) } else { seven.cut_words(mut v, "about", row.about, .Body, on.second) }
+            if narrow && row.code.len() > 0 { seven.cut_words(mut v, "code", row.code, .Code, on.third) }
+        }
+        if !narrow { v.row("code", ui.Box { w: .Fixed(FLAG_CODE) }) { v => seven.cut_words(mut v, "text", row.code, .Code, on.third) } }
+        v.row("value", ui.Box { w: if narrow { .Hug } else { .Fixed(240.0) }, h: .Fixed(30.0), gap: 8.0, align: .Center, justify: .End }) { v => value(mut v) }
+    }
+}

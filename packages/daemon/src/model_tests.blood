@@ -1,0 +1,253 @@
+/// Exhaustive finite-state model check (`pkg/verify`) of the daemon's multiplayer sync,
+/// access-epoch revocation, restart verification, and voice-socket pinning invariants.
+namespace daemon
+
+@derive(Copy, Eq, Hash)
+priv struct SyncModelState {
+    access_epoch: u8
+    prev_epoch: u8
+    revoked: bool
+    access_verified: bool
+    cached_rows: u8
+    surfaced_rows: bool
+    in_flight_epoch: u8
+    has_in_flight: bool
+    active_space: u8
+    voice_space: u8
+    space_a_socket_open: bool
+}
+
+@derive(Copy, Eq)
+priv enum SyncAction {
+    VerifyAccess
+    StartInFlightApply
+    CompleteInFlightApply
+    SurfaceCachedHistory
+    RevokeSpaceA
+    RejoinSpaceA
+    RestartDaemon
+    ConnectSpaceA
+    SwitchToSpaceB
+    JoinVoiceA
+    LeaveVoiceA
+}
+
+@derive(Copy)
+priv struct SyncModel {
+    max_epoch: u8
+    allow_stale_apply: bool
+}
+
+priv fn step_sync_model(m: SyncModel, st: SyncModelState, a: SyncAction) -> Option<SyncModelState> {
+    match a {
+        SyncAction.VerifyAccess => {
+            if st.access_verified || st.revoked { return .None }
+            .Some(SyncModelState {
+                access_verified: true,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.StartInFlightApply => {
+            if st.has_in_flight || st.revoked || !st.access_verified { return .None }
+            .Some(SyncModelState {
+                has_in_flight: true,
+                in_flight_epoch: st.access_epoch,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.CompleteInFlightApply => {
+            if !st.has_in_flight { return .None }
+            let stale = st.in_flight_epoch != st.access_epoch || st.revoked
+            if stale && !m.allow_stale_apply {
+                return .Some(SyncModelState {
+                    has_in_flight: false,
+                    prev_epoch: st.access_epoch,
+                    ..st
+                })
+            }
+            let next_rows = if st.cached_rows < 2u8 { st.cached_rows + 1u8 } else { st.cached_rows }
+            .Some(SyncModelState {
+                has_in_flight: false,
+                cached_rows: next_rows,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.SurfaceCachedHistory => {
+            if st.surfaced_rows || !st.access_verified || st.revoked || st.cached_rows == 0u8 { return .None }
+            .Some(SyncModelState {
+                surfaced_rows: true,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.RevokeSpaceA => {
+            if st.revoked || st.access_epoch >= m.max_epoch { return .None }
+            .Some(SyncModelState {
+                access_epoch: st.access_epoch + 1u8,
+                prev_epoch: st.access_epoch,
+                revoked: true,
+                access_verified: false,
+                cached_rows: 0u8,
+                surfaced_rows: false,
+                voice_space: if st.voice_space == 1u8 { 0u8 } else { st.voice_space },
+                space_a_socket_open: false,
+                ..st
+            })
+        }
+        SyncAction.RejoinSpaceA => {
+            if !st.revoked || st.access_epoch >= m.max_epoch { return .None }
+            .Some(SyncModelState {
+                access_epoch: st.access_epoch + 1u8,
+                prev_epoch: st.access_epoch,
+                revoked: false,
+                access_verified: false,
+                surfaced_rows: false,
+                ..st
+            })
+        }
+        SyncAction.RestartDaemon => {
+            if !st.access_verified && !st.surfaced_rows && !st.space_a_socket_open && st.voice_space == 0u8 {
+                return .None
+            }
+            .Some(SyncModelState {
+                access_verified: false,
+                surfaced_rows: false,
+                voice_space: 0u8,
+                space_a_socket_open: false,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.ConnectSpaceA => {
+            if st.revoked || !st.access_verified || (st.active_space == 1u8 && st.space_a_socket_open) { return .None }
+            .Some(SyncModelState {
+                active_space: 1u8,
+                space_a_socket_open: true,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.SwitchToSpaceB => {
+            if st.active_space == 2u8 { return .None }
+            let keep_a = st.voice_space == 1u8 && !st.revoked
+            .Some(SyncModelState {
+                active_space: 2u8,
+                space_a_socket_open: keep_a,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.JoinVoiceA => {
+            if st.revoked || !st.space_a_socket_open || st.voice_space == 1u8 { return .None }
+            .Some(SyncModelState {
+                voice_space: 1u8,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+        SyncAction.LeaveVoiceA => {
+            if st.voice_space != 1u8 { return .None }
+            .Some(SyncModelState {
+                voice_space: 0u8,
+                space_a_socket_open: st.active_space == 1u8 && !st.revoked,
+                prev_epoch: st.access_epoch,
+                ..st
+            })
+        }
+    }
+}
+
+impl verify.Named<SyncAction> for SyncModel {
+    fn action_name(_m: Self, a: SyncAction) -> str {
+        match a {
+            SyncAction.VerifyAccess => "verify_access"
+            SyncAction.StartInFlightApply => "start_in_flight_apply"
+            SyncAction.CompleteInFlightApply => "complete_in_flight_apply"
+            SyncAction.SurfaceCachedHistory => "surface_cached_history"
+            SyncAction.RevokeSpaceA => "revoke_space_a"
+            SyncAction.RejoinSpaceA => "rejoin_space_a"
+            SyncAction.RestartDaemon => "restart_daemon"
+            SyncAction.ConnectSpaceA => "connect_space_a"
+            SyncAction.SwitchToSpaceB => "switch_to_space_b"
+            SyncAction.JoinVoiceA => "join_voice_a"
+            SyncAction.LeaveVoiceA => "leave_voice_a"
+        }
+    }
+}
+
+impl verify.Model<SyncModelState, SyncAction> for SyncModel {
+    fn init(_m: Self, mut out: Vec<SyncModelState>) {
+        out.push(SyncModelState {
+            access_epoch: 1u8,
+            prev_epoch: 1u8,
+            revoked: false,
+            access_verified: false,
+            cached_rows: 0u8,
+            surfaced_rows: false,
+            in_flight_epoch: 0u8,
+            has_in_flight: false,
+            active_space: 0u8,
+            voice_space: 0u8,
+            space_a_socket_open: false,
+        })
+    }
+
+    fn actions(m: Self, st: SyncModelState, mut out: Vec<SyncAction>) {
+        let all: [SyncAction; 11] = [
+            .VerifyAccess,
+            .StartInFlightApply,
+            .CompleteInFlightApply,
+            .SurfaceCachedHistory,
+            .RevokeSpaceA,
+            .RejoinSpaceA,
+            .RestartDaemon,
+            .ConnectSpaceA,
+            .SwitchToSpaceB,
+            .JoinVoiceA,
+            .LeaveVoiceA,
+        ]
+        for i in 0..11u64 {
+            if step_sync_model(m, st, all[i]) is .Some(_) {
+                out.push(all[i])
+            }
+        }
+    }
+
+    fn step(m: Self, st: SyncModelState, a: SyncAction) -> Option<SyncModelState> {
+        step_sync_model(m, st, a)
+    }
+
+    fn check(_m: Self, st: SyncModelState, mut broken: Vec<verify.FailureId>) {
+        if st.access_epoch < st.prev_epoch {
+            broken.push(verify.FailureId.invariant("daemon", verify.FailureKind.Custom("access_epoch_regressed")))
+        }
+        if st.revoked && st.cached_rows > 0u8 {
+            broken.push(verify.FailureId.invariant("daemon", verify.FailureKind.Custom("revoked_space_has_cached_rows")))
+        }
+        if st.surfaced_rows && (!st.access_verified || st.revoked) {
+            broken.push(verify.FailureId.invariant("daemon", verify.FailureKind.Custom("unverified_history_surfaced")))
+        }
+        if st.voice_space == 1u8 && !st.space_a_socket_open {
+            broken.push(verify.FailureId.invariant("daemon", verify.FailureKind.Custom("voice_socket_not_pinned")))
+        }
+        if st.revoked && (st.space_a_socket_open || st.voice_space == 1u8) {
+            broken.push(verify.FailureId.invariant("daemon", verify.FailureKind.Custom("revoked_space_socket_still_open")))
+        }
+    }
+}
+
+test "exhaustive model check proves all 5 daemon sync safety invariants" {
+    let m = SyncModel { max_epoch: 3u8, allow_stale_apply: false }
+    let spec = verify.spec<SyncModel, SyncModelState, SyncAction>(m)
+    let _ = spec.explore(.{ name: "daemon_sync", deadlock: false })
+}
+
+test "model checker catches stale in-flight apply resurrecting revoked rows" {
+    let broken = SyncModel { max_epoch: 3u8, allow_stale_apply: true }
+    let spec = verify.spec<SyncModel, SyncModelState, SyncAction>(broken)
+    let report = spec.try_explore(.{ name: "daemon_sync_mutated", deadlock: false })
+    assert report.verdict is verify.Proof.Violated { .. }
+}

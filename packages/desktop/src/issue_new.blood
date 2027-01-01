@@ -1,0 +1,83 @@
+/// A new issue: a small window over any page, which can become the whole page. Only the title is needed.
+namespace desktop
+
+priv const NEW_WIDTH: f32 = 640.0
+
+/// What is written, in the window or on the page.
+pub fn App.composer_id(s: App) -> ui.Id { if s.board.composer is .Full { OPEN_PAGE.child("new").child("center").child("form") } else { ui.key("window").child("issue-new").child("place").child("frame").child("form") } }
+
+pub fn issue_new(mut v: ui.View<Msg>, s: App) {
+    if s.board.composer is .Small && s.board.leaving is false {
+        // A menu lies over it and closes first.
+        seven.dialog(mut v, s.look.own, "issue-new", std.f32.min(NEW_WIDTH, v.vp().w - 48.0), .Issues(.Leave)) { v =>
+            new_keys(mut v, s)
+            v.col("form", ui.Box { gap: seven.GAP }) { v => new_form(mut v, s, std.f32.min(NEW_WIDTH, v.vp().w - 48.0) - 2.0 * (seven.GAP + 1.0)) }
+        }
+    }
+    if s.board.leaving {
+        let look = s.look.own
+        let loc = s.locale
+        seven.short_dialog(mut v, look, "issue-draft", 320.0, i18n.t(loc, .IssuesDraftSaveTitle), .Issues(.Stay), { v => seven.paragraph(mut v, "about", i18n.t(loc, .IssuesDraftSaveBody), .Body, look.base.second) }) { v =>
+            seven.button(mut v, look, look.base, "no", i18n.t(loc, .IssuesDraftDiscard), seven.Button {}, .Some(.Issues(.Discard)))
+            seven.button(mut v, look, look.base, "yes", i18n.t(loc, .IssuesDraftSave), seven.Button { kind: .Solid }, .Some(.Issues(.KeepDraft)))
+        }
+    }
+}
+
+/// The same as a page of its own.
+pub fn issue_new_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    if !s.board.leaving && s.board.menu is .None { v.key(.Escape, ui.Mods {}, .Issues(.Leave)) }
+    new_keys(mut v, s)
+    v.col("new", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        pane_bar(mut v, s, true, { _ => () }) { _ => () }
+        v.col("center", ui.Box { h: .Fill, align: .Center, pad: insets(24.0, 8.0, 24.0, 24.0) }) { v =>
+            let wide = std.f32.min(width - 48.0, 760.0)
+            v.col("form", ui.Box { w: .Fixed(wide), gap: 8.0 }) { v => new_form(mut v, s, wide) }
+        }
+    }
+}
+
+priv fn new_keys(mut v: ui.View<Msg>, s: App) {
+    if s.board.leaving { return }
+    v.key(.Enter, ui.Mods { cmd: true }, .Issues(.Make(false)))
+    v.key(.Enter, ui.Mods { cmd: true, shift: true }, .Issues(.Make(true)))
+    shifted(mut v, "e", ui.Mods { cmd: true, shift: true }) { .Issues(.Expand) }
+}
+
+priv fn new_form(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let full = s.board.composer is .Full
+    let ground = if full { look.page } else { look.base }
+    let draft = s.board.draft
+    v.row("head", bar(32.0, 2.0, sides(8.0, 2.0))) { v =>
+        if s.project_of(draft.project_id) is .Some((project, hue)) {
+            seven.icon(mut v, "sign", project.sign(), look.tone(hue).mark)
+            v.spacer("room", .Fixed(4.0), .Fill)
+            seven.words(mut v, "project", project.name, .Body, ground.second)
+            seven.icon(mut v, "arrow", .ChevronRight, ground.third)
+        }
+        v.row("words", ui.Box { pad: sides(4.0, 4.0) }) { v => seven.cut_words(mut v, "name", if draft.parent_id.len() > 0 && s.issues.issue(draft.parent_id) is .Some(parent) { i18n.fmt(loc, .IssuesNewUnderParent, [("parent", if parent.key.len() > 0 { parent.key } else { parent.title })]) } else { i18n.t(loc, .IssuesActionNewIssue) }, .BodyStrong, ground.ink) }
+        seven.icon_button(mut v, look, ground, "expand", if full { i18n.fmt(loc, .IssuesNewCollapse, [("mod", primary_mod_label())]) } else { i18n.fmt(loc, .IssuesNewExpand, [("mod", primary_mod_label())]) }, if full { .Collapse } else { .Expand }, .Some(.Issues(.Expand)))
+        seven.icon_button(mut v, look, ground, "close", i18n.t(loc, .CommonClose), .Close, .Some(.Issues(.Leave)))
+    }
+    seven.card(mut v, look, "card") { v =>
+        v.col("in", ui.Box { gap: 8.0, pad: insets(14.0, 12.0, 14.0, 12.0) }) { v =>
+            let wide = width - 28.0 - 2.0
+            let kind = seven.Type.DialogTitle
+            v.stack("title", ui.Box { h: .Fixed(seven.lines_height(mut v, s.board.draft_title, kind, wide)) }) { v => seven.lines_field(mut v, look, look.card, "field", i18n.t(loc, .IssuesFieldTitlePlaceholder), s.board.draft_title, kind, wide, .Some(.Focus(s.issue_field(.DraftBody)))) { move edit => .Issues(.Write(.DraftTitle, move edit)) } }
+            let text = look.message_kind()
+            let most: u64 = if full { 24 } else { 12 }
+            let least = text.line() * if full { 12.0 } else { 4.0 }
+            roomy_field(mut v, "body", seven.lines_height(mut v, s.board.draft_body, text, wide, most), least, .Focus(s.issue_field(.DraftBody))) { v => seven.lines_field(mut v, look, look.card, "field", i18n.t(loc, .IssuesFieldDescriptionPlaceholder), s.board.draft_body, text, wide, .Some(.Issues(.Write(.DraftBody, .Put("\n")))), { move edit => .Issues(.Write(.DraftBody, move edit)) }, [], most) }
+        }
+    }
+    v.col("props", ui.Box { pad: insets(4.0, 4.0, 4.0, 0.0) }) { v => property_pills(mut v, s, draft, width - 8.0) }
+    v.row("end", bar(36.0, 8.0, sides(8.0, 4.0))) { v =>
+        push(mut v, "rest")
+        seven.words(mut v, "many", i18n.t(loc, .IssuesNewCreateMore), .Meta, ground.second)
+        seven.switch(mut v, look, ground, "more", i18n.t(loc, .IssuesNewCreateMore), s.board.many, .Some(.Issues(.Many)))
+        v.spacer("room", .Fixed(4.0), .Fill)
+        seven.button(mut v, look, ground, "make", i18n.t(loc, .CommonCreate), seven.Button { kind: .Solid }, if std.text.trim(s.board.draft_title.value).len() > 0 { .Some(.Issues(.Make(false))) } else { .None })
+    }
+}

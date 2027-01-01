@@ -1,0 +1,348 @@
+/// Ephemeral, local-only build channels driven directly by `local_agent` (`agy` or Claude Code).
+/// These channels live strictly in `App` memory — never synced to `app.bwf.chat`, never stored on disk,
+/// and never visible to anyone else in the space.
+namespace desktop
+
+pub const LOCAL_BUILD_PREFIX: str = "local-build:"
+
+pub struct LocalBuild {
+    id: str
+    driver: local_agent.Driver
+    name: str
+    cwd: str
+    model: str
+    provider: str
+    session_id: str = ""
+    talk: SharedTalk = SharedTalk { writable: true, with_steps: true }
+    active_turn: u64 = 0
+    active_steps: Vec<StepRow> = []
+    msg_seq: u64 = 0
+}
+
+pub enum LocalBuildAct {
+    New(local_agent.Driver)
+    Close(str)
+}
+
+pub fn is_local_build_id(id: str) -> bool { id.starts_with(LOCAL_BUILD_PREFIX) }
+
+pub fn App.local_build_at(s: App, id: str) -> Option<u64> {
+    s.local_builds.find_index({ x => x.id == id })
+}
+
+pub fn App.active_local_build_index(s: App) -> Option<u64> {
+    if !is_channel_place(s.place) { return .None }
+    s.local_builds.find_index({ x => channel_place(x.id) == s.place })
+}
+
+pub fn App.active_local_build(s: App) -> Option<LocalBuild> {
+    let i = s.active_local_build_index()?
+    .Some(s.local_builds[i].clone())
+}
+
+pub fn App.in_local_build(s: App) -> bool { s.active_local_build_index() is .Some(_) }
+
+pub fn LocalBuild.channel_info(lb: LocalBuild) -> ChannelInfo {
+    ChannelInfo {
+        id: lb.id.clone()
+        tenant_id: ""
+        slug: lb.id.clone()
+        name: lb.name.clone()
+        kind: .Build
+        open_code_session_id: lb.id.clone()
+    }
+}
+
+pub fn App.local_build_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: LocalBuildAct) {
+    match move act {
+        .New(driver) => {
+            s.local_build_seq += 1
+            let n = s.local_build_seq
+            let id = "${LOCAL_BUILD_PREFIX}${driver.id()}-${n}"
+            let cwd = if s.local_cwd.len() > 0 { s.local_cwd.clone() } else if s.local_home.len() > 0 { s.local_home.clone() } else { "." }
+            let base_name = local_agent.file_basename(cwd)
+            let label = if base_name.len() > 0 { "${driver.id()}: ${base_name}" } else { "${driver.id()} #${n}" }
+            let model = driver.default_model()
+            let provider = driver.provider_id()
+            let talk = SharedTalk {
+                place: channel_place(id)
+                session: id.clone()
+                title: label.clone()
+                model: model.clone()
+                provider: provider.clone()
+                with_steps: true
+                writable: true
+            }
+            s.local_builds.push(LocalBuild {
+                id: id.clone()
+                driver
+                name: label
+                cwd
+                model
+                provider
+                talk
+            })
+            let place = channel_place(id)
+            s.go(place)
+            s.sync_local_build_view()
+            cmds.focus(s.chat_field())
+        }
+        .Close(id) => {
+            s.local_agent_asks.push(.Stop(id.clone()))
+            let was_here = is_channel_place(s.place) && s.place == channel_place(id)
+            s.local_builds.retain({ x => x.id != id })
+            if was_here {
+                if s.channels.len() > 0 {
+                    s.go(channel_place(s.channels[0].id))
+                } else {
+                    s.go(NEW_CHAT.clone())
+                }
+            }
+        }
+    }
+}
+
+pub fn App.sync_local_build_view(mut s: App) {
+    let .Some(i) = s.active_local_build_index() else { return }
+    let lb = s.local_builds[i].clone()
+    s.main.view = lb.talk
+    s.main.picking = .None
+    s.main.question = .None
+    s.main.answering = ""
+    s.read_messages()
+}
+
+pub fn App.submit_local_build(mut s: App, text: str) {
+    let .Some(i) = s.active_local_build_index() else { return }
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0 { return }
+
+    s.local_builds[i].msg_seq += 1
+    let user_msg_id = "${s.local_builds[i].id}-u-${s.local_builds[i].msg_seq}"
+    let now_u64 = if s.now > 0 { s.now.to_u64() } else { 0u64 }
+    let me_name = if s.me().len() > 0 { s.me() } else { "You" }
+    s.local_builds[i].talk.rows.push(SharedRow {
+        id: user_msg_id
+        author_id: s.multiplayer.view.user_id.clone()
+        name: me_name
+        text: trimmed.clone()
+        created_at: now_u64
+    })
+
+    s.local_builds[i].active_turn += 1
+    let turn = s.local_builds[i].active_turn
+    s.local_builds[i].active_steps = []
+    s.local_builds[i].talk.partial = ""
+    s.local_builds[i].talk.partial_model = s.local_builds[i].model.clone()
+    s.local_builds[i].talk.partial_provider = s.local_builds[i].provider.clone()
+    s.local_builds[i].talk.streaming = true
+    s.local_builds[i].talk.doing = .None
+    s.local_builds[i].talk.bot = .Thinking
+
+    let lb = s.local_builds[i].clone()
+    s.local_agent_asks.push(.Start(local_agent.TurnRequest {
+        channel_id: lb.id
+        turn
+        driver: lb.driver
+        home: s.local_home.clone()
+        cwd: lb.cwd
+        prompt: trimmed
+        model: lb.model
+        session_id: lb.session_id
+    }))
+
+    s.main.draft.set("")
+    s.main.mentions = []
+    s.main.attachments = []
+    s.main.other_delivery = false
+    s.main.to_end = true
+    s.main.reel.grew = true
+    s.sync_local_build_view()
+}
+
+pub fn App.stop_local_build(mut s: App) {
+    let .Some(i) = s.active_local_build_index() else { return }
+    let id = s.local_builds[i].id.clone()
+    s.local_agent_asks.push(.Stop(id))
+    s.local_builds[i].talk.bot = .Stopped
+    s.local_builds[i].talk.streaming = false
+    s.local_builds[i].talk.doing = .None
+    s.sync_local_build_view()
+}
+
+pub fn App.pick_local_model(mut s: App, model: ModelItem) {
+    let .Some(i) = s.active_local_build_index() else { return }
+    s.local_builds[i].model = model.id.clone()
+    s.local_builds[i].provider = model.provider_id.clone()
+    s.local_builds[i].talk.model = model.id.clone()
+    s.local_builds[i].talk.provider = model.provider_id.clone()
+    s.sync_local_build_view()
+}
+
+pub fn App.local_build_models(s: App) -> Vec<ModelItem> {
+    let .Some(lb) = s.active_local_build() else { return [] }
+    let raw: Vec<local_agent.ModelInfo> = match lb.driver {
+        .Agy => if s.local_agy_models.len() > 0 { s.local_agy_models.clone() } else {
+            let defaults: Vec<local_agent.ModelInfo> = [
+                local_agent.ModelInfo { id: "gemini-4-neon-medium", name: "Gemini Neon (Medium)", provider_id: "google" },
+                local_agent.ModelInfo { id: "gemini-4-neon-high", name: "Gemini Neon (High)", provider_id: "google" },
+                local_agent.ModelInfo { id: "gemini-4-carbon-medium", name: "Gemini Carbon (Medium)", provider_id: "google" },
+                local_agent.ModelInfo { id: "gemini-4-hydrogen-medium", name: "Gemini Hydrogen (Medium)", provider_id: "google" },
+                local_agent.ModelInfo { id: "gemini-4-hydrogen-low", name: "Gemini Hydrogen (Low)", provider_id: "google" },
+                local_agent.ModelInfo { id: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)", provider_id: "anthropic" },
+                local_agent.ModelInfo { id: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)", provider_id: "anthropic" },
+            ]
+            defaults
+        }
+        .Claude => local_agent.claude_models()
+    }
+    [ModelItem {
+        id: m.id.clone()
+        provider_id: m.provider_id.clone()
+        name: m.name.clone()
+        family: m.id.clone()
+        company: maker_of(m.id, "", m.provider_id)
+        enabled: true
+        steady: true
+    } for m in raw]
+}
+
+priv fn map_step_kind(k: local_agent.StepKind) -> StepKind {
+    match k {
+        .Read => .Read
+        .Changed => .Changed
+        .Looked => .Looked
+        .Ran => .Ran
+        .Web => .Web
+        .Helped => .Helped
+        .Used => .Used
+    }
+}
+
+pub fn App.hear_local_agent(mut s: App, move event: local_agent.AgentEvent) {
+    match move event {
+        .Session { channel_id, turn, session_id } => {
+            let .Some(i) = s.local_build_at(channel_id) else { return }
+            if s.local_builds[i].active_turn != turn { return }
+            s.local_builds[i].session_id = session_id
+        }
+        .TextDelta { channel_id, turn, text } => {
+            let .Some(i) = s.local_build_at(channel_id) else { return }
+            if s.local_builds[i].active_turn != turn { return }
+            s.local_builds[i].talk.partial = "${s.local_builds[i].talk.partial}${text}"
+            s.local_builds[i].talk.streaming = true
+            s.local_builds[i].talk.bot = .Thinking
+            if s.active_local_build_index() == .Some(i) {
+                s.main.reel.grew = true
+                s.sync_local_build_view()
+            }
+        }
+        .Step { channel_id, turn, step } => {
+            let .Some(i) = s.local_build_at(channel_id) else { return }
+            if s.local_builds[i].active_turn != turn { return }
+            let msg_id = "${s.local_builds[i].id}-a-${turn}"
+            let row = StepRow {
+                message: msg_id
+                kind: map_step_kind(step.kind)
+                name: step.name
+                said: step.said
+                failed: step.failed
+            }
+            s.local_builds[i].active_steps.push(row.clone())
+            s.local_builds[i].talk.doing = .Some(row)
+            s.local_builds[i].talk.worked = true
+            if s.active_local_build_index() == .Some(i) {
+                s.sync_local_build_view()
+            }
+        }
+        .Done { channel_id, turn, response, error, .. } => {
+            let .Some(i) = s.local_build_at(channel_id) else { return }
+            if s.local_builds[i].active_turn != turn { return }
+            let text = if s.local_builds[i].talk.partial.len() > 0 {
+                s.local_builds[i].talk.partial.clone()
+            } else if response.len() > 0 {
+                response
+            } else if error.len() > 0 {
+                "Error: ${error}"
+            } else {
+                ""
+            }
+            let msg_id = "${s.local_builds[i].id}-a-${turn}"
+            let steps = std.mem.replace(mut s.local_builds[i].active_steps, [])
+            if text.len() > 0 || steps.len() > 0 {
+                let now_u64 = if s.now > 0 { s.now.to_u64() } else { 0u64 }
+                let model = s.local_builds[i].model.clone()
+                let provider = s.local_builds[i].provider.clone()
+                let name = s.local_builds[i].driver.label()
+                s.local_builds[i].talk.rows.push(SharedRow {
+                    id: msg_id
+                    name
+                    text
+                    created_at: now_u64
+                    answer: true
+                    model_id: model.clone()
+                    provider_id: provider.clone()
+                    steps
+                })
+                s.local_builds[i].talk.last_model = model
+                s.local_builds[i].talk.last_provider = provider
+                s.local_builds[i].talk.last_at = now_u64
+            }
+            s.local_builds[i].talk.partial = ""
+            s.local_builds[i].talk.streaming = false
+            s.local_builds[i].talk.doing = .None
+            s.local_builds[i].talk.bot = .Quiet
+            s.local_builds[i].talk.changes += 1
+            if s.active_local_build_index() == .Some(i) {
+                s.main.to_end = true
+                s.main.reel.grew = true
+                s.sync_local_build_view()
+            }
+        }
+    }
+}
+
+/// Fulfills `BuildWish` locally using `git` and filesystem reads/writes for `local:` build channels.
+pub fn local_build_news(ask: BuildAsk) -> BuildNews needs { std.sys.Process, std.sys.Fs } {
+    // Format: "local:<driver>:<cwd>"
+    let rest = ask.at[6..].clone()
+    let (driver_id, cwd): (str, str) = match try std.text.split_once(rest, ":") {
+        .Ok(p) => (p.before.clone(), p.after.clone())
+        .Err(_) => ("agy", rest)
+    }
+    let inst_file = if driver_id == "claude" { "CLAUDE.md" } else { "AGENTS.md" }
+    match ask.wish {
+        .State { .. } => {
+            let st = local_agent.repo_state(cwd, inst_file)
+            .State(BuildState {
+                repository: st.repository
+                branch: st.branch
+                base: st.base
+                instructions: st.instructions
+                root: st.root
+                other: [FileChange { path: f.path.clone(), added: f.added, removed: f.removed, fresh: f.fresh, gone: f.gone } for f in st.other]
+                app: .Off
+            })
+        }
+        .Lines(id) => {
+            let patches = local_agent.repo_diff(cwd)
+            .Lines {
+                id: id.clone()
+                files: [FilePatch {
+                    file: FileChange { path: p.file.path.clone(), added: p.file.added, removed: p.file.removed, fresh: p.file.fresh, gone: p.file.gone }
+                    patch: p.patch.clone()
+                } for p in patches]
+            }
+        }
+        .ReadInstructions => .Instructions(local_agent.read_instructions(cwd, inst_file))
+        .WriteInstructions(text) => {
+            if local_agent.write_instructions(cwd, inst_file, text) {
+                .Done(.WriteInstructions(text.clone()))
+            } else {
+                .Refused { wish: .WriteInstructions(text.clone()), reason: "rejected" }
+            }
+        }
+        .GitHub => .GitHub(false)
+        _ => .Refused { wish: ask.wish.clone(), reason: "rejected" }
+    }
+}

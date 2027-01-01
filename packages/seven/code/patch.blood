@@ -1,0 +1,274 @@
+/// Reads what a change did to a file: its lines on both sides, which of them take each other's place, and the words that differ.
+///
+/// How lines are matched, and which words are marked together, comes from `@pierre/diffs` (Apache-2.0, see NOTICE.md),
+/// written again in Blood.
+namespace seven
+
+/// What a change did to one file, as Git writes it. What stands above the first `@@` isn't of the file, and is left out. Make the rows once and keep them.
+/// The end of `path` says which language colors them, and without one that is known they have one color.
+pub fn read_patch(patch: str, path: str) -> Vec<CodeRow> {
+    let r = PatchReader.new(path)
+    let hunks = patch.starts_with("@@ ") || patch.contains("\n@@ ")
+    for text in patch.split("\n") { if !hunks || r.hunks > 0 || text.starts_with("@@ ") { r.read(text) } }
+    r.end()
+}
+
+/// A diff that someone wrote in a message: of one file or more, and maybe without the lines that say so. None for a text that takes
+/// nothing out and puts nothing in.
+fn read_diff(text: str) -> Option<Vec<CodeRow>> {
+    let r = PatchReader.new("")
+    let (changes, files) = (false, 0u64)
+    let lines = [line.clone() for line in text.lines()]
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("diff --git ") || line.starts_with("index ") || line.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ") { continue }
+        if line.starts_with("+++ ") && i > 0 && lines[i - 1].starts_with("--- ") {
+            // A file that is taken out has no name after the change.
+            let path = patched_file(if line == "+++ /dev/null" { lines[i - 1] } else { line })
+            r.compare()
+            r = PatchReader { rows: std.mem.replace(mut r.rows, []), ..PatchReader.new(path) }
+            r.rows.push(.File(path))
+            files += 1
+            continue
+        }
+        if line.starts_with("+") || line.starts_with("-") { changes = true }
+        // Whoever writes a diff by hand often leaves out the space before a line that stays.
+        if line.len() == 0 || !(line.byte(0) == ' ' || line.byte(0) == '+' || line.byte(0) == '-' || line.byte(0) == '\\' || line.starts_with("@@")) { r.read(" ${line}") } else { r.read(line) }
+    }
+    if !changes { return .None }
+    let numbered = r.hunks > 0
+    let rows = r.end()
+    // Without hunks nobody knows where the lines are.
+    if !numbered && files < 2 { for i in 0..rows.len() { if rows[i] is .Line(line) { rows[i] = .Line(CodeLine { old: 0, new: 0, ..line.clone() }) } } }
+    .Some(rows)
+}
+
+/// From a line such as `+++ b/src/a.ts`, and maybe a time after a tab.
+priv fn patched_file(line: str) -> str {
+    let path = line[4..].clone()
+    for i in 0..path.len() { if path.byte(i) == '\t' { path = path[..i].clone(); break } }
+    if path.starts_with("a/") || path.starts_with("b/") { path[2..].clone() } else { path }
+}
+
+/// The end of a file's name, such as "ts".
+fn language_of(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '.' && path.byte(at - 1) != '/' { at -= 1 }
+    if at > 0 && path.byte(at - 1) == '.' { path[at..].clone() } else { "" }
+}
+
+/// How the lines of a change may be laid out, by those that are there after it.
+fn layout_of(rows: [CodeRow]) -> Layout {
+    let lines: Vec<str> = []
+    let brackets = false
+    for row in rows { if row is .Line(line) {
+        lines.push(line.text.clone())
+        if line.bits.len() > 0 { brackets = true }
+    } }
+    Layout.of(if brackets { .Generic } else { .Plain }, lines)
+}
+
+priv struct PatchReader {
+    /// The file before the change and after it are two texts: a comment can start in only one of them.
+    before: syntax.Lexer
+    after: syntax.Lexer
+    found: Vec<syntax.Span> = []
+    rows: Vec<CodeRow> = []
+    old: u64 = 1
+    new: u64 = 1
+    hunks: u64 = 0
+    /// Lines that were taken out and put in, one after the other.
+    gone: Vec<u64> = []
+    come: Vec<u64> = []
+}
+
+priv fn PatchReader.new(path: str) -> PatchReader {
+    let language = known_language(language_of(path))
+    PatchReader { before: syntax.start(language), after: syntax.start(language) }
+}
+
+priv fn PatchReader.end(move r: PatchReader) -> Vec<CodeRow> {
+    r.compare()
+    r.rows
+}
+
+priv fn PatchReader.read(mut r: PatchReader, text: str) {
+    if text.starts_with("@@ ") {
+        r.compare()
+        let starts = text.split(" ")
+        let next = if starts.len() > 2 { start_of(starts[2], r.new) } else { r.new }
+        if next > r.new { r.rows.push(.Unchanged(next - r.new)) }
+        // What lies between two hunks isn't known.
+        r.before.reset()
+        r.after.reset()
+        r.old = if starts.len() > 1 { start_of(starts[1], r.old) } else { r.old }
+        r.new = next
+        r.hunks += 1
+        return
+    }
+    // Git also says what isn't a line of the file, and a long diff can end in words.
+    if text.len() == 0 || !(text.byte(0) == ' ' || text.byte(0) == '+' || text.byte(0) == '-') { return }
+    // `ui` gives a tab no width.
+    let line = std.text.replace(text[1..].clone(), "\t", "    ")
+    match text.byte(0) {
+        '-' => {
+            if r.come.len() > 0 { r.compare() }
+            r.gone.push(r.rows.len())
+            r.rows.push(.Line(CodeLine { edit: .Removed, old: r.old, ..read_line(mut r.before, line, mut r.found) }))
+            r.old += 1
+        }
+        '+' => {
+            r.come.push(r.rows.len())
+            r.rows.push(.Line(CodeLine { edit: .Added, new: r.new, ..read_line(mut r.after, line, mut r.found) }))
+            r.new += 1
+        }
+        _ => {
+            r.compare()
+            let _ = read_line(mut r.before, line, mut r.found)
+            r.rows.push(.Line(CodeLine { old: r.old, new: r.new, ..read_line(mut r.after, line, mut r.found) }))
+            r.old += 1
+            r.new += 1
+        }
+    }
+}
+
+/// The line that a hunk starts at, from words such as `+12,5`.
+priv fn start_of(range: str, fallback: u64) -> u64 {
+    let end = range.len()
+    for i in 1..range.len() { if range.byte(i) == ',' { end = std.num.min(end, i) } }
+    if end < 2 { return fallback }
+    // A side without lines starts at 0.
+    std.num.max(1, std.num.parse_u64(range[1..end]) ?? fallback)
+}
+
+/// More comparisons than this take too long for what they tell.
+priv const MOST_PAIRS: u64 = 4096
+/// Lines that share less than this aren't the same line, changed.
+priv const LEAST_ALIKE: f32 = 0.5
+/// So many letters of a line say enough on their own when the other line has all of them. A lone bracket doesn't.
+priv const LEAST_KEPT: u64 = 6
+/// In a longer line nobody looks for the words that differ.
+priv const LONGEST_COMPARED: u64 = 1000
+
+/// Finds which lines take each other's place, in order, and marks the words in them that differ.
+priv fn PatchReader.compare(mut r: PatchReader) {
+    let (gone, come) = (std.mem.replace(mut r.gone, []), std.mem.replace(mut r.come, []))
+    if gone.len() == 0 || come.len() == 0 || gone.len() * come.len() > MOST_PAIRS { return }
+    let before = [r.squeezed(at) for at in gone]
+    let after = [r.squeezed(at) for at in come]
+    let (n, m) = (gone.len(), come.len())
+    // The best sum of what is alike from here to the end, for each place in both.
+    let sums: Vec<f32> = Vec.filled((n + 1) * (m + 1), 0.0)
+    let alike: Vec<f32> = Vec.filled(n * m, 0.0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let k = m
+        while k > 0 {
+            k -= 1
+            let score = likeness(before[i], after[k])
+            alike[i * m + k] = score
+            let skip = std.f32.max(sums[(i + 1) * (m + 1) + k], sums[i * (m + 1) + k + 1])
+            sums[i * (m + 1) + k] = if score >= LEAST_ALIKE { std.f32.max(skip, score + sums[(i + 1) * (m + 1) + k + 1]) } else { skip }
+        }
+    }
+    let (i, k) = (0u64, 0u64)
+    while i < n && k < m {
+        let best = sums[i * (m + 1) + k]
+        if alike[i * m + k] >= LEAST_ALIKE && best == alike[i * m + k] + sums[(i + 1) * (m + 1) + k + 1] {
+            r.pair(gone[i], come[k])
+            i += 1
+            k += 1
+        } else if best == sums[(i + 1) * (m + 1) + k] { i += 1 } else { k += 1 }
+    }
+}
+
+/// The text of a row without its spaces.
+priv fn PatchReader.squeezed(r: PatchReader, at: u64) -> str {
+    if r.rows[at] is .Line(line) { std.text.replace(line.text, " ", "") } else { "" }
+}
+
+/// From 0 to 1, by what two texts share at both ends.
+priv fn likeness(a: str, b: str) -> f32 {
+    let (least, most) = (std.num.min(a.len(), b.len()), std.num.max(a.len(), b.len()))
+    if most == 0 { return 1.0 }
+    let from = 0u64
+    while from < least && a.byte(from) == b.byte(from) { from += 1 }
+    let end = 0u64
+    while end < least - from && a.byte(a.len() - 1 - end) == b.byte(b.len() - 1 - end) { end += 1 }
+    let shared = (from + end).to_f32() / most.to_f32()
+    // A line that only got longer, or shorter, is the same line.
+    if from + end == least && least >= LEAST_KEPT { std.f32.max(shared, LEAST_ALIKE) } else { shared }
+}
+
+priv fn PatchReader.pair(mut r: PatchReader, gone: u64, come: u64) {
+    let .Line(before) = r.rows[gone] else { return }
+    let .Line(after) = r.rows[come] else { return }
+    let (was, is) = differs(before.text, after.text)
+    let old = CodeLine { changed: was, mate: after.new, ..before.clone() }
+    let new = CodeLine { changed: is, mate: before.old, ..after.clone() }
+    r.rows[gone] = .Line(old)
+    r.rows[come] = .Line(new)
+}
+
+/// The words of two lines that differ. Marks next to each other are one, also with a single space between them, because a row of
+/// small marks is hard to read.
+fn differs(a: str, b: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    if a.len() > LONGEST_COMPARED || b.len() > LONGEST_COMPARED { return ([], []) }
+    let (before, after) = (word_parts(a), word_parts(b))
+    let least = std.num.min(before.len(), after.len())
+    let from = 0u64
+    while from < least && a[before[from].0..before[from].1] == b[after[from].0..after[from].1] { from += 1 }
+    let end = 0u64
+    while end < least - from {
+        let (x, y) = (before[before.len() - 1 - end], after[after.len() - 1 - end])
+        if a[x.0..x.1] != b[y.0..y.1] { break }
+        end += 1
+    }
+    let (n, m) = (before.len() - from - end, after.len() - from - end)
+    // How many words both have in the same order, from each place on.
+    let shared: Vec<u64> = Vec.filled((n + 1) * (m + 1), 0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let k = m
+        while k > 0 {
+            k -= 1
+            let (x, y) = (before[from + i], after[from + k])
+            shared[i * (m + 1) + k] = if a[x.0..x.1] == b[y.0..y.1] { shared[(i + 1) * (m + 1) + k + 1] + 1 } else { std.num.max(shared[(i + 1) * (m + 1) + k], shared[i * (m + 1) + k + 1]) }
+        }
+    }
+    let (was, is): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+    let (i, k) = (0u64, 0u64)
+    while i < n || k < m {
+        if i < n && k < m {
+            let (x, y) = (before[from + i], after[from + k])
+            if a[x.0..x.1] == b[y.0..y.1] { i += 1; k += 1; continue }
+        }
+        if k >= m || i < n && shared[(i + 1) * (m + 1) + k] >= shared[i * (m + 1) + k + 1] { mark(mut was, a, before[from + i]); i += 1 } else { mark(mut is, b, after[from + k]); k += 1 }
+    }
+    (was, is)
+}
+
+/// Adds a word to the marks of a line.
+priv fn mark(mut marks: Vec<(u64, u64)>, line: str, word: (u64, u64)) {
+    let n = marks.len()
+    if n > 0 && (marks[n - 1].1 == word.0 || marks[n - 1].1 + 1 == word.0 && line.byte(word.0 - 1) == ' ') { marks[n - 1].1 = word.1 } else { marks.push(word) }
+}
+
+/// The words of a line: a name or a number, a run of spaces, or one sign.
+fn word_parts(line: str) -> Vec<(u64, u64)> {
+    let words: Vec<(u64, u64)> = []
+    let at = 0u64
+    while at < line.len() {
+        let end = at + 1
+        let first = line.byte(at)
+        if is_word_sign(first) { while end < line.len() && is_word_sign(line.byte(end)) { end += 1 } } else if first == ' ' { while end < line.len() && line.byte(end) == ' ' { end += 1 } }
+        words.push((at, end))
+        at = end
+    }
+    words
+}
+
+/// A letter that isn't ASCII has several bytes, which stay together.
+fn is_word_sign(sign: u8) -> bool { is_name(sign) || sign >= 128 }

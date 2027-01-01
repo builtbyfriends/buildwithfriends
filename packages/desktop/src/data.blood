@@ -1,0 +1,360 @@
+/// The Data tab: how much of each channel is on this computer, the tables of the local database, and what asks it anything that only reads.
+namespace desktop
+
+priv struct ChannelSync {
+    id: str
+    name: str
+    icon: seven.Icon
+    state: str
+    hue: seven.Hue
+    /// Where the local copy and the server are.
+    head: Option<u64> = .None
+    server: Option<u64> = .None
+    epoch: str = ""
+    first: str = ""
+    messages: u64 = 0
+    unread: u64 = 0
+    mention: bool = false
+    text: bool = false
+}
+
+/// How it is when this computer has no checkpoint for it.
+priv fn App.sync_of(s: App, id: str, name: str, icon: seven.Icon) -> ChannelSync {
+    let e = s.sync_explorer.engine
+    let place = "shared/${s.active_space_id}/${id}"
+    let (state, hue): (str, seven.Hue) = if has(s.sync_explorer.here.kept, id) { ("Saved here", .Gray) } else if has(e.prefetch_places, place) { ("Being read", .Blue) } else if has(e.cached_places, place) { ("Only in memory", .Orange) } else { ("Not here yet", .Gray) }
+    ChannelSync { id: id.clone(), name: name.clone(), icon, state, hue }
+}
+
+/// The channels and projects of the open space. Voice keeps nothing on the computer, so it isn’t one of them.
+priv fn App.channel_syncs(s: App) -> Vec<ChannelSync> {
+    let e = s.sync_explorer.engine
+    let here = s.sync_explorer.here
+    let all: Vec<ChannelSync> = []
+    for channel in s.channels {
+        if channel.kind is .Voice { continue }
+        let row = s.sync_of(channel.id, channel.name, if channel.kind is .Build { .Code } else { .Channel })
+        let (unread, mention) = s.channel_unread(channel.id)
+        row.unread = unread
+        row.mention = mention
+        row.text = channel.kind is .Text
+        if e.heads.find_index({ x => x.tenant == s.active_space_id && x.channel == channel.id }) is .Some(at) { row.server = .Some(e.heads[at].head) }
+        if here.cursors.find_index({ x => x.channel == channel.id && x.tenant == s.active_space_id }) is .Some(at) && desktop.replica.checkpoint(here.cursors[at].position) is .Some((epoch, head)) {
+            row.head = .Some(head)
+            row.epoch = epoch
+            row.first = here.cursors[at].first_id.clone()
+            row.messages = here.cursors[at].message_count
+            let behind = if row.server is .Some(server) && server > head { server - head } else { 0 }
+            row.state = if behind > 0 { "${grouped(behind)} behind" } else { "Up to date" }
+            row.hue = if behind > 0 { .Orange } else { .Green }
+        }
+        all.push(move row)
+    }
+    for project in s.server_projects { all.push(s.sync_of(project.id, project.name, .Target)) }
+    all
+}
+
+/// The field for a search, which has the keyboard as soon as it is there.
+pub fn App.words_field(s: App) -> ui.Id { s.tool_id(.Data).child("data").child("middle").child("ask").child("words").child("press") }
+
+pub fn App.sql_field(s: App) -> ui.Id { s.tool_id(.Data).child("data").child("middle").child("ask").child("sql").child("field") }
+
+pub fn data_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let on = s.look.own.page
+    let x = s.sync_explorer
+    let narrow = is_narrow(room)
+    let all = if x.ask is .Channels { s.channel_syncs() } else { [] }
+    let channel: Option<u64> = if x.channel is .Some(id) && x.ask is .Channels { all.find_index({ c => c.id == id }) } else { .None }
+    let row: Option<u64> = if x.ask is .Channels { .None } else { x.row }
+    let open = channel is .Some(_) || row is .Some(_)
+    let wide = room.w - if narrow { 0.0 } else { TOOL_LEFT + 1.0 + if open { tool_right(room) + 1.0 } else { 0.0 } }
+    v.row("data", ui.Box { h: .Fill }) { v =>
+        if !narrow {
+            v.scroll("left", ui.Box { w: .Fixed(TOOL_LEFT), h: .Fill }) { v => data_places(mut v, s) }
+            down(mut v, "left-line", on.line)
+        }
+        v.col("middle", ui.Box { h: .Fill }) { v =>
+            if narrow {
+                v.row("bar", bar(40.0, 4.0, sides(6.0, 8.0))) { v => tool_choice(mut v, s.look.own, s.data_name(), x.data_menu, .Sync(.DataMenu(!x.data_menu))) }
+                across(mut v, "bar-line", on.line)
+                if x.data_menu { return v.scroll("places", ui.Box { h: .Fill }) { v => data_places(mut v, s) } }
+            }
+            if x.here.tables.len() == 0 { return tool_empty(mut v, s.look.own, "No database yet. It is made at the first sign-in.") }
+            if x.ask is .Channels { channel_list(mut v, s, all, narrow) } else {
+                ask_bar(mut v, s, wide)
+                across(mut v, "ask-line", on.line)
+                results(mut v, s, wide)
+            }
+            if narrow && open {
+                across(mut v, "foot-line", on.line)
+                v.col("picked", ui.Box { h: .Fixed(std.f32.round(room.h * 0.45)) }) { v => if channel is .Some(at) { sync_channel_details(mut v, s, all[at]) } else if row is .Some(at) { row_details(mut v, s, at, wide) } }
+            }
+        }
+        if !narrow && open {
+            down(mut v, "right-line", on.line)
+            v.col("right", ui.Box { w: .Fixed(tool_right(room)), h: .Fill }) { v => if channel is .Some(at) { sync_channel_details(mut v, s, all[at]) } else if row is .Some(at) { row_details(mut v, s, at, tool_right(room)) } }
+        }
+    }
+}
+
+priv fn App.data_name(s: App) -> str {
+    let x = s.sync_explorer
+    if x.ask is .Channels { return "Channels" }
+    if x.table.len() > 0 { return x.table.clone() }
+    if x.saved is .Some(at) { SYNC_QUERIES[at].0.clone() } else { "Your query" }
+}
+
+priv fn data_places(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let x = s.sync_explorer
+    let count = [0u8 for c in s.channels if !(c.kind is .Voice)].len() + s.server_projects.len()
+    v.col("rows", ui.Box { pad: insets(6.0, 6.0, 6.0, 8.0) }) { v =>
+        tool_row(mut v, look, "channels", ToolRow { label: "Channels", note: grouped(count), picked: x.ask is .Channels }, .Sync(.Channels))
+        tool_group(mut v, look, "Tables", false)
+        for table in x.here.tables { tool_row(mut v, look, "table/${table.name}", ToolRow { label: table.name.clone(), note: grouped(table.rows), picked: x.table == table.name && x.ask is .Sql }, .Sync(.Table(table.name.clone()))) }
+        for tools in [false, true] {
+            tool_group(mut v, look, if tools { "Tools" } else { "Saved queries" }, false)
+            for i in 0..SYNC_QUERIES.len() { if tools != (SYNC_QUERIES[i].1 is .Sql) { tool_row(mut v, look, "query/${i}", ToolRow { label: SYNC_QUERIES[i].0.clone(), picked: x.saved == .Some(i) }, .Sync(.Saved(i))) } }
+        }
+        tool_row(mut v, look, "compact", ToolRow { label: "Compact the database…", note: sync_bytes_label(x.here.db_bytes + x.here.wal_bytes) }, .Sync(.Compact(true)))
+    }
+}
+
+/// Asks before the database is made smaller, because the app can’t read it meanwhile.
+pub fn compact_dialog(mut v: ui.View<Msg>, s: App) {
+    if !s.sync_explorer.compacting { return }
+    let here = s.sync_explorer.here
+    seven.confirm(mut v, s.look.own, "compact-database", seven.Question { title: "Compact the database?", text: "It is ${sync_bytes_label(here.db_bytes + here.wal_bytes)} now. Nothing is lost, but the app can’t read or save while it runs.", act: "Compact" }, .Sync(.Compact(false)), .Sync(.VacuumDb)) // i18n-scan: ok
+}
+
+// Channels.
+
+priv const STATE_WIDE: f32 = 140.0
+priv const COUNT_WIDE: f32 = 110.0
+priv const SEE_WIDE: f32 = 84.0
+
+priv fn channel_list(mut v: ui.View<Msg>, s: App, all: [ChannelSync], narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    v.scroll("list", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { pad: insets(6.0, 4.0, 6.0, 6.0) }) { v =>
+        waiting_rows(mut v, s, narrow)
+        v.row("names", bar(28.0, 14.0, sides(8.0, 8.0))) { v =>
+            seven.cut_words(mut v, "name", "Channel", .Meta, on.third) // i18n-scan: ok
+            cell(mut v, "state", STATE_WIDE, "On ${std.text.lower(here_name()[..1])}${here_name()[1..]}", .Meta, on.third)
+            if !narrow { cell(mut v, "count", COUNT_WIDE, "Messages here", .Meta, on.third) }
+            v.spacer("see", .Fixed(SEE_WIDE), .Fixed(1.0))
+        }
+        for x in all {
+            let lit = s.sync_explorer.channel == .Some(x.id.clone())
+            v.row("channel/${x.id}", bar(32.0, 14.0, sides(0.0, 8.0))) { v =>
+                seven.press(mut v, look, "press", x.name, seven.Press { fill: if lit { on.pressed } else { ui.Color.clear() }, hover: if lit { on.pressed } else { on.hover }, pressed: on.pressed, radius: 6.0, ring: on.ink, out: 0.0 }, .Fill, .Fixed(28.0), ui.Box { gap: 14.0, align: .Center, pad: sides(8.0, 0.0) }, .Some(.Sync(.PickChannel(.Some(x.id.clone()))))) { v, _ =>
+                    v.row("name", ui.Box { gap: 8.0, align: .Center }) { v =>
+                        seven.icon(mut v, "icon", x.icon, on.third)
+                        seven.cut_words(mut v, "text", x.name, .Body, on.ink)
+                    }
+                    v.row("state", ui.Box { w: .Fixed(STATE_WIDE), gap: 7.0, align: .Center }) { v =>
+                        if x.hue is .Gray { v.rect("off", ui.Box { style: v.style(ui.Style { bg: .Some(on.fourth), radius: 3.0 }), w: .Fixed(6.0), h: .Fixed(6.0) }) } else { seven.dot(mut v, look, on, "dot", x.hue) }
+                        seven.words(mut v, "text", x.state, .Body, if x.hue is .Orange { look.tone(.Orange).text } else { on.second })
+                    }
+                    if !narrow { cell(mut v, "count", COUNT_WIDE, if x.text && x.head is .Some(_) { grouped(x.messages) } else { "–" }, .Figures, on.second) }
+                }
+                if lit { v.describe(ui.SELECTED, "") }
+                v.row("see", ui.Box { w: .Fixed(SEE_WIDE), justify: .End }) { v => seven.button(mut v, look, on, "rows", "See rows", seven.Button { size: .Small }, .Some(.Sync(.RowsOf(x.id.clone())))) } // i18n-scan: ok
+            }
+        }
+    } }
+}
+
+priv fn cell(mut v: ui.View<Msg>, key: str, wide: f32, text: str, kind: seven.Type, ink: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed(wide) }) { v => seven.cut_words(mut v, "text", text, kind, ink) }
+}
+
+/// What the person wrote and the server doesn’t have yet. Nothing when all of it arrived.
+priv fn waiting_rows(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    if s.multiplayer.outbox.len() == 0 { return }
+    v.row("waiting", bar(26.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", "Waiting to be sent", .MetaStrong, on.ink) } // i18n-scan: ok
+    for item in s.multiplayer.outbox {
+        let parts = item.place.split("/")
+        let id = if parts.len() > 2 { parts[2].clone() } else { "" }
+        let place = if s.channels.find_index({ c => c.id == id }) is .Some(at) { s.channels[at].name.clone() } else if s.server_projects.find_index({ p => p.id == id }) is .Some(at) { s.server_projects[at].name.clone() } else { "" }
+        let state = if item.failed { "Not sent" } else if s.network_is_off() { "Until online" } else if item.waiting { "Until it opens" } else { "On its way" }
+        v.row("item/${item.id}", bar(28.0, 14.0, sides(8.0, 4.0))) { v =>
+            seven.cut_words(mut v, "words", if item.text.len() > 0 { std.text.replace(item.text, "\n", " ") } else { plural(item.files.len(), "file", "files") }, .Body, on.ink)
+            if !narrow { cell(mut v, "place", 140.0, place, .Body, on.second) }
+            v.row("state", ui.Box { w: .Hug, gap: 7.0, align: .Center }) { v =>
+                seven.dot(mut v, look, on, "dot", if item.failed { .Red } else { .Orange })
+                seven.words(mut v, "text", state, .Body, if item.failed { look.tone(.Red).text } else { on.second })
+            }
+            v.row("does", ui.Box { w: .Hug, gap: 2.0 }) { v =>
+                seven.icon_button(mut v, look, on, "again", "Send it again", .Reload, if !s.network_is_off() && (item.failed || item.waiting) { .Some(.Sync(.SendAgain(item.id.clone()))) } else { .None }, .Ghost, .Small) // i18n-scan: ok
+                seven.icon_button(mut v, look, on, "drop", "Don’t send it", .Trash, .Some(.Sync(.Drop(item.id.clone()))), .Ghost, .Small) // i18n-scan: ok
+            }
+        }
+    }
+    v.row("apart", ui.Box { pad: insets(8.0, 6.0, 8.0, 4.0) }) { v => across(mut v, "line", on.line) }
+}
+
+priv fn sync_channel_details(mut v: ui.View<Msg>, s: App, x: ChannelSync) {
+    let look = s.look.own
+    let on = look.page
+    tool_title(mut v, look, x.name, .Some(.Sync(.PickChannel(.None)))) { v => seven.button(mut v, look, on, "open", "Open", seven.Button { size: .Small }, .Some(.Sync(.Open(x.id.clone())))) } // i18n-scan: ok
+    v.scroll("channel/${x.id}", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { pad: insets(14.0, 0.0, 14.0, 14.0) }) { v =>
+        tool_fact(mut v, look, "State", x.state)
+        if x.head is .Some(head) { tool_fact(mut v, look, "Here up to", grouped(head)) }
+        if x.server is .Some(server) { tool_fact(mut v, look, "Server is at", grouped(server)) }
+        if x.text { tool_fact(mut v, look, "Messages here", grouped(x.messages)) }
+        if x.unread > 0 { tool_fact(mut v, look, "Unread", if x.mention { "${grouped(x.unread)}, with one for you" } else { grouped(x.unread) }) }
+        tool_fact(mut v, look, "First message", x.first, true)
+        tool_fact(mut v, look, "Epoch", x.epoch, true)
+        tool_fact(mut v, look, "ID", x.id, true)
+        if x.head is .Some(head) {
+            v.row("apart", ui.Box { pad: insets(0.0, 10.0, 0.0, 10.0) }) { v => across(mut v, "line", on.line) }
+            let back = std.text.parse_u64(std.text.trim(s.sync_explorer.back_by.value)) ?? 0
+            v.row("back", ui.Box { gap: 8.0, align: .Center }) { v =>
+                seven.cut_words(mut v, "text", "Messages to go back", .Body, on.ink) // i18n-scan: ok
+                v.row("count", ui.Box { w: .Fixed(56.0) }) { v => seven.text_field(mut v, look, on, "field", seven.Field { label: "", hint: "10" }, s.sync_explorer.back_by, .Some(.Sync(.RollBack(x.id.clone())))) { move change => .Sync(.BackBy(move change)) } }
+                seven.button(mut v, look, on, "act", "Roll back", seven.Button {}, if back > 0 && head > 0 { .Some(.Sync(.RollBack(x.id.clone()))) } else { .None }) // i18n-scan: ok
+            }
+        }
+    } }
+}
+
+// The database.
+
+priv const RUN_WIDE: f32 = 68.0
+/// Lines of SQL that are seen at once.
+priv const SQL_LINES: u64 = 6
+
+priv fn ask_bar(mut v: ui.View<Msg>, s: App, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let x = s.sync_explorer
+    v.row("ask", ui.Box { gap: 10.0, align: .Start, pad: insets(14.0, 6.0, 8.0, 6.0) }) { v =>
+        match x.ask {
+            .Sql => {
+                let room = wide - 14.0 - 8.0 - 10.0 - RUN_WIDE
+                v.stack("sql", ui.Box { h: .Fixed(std.f32.max(seven.lines_height(mut v, x.sql, .Code, room, SQL_LINES), 20.0) + 8.0), pad: insets(0.0, 4.0, 0.0, 4.0) }) { v =>
+                    seven.lines_field(mut v, look, on, "field", "SELECT, WITH or PRAGMA", x.sql, .Code, room, .Some(.Sync(.RunSql)), { move edit => .Sync(.EditSql(move edit)) }, [], SQL_LINES, [], false, "sql") // i18n-scan: ok
+                }
+            }
+            .Search => bar_field(mut v, look, "words", "Words to look for in the messages", x.words, .Some(.Sync(.RunSql))) { move change => .Sync(.EditWords(move change)) } // i18n-scan: ok
+            _ => v.row("what", ui.Box { h: .Fixed(28.0), align: .Center }) { v => seven.cut_words(mut v, "text", "Messages of this space in the app and in the daemon", .Body, on.ink) } // i18n-scan: ok
+        }
+        v.row("run", ui.Box { w: .Fixed(RUN_WIDE), h: .Fixed(28.0), align: .Center, justify: .End }) { v => seven.button(mut v, look, on, "act", "Run", seven.Button { size: .Small, kind: .Solid, icon: .Some(.Play) }, .Some(.Sync(.RunSql))) } // i18n-scan: ok
+    }
+}
+
+/// How wide a column can be. The details of a row have the whole of what is longer.
+priv const COLUMN_LEAST: f32 = 60.0
+priv const COLUMN_MOST: f32 = 420.0
+priv const GRID_PAD: f32 = 14.0
+
+/// What a cell shows: it has one line, so what comes after a break stands behind it.
+priv fn one_row(value: str) -> str { std.text.replace(if value.len() > 200 { value[..value.floor_char_boundary(200)].clone() } else { value.clone() }, "\n", " ") }
+
+/// Each column as wide as its longest value needs. The last one takes the room that is left.
+priv fn widths(mut v: ui.View<Msg>, r: desktop.replica.SqlResult, room: f32) -> Vec<f32> {
+    let all: Vec<f32> = []
+    let sum: f32 = 0.0
+    for c in 0..r.columns.len() {
+        let most = v.measure_text(r.columns[c], seven.Type.Meta.font())
+        for row in r.rows { if c < row.len() && most < COLUMN_MOST { most = std.f32.max(most, v.measure_text(one_row(row[c]), seven.Type.Figures.font())) } }
+        let w = std.f32.clamp(std.f32.ceil(most) + 24.0, COLUMN_LEAST, COLUMN_MOST)
+        all.push(w)
+        sum += w
+    }
+    if all.len() > 0 && sum < room { all[all.len() - 1] += room - sum }
+    all
+}
+
+priv fn results(mut v: ui.View<Msg>, s: App, room: f32) {
+    let look = s.look.own
+    let on = look.page
+    let x = s.sync_explorer
+    let r = x.result
+    if !r.ran || !r.ok || r.rows.len() == 0 {
+        tool_empty(mut v, look, if !r.ran { if x.ask is .Search { "Type a word and press Enter." } else { "" } } else if !r.ok { r.error.clone() } else { "No rows." }, r.ran && !r.ok && !(x.ask is .Compare))
+        return
+    }
+    let inside = room - 2.0 * GRID_PAD
+    let wide = widths(mut v, r, inside)
+    let sum: f32 = 0.0
+    for w in wide { sum += w }
+    let most = std.f32.max(sum - inside, 0.0)
+    let slid = std.f32.min(x.slid, most)
+    v.stack("names", ui.Box { h: .Fixed(28.0), style: v.style(ui.Style { clip_children: true }) }) { v =>
+        cells(mut v, r.columns, wide, slid, room, .Meta, on.third, on.third)
+    }
+    across(mut v, "names-line", on.line)
+    v.scroll("rows", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { pad: insets(0.0, 4.0, 0.0, 4.0) }) { v =>
+        for at in 0..r.rows.len() {
+            let lit = x.row == .Some(at)
+            v.row("line/${at}", ui.Box { h: .Fixed(26.0), pad: sides(6.0, 6.0) }) { v =>
+                seven.press(mut v, look, "press", "Row ${at + 1}", seven.Press { fill: if lit { on.pressed } else { ui.Color.clear() }, hover: if lit { on.pressed } else { on.hover }, pressed: on.pressed, radius: 6.0, ring: on.ink, out: 0.0 }, .Fill, .Fixed(26.0), ui.Box {}, .Some(.Sync(.PickRow(.Some(at))))) { v, _ => // i18n-scan: ok
+                    v.stack("clip", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { v => cells(mut v, [one_row(value) for value in r.rows[at]], wide, slid + 6.0, room, .Figures, on.ink, on.second) }
+                }
+                if lit { v.describe(ui.SELECTED, "") }
+            }
+        }
+        if most > 0.0 { v.on_input { move e => match e.kind {
+            .Wheel { dx, dy, .. } => {
+                let by = if e.mods.shift && dx == 0.0 { dy } else { dx }
+                if std.f32.abs(by) <= std.f32.abs(dy) && !e.mods.shift { return .Pass }
+                let to = std.f32.clamp(slid + by, 0.0, most)
+                if to == slid { .Take } else { .Send(.Sync(.Slide(to))) }
+            }
+            _ => .Pass
+        } } }
+    } }
+    across(mut v, "count-line", on.line)
+    v.row("count", bar(32.0, 8.0, sides(GRID_PAD, 8.0))) { v =>
+        let count = if r.total_rows > r.rows.len() { "The first ${r.rows.len()} of ${plural(r.total_rows, "row", "rows")}" } else { plural(r.total_rows, "row", "rows") }
+        seven.words(mut v, "text", "${count} in ${r.elapsed_us / 1000}.${r.elapsed_us % 1000 / 100} ms", .Figures, on.second) // i18n-scan: ok
+        if x.matched.len() > 0 { v.row("matched", ui.Box { gap: 6.0, pad: sides(8.0, 0.0) }) { v => seven.cut_words(mut v, "text", "MATCH ${x.matched}", .Code, on.third) } } // i18n-scan: ok
+        push(mut v, "push")
+        if most > 0.0 {
+            let (more, end, next) = (0u64, 0.0f32, most)
+            for w in wide {
+                end += w
+                if end - slid > inside + 12.0 {
+                    if more == 0 { next = std.f32.min(end - inside, most) }
+                    more += 1
+                }
+            }
+            if more > 0 { seven.words(mut v, "more", plural(more, "more column", "more columns"), .Figures, on.second) }
+            seven.icon_button(mut v, look, on, "back", "Columns before", .ChevronLeft, if slid > 0.5 { .Some(.Sync(.Slide(std.f32.max(slid - inside * 0.6, 0.0)))) } else { .None }, .Ghost, .Small) // i18n-scan: ok
+            seven.icon_button(mut v, look, on, "next", "Columns after", .ChevronRight, if slid < most - 0.5 { .Some(.Sync(.Slide(next))) } else { .None }, .Ghost, .Small) // i18n-scan: ok
+        }
+    }
+}
+
+/// One line of the grid, moved to the left by `slid`. Only the columns that are seen are drawn.
+priv fn cells(mut v: ui.View<Msg>, values: [str], wide: [f32], slid: f32, room: f32, kind: seven.Type, first: ui.Color, rest: ui.Color) {
+    let left = GRID_PAD - slid
+    for c in 0..std.num.min(wide.len(), values.len()) {
+        if left + wide[c] > 0.0 && left < room {
+            v.row_ix(c, ui.Box { w: .Fixed(left + wide[c]), h: .Fill, align: .Center, pad: insets(left, 0.0, 12.0, 0.0) }) { v => seven.cut_words(mut v, "text", values[c], kind, if c == 0 { first } else { rest }) }
+        }
+        left += wide[c]
+    }
+}
+
+priv fn row_details(mut v: ui.View<Msg>, s: App, at: u64, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let r = s.sync_explorer.result
+    if at >= r.rows.len() { return }
+    tool_title(mut v, look, "Row ${at + 1}", .Some(.Sync(.PickRow(.None)))) { v => seven.icon_button(mut v, look, on, "copy", "Copy it as JSON", .Copy, .Some(.Sync(.CopyRow)), .Ghost, .Small) } // i18n-scan: ok
+    v.scroll("row/${at}", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { pad: insets(14.0, 0.0, 14.0, 14.0) }) { v =>
+        for c in 0..std.num.min(r.columns.len(), r.rows[at].len()) {
+            if s.sync_explorer.row_code.find_index({ x => x.0 == c }) is .Some(i) {
+                v.col("long/${c}", ui.Box { gap: 6.0, pad: insets(0.0, 4.0, 0.0, 8.0) }) { v =>
+                    seven.words(mut v, "name", r.columns[c], .Body, on.second)
+                    seven.code_block(mut v, look, "code", s.sync_explorer.row_code[i].1, wide - 28.0, .Sunk) { move act => .Code(move act) }
+                }
+            } else { tool_fact(mut v, look, r.columns[c], if r.rows[at][c].len() == 0 { "Empty" } else { r.rows[at][c].clone() }) }
+        }
+    } }
+}

@@ -1,0 +1,42 @@
+/// What the service writes around a message for a bot, taken off again for people.
+namespace desktop
+
+/// A message as a person reads it. A name or an id that the service doesn't give stays empty.
+pub struct Opened { name: str = "", author_id: str = "", text: str }
+
+/// Opens `<wake>`, `<relay>` and `<side-sessions-event>`. Give it only text without a verified author: a person can type
+/// these signs too, and would then speak under another name.
+pub fn open_envelope(text: str) -> Opened {
+    let whole = std.text.trim(text)
+    if whole.starts_with("<wake ") {
+        let body = between(whole, "\">\n    ", "\n  </message>\n</wake>")
+        if body is .Some(words) { return Opened { author_id: between(whole, " user_id=\"", "\"") ?? "", text: words } }
+    }
+    if whole.starts_with("<relay from=\"coordinator\">") {
+        let note = between(whole, "<note>", "</note>")
+        if note is .Some(words) {
+            let parts: Vec<str> = [unmarked(words)]
+            let cited = whole.split("<cited ")
+            for i in 1..cited.len() { if between(cited[i], ">", "</cited>") is .Some(said) { parts.push("“${unmarked(said)}”") } }
+            return Opened { name: "Coordinator", text: std.text.join(parts, "\n\n") }
+        }
+    }
+    if whole.starts_with("<side-sessions-event ") {
+        let event = between(whole, ">", "</side-sessions-event>")
+        if event is .Some(words) { return Opened { name: "Threads", text: unmarked(words.split(" (Status event")[0]) } }
+    }
+    Opened { text: text.clone() }
+}
+
+/// What is between the first `from` and the next `to`. The last one counts when it ends the text, because a message can hold it too.
+priv fn between(text: str, from: str, to: str) -> Option<str> {
+    let parts = text.split(from)
+    if parts.len() < 2 { return .None }
+    let rest = text[parts[0].len() + from.len()..].clone()
+    if rest.ends_with(to) { return .Some(rest[..rest.len() - to.len()].clone()) }
+    let ends = rest.split(to)
+    if ends.len() < 2 { .None } else { .Some(ends[0].clone()) }
+}
+
+/// The service writes the signs of its own marks another way inside them.
+priv fn unmarked(text: str) -> str { std.text.trim(text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")) }

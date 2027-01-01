@@ -1,0 +1,52 @@
+/// The window: one ground under the sidebar and around the page, and the page as a panel on it.
+namespace seven
+
+/// The ground that shows around the page. At its left the sidebar has room of its own.
+pub const PAGE_GAP: f32 = 4.0
+
+const PAGE_RADIUS: f32 = 10.0
+
+/// What a `sidebar` and a `page_panel` lie on. Draw it first: the hole for the glass goes through everything under it.
+pub fn window_ground<Msg>(mut v: ui.View<Msg>, look: Look, key: str) {
+    v.stack(key, ui.Box.fill()) { v =>
+        if look.glass { v.rect("glass", ui.Box { style: v.style(ui.Style { vibrancy: true }), ..ui.Box.fill() }) }
+        v.rect("fill", ui.Box { style: v.style(ui.Style { bg: .Some(if look.glass { look.veil } else { look.sidebar.fill }) }), ..ui.Box.fill() })
+    }
+}
+
+/// The page next to a sidebar, or without its gap and its corners when there is no sidebar. What is on it is in its child "panel".
+@inline
+pub fn page_panel<Msg>(mut v: ui.View<Msg>, look: Look, key: str, inset: bool, body: |mut ui.View<Msg>| -> ()) {
+    let style = if inset {
+        ui.Style { bg: .Some(look.page.fill), radius: look.round(PAGE_RADIUS), border_w: HAIRLINE, border: .Some(look.page.strong_line), clip_children: true }
+    } else { ui.Style { bg: .Some(look.page.fill) } }
+    let pad = if inset { insets(0.0, PAGE_GAP, PAGE_GAP, PAGE_GAP) } else { ui.Insets.zero() }
+    v.row(key, ui.Box { h: .Fill, pad }) { v => v.row("panel", ui.Box { style: v.style(style), h: .Fill }) { v => body(mut v) } }
+}
+
+/// Surface style for a blurred, translucent header bar that content can scroll behind.
+pub fn header_surface(look: Look, behind: Behind = .Words) -> ui.Style {
+    let glass = behind is .Words && look.glass
+    // Without the blur, the words below would run through those on top.
+    let fill = if glass {
+        look.page.fill.with_alpha(if look.dark { 0.72 } else { 0.78 })
+    } else {
+        look.page.fill
+    }
+    ui.Style {
+        overlay: glass
+        blocks_input: false
+        frost: if glass { 1.0 } else { 0.0 }
+        bg: .Some(fill)
+    }
+}
+
+/// A blurred, translucent bar across the top of a pane with a bottom border so content can scroll behind it.
+@inline
+pub fn header_bar<Msg>(mut v: ui.View<Msg>, look: Look, key: str, height: f32, gap: f32, pad: ui.Insets, behind: Behind = .Words, body: |mut ui.View<Msg>| -> ()) {
+    let surface = v.style(header_surface(look, behind))
+    v.col(key, ui.Box { h: .Fixed(height), style: surface }) { v =>
+        v.row("in", ui.Box { h: .Fill, gap, align: .Center, pad }) { v => body(mut v) }
+        v.rect("line", ui.Box { h: .Fixed(HAIRLINE), style: v.style(ui.Style { bg: .Some(look.page.strong_line) }) })
+    }
+}

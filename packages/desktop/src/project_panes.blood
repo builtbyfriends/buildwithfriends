@@ -1,0 +1,108 @@
+/// The page of a project: its chat, and a panel with its threads and its context. A build channel has the same page with other tabs.
+namespace desktop
+
+/// A tab that a project can show next to its chat.
+@derive(Copy, Eq)
+pub enum ProjectTab { Threads, Issues, Context }
+
+/// The tabs that every project always shows, in this order.
+pub const FIXED_TABS: [str; 3] = ["threads", "issues", "context"]
+
+/// How the page of a project was divided the last time, or that of a build channel, which has its id as `project`.
+@derive(std.Json, Eq)
+pub struct Layout { project: str, panes: seven.PanesKept, thread: str = "", column: bool = true }
+
+/// How many of them keep their layout.
+priv const LAYOUTS_MOST: u64 = 100
+
+/// The layouts with the open project's last.
+pub fn App.kept_layouts(s: App) -> Vec<Layout> {
+    let kept = [x.clone() for x in s.layouts if x.project != s.panes_of]
+    if s.panes_of.len() > 0 { kept.push(Layout { project: s.panes_of.clone(), panes: s.panes.kept.clone(), thread: s.thread_open.clone(), column: s.column }) }
+    if kept.len() > LAYOUTS_MOST { let _ = kept.remove(0) ?? return kept }
+    kept
+}
+
+/// The threads, issues, and context tabs, with the threads tab showing.
+pub fn first_layout() -> seven.Panes { seven.Panes.new([], FIXED_TABS, false) }
+
+/// Divides the page the way this project or build channel had it. A project that opens for the first time shows its threads, and a build
+/// channel its details.
+pub fn App.open_layout(mut s: App, project: str) {
+    if s.panes_of == project { return }
+    s.layouts = s.kept_layouts()
+    s.panes_of = project.clone()
+    s.thread_open = if s.layouts.find_index({ x => x.project == project }) is .Some(at) { s.layouts[at].thread.clone() } else { "" }
+    let kept = s.layouts.find_index({ x => x.project == project })
+    s.column = if kept is .Some(at) { s.layouts[at].column } else { true }
+    s.panes = if s.in_build() {
+        if kept is .Some(at) { seven.Panes.restore(s.layouts[at].panes.clone(), { key => is_build_tab(key) }, BUILD_TABS, false) } else { first_build_layout() }
+    } else if kept is .Some(at) {
+        seven.Panes.restore(s.layouts[at].panes.clone(), { key => project_tab(key) is .Some(_) }, FIXED_TABS, false)
+    } else {
+        first_layout()
+    }
+}
+
+pub fn ProjectTab.key(tab: ProjectTab) -> str {
+    match tab { .Threads => "threads", .Issues => "issues", .Context => "context" }
+}
+
+pub fn project_tab(key: str) -> Option<ProjectTab> {
+    match key {
+        "threads" => .Some(.Threads)
+        "issues" => .Some(.Issues)
+        "context" => .Some(.Context)
+        _ => .None
+    }
+}
+
+/// Where the panes are in the window.
+pub const PANES: ui.Id = OPEN_PAGE.child("panes")
+
+/// The page is a project's or a build channel's, which have their chat in the main pane.
+pub fn App.has_panes(s: App) -> bool { s.in_build() || !s.in_chat() && s.active_project() is .Some(_) }
+
+fn App.context_pane(s: App) -> ui.Id { s.panes.body(PANES, "context").child("scroll").child("center").child("pane") }
+
+/// Where a project memory file is edited.
+pub fn App.memory_field(s: App) -> ui.Id { s.panes.body(PANES, "context").child("file").child("scroll").child("in").child("content").child("box").child("in").child("text") }
+
+/// The keys that open the panel and go from one tab to the other.
+pub fn pane_keys(mut v: ui.View<Msg>) {
+    let both = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 98u32 }, ui.Mods { cmd: true, opt: true }, .Panes(.ToggleSide))
+    // Some keyboards send the bracket, and others what Shift makes of it.
+    for ch in [91u32, 123] { v.key(.Char { ch }, both, .Panes(.Turn(-1))) }
+    for ch in [93u32, 125] { v.key(.Char { ch }, both, .Panes(.Turn(1))) }
+}
+
+pub fn App.tab_face(s: App, key: str) -> seven.Tab {
+    let loc = s.locale
+    match project_tab(key) ?? .Threads {
+        .Threads => {
+            // The groups below say how many there are.
+            seven.Tab { label: i18n.t(loc, .ProjectTabThreads), icon: .Some(.List), hue: if s.workspace.waits() { .Some(.Orange) } else { .None } }
+        }
+        .Issues => seven.Tab { label: i18n.t(loc, .ProjectTabIssues), icon: .Some(.Issues) }
+        .Context => seven.Tab { label: i18n.t(loc, .ProjectTabContext), icon: .Some(.Book) }
+    }
+}
+
+/// What a tab holds.
+pub fn tab_body(mut v: ui.View<Msg>, s: App, project: ProjectInfo, key: str, width: f32) {
+    if project_tab(key) is .Some(.Issues) { return issues_tab(mut v, s, project, width) }
+    let threads = project_tab(key) is .Some(.Threads)
+    if threads && s.reads_thread() { return thread_page(mut v, s, width) }
+    if !threads && s.workspace.selected_memory_path.len() > 0 { return file_page(mut v, s, width) }
+    if !threads && s.workspace.document() is .Some(one) { return document_page(mut v, s, one, width) }
+    let side: f32 = if threads { 12.0 } else { 16.0 }
+    let wide = std.f32.min(width - 2.0 * side, 920.0)
+    v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+        v.col("center", ui.Box { align: .Center, pad: insets(side, 8.0, side, 32.0) }) { v =>
+            v.col("pane", ui.Box { w: .Fixed(wide), gap: if threads { 12.0 } else { 20.0 } }) { v =>
+                if threads { threads_pane(mut v, s, wide) } else { context_pane(mut v, s, project, wide) }
+            }
+        }
+    }
+}

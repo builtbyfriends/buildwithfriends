@@ -1,0 +1,400 @@
+namespace voice.proto
+
+// ============================================================================
+// Signaling Wire Frame Round-Trip Tests
+// ============================================================================
+
+test "signal frame round-trip covers all opcodes and DAVE epochs" {
+    let frames: Vec<SignalFrame> = [
+        new_signal_frame(1u64, .Identify(IdentifyPayload {
+            token: "bwf.voice.tok_1",
+            tenant_id: "ten_1",
+            channel_id: "ch_voice",
+            participant_id: "usr_alice",
+            resume_token: "res_0",
+            supports_dave: true,
+        })),
+        new_signal_frame(2u64, .Ready(ReadyPayload {
+            ssrc: 10042u32,
+            ice_ufrag: "ufrag1",
+            ice_pwd: "pwd_secret_1",
+            sfu_endpoint: "10.0.1.10:50000",
+            resume_token: "res_1",
+            heartbeat_interval_ms: 5000u32,
+            dave_epoch: 1u32,
+        })),
+        new_signal_frame(3u64, .Heartbeat(HeartbeatPayload { nonce: 77u64, sent_at_ms: 1200u64 })),
+        new_signal_frame(4u64, .HeartbeatAck(HeartbeatAckPayload { nonce: 77u64, echoed_at_ms: 1212u64 })),
+        new_signal_frame(5u64, .Speaking(SpeakingPayload { ssrc: 10042u32, speaking: true, audio_level_db: 18u8, is_ai: false, participant_id: "usr_1", muted: true })),
+        new_signal_frame(6u64, .SfuMigrate(SfuMigratePayload {
+            migration_id: 9u64,
+            new_sfu_endpoint: "10.0.2.20:50001",
+            ice_ufrag: "ufrag2",
+            ice_pwd: "pwd_secret_2",
+            resume_token: "res_2",
+        })),
+        new_signal_frame(7u64, .AiJoin(AiJoinPayload {
+            ai_id: "ai_1",
+            ai_ssrc: 999001u32,
+            model: "gemini-live",
+            dave_member_verified: true,
+        })),
+        new_signal_frame(8u64, .AiInterrupt(AiInterruptPayload {
+            ai_ssrc: 999001u32,
+            interrupted_by_ssrc: 10042u32,
+            timestamp_ms: 2500u64,
+            reason: "human_barge_in",
+        })),
+        new_signal_frame(9u64, .DaveKeyPackage(DaveKeyPackagePayload {
+            participant_id: "usr_alice",
+            protocol_version: 1u16,
+            key_package_hex: "0a1b2c3d",
+        })),
+        new_signal_frame(10u64, .DaveWelcome(DaveWelcomePayload {
+            epoch: 2u32,
+            transition_id: 4u16,
+            welcome_hex: "feedface",
+        })),
+        new_signal_frame(11u64, .DaveCommit(DaveCommitPayload {
+            epoch: 2u32,
+            transition_id: 4u16,
+            commit_hex: "cafebabe",
+            roster_hash_hex: "0011223344556677",
+        })),
+        new_signal_frame(12u64, .DaveEpochReady(DaveEpochReadyPayload {
+            epoch: 2u32,
+            transition_id: 4u16,
+            ssrc: 10042u32,
+        })),
+        new_signal_frame(13u64, .AiSpeculativeBargeIn(SpeculativeBargeInPayload {
+            ai_ssrc: 999001u32,
+            speaker_ssrc: 10042u32,
+            turn_epoch: 7u64,
+            turn_id: 19u64,
+            phase: .PauseDuck,
+            vad_prob_permille: 890u16,
+            turn_prob_permille: 420u16,
+            timestamp_ms: 3100u64,
+        })),
+        new_signal_frame(14u64, .AiInnerThought(AiInnerThoughtPayload {
+            ai_id: "ai_1",
+            ai_ssrc: 999001u32,
+            turn_epoch: 7u64,
+            turn_id: 19u64,
+            thought_text: "Humans discussing weekend plans; staying silent.",
+            confidence_permille: 840u16,
+            addressed_ssrc: 0u32,
+            timestamp_ms: 3200u64,
+        })),
+        new_signal_frame(15u64, .AiRaiseHand(AiRaiseHandPayload {
+            ai_id: "ai_1",
+            ai_ssrc: 999001u32,
+            turn_epoch: 7u64,
+            topic: "restaurant hours",
+            confidence_permille: 760u16,
+            raised: true,
+            timestamp_ms: 3300u64,
+        })),
+        new_signal_frame(16u64, .PushToAddress(PushToAddressPayload {
+            speaker_ssrc: 10042u32,
+            participant_id: "usr_alice",
+            ai_ssrc: 999001u32,
+            active: true,
+            timestamp_ms: 3400u64,
+        })),
+        new_signal_frame(17u64, .FloorStateUpdate(FloorStateUpdatePayload {
+            tenant_id: "ten_1",
+            channel_id: "ch_voice",
+            epoch: 12u64,
+            holder_ssrc: 10042u32,
+            holder_id: "usr_alice",
+            state: .SpeculativeDuck,
+            ai_raised_hand: true,
+        })),
+    ]
+
+    for f in frames {
+        let encoded = encode_signal_frame(f)
+        let decoded = decode_signal_frame(encoded)?
+        assert decoded == f
+    }
+
+    // Verify mismatched op vs payload fails decoding
+    let mismatch = SignalFrame {
+        version: SIGNAL_PROTOCOL_VERSION,
+        seq: 99u64,
+        op: .AiRaiseHand,
+        payload: .PushToAddress(PushToAddressPayload {
+            speaker_ssrc: 10042u32,
+            participant_id: "usr_alice",
+            ai_ssrc: 999001u32,
+            active: false,
+            timestamp_ms: 3500u64,
+        }),
+    }
+    let bad_op = try decode_signal_frame(encode_signal_frame(mismatch))
+    assert bad_op.is_err()
+}
+
+test "signal frame rejects wrong protocol version and malformed JSON" {
+    let bad_ver = SignalFrame {
+        version: 99u8,
+        seq: 1u64,
+        op: .Heartbeat,
+        payload: .Heartbeat(HeartbeatPayload { nonce: 1u64, sent_at_ms: 10u64 }),
+    }
+    let res = try decode_signal_frame(encode_signal_frame(bad_ver))
+    assert res.is_err()
+
+    let bad_json = try decode_signal_frame("{not valid json")
+    assert bad_json.is_err()
+}
+
+// ============================================================================
+// Binary Media Plane Codec Round-Trip Tests
+// ============================================================================
+
+test "STUN binding request and XOR-MAPPED-ADDRESS response round-trip" {
+    let tx: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let req = StunMessage {
+        kind: .BindingRequest,
+        tx_id: tx,
+        username: .Some("ufrag_a:ufrag_b"),
+        xor_mapped: .None,
+    }
+    let wire_req = encode_stun(req)
+    let dec_req = decode_stun(wire_req)?
+    assert dec_req == req
+
+    let mapped = Ipv4Addr { a: 203u8, b: 0u8, c: 113u8, d: 42u8, port: 54321u16 }
+    let resp = StunMessage {
+        kind: .BindingSuccess,
+        tx_id: tx,
+        username: .None,
+        xor_mapped: .Some(mapped),
+    }
+    let wire_resp = encode_stun(resp)
+    let dec_resp = decode_stun(wire_resp)?
+    assert dec_resp == resp
+}
+
+test "RTP header with CSRCs and extension round-trip" {
+    let hdr = RtpHeader {
+        padding: true,
+        marker: true,
+        payload_type: 111u8,
+        seq: 65534u16,
+        timestamp: 480000u32,
+        ssrc: 0x12345678u32,
+        csrcs: [101u32, 202u32],
+        ext_profile: 0xBEDEu16,
+        ext_data: [0x10u8, 0x20u8, 0x30u8, 0x40u8],
+    }
+    let wire = encode_rtp_header(hdr)?
+    let dec = decode_rtp_header(wire)?
+    assert dec.header == hdr
+    assert dec.header_len == wire.len()
+}
+
+test "RTCP NACK round-trip and sequence expansion with u16 wrap" {
+    let nack = RtcpNack {
+        sender_ssrc: 1u32,
+        media_ssrc: 55555u32,
+        entries: [
+            NackEntry { pid: 65535u16, blp: 0x0005u16 }, // 65535, 0, 2
+        ],
+    }
+    let wire = encode_rtcp_nack(nack)?
+    let dec = decode_rtcp_nack(wire)?
+    assert dec == nack
+
+    let seqs = expand_nack_seqs(dec)
+    assert seqs.len() == 3u64
+    assert seqs[0] == 65535u16
+    assert seqs[1] == 0u16
+    assert seqs[2] == 2u16
+}
+
+test "RTCP TWCC round-trip across NotReceived, SmallDelta, LargeDelta" {
+    let twcc = RtcpTwcc {
+        sender_ssrc: 10u32,
+        media_ssrc: 20u32,
+        base_seq: 1000u16,
+        ref_time_24: 0x00123456u32,
+        fb_pkt_count: 7u8,
+        statuses: [
+            .SmallDelta { delta_250us: 4u8 },
+            .NotReceived,
+            .LargeDelta { delta_250us: -320i16 },
+            .SmallDelta { delta_250us: 12u8 },
+            .LargeDelta { delta_250us: 512i16 },
+            .NotReceived,
+            .SmallDelta { delta_250us: 0u8 },
+            .SmallDelta { delta_250us: 9u8 },
+        ],
+    }
+    let wire = encode_rtcp_twcc(twcc)?
+    let dec = decode_rtcp_twcc(wire)?
+    assert dec == twcc
+}
+
+test "SRTP AEAD envelope round-trip" {
+    let tag: [u8; 16] = [
+        0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8,
+        0xA8u8, 0xA9u8, 0xAAu8, 0xABu8, 0xACu8, 0xADu8, 0xAEu8, 0xAFu8,
+    ]
+    let env = SrtpEnvelope {
+        header: RtpHeader {
+            marker: false,
+            payload_type: 111u8,
+            seq: 42u16,
+            timestamp: 9600u32,
+            ssrc: 9001u32,
+        },
+        dave_epoch: 3u32,
+        ciphertext: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8],
+        auth_tag: tag,
+    }
+    let wire = encode_srtp_envelope(env)?
+    let dec = decode_srtp_envelope(wire)?
+    assert dec == env
+}
+
+test "encode_srtp_envelope enforces MAX_UDP_DATAGRAM_BYTES = 1200" {
+    let tag: [u8; 16] = [0x11u8; 16]
+    // 12-byte RTP header + 4-byte dave_epoch + 16-byte auth_tag = 32 bytes overhead.
+    // 1168 bytes ciphertext -> exactly 1200 bytes total (allowed).
+    let ok_ct: Vec<u8> = Vec.with_capacity<u8>(1168u64)
+    for _ in 0..1168u64 {
+        ok_ct.push(0xAAu8)
+    }
+    let ok_env = SrtpEnvelope {
+        header: RtpHeader {
+            payload_type: 111u8,
+            seq: 1u16,
+            timestamp: 960u32,
+            ssrc: 1001u32,
+        },
+        dave_epoch: 1u32,
+        ciphertext: move ok_ct,
+        auth_tag: tag,
+    }
+    let ok_wire = encode_srtp_envelope(ok_env)?
+    assert ok_wire.len() == MAX_UDP_DATAGRAM_BYTES
+
+    // 1169 bytes ciphertext -> 1201 bytes total (must fail BufferTooLarge).
+    let bad_ct: Vec<u8> = Vec.with_capacity<u8>(1169u64)
+    for _ in 0..1169u64 {
+        bad_ct.push(0xBBu8)
+    }
+    let bad_env = SrtpEnvelope {
+        header: RtpHeader {
+            payload_type: 111u8,
+            seq: 2u16,
+            timestamp: 1920u32,
+            ssrc: 1001u32,
+        },
+        dave_epoch: 1u32,
+        ciphertext: move bad_ct,
+        auth_tag: tag,
+    }
+    let bad_res = try encode_srtp_envelope(bad_env)
+    assert bad_res.is_err()
+}
+
+test "RTP 1-byte header extension turn metadata and DaveFrameContext round-trip" {
+    let meta = RtpTurnMeta {
+        turn_id: 0x01020304u32,
+        vad: 1u8,
+        addressee: 999001u32,
+    }
+    let ext_both = encode_rtp_turn_ext(meta, .Some(24u8))
+    assert ext_both.len() == 12u64
+    let dec_both = decode_rtp_turn_ext(RTP_EXT_ONE_BYTE_PROFILE, ext_both)?
+    assert dec_both.audio_level_db == .Some(24u8)
+    assert dec_both.turn_meta == .Some(meta)
+
+    let ext_meta_only = encode_rtp_turn_ext(meta, .None)
+    assert ext_meta_only.len() == 12u64
+    let dec_only = decode_rtp_turn_ext(RTP_EXT_ONE_BYTE_PROFILE, ext_meta_only)?
+    assert dec_only.audio_level_db == .None
+    assert dec_only.turn_meta == .Some(meta)
+
+    let hdr = RtpHeader {
+        payload_type: 111u8,
+        seq: 77u16,
+        timestamp: 48000u32,
+        ssrc: 10042u32,
+        ext_profile: RTP_EXT_ONE_BYTE_PROFILE,
+        ext_data: move ext_both,
+    }
+    let wire = encode_rtp_header(hdr)?
+    let dec_hdr = decode_rtp_header(wire)?
+    let ctx = rtp_header_dave_context(dec_hdr.header)?
+    assert ctx == DaveFrameContext {
+        ssrc: 10042u32,
+        turn_id: 0x01020304u32,
+        vad: 1u8,
+        addressee: 999001u32,
+    }
+    assert ctx.to_turn_meta() == meta
+
+    // Negative: wrong profile and truncated turn_meta payload
+    let wrong_prof = try decode_rtp_turn_ext(0x1000u16, ext_meta_only)
+    assert wrong_prof.is_err()
+
+    let trunc_ext: [u8; 4] = [((RTP_EXT_ID_TURN_META << 4u8) | 8u8), 0u8, 0u8, 1u8]
+    let bad_trunc = try decode_rtp_turn_ext(RTP_EXT_ONE_BYTE_PROFILE, trunc_ext)
+    assert bad_trunc.is_err()
+}
+
+// ============================================================================
+// Deterministic Seeded & Tape Fuzz Tests (Zero Panics on Arbitrary Input)
+// ============================================================================
+
+priv fn exercise_all_decoders(raw: [u8]) -> u64 {
+    if (try decode_stun(raw)) is .Ok(msg) {
+        let re = encode_stun(msg)
+        let _ = try decode_stun(re)
+    }
+    if (try decode_rtp_header(raw)) is .Ok(dec) {
+        let _ = try encode_rtp_header(dec.header)
+    }
+    if (try decode_rtcp_nack(raw)) is .Ok(nack) {
+        let _ = expand_nack_seqs(nack)
+    }
+    let _ = try decode_rtcp_twcc(raw)
+    let _ = try decode_srtp_envelope(raw)
+    let s = std.text.from_utf8_lossy(raw)
+    let _ = try decode_signal_frame(s)
+    6u64
+}
+
+test "fuzz all media and signaling decoders with seeded mutations" (seed: u64) {
+    let rng = voice.sim.Rng.new(seed)
+    let exercised: u64 = 0u64
+    for _ in 0..256u64 {
+        let len = rng.range_u64(128u64)
+        let buf = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            buf.push_byte((rng.next_u64() & 0xFFu64).to_u8())
+        }
+        exercised = exercised + exercise_all_decoders(buf.view_of())
+    }
+    // Mutate valid encoded packets by truncating every possible prefix and flipping single bytes
+    let valid_stun = encode_stun(StunMessage {
+        kind: .BindingSuccess,
+        tx_id: [1u8; 12],
+        username: .Some("abc"),
+        xor_mapped: .Some(Ipv4Addr { a: 1u8, b: 2u8, c: 3u8, d: 4u8, port: 5000u16 }),
+    })
+    let rejected_trunc: u64 = 0u64
+    for cut in 0..valid_stun.len() {
+        let res = try decode_stun(valid_stun.view_of()[0..cut])
+        if res.is_err() {
+            rejected_trunc = rejected_trunc + 1u64
+        }
+    }
+    assert exercised == 256u64 * 6u64
+    assert rejected_trunc > 0u64
+}

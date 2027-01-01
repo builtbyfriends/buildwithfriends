@@ -1,0 +1,143 @@
+/// The programs that the hub runs: Git, curl, OpenSSL and ps.
+namespace ket_hub
+
+/// Answers that are larger than this are cut.
+priv const MOST_GIT: u64 = 64_000_000
+/// Cap HTTP responses from ket-server / Cloudflare Access to 16 MiB.
+pub const MAX_HTTP_BYTES: u64 = 16_777_216
+
+/// Writes a new private file with 0600 permissions without following symlinks.
+pub fn write_private_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600) ?? return false
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// Tightens POSIX permissions on an existing file or directory.
+pub fn chmod_mode(path: str, mode: str) -> bool needs { std.sys.Process } {
+    run_program("/bin/chmod", [mode.clone(), path.clone()], "/", "/bin:/usr/bin") is .Some(_)
+}
+
+/// Nothing from the environment or from someone's own Git settings changes what Git prints.
+priv fn quiet_env(path: str) -> Vec<str> {
+    ["PATH=$path", "HOME=/var/empty", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C"]
+}
+
+pub fn run_program(program: str, args: Vec<str>, cwd: str, path: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = cwd.clone()
+    command.env = .Some(quiet_env(path))
+    let out = std.sys.run_bytes(command, MOST_GIT) ?? return .None
+    if out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
+}
+
+pub struct Git {
+    pub repo: str
+    /// Where to find the program.
+    pub path: str
+}
+
+/// `None` when Git refuses.
+pub fn Git.bytes(g: Git, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } { run_program("git", args, g.repo, g.path) }
+
+pub fn Git.text(g: Git, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out = g.bytes(args) ?? return .None
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// The answer in one line, or nothing.
+pub fn Git.word(g: Git, args: Vec<str>) -> str needs { std.sys.Process } { std.text.trim(g.text(args) ?? "") }
+
+pub struct Answer {
+    pub status: u64
+    pub body: str
+}
+
+pub fn curl_quoted(value: str) -> str {
+    let out = "\""
+    for c in value.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        if c >= ' ' { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// The headers go in through curl's input, so that no secret is in the list of processes.
+pub fn http_get(url: str, bearer: str, seconds: u64) -> Option<Answer> needs { std.sys.Process } {
+    let settings: Vec<str> = [
+        "url = ${curl_quoted(url)}"
+        "max-time = $seconds"
+        "max-filesize = $MAX_HTTP_BYTES"
+        "write-out = \"\\n%{http_code}\""
+    ]
+    if !bearer.is_empty() { settings.push("header = ${curl_quoted("Authorization: Bearer $bearer")}") }
+    let command = std.sys.command("/usr/bin/curl")
+    command.args = ["-q", "--silent", "--proto", "=https,http", "--connect-timeout", "5", "--max-filesize", "$MAX_HTTP_BYTES", "--config", "-"]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    child.write_all(std.bytes.of_str(std.text.join(settings, "\n"))) ?? {
+        (move child).abort()
+        return .None
+    }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.new()
+    let cap = MAX_HTTP_BYTES + 64
+    loop () {
+        let got = child.read_stdout_some(mut buf) ?? {
+            (move child).abort()
+            return .None
+        }
+        if got == 0 { break }
+        if buf.len() > cap {
+            (move child).abort()
+            return .None
+        }
+    }
+    let exit = (move child).wait() ?? return .None
+    if !(exit is .Code { code: 0 }) { return .None }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let at = std.text.rfind(text, "\n") ?? return .None
+    let status = std.text.parse_u64(text[at + 1..]) ?? return .None
+    if status == 0 { return .None }
+    .Some(Answer { status, body: text[..at].clone() })
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// 0 for a text that isn't a time.
+pub fn ms_of(rfc3339: str) -> u64 {
+    let at = std.time.parse_rfc3339(rfc3339) ?? return 0
+    (at.ns / 1_000_000).to_u64()
+}
+
+pub fn is_sha(sha: str) -> bool {
+    if sha.len() != 40 { return false }
+    let zero = true
+    for i in 0..40 {
+        let b = sha.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return false }
+        if b != '0' { zero = false }
+    }
+    !zero
+}
+
+/// Files that something is still writing count as missing.
+pub fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    .Some(std.json.decode<T>(text) ?? return .None)
+}
+
+pub fn names_in(folder: str, kind: std.sys.FileKind, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let none: Vec<std.sys.DirEntry> = []
+    let entries = std.sys.Fs.list(folder) ?? none
+    let names = [entry.name.clone() for entry in entries if entry.kind == kind && entry.name.ends_with(suffix)]
+    names.sort()
+    names
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }

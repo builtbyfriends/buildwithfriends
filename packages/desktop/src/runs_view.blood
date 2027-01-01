@@ -1,0 +1,365 @@
+/// What Ket ran: the card of a run that goes on, the table with every check, and the page about the main branch with all the runs.
+namespace desktop
+
+priv const RUN_MENU: f32 = 224.0
+priv const RUN_STATES: [seven.RunStatus; 5] = [.Passed, .Failed, .Skipped, .Dry, .Stopped]
+/// A list of runs that is not as wide as this has two lines for each.
+priv const RUN_ONE_LINE: f32 = 620.0
+
+// -- The run that goes on ---------------------------------------------------------------------
+
+/// The card of a run while it goes on, and for a moment after it.
+fn stage_card(mut v: ui.View<Msg>, s: App, info: RunInfo, title: str, width: f32, move act: Msg) {
+    let .Some(list) = s.changes.runs.list else { return }
+    let look = s.look.own
+    let runs = s.changes.runs
+    let narrow = width < 560.0
+    let tall = if narrow { seven.RUN_STAGE_NARROW } else { seven.RUN_STAGE }
+    let up = std.f32.floor(runs.risen).to_u64()
+    let grows = runs.risen - up.to_f32()
+    let last = std.num.min(if grows > 0.0 { up + 1 } else { up }, runs.lines.len())
+    let lines: Vec<str> = if runs.log_run == info.id { runs.lines.view_of()[last - std.num.min(last, seven.RUN_LOG_LINES + 1)..last].to_vec() } else { [] }
+    v.stack("stage", ui.Box { h: .Fixed(tall) }) { v =>
+        seven.run_stage(mut v, look, "card", s.stage_of(list, info, title), lines, if grows > 0.0 { grows } else { 1.0 }, width, tall, move act)
+        let since = if runs.over is .Some(at) { runs.clock - at } else { -1.0 }
+        if since >= 0.0 && since < seven.PARTY && info.status() is .Passed { seven.party(mut v, look, "party", width, tall, if narrow { width / 2.0 } else { 86.0 }, if narrow { 30.0 } else { 80.0 }, since) }
+    }
+}
+
+/// What the card of a run says.
+priv fn App.stage_of(s: App, list: RunList, info: RunInfo, title: str) -> seven.RunStage {
+    let runs = s.changes.runs
+    let now = info.finished_at ?? s.now
+    let part = list.run_part(info, s.now)
+    let held: Vec<str> = [x.name.clone() for x in list.locks if x.run == info.id && x.alive]
+    let facts: Vec<str> = [info.domain.clone(), commits_of_run(s.locale, info)]
+    if held.len() > 0 { facts.push(i18n.fmt(s.locale, .ChangesRunHolds, [("names", std.text.join(held, ", "))])) }
+    seven.RunStage {
+        title: title.clone()
+        status: info.status()
+        facts: std.text.join([x.clone() for x in facts if x.len() > 0], " · ")
+        step: if runs.detail is .Some(detail) && detail.info.id == info.id { detail.doing() } else if info.ran().find_index({ x => x.status is .Running }) is .Some(i) { info.ran()[i].name.clone() } else { "" }
+        clock: clock_of(now - info.started_at)
+        usual: if part is .Some(p) { i18n.fmt(s.locale, .ChangesRunUsual, [("time", about(p.1))]) } else { "" }
+        part: if part is .Some(p) { .Some(p.0) } else { .None }
+        bars: [seven.RunBar { name: x.name.clone(), status: x.status, part: list.flow_part(info, x, s.now) } for x in info.ran()]
+        since: if info.id == runs.stage && runs.over is .Some(at) { runs.clock - at } else { -1.0 }
+    }
+}
+
+fn run_title(loc: i18n.Locale, info: RunInfo) -> str { if info.title.len() > 0 { change_title(info.title) } else if info.to.len() > 0 { i18n.fmt(loc, .ChangesRunCommit, [("sha", short_sha(info.to))]) } else { i18n.fmt(loc, .ChangesRunNumber, [("id", info.id.clone())]) } }
+
+priv fn commits_of_run(loc: i18n.Locale, info: RunInfo) -> str { if info.from.len() > 0 && info.to.len() > 0 { i18n.fmt(loc, .ChangesRunFromTo, [("from", short_sha(info.from)), ("to", short_sha(info.to))]) } else { short_sha(info.to) } }
+
+fn short_sha(sha: str) -> str { sha[..std.num.min(sha.len(), 7)].clone() }
+
+/// Such as "1:05".
+fn clock_of(ms: i64) -> str {
+    let seconds = std.num.max(ms, 0) / 1_000
+    "${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
+}
+
+/// Such as "3 min".
+priv fn about(ms: i64) -> str { if ms < 60_000 { "${std.num.max(ms / 1_000, 1)} s" } else { "${(ms + 30_000) / 60_000} min" } }
+
+priv fn runs_trouble(mut v: ui.View<Msg>, look: seven.Look, why: str) {
+    seven.words(mut v, "why", why, .Message, look.page.second)
+    seven.button(mut v, look, look.page, "again", i18n.t(look.locale, .InviteDialogTryAgain), seven.Button { size: .Small }, .Some(.Changes(.Runs(.Retry))))
+}
+
+// -- The checks -------------------------------------------------------------------------------
+
+/// Every check once, how it went each time, and the log of one of them below.
+fn checks_table(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let runs = s.changes.runs
+    let id = s.run_at_hand()
+    let info = s.run_info(id)
+    let run: Option<RunDetail> = if runs.detail is .Some(x) && x.info.id == id { runs.detail.clone() } else { .None }
+    let kept: Vec<ChangeCheck> = if s.changes.detail is .Some(x) { x.source.checks.clone() } else { [] }
+    let before: Vec<ChangeCheck> = if s.changes.detail is .Some(x) && x.source.landing is .Some(y) { y.checks.clone() } else { [] }
+    let lines = s.checks_here()
+    let author = if s.changes.detail is .Some(x) { x.source.info.author.clone() } else { "" }
+    let landed = s.changes.detail is .Some(x) && x.source.landing is .Some(_)
+    // Nobody looks for a column that has nothing in it.
+    let heads: Vec<str> = if landed { [i18n.t(loc, .ChangesColumnBefore), i18n.t(loc, .ChangesColumnAfter)] } else if s.changes.detail is .Some(_) { [i18n.t(loc, .ChangesColumnAfter)] } else { [i18n.t(loc, .ChangesColumnResult)] }
+    let cell = if landed && width < 560.0 { std.f32.floor(width * 0.3) } else { 176.0f32 }
+    let shown = s.check_shown(lines)
+    if info is .Some(x) && run is .None { v.row("reads", bar(44.0, 10.0)) { v =>
+        if runs.detail_trouble.len() > 0 { runs_trouble(mut v, look, runs.detail_trouble) } else {
+            seven.spinner(mut v, look, "busy", on.third)
+            seven.words(mut v, "text", x.status().name(loc), .Body, on.second)
+        }
+    } }
+    if lines.len() == 0 {
+        if info is .None { v.row("none", bar(80.0, 0.0)) { v => seven.words(mut v, "text", i18n.t(loc, .ChangesChecksNone), .Body, on.second) } }
+    } else {
+        seven.check_head(mut v, look, "head", i18n.t(loc, .ChangesColumnCheck), heads, cell)
+        v.col("rows", ui.Box { pad: insets(0.0, 4.0, 0.0, 0.0) }) { v => for i in 0..lines.len() {
+            let line = lines[i]
+            let cells: Vec<seven.CheckCell> = []
+            if landed { cells.push(if line.before is .Some(k) { seven.CheckCell { status: .Some(if before[k].passed { .Passed } else { .Failed }), text: if before[k].took > 0 { lasted(before[k].took) } else { i18n.t(loc, if before[k].passed { .UiRunStatusPassed } else { .UiRunStatusFailed }) } } } else { seven.CheckCell { text: i18n.t(loc, .ChangesChecksNotRun) } }) }
+            let went = line.outcome(run, kept)
+            cells.push(if went is .Some(x) && !(x.0 is .Skipped) { seven.CheckCell { status: .Some(x.0), text: if x.0 is .Running && run is .Some(d) { clock_of(d.info.going(s.now)) } else if x.1 is .Some(took) { lasted(took) } else { x.0.name(loc) } } } else { seven.CheckCell { text: i18n.t(loc, .ChangesChecksNotRun) } })
+            seven.check_row(mut v, look, line.key, line.name, cells, cell, shown == .Some(i), .Changes(.Check(line.key.clone())))
+        } }
+    }
+    if run is .Some(x) { skipped_of(mut v, s, x) }
+    let .Some(at) = shown else { return }
+    let line = lines[at]
+    v.col("one/${line.key}", ui.Box { gap: 20.0, pad: insets(0.0, 28.0, 0.0, 0.0) }) { v =>
+        seven.paragraph(mut v, "name", line.name, .PanelTitle, on.ink)
+        if line.after is .Some((f, j)) && run is .Some(detail) { v.col("after", ui.Box { gap: 6.0 }) { v =>
+            if landed { seven.words(mut v, "when", i18n.t(loc, .ChangesChecksOnMain), .MetaStrong, on.third) }
+            job_log(mut v, s, detail, detail.info.workflows[f], j, width)
+        } }
+        if line.kept is .Some(k) && s.changes.detail is .Some(x) { v.col("kept", ui.Box {}) { v => seven.code_block(mut v, look, "text", x.logs[k], width, .Sunk) { move act => .Code(move act) } } }
+        if line.before is .Some(k) { v.col("before", ui.Box { gap: 6.0 }) { v =>
+            seven.words(mut v, "when", i18n.fmt(loc, .ChangesChecksBefore, [("author", author.clone())]), .MetaStrong, on.third)
+            v.row("line", bar(28.0, 8.0)) { v =>
+                seven.run_sign(mut v, look, on, "sign", if before[k].passed { .Passed } else { .Failed })
+                seven.cut_words(mut v, "command", if before[k].command.len() > 0 { before[k].command.clone() } else { before[k].name.clone() }, .Code, on.ink)
+                if before[k].took > 0 { seven.words(mut v, "took", lasted(before[k].took), .Figures, on.third) }
+            }
+        } }
+    }
+}
+
+priv fn skipped_of(mut v: ui.View<Msg>, s: App, detail: RunDetail) {
+    let look = s.look.own
+    let skipped = [x.clone() for x in detail.info.workflows if x.status is .Skipped]
+    if skipped.len() == 0 { return }
+    let open = has(s.changes.runs.turned, "skipped")
+    v.col("skipped", ui.Box { pad: insets(10.0, 4.0, 0.0, 0.0) }) { v =>
+        seven.fold_line(mut v, look, "line", seven.FoldLine { label: i18n.plural(s.locale, .ChangesChecksSkipped, skipped.len()), open }, .Changes(.Runs(.Turn("skipped"))))
+        if open { v.col("each", ui.Box { pad: insets(24.0, 0.0, 0.0, 8.0) }) { v => for x in skipped { v.row(x.file, bar(28.0, 10.0)) { v =>
+            seven.words(mut v, "name", x.name, .Body, look.page.second)
+            seven.cut_words(mut v, "why", x.reason, .Meta, look.page.third)
+        } } } }
+    }
+}
+
+priv fn paths_of(mut v: ui.View<Msg>, s: App, part: str, label: str, paths: [str]) {
+    let look = s.look.own
+    let open = has(s.changes.runs.turned, part)
+    v.col("paths/${part}", ui.Box {}) { v =>
+        seven.fold_line(mut v, look, "line", seven.FoldLine { label: label.clone(), open }, .Changes(.Runs(.Turn(part.clone()))))
+        if open { v.col("each", ui.Box { pad: insets(24.0, 0.0, 0.0, 8.0) }) { v => for i in 0..paths.len() { v.row_ix(i, bar(24.0, 0.0)) { v => seven.cut_words(mut v, "path", paths[i], .Code, look.page.second) } } } }
+    }
+}
+
+priv fn LiveRuns.printed(runs: LiveRuns, parts: [u64]) -> bool { parts.any({ x => runs.parts[x].lines.len() > 0 }) }
+
+/// The steps of a job, each with what it printed. One that failed or runs is open.
+priv fn job_log(mut v: ui.View<Msg>, s: App, detail: RunDetail, flow: RunWorkflow, at: u64, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let runs = s.changes.runs
+    let job = if at < flow.jobs.len() { flow.jobs[at].clone() } else { RunJob { name: flow.name.clone(), status: flow.status, took: flow.took, steps: [] } }
+    let notes = [x.clone() for x in detail.notes if x.workflow == flow.file && (x.job.len() == 0 || x.job == job.name)]
+    if notes.len() > 0 { v.col("notes", ui.Box { gap: 8.0, pad: insets(0.0, 4.0, 0.0, 8.0) }) { v => for i in 0..notes.len() {
+        let note = notes[i]
+        let hue: seven.Hue = match note.level { "error" => .Red, "warning" => .Orange, _ => .Gray }
+        v.row_ix(i, ui.Box {}) { v => seven.tinted(mut v, look, on, "note", hue, if note.step.len() > 0 { note.step } else { flow.name }, note.message) }
+    } } }
+    let read = runs.log_run == detail.info.id && runs.log_file == flow.file
+    let log: Vec<(Option<u64>, Vec<u64>)> = if read { log_of_job(runs.parts, job, flow.jobs.len() < 2) } else { [] }
+    let quiet = !log.any({ x => runs.printed(x.1) })
+    // What stands before the first step belongs to none.
+    for x in log { if x.0 is .None && runs.printed(x.1) { v.col("start", ui.Box { pad: insets(0.0, 0.0, 0.0, 8.0) }) { v => log_text(mut v, s, x.1, "", width) } } }
+    v.col("steps", ui.Box {}) { v => for k in 0..job.steps.len() {
+        let step = job.steps[k]
+        let own: Vec<u64> = if log.find_index({ x => x.0 == .Some(k) }) is .Some(i) { log[i].1.clone() } else { [] }
+        let long = if step.took is .Some(took) { lasted(took) } else { "" }
+        if !runs.printed(own) {
+            v.row("step/${k}", bar(32.0, 8.0, sides(24.0, 0.0))) { v =>
+                seven.run_sign(mut v, look, on, "sign", step.status)
+                seven.cut_words(mut v, "name", step.name, .Body, if step.status is .Skipped { on.third } else { on.ink })
+                seven.words(mut v, "took", long, .Figures, on.third)
+            }
+            continue
+        }
+        let key = "step/${flow.file}/${at}/${k}"
+        let open = (step.status is .Failed | .Running | .Stopped) != has(runs.turned, key)
+        seven.fold_line(mut v, look, "step/${k}", seven.FoldLine { label: step.name.clone(), run: .Some(step.status), note: long.clone(), open }, .Changes(.Runs(.Turn(key.clone()))))
+        if open { v.col("text/${k}", ui.Box { pad: insets(24.0, 4.0, 0.0, 12.0) }) { v => log_text(mut v, s, own, step.name, width - 24.0) } }
+    } }
+    if !read { v.row("reads", bar(40.0, 0.0)) { v => seven.spinner(mut v, look, "busy", on.third) } } else if quiet { seven.words(mut v, "none", i18n.t(loc, if runs.log_done { .ChangesLogEmpty } else { .ChangesLogNotYet }), .Body, on.third) }
+    if flow.matched.len() > 0 { paths_of(mut v, s, "matched", i18n.plural(loc, .ChangesRunBecause, flow.matched.len()), flow.matched) }
+}
+
+/// Parts of the log below each other. `own` is the name above all of them, which none of them repeats.
+priv fn log_text(mut v: ui.View<Msg>, s: App, ats: [u64], own: str, width: f32) {
+    let look = s.look.own
+    v.col("log", ui.Box { gap: 8.0 }) { v => for i in ats {
+        let part = s.changes.runs.parts[i]
+        if part.lines.len() == 0 { continue }
+        v.col("part/${i}", ui.Box { gap: 6.0 }) { v =>
+            if part.name.len() > 0 && part.name != own { seven.words(mut v, "name", part.name, .MetaStrong, look.page.second) }
+            if part.hidden() > 0 { seven.words(mut v, "earlier", i18n.plural(s.locale, .ChangesLogEarlier, part.hidden()), .Meta, look.page.third) }
+            seven.code_block(mut v, look, "code", part.code, width, .Sunk) { move act => .Code(move act) }
+        }
+    } }
+}
+
+// -- The main branch and its runs -------------------------------------------------------------
+
+fn main_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let runs = s.changes.runs
+    let wide = std.f32.min(width - if width < 600.0 { 32.0 } else { 64.0 }, 860.0)
+    v.key(.Escape, ui.Mods {}, .Changes(.Page(.Log)))
+    v.stack("open", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.scroll("main", ui.Box { h: .Fill }) { v => v.col("center", ui.Box { align: .Center, pad: insets(0.0, 60.0, 0.0, 48.0) }) { v => v.col("in", ui.Box { w: .Fixed(wide), gap: 24.0 }) { v =>
+            for main in s.mains() { main_head(mut v, s, main) }
+            // What was heard before stays, and says that it can be old.
+            if runs.trouble.len() > 0 { v.row("trouble", ui.Box { gap: 10.0, align: .Center }) { v => runs_trouble(mut v, look, runs.trouble) } }
+            let .Some(list) = runs.list else {
+                if runs.trouble.len() == 0 { v.row("wait", ui.Box { justify: .Center }) { v => seven.spinner(mut v, look, "busy", on.third) } }
+                return
+            }
+            v.col("runs", ui.Box {}) { v =>
+                v.row("name", bar(32.0, 8.0, sides(10.0, 10.0))) { v =>
+                    seven.words(mut v, "text", i18n.t(loc, .ChangesRunRuns), .MetaStrong, on.third)
+                    if s.filters_runs() {
+                        let words: Vec<str> = [s.flow_name(x) for x in runs.files]
+                        for x in runs.states { words.push(x.name(loc)) }
+                        seven.cut_words(mut v, "filters", std.text.join(words, ", "), .Meta, on.second)
+                        seven.button(mut v, look, on, "clear", i18n.t(loc, .ChangesRunClear), seven.Button { kind: .Ghost, size: .Small }, .Some(.Changes(.Runs(.Clear))))
+                    }
+                }
+                for lock in list.locks { if !lock.alive { v.row("lock/${lock.name}", bar(36.0, 10.0, sides(10.0, 10.0))) { v =>
+                    seven.run_sign(mut v, look, on, "sign", .Stopped)
+                    seven.cut_words(mut v, "text", i18n.fmt(loc, .ChangesRunLocked, [("name", lock.name.clone())]), .Body, on.ink)
+                } } }
+                let rows = s.run_history()
+                if rows.len() == 0 { v.row("none", ui.Box { h: .Fixed(80.0), align: .Center, justify: .Center }) { v => seven.words(mut v, "text", i18n.t(loc, if s.filters_runs() { .ChangesRunNoneFits } else { .ChangesRunNone }), .Body, on.second) } }
+                // Where all are about the same part of the code, its name says nothing.
+                let places = list.runs.any({ x => x.domain != list.runs[0].domain })
+                for at in rows { run_line(mut v, s, list.runs[at], places, wide < RUN_ONE_LINE) }
+            }
+        } } }
+        pane_bar(mut v, s, true, { v => seven.button(mut v, look, on, "back", i18n.t(loc, .ChangesAllChanges), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Back) }, .Some(.Changes(.Page(.Log)))) }, { v =>
+            if runs.list is .Some(_) { seven.icon_button(mut v, look, on, "filter", i18n.t(loc, .ChangesRunFilter), .Filter, .Some(.Changes(.Runs(.Narrow)))) }
+        })
+    }
+}
+
+/// Since when it works, or what broke it.
+priv fn main_head(mut v: ui.View<Msg>, s: App, main: MainInfo) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let name = s.main_name(main.repo)
+    let first = std.text.decode_char(name, 0)
+    let big = "${name[..first.len].upper()}${name[first.len..]}"
+    let at = since(loc, main.since, s.now, s.inbox.zone)
+    let words = match main.status {
+        .Healthy => if main.since > 0 { i18n.fmt(loc, .ChangesMainWorksSince, [("name", big), ("when", at)]) } else { i18n.fmt(loc, .ChangesMainWorks, [("name", big)]) }
+        .Broken => if main.since > 0 { i18n.fmt(loc, .ChangesMainBrokenSince, [("name", big), ("when", at)]) } else { i18n.fmt(loc, .ChangesMainBroken, [("name", big)]) }
+        .Checking => i18n.fmt(loc, .ChangesMainChecking, [("name", big)])
+        .Unknown => big
+    }
+    v.col("main/${main.repo}", ui.Box { gap: 8.0, pad: sides(10.0, 0.0) }) { v =>
+        seven.paragraph(mut v, "title", words, .DialogTitle, on.ink)
+        if s.changes.list is .Some(list) && list.changes.find_index({ x => x.id == main.broken_by }) is .Some(i) {
+            let change = list.changes[i]
+            seven.paragraph(mut v, "why", i18n.fmt(loc, if change.undone_by.len() > 0 { .ChangesMainBrokeUndone } else { .ChangesMainBroke }, [("title", change_title(change.title))]), .Message, on.second)
+            v.row("acts", ui.Box { pad: insets(0.0, 4.0, 0.0, 0.0) }) { v => seven.button(mut v, look, on, "see", i18n.t(loc, .ChangesMainSee), seven.Button { size: .Small }, .Some(.Changes(.Open(change.id.clone())))) }
+        }
+    }
+}
+
+priv fn run_line(mut v: ui.View<Msg>, s: App, info: RunInfo, places: bool, narrow: bool) {
+    let status = info.status()
+    let loc = s.locale
+    seven.run_record(mut v, s.look.own, "run/${info.id}", seven.RunRecord {
+        title: run_title(loc, info)
+        status
+        detail: run_words(loc, info, status)
+        place: if places { info.domain.clone() } else { "" }
+        took: if status is .Skipped { "" } else if info.finished_at is .Some(at) { lasted(at - info.started_at) } else { clock_of(s.now - info.started_at) }
+        time: when_came(info.started_at, s.now, s.inbox.zone)
+    }, narrow, .Changes(.Runs(.Open(info.id.clone()))))
+}
+
+/// What runs, or what went wrong. Of one that passed, its sign says enough.
+priv fn run_words(loc: i18n.Locale, info: RunInfo, status: seven.RunStatus) -> str {
+    let some = [x.name.clone() for x in info.workflows if status is .Passed | .Dry | .Running && !(x.status is .Skipped) || x.status == status]
+    if status is .Passed { return "" }
+    if status is .Skipped { return if some.len() == 0 { "" } else { i18n.t(loc, .ChangesRunNothing) } }
+    let words = std.text.join(some, ", ")
+    if status is .Failed { i18n.fmt(loc, .ChangesRunFailed, [("names", words)]) } else if status is .Stopped { i18n.fmt(loc, .ChangesRunStopped, [("names", words)]) } else { words }
+}
+
+/// A run that checked several changes, or one that isn't in the list.
+fn run_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let wide = std.f32.min(width - if width < 600.0 { 32.0 } else { 64.0 }, PROSE)
+    v.key(.Escape, ui.Mods {}, .Changes(.Page(.Main)))
+    v.stack("open", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.scroll("run/${s.changes.runs.open}", ui.Box { h: .Fill }) { v => v.col("center", ui.Box { align: .Center, pad: insets(0.0, 60.0, 0.0, 48.0) }) { v => v.col("in", ui.Box { w: .Fixed(wide), gap: 20.0 }) { v =>
+            let .Some(info) = s.run_info(s.changes.runs.open) else { return }
+            v.col("head", ui.Box { gap: 10.0 }) { v =>
+                seven.paragraph(mut v, "title", run_title(loc, info), .DialogTitle, on.ink)
+                v.row("facts", bar(20.0, 8.0)) { v =>
+                    seven.run_sign(mut v, look, on, "sign", info.status())
+                    seven.cut_words(mut v, "text", std.text.join([info.status().name(loc), clock_of((info.finished_at ?? s.now) - info.started_at), when(loc, info.started_at, s.now, s.inbox.zone), commits_of_run(loc, info)], " · "), .Body, on.second)
+                }
+            }
+            if s.changes.runs.stage == info.id { stage_card(mut v, s, info, i18n.t(loc, .ChangesChecksRunning), wide, .Changes(.Check(""))) }
+            // Each of the changes says more about itself.
+            let own: Vec<ChangeInfo> = if s.changes.list is .Some(list) { [x.clone() for x in list.changes if x.run == info.id] } else { [] }
+            if own.len() > 0 { v.col("changes", ui.Box {}) { v => for x in own { seven.change_lane(mut v, look, "change/${x.id}", seven.ChangeLane { title: change_title(x.title), face: .Some(s.face(x.author)), note: when_came(x.updated_at, s.now, s.inbox.zone) }, .Changes(.Open(x.id.clone()))) } } }
+            v.col("checks", ui.Box {}) { v => checks_table(mut v, s, wide) }
+            if s.changes.runs.detail is .Some(x) && x.info.id == info.id && x.changed.len() > 0 { paths_of(mut v, s, "changed", i18n.plural(loc, .ChangesFiles, x.changed.len()), x.changed) }
+        } } }
+        pane_bar(mut v, s, true, { v => seven.button(mut v, look, on, "back", i18n.t(loc, .ChangesRunRuns), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Back) }, .Some(.Changes(.Page(.Main)))) }, { _ =>
+        })
+    }
+}
+
+// -- The menu that narrows the runs -----------------------------------------------------------
+
+priv fn App.filters_runs(s: App) -> bool { s.changes.runs.files.len() + s.changes.runs.states.len() > 0 }
+
+/// Every workflow in the list, by its file and its name.
+priv fn App.flows(s: App) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if s.changes.runs.list is .Some(list) { for run in list.runs { for x in run.workflows { if !all.any({ y => y.0 == x.file }) { all.push((x.file.clone(), x.name.clone())) } } } }
+    all.sort_by({ a, b => a.1.cmp(b.1) })
+    all
+}
+
+priv fn App.flow_name(s: App, file: str) -> str {
+    let all = s.flows()
+    if all.find_index({ x => x.0 == file }) is .Some(at) { all[at].1.clone() } else { file.clone() }
+}
+
+/// The menu that narrows the history, below its button.
+pub fn runs_menu(mut v: ui.View<Msg>, s: App) {
+    let runs = s.changes.runs
+    if !runs.filtering || s.place != CHANGES || !(s.changes.page is .Main) { return }
+    let look = s.look.own
+    let area = s.page_area(v.vp())
+    seven.float_over(mut v, "runs-menu", area.x + area.w - SIDES - RUN_MENU, area.y + 44.0, .Changes(.Runs(.Narrow))) { v =>
+        seven.base(mut v, look, "base", RUN_MENU) { v =>
+            let base = v.scope_id()
+            let flows = s.flows()
+            seven.menu_label(mut v, look, i18n.t(s.locale, .ChangesRunWorkflow))
+            seven.menu_panel(mut v, look, "flows") { v => for i in 0..flows.len() { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", flows[i].1, seven.MenuItem { several: true, checked: has(runs.files, flows[i].0) }, .Some(.Changes(.Runs(.File(flows[i].0.clone()))))) } } }
+            seven.menu_label(mut v, look, i18n.t(s.locale, .ChangesColumnResult))
+            seven.menu_panel(mut v, look, "states") { v => for i in 0..RUN_STATES.len() { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", RUN_STATES[i].name(s.locale), seven.MenuItem { several: true, checked: runs.states.any({ x => x == RUN_STATES[i] }) }, .Some(.Changes(.Runs(.State(RUN_STATES[i]))))) } } }
+            let rows = [base.child("flows").index(i).child("row").child("press") for i in 0..flows.len()]
+            for i in 0..RUN_STATES.len() { rows.push(base.child("states").index(i).child("row").child("press")) }
+            seven.menu_keys(mut v, look, rows, 0) { id => .Focus(id) }
+        }
+    }
+}

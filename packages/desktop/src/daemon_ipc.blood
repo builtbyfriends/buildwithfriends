@@ -1,0 +1,682 @@
+/// Local Daemon IPC client talking to `packages/daemon` over loopback HTTP (`BWF_DAEMON_URL`,
+/// default `http://127.0.0.1:4210`) on a background worker so the UI thread never blocks.
+///
+/// Covers `GET /health`, `GET /sync/status`, and `POST /sync/catchup` (`docs/topology.html`).
+namespace desktop
+
+pub const DAEMON_URL: str = "http://127.0.0.1:4210"
+
+/// Connection phase of the local `bwf-daemon` process.
+@derive(Copy, Eq)
+pub enum DaemonLink {
+    Checking
+    Connected
+    Offline
+}
+
+/// Summary decoded from `GET /health`.
+@derive(Eq)
+pub struct DaemonHealth {
+    ok: bool = false
+    port: u64 = 0
+    db: str = ""
+    server_url: str = ""
+    account_id: str = ""
+}
+
+/// Ephemeral online presence per space decoded from `GET /sync/status`.
+@derive(Eq)
+pub struct DaemonPresence {
+    tenant_id: str
+    online_user_ids: Vec<str> = []
+}
+
+/// One active participant in a voice channel roster.
+@derive(Eq)
+pub struct DaemonVoiceParticipant {
+    user_id: str
+    name: str
+}
+
+/// Ephemeral voice roster per channel decoded from `GET /sync/status`.
+@derive(Eq)
+pub struct DaemonVoiceRoster {
+    tenant_id: str
+    channel_id: str
+    participants: Vec<DaemonVoiceParticipant> = []
+}
+
+/// A confirmed channel message decoded from `GET /sync/messages`.
+@derive(Eq)
+pub struct DaemonMessage {
+    id: str
+    channel_id: str
+    tenant_id: str
+    author_user_id: str
+    author_name: str
+    author_avatar_url: str = ""
+    body: str
+    client_message_id: str = ""
+    created_at: i64 = 0
+}
+
+/// Outcome decoded from `GET /sync/messages`.
+@derive(Eq)
+pub struct DaemonMessagesResult {
+    ok: bool = false
+    status: u64 = 0
+    verified: bool = false
+    revoked: bool = false
+    tenant_id: str = ""
+    channel_id: str = ""
+    messages: Vec<DaemonMessage> = []
+    error: str = ""
+}
+
+/// Outcome decoded from `POST /sync/send`.
+@derive(Eq)
+pub struct DaemonSendResult {
+    ok: bool = false
+    status: u64 = 0
+    revoked: bool = false
+    stale_rejected: bool = false
+    tenant_id: str = ""
+    channel_id: str = ""
+    message_id: str = ""
+    client_message_id: str = ""
+    error: str = ""
+}
+
+/// Aggregated SQLite multiplayer sync state decoded from `GET /sync/status`.
+@derive(Eq)
+pub struct DaemonSyncSummary {
+    ok: bool = false
+    server_url: str = ""
+    account_id: str = ""
+    hub_seq: u64 = 0
+    total_spaces: u64 = 0
+    verified_spaces: u64 = 0
+    cached_messages: u64 = 0
+    pending_sends: u64 = 0
+    presence: Vec<DaemonPresence> = []
+    voice_rosters: Vec<DaemonVoiceRoster> = []
+}
+
+/// Outcome decoded from `POST /sync/catchup`.
+@derive(Eq)
+pub struct DaemonCatchupResult {
+    ok: bool = false
+    verified_count: u64 = 0
+    inserted_messages: u64 = 0
+    deduplicated_messages: u64 = 0
+    error: str = ""
+}
+
+/// One command line tool on this computer (`claude`, `codex`, `agy`), as the tunnel reports it.
+@derive(Eq)
+pub struct DaemonCliProfile {
+    id: str
+    label: str
+    installed: bool = false
+    authenticated: bool = false
+}
+
+/// Full point-in-time snapshot fetched from the local daemon.
+@derive(Eq)
+pub struct DaemonSnapshot {
+    online: bool = false
+    health: Option<DaemonHealth> = .None
+    sync: Option<DaemonSyncSummary> = .None
+    error: str = ""
+}
+
+/// UI state for the local daemon connection, and SQLite sync summary.
+@derive(Eq)
+pub struct DaemonState {
+    url: str = DAEMON_URL
+    link: DaemonLink = .Checking
+    syncing: bool = false
+    health: Option<DaemonHealth> = .None
+    sync: Option<DaemonSyncSummary> = .None
+    last_catchup: Option<DaemonCatchupResult> = .None
+    error: str = ""
+}
+
+/// Background requests sent from the window loop to `daemon_worker`.
+@derive(Eq)
+pub enum DaemonAsk {
+    /// Polls `GET /health` and `GET /sync/status`.
+    Refresh
+    /// Runs `POST /sync/catchup` and then refreshes status.
+    Catchup { tenant_id: str = "" }
+    /// Optionally catches up and then fetches confirmed history via `GET /sync/messages`.
+    LoadChannelMessages { tenant_id: str, channel_id: str, catchup: bool = true }
+    /// Sends a message via `POST /sync/send` using a stable `client_message_id`.
+    SendMessage { tenant_id: str, channel_id: str, body: str, client_message_id: str }
+}
+
+/// Outcomes returned by `daemon_worker` via `Heard.Daemon`.
+@derive(Eq)
+pub enum DaemonNews {
+    Status { snapshot: DaemonSnapshot }
+    CaughtUp { result: DaemonCatchupResult, snapshot: DaemonSnapshot }
+    ChannelMessages { result: DaemonMessagesResult, snapshot: DaemonSnapshot }
+    MessageSent { result: DaemonSendResult, messages: Option<DaemonMessagesResult>, snapshot: DaemonSnapshot }
+}
+
+priv struct DaemonClient {
+    url: str
+}
+
+pub struct DaemonSendInput {
+    tenant_id: str
+    channel_id: str
+    body: str
+    client_message_id: str
+}
+
+/// Background worker that handles all local daemon loopback IPC off the UI thread.
+pub fn daemon_worker(base_url: str, requests: std.sync.Channel<DaemonAsk>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+    let client = DaemonClient { url: trim_daemon_url(base_url) }
+    let pending: Option<DaemonAsk> = .None
+    loop {
+        let ask = match std.mem.replace(mut pending, .None) {
+            .Some(next) => next
+            .None => requests.recv() ?? return
+        }
+        match move ask {
+            .Refresh => {
+                // Coalesce consecutive Refresh requests without dropping actionable messages.
+                while requests.try_recv() is .Ok(next) {
+                    if !(next is .Refresh) {
+                        pending = .Some(move next)
+                        break
+                    }
+                }
+                let snapshot = client.poll_all()
+                let _ = out.send(.Daemon { news: .Status { snapshot } })
+            }
+            .Catchup { tenant_id } => {
+                let result = client.catchup(tenant_id)
+                let snapshot = client.poll_all()
+                let _ = out.send(.Daemon { news: .CaughtUp { result, snapshot } })
+            }
+            .LoadChannelMessages { tenant_id, channel_id, catchup } => {
+                if catchup {
+                    let _ = client.catchup(tenant_id)
+                }
+                let result = client.get_messages(tenant_id, channel_id)
+                let snapshot = client.poll_all()
+                let _ = out.send(.Daemon { news: .ChannelMessages { result, snapshot } })
+            }
+            .SendMessage { tenant_id, channel_id, body, client_message_id } => {
+                let input = DaemonSendInput { tenant_id: tenant_id.clone(), channel_id: channel_id.clone(), body, client_message_id }
+                let result = client.send_message(input)
+                let messages: Option<DaemonMessagesResult> = if result.ok {
+                    .Some(client.get_messages(tenant_id, channel_id))
+                } else {
+                    .None
+                }
+                let snapshot = client.poll_all()
+                let _ = out.send(.Daemon { news: .MessageSent { result, messages, snapshot } })
+            }
+        }
+    }
+}
+
+/// Credentials and target server for the app-managed local `bwf-daemon` child process.
+@derive(Eq)
+pub struct DaemonSession {
+    server_url: str
+    account_id: str = ""
+    access_token: str = ""
+}
+
+/// The local daemon binary lies next to the app, in `../daemon/bwf-daemon`, or on `PATH`.
+pub fn daemon_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BWF_DAEMON_BIN") is .Some(path) && path.len() > 0 { return path }
+    let parts = (std.sys.Process.self_path() ?? "").split("/")
+    let _ = parts.pop() ?? ""
+    let near = "${std.text.join(parts, "/")}/bwf-daemon"
+    if std.sys.Fs.exists(near) ?? false { return near }
+    if std.sys.Fs.exists("../daemon/bwf-daemon") ?? false { return "../daemon/bwf-daemon" }
+    "bwf-daemon"
+}
+
+/// Captures the process environment once on startup (excluding keys managed per launch)
+/// so `daemon_supervisor` doesn't need `std.sys.Env`.
+pub fn daemon_base_env() -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = []
+    for one in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(one.key.view_of())
+        if name == "BWF_DAEMON_PORT" || name == "BWF_DAEMON_DB" || name == "BWF_SERVER_URL"
+            || name == "BWF_ACCOUNT_ID" || name == "BWF_ACCESS_TOKEN" { continue }
+        vars.push("${name}=${std.text.from_utf8_lossy(one.value.view_of())}")
+    }
+    vars
+}
+
+/// Keeps a local `bwf-daemon` child process running for the lifetime of the desktop app,
+/// restarting it whenever the signed-in account or access token changes, and stopping it on exit.
+pub fn daemon_supervisor(
+    program: str,
+    base_url: str,
+    daemon_dir: str,
+    base_env: Vec<str>,
+    initial: DaemonSession,
+    sessions: std.sync.Channel<DaemonSession>,
+    daemon_asks: std.sync.Channel<DaemonAsk>,
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let client = DaemonClient { url: trim_daemon_url(base_url) }
+    let current = initial.clone()
+    let external = client.get_health() is .Some(_)
+    let child: Option<std.sys.IoChild> = if !external {
+        let spawned = spawn_daemon(program, daemon_dir, base_env, current)
+        let (ready, kept) = wait_daemon_ready(client, move spawned)
+        if ready {
+            let _ = daemon_asks.send(.Refresh)
+            if current.access_token.len() > 0 { let _ = daemon_asks.send(.Catchup { tenant_id: "" }) }
+        }
+        move kept
+    } else {
+        .None
+    }
+    let crashes: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let latest: Option<DaemonSession> = .None
+        while sessions.try_recv() is .Ok(next) { latest = .Some(move next) }
+        if latest is .Some(next) && next != current {
+            current = move next
+            if !external {
+                stop_daemon(move child, client)
+                let spawned = spawn_daemon(program, daemon_dir, base_env, current)
+                let (ready, kept) = wait_daemon_ready(client, move spawned)
+                child = move kept
+                crashes = 0
+                if ready {
+                    let _ = daemon_asks.send(.Refresh)
+                    if current.access_token.len() > 0 { let _ = daemon_asks.send(.Catchup { tenant_id: "" }) }
+                }
+            }
+        }
+        if !external && crashes < 5 {
+            child = match move child {
+                .Some(running) => if (running.try_wait() ?? .None) is .Some(_) {
+                    (move running).abort()
+                    crashes += 1
+                    std.tasks.sleep(std.time.millis(1000)) ?? ()
+                    if !std.tasks.scope_cancelled() {
+                        let spawned = spawn_daemon(program, daemon_dir, base_env, current)
+                        let (ready, kept) = wait_daemon_ready(client, move spawned)
+                        if ready {
+                            crashes = 0
+                            let _ = daemon_asks.send(.Refresh)
+                        }
+                        move kept
+                    } else {
+                        .None
+                    }
+                } else {
+                    .Some(move running)
+                }
+                .None => .None
+            }
+        }
+        std.tasks.sleep(std.time.millis(200)) ?? break
+    }
+    if move child is .Some(running) {
+        (move running).abort()
+    }
+}
+
+priv fn spawn_daemon(
+    program: str,
+    daemon_dir: str,
+    base_env: Vec<str>,
+    session: DaemonSession,
+) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
+    let db_path = if daemon_dir.len() > 0 {
+        let _ = std.sys.Fs.make_dir_all(daemon_dir) ?? ()
+        "${daemon_dir}/bwf-daemon.sqlite"
+    } else {
+        "/tmp/bwf-daemon.sqlite"
+    }
+    let command = std.sys.command(program)
+    let vars = base_env.clone()
+    vars.push("BWF_DAEMON_PORT=4210")
+    vars.push("BWF_DAEMON_DB=${db_path}")
+    vars.push("BWF_SERVER_URL=${session.server_url}")
+    let account = if session.account_id.len() > 0 { session.account_id.clone() } else { "default" }
+    vars.push("BWF_ACCOUNT_ID=${account}")
+    vars.push("BWF_ACCESS_TOKEN=${session.access_token}")
+    command.env = .Some(move vars)
+    command.stdout = .Null
+    command.stderr = .Null
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    .Some(move child)
+}
+
+priv fn wait_daemon_ready(client: DaemonClient, move child: Option<std.sys.IoChild>) -> (bool, Option<std.sys.IoChild>) needs { std.sys.Process, std.tasks.Tasks } {
+    let .Some(running) = move child else { return (false, .None) }
+    for _ in 0..40 {
+        if std.tasks.scope_cancelled() { return (false, .Some(move running)) }
+        if client.get_health() is .Some(_) { return (true, .Some(move running)) }
+        if (running.try_wait() ?? .None) is .Some(_) {
+            (move running).abort()
+            return (false, .None)
+        }
+        std.tasks.sleep(std.time.millis(100)) ?? return (false, .Some(move running))
+    }
+    (client.get_health() is .Some(_), .Some(move running))
+}
+
+priv fn stop_daemon(move child: Option<std.sys.IoChild>, client: DaemonClient) needs { std.sys.Process, std.tasks.Tasks } {
+    if move child is .Some(running) {
+        (move running).abort()
+        for _ in 0..20 {
+            if std.tasks.scope_cancelled() { return }
+            if client.get_health() is .None { return }
+            std.tasks.sleep(std.time.millis(50)) ?? return
+        }
+    }
+}
+
+priv fn trim_daemon_url(url: str) -> str {
+    let out = std.text.trim(url)
+    if out.len() == 0 { return DAEMON_URL.clone() }
+    while out.ends_with("/") && out.len() > 1 {
+        out = out[..out.len() - 1].clone()
+    }
+    out
+}
+
+priv fn DaemonClient.poll_all(c: DaemonClient) -> DaemonSnapshot needs { std.sys.Process } {
+    let .Some(health) = c.get_health() else {
+        return DaemonSnapshot {
+            online: false
+            error: "Local daemon offline at ${c.url}"
+        }
+    }
+    let sync = c.get_sync_status()
+    DaemonSnapshot {
+        online: true
+        health: .Some(health)
+        sync
+        error: ""
+    }
+}
+
+priv struct DaemonRequest {
+    method: str = "GET"
+    path: str
+    body: str = ""
+}
+
+priv fn DaemonClient.get_health(c: DaemonClient) -> Option<DaemonHealth> needs { std.sys.Process } {
+    let ans = c.send(DaemonRequest { path: "/health" })?
+    if ans.status != 200 { return .None }
+    decode_daemon_health(ans.body)
+}
+
+priv fn DaemonClient.get_sync_status(c: DaemonClient) -> Option<DaemonSyncSummary> needs { std.sys.Process } {
+    let ans = c.send(DaemonRequest { path: "/sync/status" })?
+    if ans.status != 200 { return .None }
+    decode_daemon_sync_status(ans.body)
+}
+
+priv fn DaemonClient.catchup(c: DaemonClient, tenant_id: str = "") -> DaemonCatchupResult needs { std.sys.Process } {
+    let body = if tenant_id.len() > 0 { "{\"tenant_id\":${std.json.encode(tenant_id)}}" } else { "{}" }
+    let .Some(ans) = c.send(DaemonRequest { method: "POST", path: "/sync/catchup", body }) else {
+        return DaemonCatchupResult { ok: false, error: "Local daemon unreachable during sync." }
+    }
+    decode_daemon_catchup(ans.body) ?? DaemonCatchupResult {
+        ok: ans.status >= 200 && ans.status < 300
+        error: if ans.status >= 200 && ans.status < 300 { "" } else { "Sync catchup returned HTTP ${ans.status}" }
+    }
+}
+
+priv fn DaemonClient.get_messages(c: DaemonClient, tenant_id: str, channel_id: str) -> DaemonMessagesResult needs { std.sys.Process } {
+    let path = "/sync/messages?tenant_id=${escaped(tenant_id)}&channel_id=${escaped(channel_id)}"
+    let .Some(ans) = c.send(DaemonRequest { path }) else {
+        return DaemonMessagesResult {
+            ok: false
+            status: 503
+            tenant_id: tenant_id.clone()
+            channel_id: channel_id.clone()
+            error: "Local daemon unreachable."
+        }
+    }
+    decode_daemon_messages(ans.body, tenant_id, channel_id, ans.status) ?? DaemonMessagesResult {
+        ok: ans.status >= 200 && ans.status < 300
+        status: ans.status
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+        error: if ans.status >= 200 && ans.status < 300 { "" } else { "Loading messages failed (HTTP ${ans.status})." }
+    }
+}
+
+priv fn DaemonClient.send_message(c: DaemonClient, input: DaemonSendInput) -> DaemonSendResult needs { std.sys.Process } {
+    let payload = "{\"tenant_id\":${std.json.encode(input.tenant_id)},\"channel_id\":${std.json.encode(input.channel_id)},\"body\":${std.json.encode(input.body)},\"client_message_id\":${std.json.encode(input.client_message_id)}}"
+    let .Some(ans) = c.send(DaemonRequest { method: "POST", path: "/sync/send", body: payload }) else {
+        return DaemonSendResult {
+            ok: false
+            status: 503
+            tenant_id: input.tenant_id.clone()
+            channel_id: input.channel_id.clone()
+            client_message_id: input.client_message_id.clone()
+            error: "Local daemon unreachable."
+        }
+    }
+    decode_daemon_send(ans.body, input, ans.status) ?? DaemonSendResult {
+        ok: ans.status >= 200 && ans.status < 300
+        status: ans.status
+        tenant_id: input.tenant_id.clone()
+        channel_id: input.channel_id.clone()
+        client_message_id: input.client_message_id.clone()
+        error: if ans.status >= 200 && ans.status < 300 { "" } else { "Send failed (HTTP ${ans.status})." }
+    }
+}
+
+priv fn DaemonClient.send(c: DaemonClient, req: DaemonRequest) -> Option<Answer> needs { std.sys.Process } {
+    let lines: Vec<str> = [
+        "url = ${quoted("${c.url}${req.path}")}"
+        "request = ${quoted(req.method)}"
+    ]
+    if req.body.len() > 0 {
+        lines.push("header = \"Content-Type: application/json\"")
+        lines.push("data-raw = ${quoted(req.body)}")
+    }
+    let command = std.sys.command("curl")
+    for word in [
+        "-q"
+        "--silent"
+        "--include"
+        "--suppress-connect-headers"
+        "--noproxy"
+        "127.0.0.1,localhost"
+        "--proto"
+        "=http,https"
+        "--connect-timeout"
+        "3"
+        "--max-time"
+        "10"
+        "--max-filesize"
+        "1000000"
+        "--config"
+        "-"
+    ] {
+        std.sys.arg(mut command, word)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    child.write_all(std.bytes.of_str(std.text.join(lines, "\n"))) ?? {
+        (move child).abort()
+        return .None
+    }
+    let done = (move child).close() ?? return .None
+    answer_in(done.stdout)
+}
+
+pub fn decode_daemon_health(body: str) -> Option<DaemonHealth> {
+    let v = parsed(body)?
+    let ok = daemon_bool_at(v, ["ok"]) ?? false
+    if !ok { return .None }
+    .Some(DaemonHealth {
+        ok
+        port: daemon_u64_at(v, ["port"]) ?? 0
+        db: text_at(v, ["db"])
+        server_url: text_at(v, ["server_url"])
+        account_id: text_at(v, ["account_id"])
+    })
+}
+
+pub fn decode_daemon_sync_status(body: str) -> Option<DaemonSyncSummary> {
+    let v = parsed(body)?
+    let ok = daemon_bool_at(v, ["ok"]) ?? false
+    let spaces = list_at(v, ["spaces"])
+    let verified: u64 = 0
+    let cached: u64 = 0
+    for sp in spaces {
+        let is_ver = daemon_bool_at(sp, ["verified"]) ?? false
+        let is_rev = daemon_bool_at(sp, ["revoked"]) ?? false
+        if is_ver && !is_rev { verified += 1 }
+        cached += daemon_u64_at(sp, ["cached_messages"]) ?? 0
+    }
+    let pending = list_at(v, ["pending_sends"]).len()
+    let presence: Vec<DaemonPresence> = []
+    for item in list_at(v, ["presence"]) {
+        let tid = text_at(item, ["tenant_id"])
+        if tid.len() == 0 { continue }
+        let users: Vec<str> = []
+        for u in list_at(item, ["online_user_ids"]) {
+            if u.as_str() is .Some(uid) && uid.len() > 0 { users.push(uid.clone()) }
+        }
+        presence.push(DaemonPresence { tenant_id: tid, online_user_ids: users })
+    }
+    let voice_rosters: Vec<DaemonVoiceRoster> = []
+    for item in list_at(v, ["voice_rosters"]) {
+        let tid = text_at(item, ["tenant_id"])
+        let cid = text_at(item, ["channel_id"])
+        if tid.len() == 0 || cid.len() == 0 { continue }
+        let parts: Vec<DaemonVoiceParticipant> = []
+        for p in list_at(item, ["participants"]) {
+            let uid = text_at(p, ["user_id"])
+            let name = text_at(p, ["name"])
+            if uid.len() > 0 || name.len() > 0 {
+                parts.push(DaemonVoiceParticipant {
+                    user_id: if uid.len() > 0 { uid.clone() } else { name.clone() }
+                    name: if name.len() > 0 { name } else { uid }
+                })
+            }
+        }
+        voice_rosters.push(DaemonVoiceRoster { tenant_id: tid, channel_id: cid, participants: parts })
+    }
+    .Some(DaemonSyncSummary {
+        ok
+        server_url: text_at(v, ["server_url"])
+        account_id: text_at(v, ["account_id"])
+        hub_seq: daemon_u64_at(v, ["hub_cursor", "seq"]) ?? 0
+        total_spaces: spaces.len()
+        verified_spaces: verified
+        cached_messages: cached
+        pending_sends: pending
+        presence
+        voice_rosters
+    })
+}
+
+pub fn decode_daemon_messages(body: str, tenant_id: str, channel_id: str, status: u64) -> Option<DaemonMessagesResult> {
+    let v = parsed(body)?
+    let ok = daemon_bool_at(v, ["ok"]) ?? false
+    let messages: Vec<DaemonMessage> = []
+    for item in list_at(v, ["messages"]) {
+        let id = text_at(item, ["id"])
+        if id.len() == 0 { continue }
+        let msg_ch = text_at(item, ["channel_id"])
+        let msg_ten = text_at(item, ["tenant_id"])
+        let author_name = text_at(item, ["author_name"])
+        let author_id = text_at(item, ["author_user_id"])
+        messages.push(DaemonMessage {
+            id
+            channel_id: if msg_ch.len() > 0 { msg_ch } else { channel_id.clone() }
+            tenant_id: if msg_ten.len() > 0 { msg_ten } else { tenant_id.clone() }
+            author_user_id: author_id.clone()
+            author_name: if author_name.len() > 0 { author_name } else if author_id.len() > 0 { author_id } else { "Member" }
+            author_avatar_url: text_at(item, ["author_avatar_url"])
+            body: text_at(item, ["body"])
+            client_message_id: text_at(item, ["client_message_id"])
+            created_at: daemon_i64_at(item, ["created_at"]) ?? 0
+        })
+    }
+    .Some(DaemonMessagesResult {
+        ok
+        status: daemon_u64_at(v, ["status"]) ?? status
+        verified: daemon_bool_at(v, ["verified"]) ?? false
+        revoked: daemon_bool_at(v, ["revoked"]) ?? false
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+        messages
+        error: text_at(v, ["error"])
+    })
+}
+
+pub fn decode_daemon_send(body: str, input: DaemonSendInput, status: u64) -> Option<DaemonSendResult> {
+    let v = parsed(body)?
+    let ok = daemon_bool_at(v, ["ok"]) ?? false
+    let cid = text_at(v, ["client_message_id"])
+    .Some(DaemonSendResult {
+        ok
+        status: daemon_u64_at(v, ["status"]) ?? status
+        revoked: daemon_bool_at(v, ["revoked"]) ?? false
+        stale_rejected: daemon_bool_at(v, ["stale_rejected"]) ?? false
+        tenant_id: input.tenant_id.clone()
+        channel_id: input.channel_id.clone()
+        message_id: text_at(v, ["message_id"])
+        client_message_id: if cid.len() > 0 { cid } else { input.client_message_id.clone() }
+        error: text_at(v, ["error"])
+    })
+}
+
+pub fn decode_daemon_catchup(body: str) -> Option<DaemonCatchupResult> {
+    let v = parsed(body)?
+    let ok = daemon_bool_at(v, ["ok"]) ?? false
+    let verified = list_at(v, ["verified_spaces"]).len()
+    .Some(DaemonCatchupResult {
+        ok
+        verified_count: verified
+        inserted_messages: daemon_u64_at(v, ["inserted_messages"]) ?? 0
+        deduplicated_messages: daemon_u64_at(v, ["deduplicated_messages"]) ?? 0
+        error: text_at(v, ["error"])
+    })
+}
+
+priv fn daemon_bool_at(v: std.json.Value, names: [str]) -> Option<bool> {
+    if names.len() == 0 { return v.as_bool() }
+    match v.get_view(names[0]) {
+        .Some(next) => daemon_bool_at(next, names[1..])
+        .None => .None
+    }
+}
+
+priv fn daemon_u64_at(v: std.json.Value, names: [str]) -> Option<u64> {
+    if names.len() == 0 {
+        if v.as_u64() is .Some(n) { return .Some(n) }
+        if v.as_i64() is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+        return .None
+    }
+    match v.get_view(names[0]) {
+        .Some(next) => daemon_u64_at(next, names[1..])
+        .None => .None
+    }
+}
+
+priv fn daemon_i64_at(v: std.json.Value, names: [str]) -> Option<i64> {
+    if names.len() == 0 {
+        if v.as_i64() is .Some(n) { return .Some(n) }
+        if v.as_u64() is .Some(n) { return .Some(n.to_i64()) }
+        return .None
+    }
+    match v.get_view(names[0]) {
+        .Some(next) => daemon_i64_at(next, names[1..])
+        .None => .None
+    }
+}

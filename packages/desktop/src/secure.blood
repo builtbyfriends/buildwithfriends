@@ -1,0 +1,185 @@
+/// A connection to a server whose certificate and name the system checked. macOS has this built in, and its own
+/// `openssl` can't check a name. Elsewhere, and for certificates of `SSL_CERT_FILE`, it is `openssl s_client`.
+namespace desktop
+
+@derive(Copy) @repr(transparent)
+pub struct MacRef { priv raw: u64 }
+
+@target(os: "macos")
+pub shareable extern service MacStreams {
+    priv fn text(allocator: Option<MacRef>, bytes: [u8], encoding: u32, external: u8) -> Option<MacRef> = "CFStringCreateWithBytes"
+    priv fn pair(allocator: Option<MacRef>, host: MacRef, port: u32, mut reader: Option<MacRef>, mut writer: Option<MacRef>) = "CFStreamCreatePairWithSocketToHost"
+    priv fn set_reader(stream: MacRef, name: MacRef, value: MacRef) -> u8 = "CFReadStreamSetProperty"
+    priv fn set_writer(stream: MacRef, name: MacRef, value: MacRef) -> u8 = "CFWriteStreamSetProperty"
+    priv fn open_reader(stream: MacRef) -> u8 = "CFReadStreamOpen"
+    priv fn open_writer(stream: MacRef) -> u8 = "CFWriteStreamOpen"
+    priv fn status(stream: MacRef) -> i64 = "CFReadStreamGetStatus"
+    priv fn waiting(stream: MacRef) -> u8 = "CFReadStreamHasBytesAvailable"
+    priv fn read(stream: MacRef, mut into: [u8]) -> i64 = "CFReadStreamRead"
+    priv fn room(stream: MacRef) -> u8 = "CFWriteStreamCanAcceptBytes"
+    priv fn write(stream: MacRef, bytes: [u8]) -> i64 = "CFWriteStreamWrite"
+    priv fn close_reader(stream: MacRef) = "CFReadStreamClose"
+    priv fn close_writer(stream: MacRef) = "CFWriteStreamClose"
+    priv fn release(object: MacRef) = "CFRelease"
+}
+
+/// `kCFStringEncodingUTF8`.
+priv const UTF8: u32 = 0x0800_0100
+/// How long `Secure.read` waits for something to come.
+priv const PATIENCE: u64 = 80
+/// How long `Secure.write` waits for the server to take more.
+priv const WRITE_PATIENCE: u64 = 10_000_000_000
+priv const MAC_TICK: u64 = 10
+/// `kCFStreamStatusAtEnd`. Those after it are closed and failed.
+priv const MAC_ENDED: i64 = 5
+priv const MAC_READ: u64 = 16_384
+
+pub linear enum Secure {
+    Tool(std.sys.IoChild)
+    Mac { reader: MacRef, writer: MacRef }
+}
+
+/// The names of the settings of a stream are also their values.
+priv fn mac_text(value: str) -> Option<MacRef> needs { MacStreams } {
+    MacStreams.text(.None, std.bytes.of_str(value), UTF8, 0u8)
+}
+
+priv fn mac_secure(host: str, port: u32) -> Option<Secure> needs { MacStreams } {
+    let name = mac_text(host) ?? return .None
+    defer MacStreams.release(name)
+    let setting = mac_text("kCFStreamPropertySocketSecurityLevel") ?? return .None
+    defer MacStreams.release(setting)
+    let tls = mac_text("kCFStreamSocketSecurityLevelNegotiatedSSL") ?? return .None
+    defer MacStreams.release(tls)
+    let input: Option<MacRef> = .None
+    let output: Option<MacRef> = .None
+    MacStreams.pair(.None, name, port, mut input, mut output)
+    let reader = input ?? {
+        if output is .Some(x) { MacStreams.release(x) }
+        return .None
+    }
+    let writer = output ?? {
+        MacStreams.release(reader)
+        return .None
+    }
+    // Nothing may go out before both sides are set to TLS.
+    if MacStreams.set_reader(reader, setting, tls) == 0 || MacStreams.set_writer(writer, setting, tls) == 0 ||
+        MacStreams.open_reader(reader) == 0 || MacStreams.open_writer(writer) == 0 {
+        mac_close(reader, writer)
+        return .None
+    }
+    .Some(.Mac { reader, writer })
+}
+
+/// Path to a custom CA bundle from `SSL_CERT_FILE`, which only `openssl` reads.
+pub fn own_authority_file() -> str needs { std.sys.Env } { std.sys.Env.var("SSL_CERT_FILE") ?? "" }
+
+/// `address` is `host:port`.
+pub fn Secure.connect(host: str, address: str, ca_file: str) -> Option<Secure> needs { MacStreams, std.sys.Process } {
+    let own_authority = ca_file.len() > 0
+    match std.os.target() {
+        .MacOs => if !own_authority {
+            let port = std.text.parse_u64(address[host.len() + 1..]) ?? return .None
+            if port == 0 || port > 65_535 { return .None }
+            return mac_secure(host, port.to_u32())
+        }
+        _ => ()
+    }
+    let cmd = std.sys.command("openssl")
+    let is_mac = match std.os.target() { .MacOs => true, _ => false }
+    for word in ["s_client", "-quiet", "-verify_return_error"] { std.sys.arg(mut cmd, word) }
+    // macOS ships LibreSSL, which ignores SSL_CERT_FILE in s_client and rejects -verify_hostname.
+    if own_authority {
+        std.sys.arg(mut cmd, "-CAfile")
+        std.sys.arg(mut cmd, ca_file)
+    }
+    if !is_mac {
+        let check = if host == "127.0.0.1" { "-verify_ip" } else { "-verify_hostname" }
+        std.sys.arg(mut cmd, check)
+        std.sys.arg(mut cmd, host)
+    }
+    for word in ["-servername", host.clone(), "-connect", address.clone()] { std.sys.arg(mut cmd, word) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    .Some(.Tool(move child))
+}
+
+priv fn mac_write(reader: MacRef, writer: MacRef, bytes: [u8]) -> bool needs { MacStreams, std.sys.Clock } {
+    let at = 0u64
+    let clock = std.time.Timer.start()
+    let moved = 0u64
+    while at < bytes.len() {
+        // A write without room would block, also while the connection opens.
+        if MacStreams.room(writer) == 0 {
+            if clock.elapsed_ns() - moved >= WRITE_PATIENCE || MacStreams.status(reader) >= MAC_ENDED { return false }
+            std.time.sleep(std.time.millis(MAC_TICK.to_i64()))
+            continue
+        }
+        let n = MacStreams.write(writer, bytes[at..])
+        if n <= 0 { return false }
+        at += n.to_u64()
+        moved = clock.elapsed_ns()
+    }
+    true
+}
+
+priv fn mac_read(reader: MacRef, mut buf: std.bytes.Bytes) -> bool needs { MacStreams, std.sys.Clock } {
+    for _ in 0..PATIENCE / MAC_TICK {
+        if MacStreams.waiting(reader) != 0 {
+            let from = buf.len()
+            buf.resize(from + MAC_READ, 0u8)
+            let n = MacStreams.read(reader, mut buf.slice_mut(from, from + MAC_READ))
+            buf.truncate(from + if n > 0 { n.to_u64() } else { 0 })
+            return n > 0
+        }
+        if MacStreams.status(reader) >= MAC_ENDED { return false }
+        std.time.sleep(std.time.millis(MAC_TICK.to_i64()))
+    }
+    true
+}
+
+priv fn mac_close(reader: MacRef, writer: MacRef) needs { MacStreams } {
+    MacStreams.close_reader(reader)
+    MacStreams.close_writer(writer)
+    MacStreams.release(reader)
+    MacStreams.release(writer)
+}
+
+/// False once the connection is gone.
+pub fn Secure.write(mut line: Secure, bytes: [u8]) -> bool needs { MacStreams, std.sys.Clock } {
+    match move line {
+        .Tool(child) => {
+            let sent = (try child.write_all(bytes)) is .Ok(_)
+            line = .Tool(move child)
+            sent
+        }
+        .Mac { reader, writer } => {
+            line = .Mac { reader, writer }
+            match std.os.target() { .MacOs => mac_write(reader, writer, bytes), _ => false }
+        }
+    }
+}
+
+/// Adds what came to `buf`, which stays as it is when nothing comes for a moment. False once the connection is gone.
+pub fn Secure.read(mut line: Secure, mut buf: std.bytes.Bytes) -> bool needs { MacStreams, std.sys.Clock } {
+    match move line {
+        .Tool(child) => {
+            let came = try child.read_stdout_within(mut buf, PATIENCE * 1_000_000)
+            line = .Tool(move child)
+            match came {
+                .Ok(n) => n > 0
+                .Err(std.sys.IoError { kind, .. }) => kind is .TimedOut
+            }
+        }
+        .Mac { reader, writer } => {
+            line = .Mac { reader, writer }
+            match std.os.target() { .MacOs => mac_read(reader, mut buf), _ => false }
+        }
+    }
+}
+
+pub fn Secure.close(move line: Secure) needs { MacStreams, std.sys.Process } {
+    match move line {
+        .Tool(child) => { (move child).abort() }
+        .Mac { reader, writer } => match std.os.target() { .MacOs => mac_close(reader, writer), _ => () }
+    }
+}

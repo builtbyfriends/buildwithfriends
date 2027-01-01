@@ -1,0 +1,693 @@
+namespace voice_gateway.gateway
+
+/// Handles `Identify` (new HS256 JWT auth or durable `resume_token` recovery).
+pub fn Core.handle_identify(
+    mut core: Core,
+    session_id: u64,
+    shard_idx: u64,
+    payload: voice.proto.IdentifyPayload,
+    now_ms: u64,
+    now_secs: i64,
+) -> voice.proto.SignalFrame fails { GatewayError } {
+    // Path A: Durable session resume via resume_token (survives transient drops & gateway restarts).
+    if !payload.resume_token.is_empty() {
+        let .Some(entry) = core.resume_index.get_view(payload.resume_token) else {
+            core.resumes_rejected = core.resumes_rejected + 1u64
+            fail GatewayError.InvalidResumeToken
+        }
+        let room_key = entry.room_key.clone()
+        let participant_id = entry.participant_id.clone()
+        let .Some(room) = core.rooms.remove(room_key) else {
+            core.resumes_rejected = core.resumes_rejected + 1u64
+            fail GatewayError.InvalidResumeToken
+        }
+        if room.tenant_id != payload.tenant_id || room.channel_id != payload.channel_id {
+            core.rooms.insert(room_key, move room)
+            core.resumes_rejected = core.resumes_rejected + 1u64
+            fail GatewayError.InvalidResumeToken
+        }
+        let .Some(member) = room.members.remove(participant_id) else {
+            core.rooms.insert(room_key, move room)
+            core.resumes_rejected = core.resumes_rejected + 1u64
+            fail GatewayError.InvalidResumeToken
+        }
+
+        let ssrc = member.ssrc
+        let rtok = member.resume_token.clone()
+        let sfu_ep = room.sfu_endpoint.clone()
+        let dave_ep = room.dave_epoch
+        let media_key = room.media_key.clone()
+        let updated_member = DurableMember {
+            participant_id: member.participant_id,
+            tenant_id: member.tenant_id,
+            channel_id: member.channel_id,
+            role: member.role,
+            ssrc,
+            resume_token: rtok.clone(),
+            home_node_id: core.config.node_id.clone(),
+            dave_epoch: dave_ep,
+            connected: true,
+            active_session_id: session_id,
+            last_seen_ms: now_ms,
+            push_to_address: member.push_to_address,
+            is_ai: member.is_ai,
+        }
+        let roster_ep = room.roster_epoch
+        room.members.insert(participant_id.clone(), move updated_member)
+        core.rooms.insert(room_key.clone(), move room)
+
+        let ufrag = gateway_media_credential(core, room_key, ssrc, now_secs)
+        core.sessions.insert(
+            session_id,
+            SessionBinding {
+                session_id,
+                shard_idx,
+                room_key,
+                participant_id,
+                ssrc,
+            },
+        )
+        core.resumes_succeeded = core.resumes_succeeded + 1u64
+
+        let seq = core.next_seq
+        core.next_seq = core.next_seq + 1u64
+        return voice.proto.new_signal_frame(
+            seq,
+            .Ready(voice.proto.ReadyPayload {
+                ssrc,
+                ice_ufrag: ufrag,
+                ice_pwd: "pwd_rsm_${ssrc}_$seq",
+                sfu_endpoint: sfu_ep,
+                resume_token: rtok,
+                heartbeat_interval_ms: core.config.heartbeat_interval_ms,
+                dave_epoch: dave_ep,
+                roster_epoch: roster_ep,
+                turn_url: core.config.turn_url.clone(),
+                media_key,
+            }),
+        )
+    }
+
+    // Path B: Fresh join — verify edge-gateway HS256 JWT matching tenantID + channelID.
+    let claims = try {
+        voice_gateway.token.verify_edge_voice_token(voice_gateway.token.VerifyTokenInput {
+            token: payload.token.clone(),
+            secret: core.config.jwt_secret.clone(),
+            expected_tenant_id: payload.tenant_id.clone(),
+            expected_channel_id: payload.channel_id.clone(),
+            now_secs,
+        })?
+    } catch {
+        err => {
+            core.tokens_rejected = core.tokens_rejected + 1u64
+            fail GatewayError.AuthFailed { reason: std.text.show<voice_gateway.token.TokenError>(err) }
+        }
+    }
+    core.tokens_verified = core.tokens_verified + 1u64
+
+    let room_key = "${claims.tenantID}:${claims.channelID}"
+    if !payload.participant_id.is_empty() && payload.participant_id != claims.sub {
+        core.tokens_rejected = core.tokens_rejected + 1u64
+        fail GatewayError.AuthFailed { reason: "ParticipantMismatch" }
+    }
+    let participant_id = claims.sub.clone()
+
+    let room = match core.rooms.remove(room_key) {
+        .Some(existing) => move existing,
+        .None => {
+            let .Some(sfu) = pick_healthy_sfu(core.sfus) else {
+                fail GatewayError.NoHealthySfu
+            }
+            DurableRoom {
+                room_key: room_key.clone(),
+                tenant_id: claims.tenantID.clone(),
+                channel_id: claims.channelID.clone(),
+                sfu_id: sfu.sfu_id,
+                sfu_endpoint: sfu.endpoint,
+                migration_id: 0u64,
+                dave_epoch: 1u32,
+                roster_epoch: 1u64,
+                floor_state: .Idle,
+                floor_holder_ssrc: 0u32,
+                floor_holder_id: "",
+                ai_raised_hand: false,
+                media_key: gateway_new_room_key(core, room_key, now_ms),
+                members: Map.new<str, DurableMember>(),
+            }
+        },
+    }
+
+    // A fresh join starts counting its packets again. The SSRC is part of the nonce, so it has to be
+    // a new one, or two packets would be encrypted with the same key and nonce.
+    if room.members.remove(participant_id) is .Some(prev) {
+        let _ = core.resume_index.remove(prev.resume_token)
+    }
+    let ssrc = core.next_ssrc
+    core.next_ssrc = core.next_ssrc + 1u32
+
+    let seq = core.next_seq
+    core.next_seq = core.next_seq + 1u64
+    // Resuming skips the edge-gateway token, so this must not be guessable from the public ids in it.
+    let rtok_body = "rsm_${ssrc}_${seq}_${now_ms}_${room_key}"
+    let rtok_mac = std.crypto.hmac_sha256(std.bytes.of_str(core.config.jwt_secret), std.bytes.of_str(rtok_body))
+    let rtok = "$rtok_body.${std.enc.base64_str(rtok_mac, std.enc.Base64.UrlNoPad)}"
+    let sfu_ep = room.sfu_endpoint.clone()
+    let dave_ep = room.dave_epoch
+    let roster_ep = room.roster_epoch
+    let media_key = room.media_key.clone()
+
+    room.members.insert(
+        participant_id.clone(),
+        DurableMember {
+            participant_id: participant_id.clone(),
+            tenant_id: claims.tenantID,
+            channel_id: claims.channelID,
+            role: claims.role,
+            ssrc,
+            resume_token: rtok.clone(),
+            home_node_id: core.config.node_id.clone(),
+            dave_epoch: dave_ep,
+            connected: true,
+            active_session_id: session_id,
+            last_seen_ms: now_ms,
+            push_to_address: false,
+            is_ai: false,
+        },
+    )
+    core.rooms.insert(room_key.clone(), move room)
+    core.resume_index.insert(
+        rtok.clone(),
+        ResumeEntry {
+            room_key: room_key.clone(),
+            participant_id: participant_id.clone(),
+        },
+    )
+    let ufrag = gateway_media_credential(core, room_key, ssrc, now_secs)
+    core.sessions.insert(
+        session_id,
+        SessionBinding {
+            session_id,
+            shard_idx,
+            room_key,
+            participant_id,
+            ssrc,
+        },
+    )
+
+    voice.proto.new_signal_frame(
+        seq,
+        .Ready(voice.proto.ReadyPayload {
+            ssrc,
+            ice_ufrag: ufrag,
+            ice_pwd: "pwd_${ssrc}_$seq",
+            sfu_endpoint: sfu_ep,
+            resume_token: rtok,
+            heartbeat_interval_ms: core.config.heartbeat_interval_ms,
+            dave_epoch: dave_ep,
+            roster_epoch: roster_ep,
+            turn_url: core.config.turn_url.clone(),
+            media_key,
+        }),
+    )
+}
+
+@derive(Eq, Show)
+priv enum SocialSyncOp {
+    PushToAddress {
+        tenant_id: str
+        channel_id: str
+        expected_epoch: u64
+        user_id: str
+        active: bool
+    }
+    FloorState {
+        tenant_id: str
+        channel_id: str
+        expected_epoch: u64
+        floor_state: str
+        holder_user_id: str
+        holder_ssrc: u32
+    }
+    DaveEpoch {
+        tenant_id: str
+        channel_id: str
+        expected_epoch: u64
+        dave_epoch: u32
+    }
+    AiThought {
+        tenant_id: str
+        channel_id: str
+        ai_id: str
+        turn_epoch: u64
+        turn_id: u64
+        thought_text: str
+        confidence_permille: u16
+        timestamp_ms: u64
+    }
+    AiRaiseHand {
+        tenant_id: str
+        channel_id: str
+        ai_id: str
+        turn_epoch: u64
+        topic: str
+        confidence_permille: u16
+        raised: bool
+        timestamp_ms: u64
+    }
+    AiBargeIn {
+        tenant_id: str
+        channel_id: str
+        phase: str
+        speaker_ssrc: u32
+        ai_ssrc: u32
+        turn_epoch: u64
+        turn_id: u64
+    }
+    AiInterrupt {
+        tenant_id: str
+        channel_id: str
+        speaker_ssrc: u32
+        turn_epoch: u64
+    }
+}
+
+priv fn gateway_handle_signal_frame_with_sync(
+    mut core: Core,
+    session_id: u64,
+    move frame: voice.proto.SignalFrame,
+    now_ms: u64,
+) -> (Vec<u64>, Option<SocialSyncOp>) {
+    let wake_shards: Vec<u64> = []
+    let sync_op: Option<SocialSyncOp> = .None
+    let .Some(binding_view) = core.sessions.get_view(session_id) else {
+        return (wake_shards, sync_op)
+    }
+    let room_key = binding_view.room_key.clone()
+    let participant_id = binding_view.participant_id.clone()
+    let ssrc = binding_view.ssrc
+    let self_shard = binding_view.shard_idx
+
+    let tenant_id = ""
+    let channel_id = ""
+    let current_epoch: u64 = 1u64
+
+    // Touch member liveness timestamp and read room identity/epoch.
+    if core.rooms.remove(room_key) is .Some(room) {
+        tenant_id = room.tenant_id.clone()
+        channel_id = room.channel_id.clone()
+        current_epoch = room.roster_epoch
+        if room.members.remove(participant_id) is .Some(m) {
+            let updated = DurableMember {
+                participant_id: m.participant_id,
+                tenant_id: m.tenant_id,
+                channel_id: m.channel_id,
+                role: m.role,
+                ssrc: m.ssrc,
+                resume_token: m.resume_token,
+                home_node_id: m.home_node_id,
+                dave_epoch: m.dave_epoch,
+                connected: m.connected,
+                active_session_id: m.active_session_id,
+                last_seen_ms: now_ms,
+                push_to_address: m.push_to_address,
+                is_ai: m.is_ai,
+            }
+            room.members.insert(participant_id.clone(), move updated)
+        }
+        core.rooms.insert(room_key.clone(), move room)
+    }
+
+    match move frame.payload {
+        .Heartbeat(hb) => {
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let ack = voice.proto.new_signal_frame(
+                seq,
+                .HeartbeatAck(voice.proto.HeartbeatAckPayload {
+                    nonce: hb.nonce,
+                    echoed_at_ms: hb.sent_at_ms,
+                }),
+            )
+            let wire = voice.proto.encode_signal_frame(ack)
+            let _ = enqueue_for_session(mut core, session_id, .Critical, wire)
+            core.heartbeats_acked = core.heartbeats_acked + 1u64
+            wake_shards.push(self_shard)
+        },
+        .Speaking(sp) => {
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .Speaking(voice.proto.SpeakingPayload { participant_id, ssrc, ..sp }))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .AiJoin(aj) => {
+            if core.rooms.remove(room_key) is .Some(room) {
+                if room.members.remove(participant_id) is .Some(m) {
+                    let updated_ai = DurableMember {
+                        participant_id: m.participant_id,
+                        tenant_id: m.tenant_id,
+                        channel_id: m.channel_id,
+                        role: m.role,
+                        ssrc: m.ssrc,
+                        resume_token: m.resume_token,
+                        home_node_id: m.home_node_id,
+                        dave_epoch: m.dave_epoch,
+                        connected: m.connected,
+                        active_session_id: m.active_session_id,
+                        last_seen_ms: m.last_seen_ms,
+                        push_to_address: m.push_to_address,
+                        is_ai: true,
+                    }
+                    room.members.insert(participant_id.clone(), move updated_ai)
+                }
+                core.rooms.insert(room_key.clone(), move room)
+            }
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .AiJoin(aj))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .AiInterrupt(ai) => {
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            sync_op = .Some(.AiInterrupt {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                speaker_ssrc: ai.interrupted_by_ssrc,
+                turn_epoch: current_epoch,
+            })
+            let out_frame = voice.proto.new_signal_frame(seq, .AiInterrupt(ai))
+            let woken = fanout_to_room(mut core, room_key, 0u64, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .AiSpeculativeBargeIn(sb) => {
+            if core.rooms.remove(room_key) is .Some(room) {
+                let next_floor = match sb.phase {
+                    .PauseDuck => voice.proto.FloorState.SpeculativeDuck,
+                    .Confirm => voice.proto.FloorState.HumanSpeaking,
+                    .Resume => voice.proto.FloorState.AiSpeaking,
+                }
+                let next_holder = match sb.phase {
+                    .Confirm => sb.speaker_ssrc,
+                    .Resume => sb.ai_ssrc,
+                    .PauseDuck => room.floor_holder_ssrc,
+                }
+                let updated_room = DurableRoom {
+                    room_key: room.room_key,
+                    tenant_id: room.tenant_id,
+                    channel_id: room.channel_id,
+                    sfu_id: room.sfu_id,
+                    sfu_endpoint: room.sfu_endpoint,
+                    migration_id: room.migration_id,
+                    dave_epoch: room.dave_epoch,
+                    roster_epoch: room.roster_epoch,
+                    floor_state: next_floor,
+                    floor_holder_ssrc: next_holder,
+                    floor_holder_id: room.floor_holder_id,
+                    ai_raised_hand: room.ai_raised_hand,
+                    media_key: room.media_key,
+                    members: room.members,
+                }
+                core.rooms.insert(room_key.clone(), move updated_room)
+            }
+            sync_op = .Some(.AiBargeIn {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                phase: barge_phase_to_str(sb.phase),
+                speaker_ssrc: sb.speaker_ssrc,
+                ai_ssrc: sb.ai_ssrc,
+                turn_epoch: sb.turn_epoch,
+                turn_id: sb.turn_id,
+            })
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .AiSpeculativeBargeIn(sb))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .AiInnerThought(it) => {
+            sync_op = .Some(.AiThought {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                ai_id: it.ai_id.clone(),
+                turn_epoch: it.turn_epoch,
+                turn_id: it.turn_id,
+                thought_text: it.thought_text.clone(),
+                confidence_permille: it.confidence_permille,
+                timestamp_ms: it.timestamp_ms,
+            })
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .AiInnerThought(it))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .AiRaiseHand(rh) => {
+            if core.rooms.remove(room_key) is .Some(room) {
+                let updated_room = DurableRoom {
+                    room_key: room.room_key,
+                    tenant_id: room.tenant_id,
+                    channel_id: room.channel_id,
+                    sfu_id: room.sfu_id,
+                    sfu_endpoint: room.sfu_endpoint,
+                    migration_id: room.migration_id,
+                    dave_epoch: room.dave_epoch,
+                    roster_epoch: room.roster_epoch,
+                    floor_state: room.floor_state,
+                    floor_holder_ssrc: room.floor_holder_ssrc,
+                    floor_holder_id: room.floor_holder_id,
+                    ai_raised_hand: rh.raised,
+                    media_key: room.media_key,
+                    members: room.members,
+                }
+                core.rooms.insert(room_key.clone(), move updated_room)
+            }
+            sync_op = .Some(.AiRaiseHand {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                ai_id: rh.ai_id.clone(),
+                turn_epoch: rh.turn_epoch,
+                topic: rh.topic.clone(),
+                confidence_permille: rh.confidence_permille,
+                raised: rh.raised,
+                timestamp_ms: rh.timestamp_ms,
+            })
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .AiRaiseHand(rh))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .PushToAddress(pta) => {
+            let target_uid = if !pta.participant_id.is_empty() {
+                pta.participant_id.clone()
+            } else {
+                participant_id.clone()
+            }
+            if core.rooms.remove(room_key) is .Some(room) {
+                if room.members.remove(target_uid) is .Some(m) {
+                    let updated_pta = DurableMember {
+                        participant_id: m.participant_id,
+                        tenant_id: m.tenant_id,
+                        channel_id: m.channel_id,
+                        role: m.role,
+                        ssrc: m.ssrc,
+                        resume_token: m.resume_token,
+                        home_node_id: m.home_node_id,
+                        dave_epoch: m.dave_epoch,
+                        connected: m.connected,
+                        active_session_id: m.active_session_id,
+                        last_seen_ms: m.last_seen_ms,
+                        push_to_address: pta.active,
+                        is_ai: m.is_ai,
+                    }
+                    room.members.insert(target_uid.clone(), move updated_pta)
+                }
+                core.rooms.insert(room_key.clone(), move room)
+            }
+            sync_op = .Some(.PushToAddress {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                expected_epoch: current_epoch,
+                user_id: target_uid,
+                active: pta.active,
+            })
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .PushToAddress(pta))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .FloorStateUpdate(fsu) => {
+            let target_epoch = if fsu.epoch > 0u64 { fsu.epoch } else { current_epoch }
+            if core.rooms.remove(room_key) is .Some(room) {
+                let updated_room = DurableRoom {
+                    room_key: room.room_key,
+                    tenant_id: room.tenant_id,
+                    channel_id: room.channel_id,
+                    sfu_id: room.sfu_id,
+                    sfu_endpoint: room.sfu_endpoint,
+                    migration_id: room.migration_id,
+                    dave_epoch: room.dave_epoch,
+                    roster_epoch: room.roster_epoch,
+                    floor_state: fsu.state,
+                    floor_holder_ssrc: fsu.holder_ssrc,
+                    floor_holder_id: fsu.holder_id.clone(),
+                    ai_raised_hand: fsu.ai_raised_hand,
+                    media_key: room.media_key,
+                    members: room.members,
+                }
+                core.rooms.insert(room_key.clone(), move updated_room)
+            }
+            sync_op = .Some(.FloorState {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                expected_epoch: target_epoch,
+                floor_state: floor_state_to_str(fsu.state),
+                holder_user_id: fsu.holder_id.clone(),
+                holder_ssrc: fsu.holder_ssrc,
+            })
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .FloorStateUpdate(fsu))
+            let woken = fanout_to_room(mut core, room_key, 0u64, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .DaveCommit(dc) => {
+            let next_epoch = dc.epoch
+            if core.rooms.remove(room_key) is .Some(room) {
+                let updated_room = DurableRoom {
+                    room_key: room.room_key,
+                    tenant_id: room.tenant_id,
+                    channel_id: room.channel_id,
+                    sfu_id: room.sfu_id,
+                    sfu_endpoint: room.sfu_endpoint,
+                    migration_id: room.migration_id,
+                    dave_epoch: next_epoch,
+                    roster_epoch: room.roster_epoch,
+                    floor_state: room.floor_state,
+                    floor_holder_ssrc: room.floor_holder_ssrc,
+                    floor_holder_id: room.floor_holder_id,
+                    ai_raised_hand: room.ai_raised_hand,
+                    media_key: room.media_key,
+                    members: room.members,
+                }
+                core.rooms.insert(room_key.clone(), move updated_room)
+            }
+            sync_op = .Some(.DaveEpoch {
+                tenant_id: tenant_id.clone(),
+                channel_id: channel_id.clone(),
+                expected_epoch: current_epoch,
+                dave_epoch: next_epoch,
+            })
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .DaveCommit(dc))
+            let woken = fanout_to_room(mut core, room_key, 0u64, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .DaveKeyPackage(dk) => {
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .DaveKeyPackage(dk))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .DaveWelcome(dw) => {
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .DaveWelcome(dw))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        .DaveEpochReady(dr) => {
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let out_frame = voice.proto.new_signal_frame(seq, .DaveEpochReady(dr))
+            let woken = fanout_to_room(mut core, room_key, session_id, out_frame)
+            for s in woken {
+                wake_shards.push(s)
+            }
+        },
+        _ => {},
+    }
+
+    (wake_shards, sync_op)
+}
+
+/// Processes a decoded post-Identify signaling frame and returns any shard indices that must be woken.
+pub fn Core.handle_signal_frame(
+    mut core: Core,
+    session_id: u64,
+    move frame: voice.proto.SignalFrame,
+    now_ms: u64,
+) -> Vec<u64> {
+    let pair = gateway_handle_signal_frame_with_sync(mut core, session_id, move frame, now_ms)
+    pair.0
+}
+
+priv fn fanout_to_room(
+    mut core: Core,
+    room_key: str,
+    exclude_session_id: u64,
+    frame: voice.proto.SignalFrame,
+) -> Vec<u64> {
+    let recipients: Vec<voice_gateway.fanout.RecipientTarget> = []
+    if core.rooms.get_view(room_key) is .Some(room) {
+        for mk in room.members.keys_view() {
+            if room.members.get_view(mk) is .Some(m) {
+                if m.connected && m.active_session_id > 0u64 && m.active_session_id != exclude_session_id {
+                    recipients.push(voice_gateway.fanout.RecipientTarget {
+                        session_id: m.active_session_id,
+                        node_id: m.home_node_id.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    if recipients.is_empty() {
+        return []
+    }
+
+    let plan = voice_gateway.fanout.plan_batch_fanout(core.config.node_id, recipients, frame)
+    core.batches_dispatched = core.batches_dispatched + plan.batches.len()
+    core.serializations_saved = core.serializations_saved + plan.serializations_saved
+
+    let woken_shards: Vec<u64> = []
+    for batch in plan.batches {
+        if batch.is_local {
+            for sid in batch.session_ids {
+                if enqueue_for_session(mut core, sid, batch.priority, batch.wire_json) is .Some(sh) {
+                    if !woken_shards.contains(sh) {
+                        woken_shards.push(sh)
+                    }
+                }
+            }
+        }
+    }
+    woken_shards
+}

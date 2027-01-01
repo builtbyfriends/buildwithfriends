@@ -1,0 +1,108 @@
+/// Issues on a board.
+namespace seven
+
+/// How wide a column is, and how far it is to the next one.
+pub const ISSUE_COLUMN: f32 = 288.0
+pub const ISSUE_COLUMNS_GAP: f32 = 8.0
+pub const HIDDEN_WIDTH: f32 = 184.0
+/// Between two cards.
+pub const ISSUE_CARDS_GAP: f32 = 4.0
+
+/// A column, as high as its place. With `lit` something is held over it that it takes as a whole.
+@inline
+pub fn issue_column<Msg>(mut v: ui.View<Msg>, look: Look, key: str, lit: bool, head: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(if lit { ui.Color.over_srgb(look.tray.fill, look.tone(.Blue).mark, 0.08) } else { look.tray.fill }), radius: look.round(BASE_RADIUS), border_w: HAIRLINE, border: .Some(if lit { look.tone(.Blue).mark } else { look.tray_line }) })
+    v.col(key, ui.Box { style, w: .Fixed(ISSUE_COLUMN), h: .Fill }) { v =>
+        head(mut v)
+        v.scroll("cards", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { gap: ISSUE_CARDS_GAP, pad: insets(4.0, 0.0, 4.0, 4.0) }) { v => body(mut v) } }
+    }
+}
+
+/// `drag` gets how it is held, also when it is let go where it was, because `ui` sends no click from what can be dragged.
+/// Three lines: what it is called and who has it, its title, and its labels with where the work is.
+pub fn issue_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: IssueFace, stand: IssueStand, act: |IssuePart| -> Msg, drag: |ui.DragEvent| -> Option<Msg>) {
+    let on = look.card
+    let ground = issue_ground(look, stand)
+    let fill = if ground.a > 0.0 { ground } else { on.fill }
+    v.stack(key, ui.Box {}) { v =>
+        let whole = v.scope_id()
+        let line = if stand.here || stand.picked { look.tone(.Blue).mark } else { look.card_edge }
+        press_flat(mut v, look, "${face.id} ${face.title}", Press { fill, hover: fill, pressed: fill, line, line_width: if stand.here || stand.picked { 1.0 } else { HAIRLINE }, radius: PANEL_RADIUS, shadow: look.card_shadow, ring: ui.Color.clear() }, .Some(act(.Whole)))
+        v.on_drag { ev => drag(ev) }
+        v.describe(if stand.picked || stand.here { ui.SELECTED } else { 0u8 }, "")
+        v.col("in", ui.Box { gap: 4.0, pad: insets(10.0, 7.0, 7.0, 9.0) }) { v =>
+            v.row("top", bar(24.0, 2.0)) { v =>
+                if stand.picking || stand.picked { part_button(mut v, look, "box", if stand.picked { i18n.fmt(look.locale, .UiIssuesDeselectItem, [("id", face.id.clone())]) } else { i18n.fmt(look.locale, .UiIssuesSelectItem, [("id", face.id.clone())]) }, .Fixed(22.0), act(.Box)) { v => pick_box(mut v, look, if stand.picked { .On } else { .Off }) } }
+                if face.sign is .Some(sign) { part_button(mut v, look, "sign", i18n.t(look.locale, .UiIssuesStatus), .Fixed(22.0), act(.Status)) { v => issue_sign(mut v, look, on, "sign", sign) } }
+                if face.id.len() > 0 { words(mut v, "id", face.id, .Figures, on.third) }
+                v.row("parent", ui.Box { pad: sides(4.0, 4.0) }) { v => if face.parent.len() > 0 { cut_words(mut v, "text", "› ${face.parent}", .Meta, on.third) } }
+                if v.hover_within(whole) { icon_button(mut v, look, on, "more", i18n.t(look.locale, .UiActionMore), .More, .Some(act(.More)), .Ghost, .Small) } else if face.date.len() > 0 { words(mut v, "date", face.date, .Figures, on.third) }
+                if face.level is .Some(level) { part_button(mut v, look, "level", i18n.t(look.locale, .UiIssuesPriority), .Fixed(22.0), act(.Priority)) { v => priority(mut v, look, on, "sign", level) } }
+                if face.owner is .Some(who) { part_button(mut v, look, "owner", if face.owner_name.len() > 0 { face.owner_name } else { i18n.t(look.locale, .UiIssuesNoAssignee) }, .Fixed(24.0), act(.Owner)) { v => pick_sign(mut v, look, on, .Person(who), on.third) } }
+            }
+            v.row("words", ui.Box { pad: sides(0.0, 3.0) }) { v => paragraph(mut v, "title", face.title, .BodyStrong, if face.over { on.second } else { on.ink }) }
+            if face.has_foot() {
+                v.row("facts", bar(24.0, 6.0)) { v =>
+                    if face.clash.len() > 0 {
+                        icon(mut v, "clash", .Warning, look.tone(.Yellow).mark)
+                        v.describe(0u8, face.clash)
+                    }
+                    if face.labels.len() > 0 { v.row("labels", tight(24.0, 4.0)) { v => label_chips(mut v, look, face.labels, .Some(act(.Labels)), if face.total > 0 && face.pull.len() > 0 { 1 } else { LABELS_SHOWN }) } }
+                    if face.total > 0 { issue_fact(mut v, on, "subs", .Subtask, on.third, "${face.done}/${face.total}") }
+                    issue_links(mut v, look, face, false, act)
+                    if face.project.len() > 0 {
+                        icon(mut v, "project", face.project_icon, look.tone(face.hue).mark)
+                        v.describe(0u8, face.project)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn IssueFace.has_foot(face: IssueFace) -> bool { face.clash.len() > 0 || face.labels.len() > 0 || face.total > 0 || face.pull.len() > 0 || face.branch.len() > 0 || face.thread || face.project.len() > 0 }
+
+/// Where the cards go that are held.
+pub fn drop_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str) {
+    v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(.Blue).mark), radius: 1.0 }), h: .Fixed(2.0) })
+    v.decorative()
+}
+
+/// Narrower than a column, so that the line where it goes looks out on both sides.
+pub const HELD_WIDTH: f32 = 232.0
+
+/// The card that is held, a little tilted by those behind it. `count` is how many there are.
+pub fn held_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, x: f32, y: f32, face: IssueFace, count: u64) {
+    v.stack(key, ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false }), pad: insets(x, y, 0.0, 0.0) }) { v =>
+        for back in 1..std.num.min(count, 3) {
+            let far = (std.num.min(count, 3) - back).to_f32() * 5.0
+            v.col("under ${back}", ui.Box { w: .Fixed(HELD_WIDTH + far), h: .Hug, pad: insets(far, far, 0.0, 0.0) }) { v => v.rect("card", ui.Box { style: v.style(raised(look, PANEL_RADIUS)), w: .Fixed(HELD_WIDTH), h: .Fixed(64.0) }) }
+        }
+        v.col("top", ui.Box { style: v.style(ui.Style { shadow_blur: look.menu_shadow.blur, shadow_dy: look.menu_shadow.dy, shadow_alpha: look.menu_shadow.alpha, radius: look.round(PANEL_RADIUS), bg: .Some(look.card.hover), border_w: HAIRLINE, border: .Some(look.card.strong_line) }), w: .Fixed(HELD_WIDTH), h: .Hug }) { v =>
+            v.col("in", ui.Box { gap: 4.0, pad: insets(10.0, 9.0, 10.0, 11.0) }) { v =>
+                v.row("top", bar(20.0, 6.0)) { v =>
+                    words(mut v, "id", face.id, .Figures, look.card.third)
+                    push(mut v, "rest")
+                    if count > 1 { v.row("count", ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(.Blue).mark), radius: 9.0 }), ..tight(18.0, 0.0, sides(7.0, 7.0)) }) { v => words(mut v, "text", "${count}", .MetaStrong, look.page.fill) } }
+                }
+                paragraph(mut v, "title", face.title, .BodyStrong, look.card.ink)
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// The columns that the board doesn't show. Cards can be dropped on them all the same.
+@inline
+pub fn hidden_lanes<Msg>(mut v: ui.View<Msg>, look: Look, key: str, body: |mut ui.View<Msg>| -> ()) { hidden_columns(mut v, look, key) { v => body(mut v) } }
+
+/// A press shows it again.
+pub fn hidden_lane<Msg>(mut v: ui.View<Msg>, look: Look, key: str, sign: PickSign, name: str, count: u64, lit: bool, move msg: Msg) {
+    let on = look.card
+    let shape = Press { fill: if lit { ui.Color.over_srgb(on.fill, look.tone(.Blue).mark, 0.16) } else { on.fill }, hover: on.hover, pressed: on.pressed, line: if lit { look.tone(.Blue).mark } else { look.card_edge }, line_width: if lit { 1.0 } else { HAIRLINE }, radius: PANEL_RADIUS, shadow: look.card_shadow, ring: on.ink, shrink: 0.97 }
+    press(mut v, look, key, i18n.fmt(look.locale, .UiIssuesShowColumn, [("name", name.clone()), ("count", "${count}")]), shape, .Fill, .Fixed(28.0), ui.Box { gap: 6.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        pick_sign(mut v, look, on, sign, on.second)
+        cut_words(mut v, "name", name, .Body, on.second)
+        words(mut v, "count", "${count}", .Figures, on.third)
+    }
+}

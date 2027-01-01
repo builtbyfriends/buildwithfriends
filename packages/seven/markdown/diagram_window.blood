@@ -1,0 +1,144 @@
+/// A diagram over the whole window, to look at closely.
+namespace seven
+
+/// The diagram that is open, how large it is and where. Keep it while the window shows it.
+pub struct DiagramView {
+    diagram: Diagram
+    /// Times the size at which all of it fits.
+    zoom: f32 = 1.0
+    /// How far it is from the middle.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    held: Option<Hold> = .None
+}
+
+/// Where the pointer went down, where it was last, and whether it has moved in between.
+@derive(Copy)
+priv struct Hold { from_x: f32, from_y: f32, x: f32, y: f32, moved: bool = false }
+
+/// What the person does with it. Places are in the window, which is `w` wide and `h` high.
+@derive(Copy)
+pub enum DiagramAct {
+    Press { x: f32, y: f32, twice: bool, w: f32, h: f32 }
+    Move { x: f32, y: f32, w: f32, h: f32 }
+    Release { x: f32, y: f32, w: f32, h: f32 }
+    /// `by` times as large, and what is at `x` and `y` stays there.
+    Zoom { by: f32, x: f32, y: f32, w: f32, h: f32 }
+    Pan { x: f32, y: f32, w: f32, h: f32 }
+    Fit
+    Close
+}
+
+/// Between the card and the edge of the window.
+priv const VIEW_SIDE: f32 = 32.0
+priv const VIEW_TOP: f32 = 56.0
+/// The most that a small diagram grows by itself.
+priv const FIT_MOST: f32 = 2.0
+priv const ZOOM_LEAST: f32 = 0.2
+priv const ZOOM_MOST: f32 = 8.0
+/// This much of the card stays in the window.
+priv const KEPT: f32 = 64.0
+/// One press of a key, and one point of a mouse wheel.
+priv const ZOOM_STEP: f32 = 1.25
+priv const ZOOM_WHEEL: f32 = 0.0025
+/// Equals and plus go closer, and minus goes back.
+priv const ZOOM_KEYS: [u32; 3] = [61, 43, 45]
+
+/// What to keep when a person opens a diagram. None when `source` isn't one.
+pub fn DiagramView.new(source: str) -> Option<DiagramView> { if Diagram.new(source) is .Some(diagram) { .Some(DiagramView { diagram }) } else { .None } }
+
+/// The size at which all of it fits.
+priv fn DiagramView.fit(d: DiagramView, w: f32, h: f32) -> f32 {
+    let all = d.diagram.wide
+    let room = std.f32.min((w - 2.0 * (VIEW_SIDE + DRAWING_PAD)) / all.width, (h - 2.0 * (VIEW_TOP + DRAWING_PAD)) / all.height)
+    std.f32.clamp(room, 0.01, FIT_MOST)
+}
+
+/// The place of its card.
+fn DiagramView.card(d: DiagramView, w: f32, h: f32) -> ui.Rect {
+    let size = d.fit(w, h) * d.zoom
+    let (wide, high) = (d.diagram.wide.width * size + 2.0 * DRAWING_PAD, d.diagram.wide.height * size + 2.0 * DRAWING_PAD)
+    ui.Rect { x: (w - wide) / 2.0 + d.x, y: (h - high) / 2.0 + d.y, w: wide, h: high }
+}
+
+/// Follows what the person does, and says whether the window should close.
+pub fn DiagramView.follow(mut d: DiagramView, act: DiagramAct) -> bool {
+    match act {
+        .Close => return true
+        .Fit => {
+            d.zoom = 1.0
+            d.x = 0.0
+            d.y = 0.0
+        }
+        .Zoom { by, x, y, w, h } => d.zoom_at(by, x, y, w, h)
+        .Pan { x, y, w, h } => d.pan(x, y, w, h)
+        .Press { x, y, twice, w, h } => {
+            d.held = .Some(Hold { from_x: x, from_y: y, x, y })
+            // The second press goes closer, and from there back.
+            if twice && is_over(d.card(w, h), x, y) { if d.zoom == 1.0 && d.x == 0.0 && d.y == 0.0 { d.zoom_at(2.0, x, y, w, h) } else { let _ = d.follow(.Fit) } }
+        }
+        .Move { x, y, w, h } => if d.held is .Some(held) {
+            // A hand is never quite still.
+            let moved = held.moved || (x - held.from_x).abs() + (y - held.from_y).abs() > 4.0
+            if moved { d.pan(x - held.x, y - held.y, w, h) }
+            d.held = .Some(if moved { Hold { x, y, moved, ..held } } else { held })
+        }
+        .Release { x, y, w, h } => {
+            let still = if d.held is .Some(held) { !held.moved } else { false }
+            d.held = .None
+            return still && !is_over(d.card(w, h), x, y)
+        }
+    }
+    false
+}
+
+priv fn is_over(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h }
+
+priv fn DiagramView.zoom_at(mut d: DiagramView, by: f32, x: f32, y: f32, w: f32, h: f32) {
+    let fit = d.fit(w, h)
+    let zoom = std.f32.clamp(d.zoom * by, std.f32.min(1.0, ZOOM_LEAST / fit), std.f32.max(1.0, ZOOM_MOST / fit))
+    let grown = zoom / d.zoom
+    let (from_x, from_y) = (x - w / 2.0, y - h / 2.0)
+    let (to_x, to_y) = (from_x - (from_x - d.x) * grown, from_y - (from_y - d.y) * grown)
+    d.zoom = zoom
+    d.pan(to_x - d.x, to_y - d.y, w, h)
+}
+
+priv fn DiagramView.pan(mut d: DiagramView, x: f32, y: f32, w: f32, h: f32) {
+    let card = d.card(w, h)
+    let (far_x, far_y) = (std.f32.max(0.0, (w + card.w) / 2.0 - KEPT), std.f32.max(0.0, (h + card.h) / 2.0 - KEPT))
+    d.x = std.f32.clamp(d.x + x, -far_x, far_x)
+    d.y = std.f32.clamp(d.y + y, -far_y, far_y)
+}
+
+/// Draw it last in a stack that fills the window. A mouse wheel zooms and two fingers move it, as a drag does. Escape, the space bar
+/// and a click next to it close it, and with Command, or Control, the plus and the minus zoom and 0 fits all of it again.
+pub fn diagram_window<Msg: std.Clone>(mut v: ui.View<Msg>, look: Look, key: str, d: DiagramView, act: |DiagramAct| -> Msg) {
+    let size = v.vp()
+    let (w, h) = (size.w, size.h)
+    let card = d.card(w, h)
+    let held = d.held is .Some(_)
+    v.stack(key, ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, clip_children: true }), ..ui.Box.fill() }) { v =>
+        v.key(.Escape, ui.Mods {}, act(.Close))
+        v.key(.Space, ui.Mods {}, act(.Close))
+        for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+            for i in 0..ZOOM_KEYS.len() { v.key(.Char { ch: ZOOM_KEYS[i] }, mods, act(.Zoom { by: if i < 2 { ZOOM_STEP } else { 1.0 / ZOOM_STEP }, x: w / 2.0, y: h / 2.0, w, h })) }
+            v.key(.Char { ch: 48 }, mods, act(.Fit))
+        }
+        v.rect("scrim", ui.Box { style: v.style(ui.Style { bg: .Some(look.scrim) }), ..ui.Box.fill() })
+        v.stack("hand", ui.Box.fill()) { v =>
+            let _ = v.paint_rect(ui.PaintRect { at: card, fill: look.card.fill, radius: PANEL_RADIUS, border_w: HAIRLINE, border_color: look.card_edge })
+            paint_scene(mut v, look, d.diagram.wide, d.fit(w, h) * d.zoom, card.x + DRAWING_PAD, card.y + DRAWING_PAD, size)
+        }
+        v.describe(0, d.diagram.kind(look.locale))
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { button: .Left, clicks } => .Send(act(.Press { x: e.x, y: e.y, twice: clicks == 2, w, h }))
+                .Move => if held { .Send(act(.Move { x: e.x, y: e.y, w, h })) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(act(.Release { x: e.x, y: e.y, w, h }))
+                .Wheel { dx, dy, precise } => if !precise || e.mods.cmd || e.mods.ctrl { .Send(act(.Zoom { by: std.f32.exp(-dy * ZOOM_WHEEL), x: e.x, y: e.y, w, h })) } else { .Send(act(.Pan { x: -dx, y: -dy, w, h })) }
+                _ => .Pass
+            }
+        })
+    }
+}

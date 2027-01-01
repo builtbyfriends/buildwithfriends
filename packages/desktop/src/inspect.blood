@@ -1,0 +1,613 @@
+/// Lets an agent look at the running app and use it, over a socket that only the same person can open.
+/// Each line is a JSON-RPC 2.0 request, and each answer is a line.
+namespace desktop
+
+pub const INSPECT_METHODS: [str; 25] = ["hello", "windows", "tree", "tree.diff", "find", "audit", "motion", "snap", "input", "action", "attach", "wait", "clock", "capture.save", "record.start", "record.stop", "window.set", "shaders.reload", "sync.status", "sync.sql", "sync.action", "perf.status", "tuning.list", "tuning.set", "quit"]
+priv const REVISIONS: u64 = 32
+priv const MOST_PARKED: u64 = 64
+priv const MOST_EVENTS: u64 = 4096
+/// In milliseconds.
+priv const USUAL_WAIT: u64 = 10_000
+priv const LONGEST_WAIT: u64 = 300_000
+priv const LONGEST_STEP: u64 = 60_000
+
+pub const BAD_REQUEST: i64 = -32600
+pub const NO_METHOD: i64 = -32601
+pub const BAD_PARAMS: i64 = -32602
+priv const TOO_LATE: i64 = -32001
+priv const NOT_FOUND: i64 = -32002
+priv const FAILED: i64 = -32003
+priv const STALE: i64 = -32007
+
+@derive(std.Json, Copy, Eq)
+pub struct InspectRect { x: f32, y: f32, w: f32, h: f32 }
+
+/// One thing that is done to the window. `kind` is click, move, down, up, wheel, key or text.
+@derive(std.Json)
+pub struct InspectEvent { kind: str, x: f32 = 0.0, y: f32 = 0.0, dx: f32 = 0.0, dy: f32 = 0.0, key: str = "", text: str = "" }
+
+@derive(std.Json)
+pub struct InspectParams {
+    /// A part by its number from `tree`, or by what is written on it.
+    id: str = ""
+    text: str = ""
+    kind: str = ""
+    /// Also the boxes that say nothing and can't be used.
+    all: bool = false
+    since: u64 = 0
+    revision: u64 = 0
+    path: str = ""
+    paths: Vec<str> = []
+    rect: Option<InspectRect> = .None
+    events: Vec<InspectEvent> = []
+    /// click, focus or show.
+    action: str = "click"
+    /// Waits until nothing moves, until the text is gone, or for so many frames.
+    idle: bool = false
+    gone: bool = false
+    frames: u64 = 0
+    timeout: u64 = USUAL_WAIT
+    /// wall or virtual.
+    mode: str = ""
+    advance: u64 = 0
+    fps: u64 = 10
+    theme: str = ""
+    w: u32 = 0
+    h: u32 = 0
+    strict: bool = false
+    confirm: bool = false
+    sql: str = ""
+    limit: u64 = 100
+    name: str = ""
+    value: f32 = 0.0
+    reset: bool = false
+}
+
+pub struct InspectAsk { client: u64, id: str, method: str, params: InspectParams }
+
+/// What the socket still does before it answers, so that the window doesn't wait for it.
+pub enum InspectJob {
+    None
+    /// Cuts the picture down to these pixels.
+    Crop { path: str, x: u32, y: u32, w: u32, h: u32 }
+    Capture { path: str, taken: CaptureTaken }
+}
+
+pub struct InspectReply { client: u64, line: str, id: str, job: InspectJob = .None }
+
+@derive(std.Json, Eq)
+pub struct InspectNode {
+    id: str
+    parent: str
+    kind: str
+    text: str
+    /// What a field holds.
+    value: str
+    states: Vec<str>
+    does: Vec<str>
+    rect: InspectRect
+    alpha: f32
+}
+
+/// `log` is the file that this start writes to, and `run` is what its lines have.
+@derive(std.Json)
+priv struct HelloDoc { name: str, version: u64, build: str, os: str, log: str, run: i64, methods: Vec<str> }
+
+@derive(std.Json)
+priv struct WindowDoc { id: str, w: f32, h: f32, scale: f32, theme: str, frame: u64, idle: bool, focus: str, clock: str }
+
+@derive(std.Json)
+priv struct WindowsDoc { windows: Vec<WindowDoc> }
+
+@derive(std.Json)
+priv struct TreeDoc { revision: u64, frame: u64, nodes: Vec<InspectNode> }
+
+@derive(std.Json)
+priv struct DiffDoc { revision: u64, frame: u64, whole: bool, added: Vec<InspectNode>, changed: Vec<InspectNode>, removed: Vec<str> }
+
+@derive(std.Json)
+priv struct AuditFindingDoc {
+    rule: str
+    node: u32
+    other: u32
+    detail: str
+    rect: InspectRect
+    target_rect: InspectRect
+    measured: f32
+    limit: f32
+}
+
+@derive(std.Json)
+priv struct AuditDoc {
+    frame: u64
+    strict: bool
+    count: u64
+    findings: Vec<AuditFindingDoc>
+}
+
+@derive(std.Json)
+priv struct MotionDoc { frame: u64, found: Vec<Glitch> }
+
+@derive(std.Json)
+priv struct SyncStatusDoc {
+    link: str
+    origin: str
+    place: str
+    /// Nobody is signed in yet.
+    at_gate: bool
+    position: str
+    status: str
+    developing: bool
+    explorer_open: bool
+    bar_open: bool
+    outbox_count: u64
+    daemon_link: str
+    engine: SyncEngineSnapshot
+    replica: desktop.replica.Snapshot
+}
+
+@derive(std.Json)
+priv struct SyncActionDoc {
+    ok: bool
+    action: str
+    simulated_offline: bool
+    explorer_open: bool
+    bar_open: bool
+}
+
+@derive(std.Json)
+priv struct PerfStatusDoc {
+    open: bool
+    pace: u64
+    p95_ns: u64
+    slowest_ns: u64
+    over_budget: u64
+    resident_bytes: u64
+    peak_bytes: u64
+    climb_bps: i64
+    frames_count: u64
+    summary: str
+}
+
+@derive(std.Json)
+priv struct TuningKnobDoc {
+    name: str
+    group: str
+    value: f32
+    least: f32
+    most: f32
+    step: f32
+    changed: bool
+}
+
+@derive(std.Json)
+priv struct TuningListDoc {
+    open: bool
+    changed_count: u64
+    knobs: Vec<TuningKnobDoc>
+}
+
+@derive(std.Json)
+priv struct DoneDoc { frame: u64, took_ms: u64 = 0, path: str = "", frames: u64 = 0 }
+
+@derive(std.Json)
+priv struct ErrorDoc { code: i64, message: str }
+
+pub fn inspect_answer(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}" }
+
+pub fn inspect_error(id: str, code: i64, message: str) -> str {
+    let error = std.json.encode(ErrorDoc { code, message: message.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":${error}}"
+}
+
+/// A request that gets its answer later: after its events and a frame, or when what it waits for is there.
+priv struct Parked { client: u64, id: str, waits: bool, params: InspectParams, from: u64, until: u64, frame: u64, last_event: u64 }
+
+pub struct Inspector {
+    on: bool = false
+    build: str = ""
+    log: str = ""
+    run: i64 = 0
+    /// Frames that the window has shown.
+    frame: u64 = 0
+    still: bool = false
+    revisions: Vec<(u64, Vec<InspectNode>)> = []
+    revision: u64 = 0
+    parked: Vec<Parked> = []
+    /// One of these goes into each turn of the loop, so that each meets what the one before has opened.
+    events: Vec<ui.Input> = []
+    /// How many events went in, and how many came.
+    done: u64 = 0
+    given: u64 = 0
+    /// Time stands still, but for the steps that are asked for, in nanoseconds.
+    stopped: bool = false
+    step: u64 = 0
+    /// Clicks on a part that has to be scrolled into view first.
+    aims: Vec<InspectAsk> = []
+    /// The frame in which the scrolling has arrived.
+    arrives: u64 = 0
+    wants: Vec<InspectAsk> = []
+    filming: Option<Filming> = .None
+    motion: MotionWatch = MotionWatch {}
+    quitting: bool = false
+    out: Vec<InspectReply> = []
+}
+
+priv struct Filming { folder: str, every: u64, last: u64 = 0, frames: u64 = 0 }
+
+priv fn Inspector.say(mut i: Inspector, client: u64, id: str, result: str) { i.out.push(InspectReply { client, id: id.clone(), line: inspect_answer(id, result) }) }
+
+priv fn Inspector.refuse(mut i: Inspector, client: u64, id: str, code: i64, why: str) { i.out.push(InspectReply { client, id: id.clone(), line: inspect_error(id, code, why) }) }
+
+pub fn Inspector.is_busy(i: Inspector) -> bool { i.events.len() > 0 || i.aims.len() > 0 || i.wants.len() > 0 || i.parked.len() > 0 || i.filming is .Some(_) }
+
+/// Before the step of the window: takes what came, and puts the next event in.
+pub fn Inspector.before(mut i: Inspector, move asks: Vec<InspectAsk>, mut scene: ui.Scene<Msg>, mut s: App, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if i.events.len() == 0 && (i.still || i.frame >= i.arrives) { for ask in std.mem.replace(mut i.aims, []) { i.take(ask, true, mut scene, mut s, now) } }
+    for ask in asks { i.take(ask, false, mut scene, mut s, now) }
+    if i.events.len() == 0 { return }
+    let next = i.events.remove(0) ?? return
+    if s.voice_ptt.is_recording() && next is .Key { key, mods } {
+        let _ = s.record_voice_input(key, mods)
+        i.done += 1
+        scene.invalidate()
+        return
+    }
+    if s.tools.picker.is_picking() && s.handle_picker_input(next, scene) {
+        i.done += 1
+        scene.invalidate()
+        return
+    }
+    s.look.own.live.hear(next)
+    s.hear_cursor_input(scene, next)
+    scene.input_with(mut s, next, draw, on)
+    let _ = s.follow_focus(scene)
+    i.done += 1
+    scene.invalidate()
+}
+
+priv fn Inspector.take(mut i: Inspector, ask: InspectAsk, scrolled: bool, mut scene: ui.Scene<Msg>, mut s: App, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let (client, id, p) = (ask.client, ask.id.clone(), ask.params.clone())
+    match ask.method {
+        "hello" => i.say(client, id, std.json.encode(HelloDoc { name: "buildwithfriends-inspect", version: 1, build: i.build.clone(), os: os_name(), log: i.log.clone(), run: i.run, methods: [m.clone() for m in INSPECT_METHODS] }))
+        "tree" | "find" => {
+            let revision = i.note(scene)
+            let nodes = if ask.method == "find" || !p.all { [n.clone() for n in nodes_of(scene, p.all) if p.all || n.says()] } else { nodes_of(scene, true) }
+            if ask.method == "find" { nodes.retain({ n => n.is_for(p) }) }
+            i.say(client, id, std.json.encode(TreeDoc { revision, frame: i.frame, nodes }))
+        }
+        "tree.diff" => {
+            let before: Option<Vec<InspectNode>> = if i.revisions.find_index({ r => r.0 == p.since }) is .Some(at) { .Some(i.revisions[at].1.clone()) } else { .None }
+            let revision = i.note(scene)
+            i.say(client, id, std.json.encode(difference(before, nodes_of(scene, false), revision, i.frame)))
+        }
+        "audit" => {
+            let base = if p.strict { ui.LayoutLintConfig.strict() } else { ui.LayoutLintConfig {} }
+            let cfg = ui.LayoutLintConfig { theme: if s.is_dark() { .Dark } else { .Light }, ..base }
+            let fb = ui.engine.FrameBuffers.empty()
+            fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+            ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, cfg.theme, mut fb)
+            let raw = ui.lint_layout_frame(scene, fb, cfg)
+            let vp = if cfg.viewport.w > 0.0 && cfg.viewport.h > 0.0 { cfg.viewport } else { ui.Rect.new(0.0, 0.0, scene.slab.v.vw, scene.slab.v.vh) }
+            let findings: Vec<AuditFindingDoc> = []
+            for f in raw {
+                if f.rule is .AuditDefect { kind: .ClipViolation } && is_viewport_clipped_scroll_draw(scene, fb, vp, f) {
+                    continue
+                }
+                findings.push(AuditFindingDoc {
+                    rule: f.rule.slug(),
+                    node: f.node,
+                    other: f.other,
+                    detail: f.detail.clone(),
+                    rect: InspectRect { x: f.rect.x, y: f.rect.y, w: f.rect.w, h: f.rect.h },
+                    target_rect: InspectRect { x: f.target_rect.x, y: f.target_rect.y, w: f.target_rect.w, h: f.target_rect.h },
+                    measured: f.measured,
+                    limit: f.limit,
+                })
+            }
+            i.say(client, id, std.json.encode(AuditDoc { frame: i.frame, strict: p.strict, count: findings.len(), findings }))
+        }
+        "motion" => i.say(client, id, std.json.encode(MotionDoc { frame: i.frame, found: i.motion.found.clone() }))
+        "input" => {
+            let events: Vec<ui.Input> = []
+            for e in p.events {
+                if !add_events(mut events, e) { return i.refuse(client, id, BAD_PARAMS, "This event can’t be read: ${std.json.encode(e)}") }
+            }
+            if events.len() == 0 || i.events.len() + events.len() > MOST_EVENTS { return i.refuse(client, id, BAD_PARAMS, "Give between 1 and ${MOST_EVENTS} events") }
+            i.give(move events)
+            i.park(ask, now)
+        }
+        "attach" => {
+            let paths = p.paths.clone()
+            if paths.len() == 0 && p.path.len() > 0 { paths.push(p.path.clone()) }
+            if paths.len() == 0 { return i.refuse(client, id, BAD_PARAMS, "Give path or paths") }
+            s.media.for_thread = s.writes_in_thread()
+            for item in move paths { s.media.want_paths.push(move item) }
+            scene.invalidate()
+            i.say(client, id, "{\"ok\":true}")
+        }
+        "action" => {
+            let nodes = nodes_of(scene, true)
+            let .Some(at) = target(nodes, p) else { return i.refuse(client, id, NOT_FOUND, "No part has this id or text") }
+            let node = nodes[at].clone()
+            if p.revision > 0 {
+                let was = i.revisions.find_index({ r => r.0 == p.revision })
+                let same = if was is .Some(w) { i.revisions[w].1.any({ n => n == node }) } else { false }
+                if !same { return i.refuse(client, id, STALE, "This part changed since revision ${p.revision}") }
+            }
+            let (x, y) = (node.rect.x + node.rect.w / 2.0, node.rect.y + node.rect.h / 2.0)
+            let hidden = hidden_by(nodes, node, x, y)
+            if hidden is .Some(area) && (p.action == "click" || p.action == "show") {
+                if scrolled { return i.refuse(client, id, NOT_FOUND, "This part can’t be scrolled into view") }
+                i.give([.Wheel { x: area.x + area.w / 2.0, y: area.y + area.h / 2.0, dy: y - area.y - area.h / 2.0, precise: true }])
+                i.still = false
+                i.arrives = i.frame + 3
+                i.aims.push(ask.clone())
+                return
+            }
+            match p.action {
+                "click" => i.give([.Move { x, y }, .Down { x, y }, .Up { x, y }])
+                "focus" => i.give([.Focus { id: ui.Id { bits: id_bits(node.id) } }])
+                "show" => return i.say(client, id, std.json.encode(DoneDoc { frame: i.frame }))
+                _ => return i.refuse(client, id, BAD_PARAMS, "An action is click, focus or show")
+            }
+            i.park(ask, now)
+        }
+        "wait" => {
+            if !p.idle && p.text.len() == 0 && p.id.len() == 0 && p.frames == 0 { return i.refuse(client, id, BAD_PARAMS, "Say what to wait for: text, id, idle or frames") }
+            i.park(ask, now)
+            scene.invalidate()
+        }
+        "clock" => {
+            if p.mode != "" && p.mode != "wall" && p.mode != "virtual" { return i.refuse(client, id, BAD_PARAMS, "The mode is wall or virtual") }
+            if p.mode != "" { i.stopped = p.mode == "virtual" }
+            if p.advance > 0 {
+                if !i.stopped || p.advance > LONGEST_STEP { return i.refuse(client, id, BAD_PARAMS, "Only the virtual clock can be moved, by at most ${LONGEST_STEP} ms") }
+                i.step += p.advance * 1_000_000
+            }
+            scene.invalidate()
+            i.park(ask, now)
+        }
+        "window.set" => {
+            if p.theme != "" && p.theme != "light" && p.theme != "dark" && p.theme != "system" { return i.refuse(client, id, BAD_PARAMS, "The theme is light, dark or system") }
+            if p.theme != "" {
+                s.theme = match p.theme { "light" => .Light, "dark" => .Dark, _ => .System }
+                s.recolor()
+            }
+            if p.w > 0 && p.h > 0 { i.give([.Resize { width: p.w.to_f32(), height: p.h.to_f32() }]) }
+            scene.invalidate()
+            i.wants.push(ask.clone())
+        }
+        "sync.status" => {
+            s.command("inspect_sync", "")
+            let engine = s.sync_explorer.engine.clone()
+            engine.events = s.sync_explorer.events.clone()
+            let lim = if p.limit > 0 { std.num.min(p.limit, 200) } else { 100 }
+            let rep = desktop.replica.inspect_replica(s.multiplayer.view.db_path, lim)
+            let dlink = match s.daemon.link { .Connected => "connected", .Checking => "checking", .Offline => "offline" }
+            i.say(client, id, std.json.encode(SyncStatusDoc {
+                link: sync_link_label(s.multiplayer.view.link)
+                origin: s.multiplayer.view.origin.clone()
+                place: s.multiplayer.view.place.clone()
+                at_gate: s.gate is .Some(_)
+                position: s.multiplayer.view.position.clone()
+                status: s.multiplayer.view.status.clone()
+                developing: s.developing
+                explorer_open: s.shows_tools()
+                bar_open: s.tools.bar_open
+                outbox_count: s.multiplayer.outbox.len()
+                daemon_link: dlink.clone()
+                engine
+                replica: rep
+            }))
+        }
+        "sync.sql" => {
+            let lim = if p.limit > 0 { std.num.min(p.limit, 500) } else { 100 }
+            let res = desktop.replica.run_readonly_sql(s.multiplayer.view.db_path, p.sql, lim)
+            i.say(client, id, std.json.encode(res))
+        }
+        "sync.action" => {
+            let cmds = ui.Cmds.new<Msg>()
+            match p.action {
+                "resync" => s.sync_act(mut cmds, .ForceResync)
+                "reconnect" => s.sync_act(mut cmds, .Reconnect)
+                "offline" => s.sync_act(mut cmds, .Network(.Offline))
+                "online" => s.sync_act(mut cmds, .Network(.Normal))
+                "vacuum" => s.sync_act(mut cmds, .VacuumDb)
+                "toggle_explorer" => s.dev_act(mut cmds, .Drawer)
+                "toggle_bar" => s.dev_act(mut cmds, .Bar)
+                _ => return i.refuse(client, id, BAD_PARAMS, "action must be resync, reconnect, offline, online, vacuum, toggle_explorer, or toggle_bar")
+            }
+            scene.invalidate()
+            i.say(client, id, std.json.encode(SyncActionDoc {
+                ok: true
+                action: p.action.clone()
+                simulated_offline: s.network_is_off()
+                explorer_open: s.shows_tools()
+                bar_open: s.tools.bar_open
+            }))
+        }
+        "perf.status" => {
+            s.perf.read(now)
+            let r = s.perf.reading
+            i.say(client, id, std.json.encode(PerfStatusDoc {
+                open: s.perf.open
+                pace: r.pace
+                p95_ns: r.p95
+                slowest_ns: r.slowest
+                over_budget: r.over
+                resident_bytes: r.resident
+                peak_bytes: r.peak
+                climb_bps: r.climb
+                frames_count: r.frames.len()
+                summary: perf_text(r)
+            }))
+        }
+        "tuning.list" => {
+            let out: Vec<TuningKnobDoc> = []
+            for k in knobs() {
+                out.push(TuningKnobDoc {
+                    name: k.name.clone()
+                    group: k.group.name()
+                    value: s.tuned(k.id)
+                    least: k.least
+                    most: k.most
+                    step: k.step
+                    changed: s.is_tuned(k.id)
+                })
+            }
+            i.say(client, id, std.json.encode(TuningListDoc {
+                open: s.shows_tool(.Design)
+                changed_count: s.tuning.values.len()
+                knobs: out
+            }))
+        }
+        "tuning.set" => {
+            let cmds = ui.Cmds.new<Msg>()
+            let wanted = std.text.lower(std.text.trim(p.name))
+            if p.reset && (wanted == "all" || wanted.len() == 0) {
+                s.tune_act(mut cmds, .ResetAll)
+                scene.invalidate()
+                return i.say(client, id, "{\"ok\":true,\"reset\":\"all\"}")
+            }
+            let all = knobs()
+            let .Some(at) = all.find_index({ k => std.text.lower(k.name) == wanted }) else {
+                return i.refuse(client, id, NOT_FOUND, "No tuning knob named ${p.name}")
+            }
+            let k = all[at]
+            if p.reset {
+                s.tune_act(mut cmds, .Reset(k.id))
+            } else {
+                let v = std.num.clamp(p.value, k.least, k.most)
+                s.tune_act(mut cmds, .Set { id: k.id, value: v })
+            }
+            scene.invalidate()
+            i.say(client, id, "{\"ok\":true,\"name\":${std.json.encode(k.name)},\"value\":${s.tuned(k.id)}}")
+        }
+        "windows" | "snap" | "capture.save" | "record.start" | "record.stop" | "shaders.reload" | "quit" => {
+            if ask.method != "windows" && ask.method != "record.stop" && ask.method != "shaders.reload" && ask.method != "quit" && !std.text.starts_with(p.path, "/") { return i.refuse(client, id, BAD_PARAMS, "Give a whole path") }
+            if ask.method == "quit" && !p.confirm { return i.refuse(client, id, BAD_PARAMS, "Quitting needs confirm: true") }
+            if ask.method != "windows" { scene.invalidate() }
+            i.wants.push(ask.clone())
+        }
+        _ => i.refuse(client, id, NO_METHOD, "There is no ${ask.method}. There is ${std.text.join([m.clone() for m in INSPECT_METHODS], ", ")}")
+    }
+}
+
+priv fn Inspector.give(mut i: Inspector, move events: Vec<ui.Input>) {
+    i.given += events.len()
+    for e in events { i.events.push(e.clone()) }
+}
+
+priv fn Inspector.park(mut i: Inspector, ask: InspectAsk, now: u64) {
+    if i.parked.len() >= MOST_PARKED { return i.refuse(ask.client, ask.id, FAILED, "Too much is waited for") }
+    i.parked.push(Parked { client: ask.client, id: ask.id.clone(), waits: ask.method == "wait", params: ask.params.clone(), from: now, until: now + std.num.min(ask.params.timeout, LONGEST_WAIT) * 1_000_000, frame: i.frame, last_event: i.given })
+}
+
+/// After the window has shown a frame, or found that there is nothing new.
+pub fn Inspector.after(mut i: Inspector, mut window: ui.Window, scene: ui.Scene<Msg>, s: App, drew: bool, now: u64) needs { ui.WindowHost, std.sys.Fs } {
+    if drew { i.frame += 1 }
+    i.still = !drew && !scene.wants_frame_now() && i.events.len() == 0
+    let scale = if window.window_display() is .Some(screen) { screen.scale } else { window.pixel_size().w.to_f32() / std.f32.max(scene.vp().w, 1.0) }
+    for ask in std.mem.replace(mut i.wants, []) {
+        let (client, id, p) = (ask.client, ask.id.clone(), ask.params.clone())
+        match ask.method {
+            "windows" => {
+                let one = WindowDoc { id: "main", w: scene.vp().w, h: scene.vp().h, scale, theme: if s.is_dark() { "dark" } else { "light" }, frame: i.frame, idle: i.still, focus: id_name(scene.focused()), clock: if i.stopped { "virtual" } else { "wall" } }
+                i.say(client, id, std.json.encode(WindowsDoc { windows: [one] }))
+            }
+            "snap" => {
+                if !(if std.text.ends_with(p.path, ".bgra") { save_pixels(window, p.path) } else { window.screenshot(p.path) }) {
+                    i.refuse(client, id, FAILED, if std.os.target() is .Linux { "The picture couldn’t be written. On Linux the app has to run with --no-window for this" } else { "The picture couldn’t be written" })
+                    continue
+                }
+                let line = inspect_answer(id, std.json.encode(DoneDoc { frame: i.frame, path: p.path.clone() }))
+                let job = if p.rect is .Some(r) { InspectJob.Crop { path: p.path.clone(), x: (std.f32.max(r.x, 0.0) * scale).to_u32(), y: (std.f32.max(r.y, 0.0) * scale).to_u32(), w: (r.w * scale).to_u32(), h: (r.h * scale).to_u32() } } else { InspectJob.None }
+                i.out.push(InspectReply { client, id, line, job })
+            }
+            "capture.save" => {
+                let line = inspect_answer(id, std.json.encode(DoneDoc { frame: i.frame, path: p.path.clone() }))
+                i.out.push(InspectReply { client, id, line, job: .Capture { path: p.path.clone(), taken: s.capture_of(scene, scale) } })
+            }
+            "record.start" => {
+                std.sys.Fs.make_dir_all(p.path) catch { std.sys.IoError { .. } => {
+                    i.refuse(client, id, FAILED, "The folder couldn’t be made")
+                    continue
+                } }
+                i.filming = .Some(Filming { folder: p.path.clone(), every: 1_000_000_000 / std.num.clamp(p.fps, 1, 60) })
+                i.say(client, id, std.json.encode(DoneDoc { frame: i.frame, path: p.path.clone() }))
+            }
+            "record.stop" => {
+                let .Some(film) = i.filming else {
+                    i.refuse(client, id, FAILED, "Nothing is being recorded")
+                    continue
+                }
+                let done = DoneDoc { frame: i.frame, path: film.folder.clone(), frames: film.frames }
+                i.filming = .None
+                i.say(client, id, std.json.encode(done))
+            }
+            "window.set" => {
+                if p.w > 0 && p.h > 0 { window.set_logical_size(p.w, p.h) }
+                i.park(ask, now)
+            }
+            "shaders.reload" => {
+                let reloaded = if std.os.target() is .MacOs {
+                    window.reload_shaders(std.sys.Fs.read("../seven/shaders/ui.metal") ?? [])
+                } else { false }
+                i.say(client, id, if reloaded { "{\"reloaded\":true}" } else { "{\"reloaded\":false}" })
+            }
+            _ => {
+                i.quitting = true
+                i.say(client, id, std.json.encode(DoneDoc { frame: i.frame }))
+            }
+        }
+    }
+    if i.filming is .Some(film) && drew && now - film.last >= film.every {
+        let shot = film.frames + 1
+        // Six digits, so that they sort.
+        if window.screenshot("${film.folder}/frame-${shot + 100_000}.png") { i.filming = .Some(Filming { last: now, frames: shot, ..film.clone() }) }
+    }
+    i.answer(scene, now)
+}
+
+/// Answers what has waited long enough.
+priv fn Inspector.answer(mut i: Inspector, scene: ui.Scene<Msg>, now: u64) {
+    if i.parked.len() == 0 { return }
+    let looks = i.parked.any({ x => x.params.text.len() > 0 || x.params.id.len() > 0 })
+    let nodes = if looks { nodes_of(scene, false) } else { [] }
+    for x in std.mem.replace(mut i.parked, []) {
+        let p = x.params
+        let used = i.done >= x.last_event
+        let there = nodes.any({ n => n.is_for(p) })
+        let found = !x.waits || (p.id.len() == 0 && p.text.len() == 0) || there != p.gone
+        let ready = used && found && (!p.idle || i.still) && i.frame >= x.frame + p.frames && (x.waits || i.frame > x.frame || i.still)
+        if ready { i.say(x.client, x.id, std.json.encode(DoneDoc { frame: i.frame, took_ms: (now - x.from) / 1_000_000 })) } else if now >= x.until { i.refuse(x.client, x.id, TOO_LATE, "Not after ${(now - x.from) / 1_000_000} ms") } else { i.parked.push(x.clone()) }
+    }
+}
+
+/// Keeps what the window shows now under a new number, when it is something new.
+priv fn Inspector.note(mut i: Inspector, scene: ui.Scene<Msg>) -> u64 {
+    let nodes = nodes_of(scene, false)
+    let n = i.revisions.len()
+    if n > 0 && i.revisions[n - 1].1 == nodes { return i.revision }
+    i.revision += 1
+    i.revisions.push((i.revision, move nodes))
+    if i.revisions.len() > REVISIONS { i.revisions.drop_front(1) }
+    i.revision
+}
+
+priv fn difference(before: Option<Vec<InspectNode>>, now: Vec<InspectNode>, revision: u64, frame: u64) -> DiffDoc {
+    let .Some(old) = before else { return DiffDoc { revision, frame, whole: true, added: [n.clone() for n in now if n.says()], changed: [], removed: [] } }
+    let at: Map<str, u64> = Map.new()
+    for k in 0..old.len() { let _ = at.insert(old[k].id.clone(), k) }
+    let doc = DiffDoc { revision, frame, whole: false, added: [], changed: [], removed: [] }
+    let left = std.Vec.filled(old.len(), true)
+    for n in now {
+        if at.lookup(n.id) is .Some(k) {
+            left[k] = false
+            if old[k] != n && (n.says() || old[k].says()) { doc.changed.push(n.clone()) }
+        } else if n.says() { doc.added.push(n.clone()) }
+    }
+    for k in 0..old.len() { if left[k] && old[k].says() { doc.removed.push(old[k].id.clone()) } }
+    doc
+}

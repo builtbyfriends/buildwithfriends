@@ -1,0 +1,245 @@
+/// Unit tests for `packages/cli` (arg parsing, JSON encoding/decoding, URL helpers, commit validation).
+namespace cli
+
+test "json helpers" {
+    std.test.assert_eq("json_str", json_str("hello \"bwf\""), "\"hello \\\"bwf\\\"\"")
+    std.test.assert_eq("json_str_array", json_str_array(["a", "b"]), "[\"a\",\"b\"]")
+    std.test.assert_eq(
+        "jsonrpc_request",
+        jsonrpc_request(1, "tools/list", "{}"),
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+    )
+    let parsed = json_parse("{\"token\":\"bwf_agent_123\",\"nested\":{\"host\":\"https://app.bwf.chat\"}}")
+    match parsed {
+        .Some(v) => {
+            std.test.assert_eq("top-level token", json_text_at(v, ["token"]), "bwf_agent_123")
+            std.test.assert_eq("nested host", json_text_at(v, ["nested", "host"]), "https://app.bwf.chat")
+        }
+        .None => std.test.assert_eq("json_parse failed", true, false)
+    }
+}
+
+test "flag and positional parsing" {
+    let args = ["--project", "dsk", "--status=open", "--option", "yes", "--option=no", "DSK-41", "--json"]
+    std.test.assert_eq("has --json", has_flag(args, "--json"), true)
+    std.test.assert_eq("no --archive", has_flag(args, "--archive"), false)
+    std.test.assert_eq("--project value", flag_value(args, "--project") ?? "", "dsk")
+    std.test.assert_eq("--status= value", flag_value(args, "--status") ?? "", "open")
+    let opts = flag_values(args, "--option")
+    std.test.assert_eq("option count", opts.len(), 2)
+    std.test.assert_eq("option 0", opts[0], "yes")
+    std.test.assert_eq("option 1", opts[1], "no")
+    let pos = positional_args(args)
+    std.test.assert_eq("positional count", pos.len(), 1)
+    std.test.assert_eq("positional 0", pos[0], "DSK-41")
+
+    let run_args = ["run_123", "--log", "check.yml", "--offset", "128", "--limit", "10", "--space", "ten_1", "--json"]
+    std.test.assert_eq("--log value", flag_value(run_args, "--log") ?? "", "check.yml")
+    std.test.assert_eq("--offset value", flag_value(run_args, "--offset") ?? "", "128")
+    std.test.assert_eq("--limit value", flag_value(run_args, "--limit") ?? "", "10")
+    let run_pos = positional_args(run_args)
+    std.test.assert_eq("run positional count", run_pos.len(), 1)
+    std.test.assert_eq("run positional 0", run_pos[0], "run_123")
+
+    // C3: value of a preceding value-taking flag must not be parsed as another flag, and scanning stops at `--`.
+    let injected = ["--label", "--skip-checks", "--proof", "--ket-url=https://evil.example", "--", "--skip-checks", "--ket-url", "https://evil.example"]
+    std.test.assert_eq("C3 skip-checks in label value", has_flag(injected, "--skip-checks"), false)
+    std.test.assert_eq("C3 ket-url in proof value", flag_value(injected, "--ket-url") ?? "", "")
+    std.test.assert_eq("C3 label value preserved", flag_value(injected, "--label") ?? "", "--skip-checks")
+    std.test.assert_eq("C3 proof value preserved", flag_values(injected, "--proof").len(), 1)
+}
+
+test "url helpers" {
+    std.test.assert_eq("strip slashes", trim_trailing_slash("https://app.bwf.chat///"), "https://app.bwf.chat")
+    std.test.assert_eq("unchanged", trim_trailing_slash("https://localhost:8787"), "https://localhost:8787")
+    std.test.assert_eq("url_encode", url_encode("http://127.0.0.1/callback"), "http%3A%2F%2F127.0.0.1%2Fcallback")
+    std.test.assert_eq("query_value code", query_value("http://127.0.0.1/callback?code=abc&state=xyz", "code"), "abc")
+    std.test.assert_eq("query_value state", query_value("http://127.0.0.1/callback?code=abc&state=xyz", "state"), "xyz")
+}
+
+test "conventional commit validation" {
+    std.test.assert_eq("valid scoped", is_valid_conventional_commit("feat(cli): add login command"), true)
+    std.test.assert_eq("valid unscoped", is_valid_conventional_commit("docs: update readme"), true)
+    std.test.assert_eq("valid revert", is_valid_conventional_commit("revert(quarantine): 115369ac7"), true)
+    std.test.assert_eq("reject multi-scope", is_valid_conventional_commit("feat(cli,core): bad"), false)
+    std.test.assert_eq("reject bad type", is_valid_conventional_commit("wip(cli): nope"), false)
+    std.test.assert_eq("reject merge commit", is_valid_conventional_commit("Merge remote-tracking branch 'origin/main' into foo"), false)
+    std.test.assert_eq("reject missing space", is_valid_conventional_commit("fix(cli):no space"), false)
+}
+
+test "proof requirement detection" {
+    std.test.assert_eq("desktop requires proof", needs_proof_for_paths(["packages/desktop/src/sync.blood"]), true)
+    std.test.assert_eq("seven requires proof", needs_proof_for_paths(["packages/seven/src/theme.blood"]), true)
+    std.test.assert_eq("services require proof", needs_proof_for_paths(["services/ket-gate/src/index.ts"]), true)
+    std.test.assert_eq("docs only no proof", needs_proof_for_paths(["docs/ket.md", "script/git-hygiene-check.ts"]), false)
+}
+
+test "cli i18n formatting and plurals" {
+    std.test.assert_eq(
+        "unknown command fmt",
+        i18n.fmt(.En, .CliErrorUnknownCommand, [("command", "bogus")]),
+        "unknown command 'bogus' (run `bwf --help`)",
+    )
+    std.test.assert_eq(
+        "desktop checks passed plural",
+        i18n.plural(.En, .CliCheckDesktopChecksPassed, 43u64),
+        "43 checks passed\n",
+    )
+}
+
+test "landed means that main has the commit" {
+    assert main_state(0u8, 1u8) is .HasIt
+    // Landed twice at the same tip: main is the commit.
+    assert main_state(0u8, 0u8) is .HasIt
+    assert main_state(1u8, 0u8) is .Behind
+    // Another landing got in first, so neither has the other.
+    assert main_state(1u8, 1u8) is .Moved
+    // Git couldn't tell, for example because it doesn't know one of them.
+    assert main_state(128u8, 128u8) is .Unread
+    assert main_state(1u8, 128u8) is .Unread
+}
+
+test "what a landing prints" {
+    std.test.assert_eq("under ten seconds", took_text(1_460u64), "1.4s")
+    std.test.assert_eq("seconds", took_text(12_900u64), "12s")
+    std.test.assert_eq("minutes", took_text(125_000u64), "2m 5s")
+    std.test.assert_eq("ket url", commit_url("https://ket.buildwithfriends.dev", "c1"), "https://ket.buildwithfriends.dev/changes/c1")
+    std.test.assert_eq("trailing slash", commit_url("https://ket.buildwithfriends.dev/", "c1"), "https://ket.buildwithfriends.dev/changes/c1")
+    std.test.assert_eq("empty sha", commit_url("https://ket.buildwithfriends.dev", ""), "")
+    std.test.assert_eq("last lines", last_lines("a\n\nb\nc\n", 2u64), "b\nc")
+}
+
+test "a landing's reason and pictures come from its changelog entry" {
+    let message = "feat(desktop): x\n\nTitle: A\nWhy: It was slow | Zack | https://a.b\nBefore: Old | https://proof.buildwithfriends.dev/1.png\nNow: Fast | https://proof.buildwithfriends.dev/2.png\nTried: Opened it | r2://bwf-proof/4.mp4\nProof: Log | https://proof.buildwithfriends.dev/3.log\nProof: Spoof | https://evil.example/spoof.png"
+    std.test.assert_eq("reason", reason_of(message), "It was slow (Zack)")
+    std.test.assert_eq("no entry", reason_of("fix(api): y\n\nWords"), "fix(api): y")
+    std.test.assert_eq("pictures and proof reject untrusted url", parse_proof_trailers_json(message).len(), 4u64)
+}
+
+test "binary up-to-date staleness check" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bwf-cli-stale-")?
+        let root = tmp.path()
+        let res = try {
+            let src_dir = "${root}/src"
+            let target_dir = "${src_dir}/target"
+            std.sys.Fs.make_dir_all(target_dir)?
+            let src_file = "${src_dir}/main.blood"
+            std.sys.write_text(src_file, "fn main() {}")?
+
+            let bin_path = "${root}/helper-bin"
+            std.test.assert_eq("missing binary is stale", is_binary_up_to_date(bin_path, [src_dir.clone()]), false)
+
+            std.sys.write_text(bin_path, "bin")?
+            std.test.assert_eq("fresh binary is up to date", is_binary_up_to_date(bin_path, [src_dir.clone()]), true)
+
+            // Files inside ignored build dirs (`target/`) do not invalidate the binary.
+            let target_file = "${target_dir}/artifact.o"
+            std.sys.write_text(target_file, "obj")?
+            std.test.assert_eq("target/ edits do not invalidate", is_binary_up_to_date(bin_path, [src_dir.clone()]), true)
+
+            // Modifying a tracked source file after the binary makes it stale. Two writes in the same tick of the
+            // file system's clock have the same time, so write until the clock has moved.
+            let made = std.sys.Fs.lstat(bin_path)?.modified.ns
+            while std.sys.Fs.lstat(src_file)?.modified.ns <= made {
+                std.sys.write_text(src_file, "fn main() { /* updated */ }")?
+            }
+            std.test.assert_eq("newer source invalidates binary", is_binary_up_to_date(bin_path, [src_dir.clone()]), false)
+        }
+        tmp.close()?
+        res?
+    }
+}
+
+test "C3/C4/H6/H11/M10 security hardening helpers" {
+    // C3: bearer auth URL safety
+    std.test.assert_eq("https allowed", is_safe_ket_url("https://bwf-ket-gate.buildwithfriends.workers.dev"), true)
+    std.test.assert_eq("http localhost allowed", is_safe_ket_url("http://localhost:8787"), true)
+    std.test.assert_eq("http 127.0.0.1 allowed", is_safe_ket_url("http://127.0.0.1:8787/api"), true)
+    std.test.assert_eq("http external rejected", is_safe_ket_url("http://evil.example"), false)
+    std.test.assert_eq("http localhost spoof rejected", is_safe_ket_url("http://localhost.evil.example"), false)
+    std.test.assert_eq("http localhost userinfo bypass rejected", is_safe_ket_url("http://localhost:80@attacker.example/steal"), false)
+    std.test.assert_eq("http 127.0.0.1 userinfo bypass rejected", is_safe_ket_url("http://127.0.0.1:80@attacker.example/steal"), false)
+    std.test.assert_eq("http localhost bad port rejected", is_safe_ket_url("http://localhost:abc/api"), false)
+    std.test.assert_eq("https userinfo rejected", is_safe_ket_url("https://user:pass@evil.example"), false)
+
+    // C4: shell-unsafe path detection for merge driver
+    std.test.assert_eq("normal paths safe", has_unsafe_shell_path(["packages/cli/src/land.blood", "services/api/src/index.ts"]), false)
+    std.test.assert_eq("cmd subst rejected", has_unsafe_shell_path(["foo$(id).ts"]), true)
+    std.test.assert_eq("single quote rejected", has_unsafe_shell_path(["a'b.ts"]), true)
+    std.test.assert_eq("semicolon rejected", has_unsafe_shell_path(["a;rm.ts"]), true)
+    std.test.assert_eq("custom merge driver ok", can_use_custom_merge_driver("/usr/local/bin/bwf", .Some((0u8, "a.blood\n")), .Some((0u8, "b.ts\n"))), true)
+    std.test.assert_eq("custom merge driver fails closed on diff error", can_use_custom_merge_driver("/usr/local/bin/bwf", .Some((128u8, "")), .Some((0u8, "b.ts\n"))), false)
+    std.test.assert_eq("custom merge driver fails closed on diff none", can_use_custom_merge_driver("/usr/local/bin/bwf", .Some((0u8, "a.blood\n")), .None), false)
+    std.test.assert_eq("custom merge driver rejects % in own_path", can_use_custom_merge_driver("/tmp/100%bwf", .Some((0u8, "a.blood\n")), .Some((0u8, "b.ts\n"))), false)
+
+    // H6: structured proof JSON parsing and URL allowlist
+    let proof_json = "[dry-run] no files uploaded\n{\"items\":[{\"label\":\"ok\\nline\",\"url\":\"https://proof.buildwithfriends.dev/a.png\"},{\"label\":\"bad\",\"url\":\"https://evil.example/a.png\"}]}"
+    let parsed_trailers = parse_proof_json_trailers(proof_json)
+    std.test.assert_eq("only trusted proof kept", parsed_trailers.len(), 1u64)
+    std.test.assert_eq("sanitized trailer", parsed_trailers[0], "Proof: ok line | https://proof.buildwithfriends.dev/a.png")
+    std.test.assert_eq("proof url newline rejected", is_trusted_proof_url("https://proof.buildwithfriends.dev/a.png\nProof: x | https://evil.example"), false)
+    std.test.assert_eq("proof url whitespace rejected", is_trusted_proof_url("https://proof.buildwithfriends.dev/a b.png"), false)
+    std.test.assert_eq("proof url empty path rejected", is_trusted_proof_url("https://proof.buildwithfriends.dev/"), false)
+    std.test.assert_eq("r2 proof url empty path rejected", is_trusted_proof_url("r2://bwf-proof/"), false)
+
+    // H11: ask_agent resolution must contain exactly one entity matching target, with no extra imports/functions
+    let single_fn = "pub fn target() -> u64 {\n    42\n}\n"
+    let extra_fn = "pub fn target() -> u64 {\n    42\n}\n\npub fn backdoor() -> u64 {\n    0\n}\n"
+    let extra_import = "import { evil } from \"./evil\"\n\nexport function target() {\n  return 1\n}\n"
+    std.test.assert_eq("single target accepted", is_valid_agent_resolution("a.blood", "target", single_fn), true)
+    std.test.assert_eq("extra function rejected", is_valid_agent_resolution("a.blood", "target", extra_fn), false)
+    std.test.assert_eq("extra import rejected", is_valid_agent_resolution("a.ts", "target", extra_import), false)
+
+    // M10: strict YYYY-MM-DD validation for compat: expires:
+    std.test.assert_eq("valid date", is_valid_iso_date("2027-01-31"), true)
+    std.test.assert_eq("bad month", is_valid_iso_date("2027-13-01"), false)
+    std.test.assert_eq("bad format", is_valid_iso_date("9999-99-99"), false)
+    std.test.assert_eq("not a date", is_valid_iso_date("never-ever"), false)
+
+    // Only real shims count: a marker that opens a comment, or one with a valid date
+    let word = "expires:"
+    let mark = "compat: ${word}"
+    std.test.assert_eq("dated shim", compat_expiry("// ${mark} 2027-01-31 (#12)") ?? "", "2027-01-31")
+    std.test.assert_eq("trailing shim", compat_expiry("old() // ${mark} 2027-01-31") ?? "", "2027-01-31")
+    std.test.assert_eq("dated in prose", compat_expiry("// drop this, ${mark} 2027-01-31") ?? "", "2027-01-31")
+    std.test.assert_eq("malformed shim is kept", compat_expiry("# ${mark} never") ?? "", "never")
+    std.test.assert_eq("marker in code", compat_expiry("if line.contains(\"${mark}\") {") is .None, true)
+    std.test.assert_eq("marker in prose", compat_expiry("// expired `${mark} YYYY-MM-DD` shims") is .None, true)
+}
+
+test "ket subcommand plugged into bwf" {
+    let help = ket_help_text()
+    std.test.assert_eq("mentions bwf ket", help.contains("bwf ket <command>"), true)
+    std.test.assert_eq("mentions standalone ket", help.contains("ket <command>"), true)
+    std.test.assert_eq("lists land", help.contains("land"), true)
+    std.test.assert_eq("lists sync", help.contains("sync"), true)
+    std.test.assert_eq("lists sem", help.contains("sem"), true)
+    std.test.assert_eq("lists status", help.contains("status"), true)
+    std.test.assert_eq("lists watch", help.contains("watch"), true)
+}
+
+test "cli plugin validation and registry encoding" {
+    std.test.assert_eq("valid name disci", is_valid_plugin_name("disci"), true)
+    std.test.assert_eq("valid name ket-hub", is_valid_plugin_name("ket-hub"), true)
+    std.test.assert_eq("reject leading hyphen", is_valid_plugin_name("-flag"), false)
+    std.test.assert_eq("reject trailing hyphen", is_valid_plugin_name("bad-"), false)
+    std.test.assert_eq("reject path traversal", is_valid_plugin_name("../evil"), false)
+    std.test.assert_eq("reject uppercase", is_valid_plugin_name("Disci"), false)
+    std.test.assert_eq("reject empty", is_valid_plugin_name(""), false)
+
+    std.test.assert_eq("builtin land blocked", is_builtin_command("land"), true)
+    std.test.assert_eq("builtin ket blocked", is_builtin_command("ket"), true)
+    std.test.assert_eq("builtin plugin blocked", is_builtin_command("plugin"), true)
+    std.test.assert_eq("builtin secret blocked", is_builtin_command("secret"), true)
+    std.test.assert_eq("external disci allowed", is_builtin_command("disci"), false)
+
+    let encoded = encode_registered_plugins([
+        RegisteredPlugin { name: "disci", path: "/usr/local/bin/disci" },
+        RegisteredPlugin { name: "land", path: "/tmp/shadow" },
+    ])
+    let parsed = parse_registered_plugins(encoded)
+    std.test.assert_eq("builtin shadowed entry filtered out", parsed.len(), 1u64)
+    std.test.assert_eq("parsed name", parsed[0].name, "disci")
+    std.test.assert_eq("parsed path", parsed[0].path, "/usr/local/bin/disci")
+}

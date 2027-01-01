@@ -1,0 +1,327 @@
+/// The data between the server and the pages. Times are in milliseconds since 1970.
+namespace ket_hub.wire
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Running, Success, Failure, Skipped, DryRun, Stopped, Finished }
+
+@derive(Eq, std.Json)
+pub struct Commit {
+    pub sha: str
+    pub title: str
+    pub at: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct Step {
+    pub name: str
+    pub status: Status
+    pub duration_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Job {
+    pub name: str
+    pub status: Status
+    pub duration_ms: u64 = 0
+    pub error: str = ""
+    pub steps: Vec<Step> = []
+}
+
+/// One workflow of a run.
+@derive(Eq, std.Json)
+pub struct Flow {
+    pub file: str
+    pub name: str
+    pub status: Status
+    pub started_at: u64 = 0
+    pub duration_ms: u64 = 0
+    /// Why it ran or didn't, in a sentence.
+    pub reason: str = ""
+    /// The changed files that made it run.
+    pub matched: Vec<str> = []
+    /// The files that it watches. Empty when it watches all of them.
+    pub watches: Vec<str> = []
+    pub group: str = ""
+    pub error: str = ""
+    pub has_log: bool = false
+    pub jobs: Vec<Job> = []
+}
+
+@derive(Eq, std.Json)
+pub struct Note {
+    pub level: str
+    pub message: str
+    pub workflow: str
+    pub job: str
+    pub step: str
+}
+
+@derive(Eq, std.Json)
+pub struct Run {
+    pub id: str
+    pub repo: str
+    pub domain: str = ""
+    pub branch: str = ""
+    pub event: str = ""
+    pub old_sha: str = ""
+    pub sha: str = ""
+    pub title: str = ""
+    pub commits: Vec<Commit> = []
+    pub more_commits: u64 = 0
+    pub status: Status
+    pub dry_run: bool = false
+    pub started_at: u64 = 0
+    pub finished_at: u64 = 0
+    /// Empty when Ket started it.
+    pub by: str = ""
+    pub changed_paths: Vec<str> = []
+    pub more_paths: u64 = 0
+    pub notes: Vec<Note> = []
+    pub flows: Vec<Flow> = []
+}
+
+/// What a list of runs needs, without the files, commits and steps.
+pub fn Run.brief(r: Run) -> Run {
+    Run {
+        id: r.id.clone()
+        repo: r.repo.clone()
+        domain: r.domain.clone()
+        old_sha: r.old_sha.clone()
+        sha: r.sha.clone()
+        title: r.title.clone()
+        status: r.status
+        dry_run: r.dry_run
+        started_at: r.started_at
+        finished_at: r.finished_at
+        by: r.by.clone()
+        flows: [Flow { file: f.file.clone(), name: f.name.clone(), status: f.status, started_at: f.started_at, duration_ms: f.duration_ms, has_log: f.has_log } for f in r.flows]
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Lock {
+    pub id: str
+    pub group: str
+    pub workflow: str
+    pub run_id: str
+    pub started_at: u64
+    pub alive: bool
+}
+
+/// The last thing that ket-server did for a domain.
+@derive(Eq, std.Json)
+pub struct Tick {
+    pub repo: str
+    pub domain: str
+    pub action: str
+    pub passed: bool
+    pub lkgr: str
+    pub commit: str
+}
+
+@derive(Eq, std.Json)
+pub struct Startable {
+    pub file: str
+    pub name: str
+}
+
+@derive(Eq, std.Json)
+pub struct Runner {
+    pub repo: str
+    pub can_start: bool = false
+    pub workflows: Vec<Startable> = []
+    pub recent: Vec<Commit> = []
+    pub ticks: Vec<Tick> = []
+    pub ticked_at: u64 = 0
+}
+
+/// A workflow that runs now, with the end of its log.
+@derive(Eq, std.Json)
+pub struct Live {
+    pub run_id: str
+    pub file: str
+    pub step: str
+    pub tail: str
+}
+
+/// A run that someone asked for here.
+@derive(Eq, std.Json)
+pub struct Start {
+    pub id: u64
+    pub by: str
+    pub real: bool
+    /// Empty until the runner has begun it.
+    pub run_id: str = ""
+    pub problem: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Repo {
+    pub name: str
+    pub full_name: str = ""
+    pub description: str = ""
+    pub trunk: str = ""
+    pub head: str = ""
+    pub online: bool = false
+    pub problem: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ChangeState {
+    Admitted, Verified, Quarantined, Fixing, ReQueued, NeedsHil, Waiting, Abandoned, FixForward, Proposed, Approved, Rejected, Merged, Branch
+}
+
+@derive(Eq, std.Json)
+pub struct Check {
+    pub name: str
+    pub command: str
+    pub central: bool
+    pub exit_code: i64
+    pub duration_ms: u64
+    pub runner: str
+    pub log: str
+}
+
+@derive(Eq, std.Json)
+pub struct Change {
+    pub id: str
+    pub repo: str
+    pub domain: str = ""
+    pub title: str
+    pub body: str = ""
+    pub state: ChangeState
+    pub agent: str = ""
+    pub author: str = ""
+    pub commit: str
+    pub branch: str = ""
+    pub irreversible: bool = false
+    pub attempts: u64 = 0
+    pub max_attempts: u64 = 0
+    pub landed_at: u64
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub files: u64 = 0
+    pub failed_checks: u64 = 0
+    pub checks: Vec<Check> = []
+    pub commits: Vec<Commit> = []
+    pub transcript: str = ""
+}
+
+pub fn Change.brief(c: Change) -> Change {
+    Change {
+        id: c.id.clone()
+        repo: c.repo.clone()
+        domain: c.domain.clone()
+        title: c.title.clone()
+        state: c.state
+        agent: c.agent.clone()
+        author: c.author.clone()
+        commit: c.commit.clone()
+        branch: c.branch.clone()
+        landed_at: c.landed_at
+        added: c.added
+        removed: c.removed
+        files: c.files
+        failed_checks: c.failed_checks
+    }
+}
+
+/// Everything that a list shows. `version` changes when anything in it does.
+@derive(std.Json)
+pub struct World {
+    pub version: u64
+    /// The runs are only here when this isn't what the page already has.
+    pub runs_version: u64
+    pub changes_version: u64
+    pub person: str
+    pub sign_out: str = ""
+    pub repos: Vec<Repo> = []
+    pub runs: Vec<Run> = []
+    pub live: Vec<Live> = []
+    pub locks: Vec<Lock> = []
+    pub runners: Vec<Runner> = []
+    pub starts: Vec<Start> = []
+}
+
+@derive(std.Json)
+pub struct ChangeList {
+    pub version: u64
+    pub changes: Vec<Change>
+}
+
+/// `diff` is empty when the code isn't in Git here.
+@derive(std.Json)
+pub struct ChangeCode {
+    pub change: Change
+    pub diff: str
+}
+
+/// A part of a log. `from` is where it begins, which is later than what was asked for when the log is very long.
+@derive(std.Json)
+pub struct LogPart {
+    pub text: str
+    pub from: u64
+    pub next: u64
+    pub done: bool
+}
+
+@derive(std.Json)
+pub struct Tree {
+    pub repo: str
+    pub sha: str
+    pub paths: Vec<str>
+    pub more: u64 = 0
+}
+
+@derive(std.Json)
+pub struct File {
+    pub path: str
+    pub text: str
+    pub note: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Agent {
+    pub name: str
+    pub revoked: bool
+    pub reads_only: bool
+}
+
+@derive(std.Json)
+pub struct AgentList { pub agents: Vec<Agent> }
+
+@derive(std.Json)
+pub struct NewAgent {
+    pub name: str
+    pub reads_only: bool = true
+}
+
+/// The key shows once, because the hub only keeps its hash.
+@derive(std.Json)
+pub struct NewKey {
+    pub name: str
+    pub key: str
+}
+
+@derive(std.Json)
+pub struct StartAsk {
+    pub repo: str
+    /// The run to repeat, or empty to start from a commit.
+    pub from: str = ""
+    pub workflow: str
+    pub sha: str
+    pub real: bool = false
+}
+
+@derive(std.Json)
+pub struct SignIn { pub key: str }
+
+@derive(std.Json)
+pub struct Problem { pub error: str }
+
+/// The answer to a `StartAsk`. The run gets its own id later, in `World.starts`.
+@derive(Copy, std.Json)
+pub struct Started { pub id: u64 }

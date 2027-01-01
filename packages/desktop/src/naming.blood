@@ -1,0 +1,153 @@
+/// Names that the person writes in the sidebar itself: of something new, or of something that gets another name.
+namespace desktop
+
+/// What gets the name. The last three exist already, and have it by their id.
+@derive(Eq)
+pub enum Naming {
+    Nothing
+    NewProject
+    NewChannel(ChannelKind)
+    Chat(u64)
+    Channel(str)
+    Project(str)
+}
+
+pub enum NameAct {
+    Start(Naming)
+    Write(ui.FieldChange)
+    Save
+    Stop
+}
+
+const NEW_PROJECT: str = "new-project"
+const NEW_CHANNEL: str = "new-channel"
+
+pub fn App.name_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: NameAct) {
+    match move act {
+        .Start(what) => {
+            s.stop_naming()
+            let section = match what {
+                .Nothing => return
+                .NewProject | .Project(_) => "side/Projects"
+                .NewChannel(kind) => channels_section(kind)
+                .Channel(id) => if s.channels.find_index({ x => x.id == id }) is .Some(at) { channels_section(s.channels[at].kind) } else { return }
+                .Chat(_) => "side/Chats"
+            }
+            s.naming = move what
+            s.sidebar_hidden = false
+            s.folded.retain({ x => x != section })
+            if s.old_name() is .Some(old) {
+                s.name.set(old)
+                // The caret is at the start, so that a long name shows from there.
+                s.name.selection = ui.doc.Selection { anchor: old.len(), caret: 0 }
+            }
+            cmds.focus(s.name_field())
+        }
+        .Write(change) => if s.naming_turn == 0 {
+            let _ = s.name.apply_change(change)
+            s.naming_trouble = ""
+        }
+        .Save => {
+            s.save_name()
+            if s.naming is .Nothing { cmds.focus(s.chat_field()) }
+        }
+        .Stop => {
+            s.stop_naming()
+            cmds.focus(s.chat_field())
+        }
+    }
+}
+
+pub fn App.stop_naming(mut s: App) {
+    s.naming = .Nothing
+    s.naming_turn = 0
+    s.naming_trouble = ""
+    s.naming_held = false
+    s.name.set("")
+}
+
+priv fn App.old_name(s: App) -> Option<str> {
+    match s.naming {
+        .Nothing | .NewProject | .NewChannel(_) => .None
+        .Chat(id) => if s.chats.find_index({ x => x.id == id }) is .Some(at) { .Some(s.chats[at].title.clone()) } else { .None }
+        .Channel(id) => if s.channels.find_index({ x => x.id == id }) is .Some(at) { .Some(s.channels[at].name.clone()) } else { .None }
+        .Project(id) => if s.server_projects.find_index({ x => x.id == id }) is .Some(at) { .Some(s.server_projects[at].name.clone()) } else { .None }
+    }
+}
+
+/// A name that is empty or the same as before changes nothing.
+priv fn App.save_name(mut s: App) {
+    if s.naming_turn != 0 { return }
+    let name = std.text.trim(s.name.value).clone()
+    if s.naming is .Channel(_) | .Project(_) && (name.len() == 0 || s.old_name() == .Some(name.clone())) { return s.stop_naming() }
+    match s.naming.clone() {
+        .Nothing => ()
+        .NewProject => if name.len() > 0 { s.submit_new_project(name) }
+        .NewChannel(kind) => if name.len() > 0 { s.submit_new_channel(name, kind) }
+        .Chat(id) => {
+            if name.len() > 0 && s.chats.find_index({ x => x.id == id }) is .Some(at) { s.chats[at].title = title_of(name) }
+            s.stop_naming()
+        }
+        .Channel(id) => {
+            s.gateway_turn += 1
+            s.naming_turn = s.gateway_turn
+            s.gateway_asks.push(.RenameChannel { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), channel_id: move id, name })
+        }
+        .Project(id) => {
+            s.gateway_turn += 1
+            s.naming_turn = s.gateway_turn
+            s.gateway_asks.push(.RenameProject { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), project_id: move id, name })
+        }
+    }
+}
+
+/// Gives it a name that the person wrote somewhere else. Without one, they write it in the sidebar.
+pub fn App.name_it(mut s: App, mut cmds: ui.Cmds<Msg>, move what: Naming, name: str) {
+    s.name_act(mut cmds, .Start(move what))
+    if name.len() == 0 { return }
+    s.name.set(name)
+    s.name_act(mut cmds, .Save)
+}
+
+/// The server didn't take it. The name stays, so that the person can change it.
+pub fn App.name_failed(mut s: App, error: GatewayError) {
+    s.naming_turn = 0
+    s.naming_trouble = if error.status == 409 { i18n.t(s.locale, .NamingErrorTaken) } else { gateway_words(error, s.locale) }
+}
+
+/// Where the name is written, or none.
+fn App.name_field(s: App) -> ui.Id {
+    let key = match s.naming { .Nothing => return ui.Id.none(), .NewProject => NEW_PROJECT.clone(), .NewChannel(_) => NEW_CHANNEL.clone(), .Chat(id) => place_of(id), .Channel(id) => channel_place(id), .Project(id) => project_place(id) }
+    seven.sidebar_name_field(side_bar(), key)
+}
+
+/// The person went on with something else, which also saves another name. A new thing that has part of a name stays open.
+/// True when that changed something.
+fn App.follow_name(mut s: App, focused: ui.Id, pressed: ui.Id) -> bool {
+    if s.naming is .Nothing || s.naming_turn != 0 { return false }
+    if focused == s.name_field() {
+        s.naming_held = true
+        return false
+    }
+    if !s.naming_held || !pressed.is_none() { return false }
+    s.naming_held = false
+    if s.naming is .Chat(_) | .Channel(_) | .Project(_) { s.save_name() } else if std.text.trim(s.name.value).len() == 0 { s.stop_naming() }
+    true
+}
+
+/// The row of a project or a channel that doesn't exist yet.
+fn new_name(mut v: ui.View<Msg>, s: App, key: str) {
+    let loc = s.locale
+    let (icon, label): (seven.Icon, str) = match s.naming {
+        .NewProject => (.Board, i18n.t(loc, .SidebarProjectName))
+        .NewChannel(.Voice) => (.Voice, i18n.t(loc, .SidebarChannelName))
+        .NewChannel(.Build) => (.Code, i18n.t(loc, .SidebarChannelName))
+        _ => (.Channel, i18n.t(loc, .SidebarChannelName))
+    }
+    name_row(mut v, s, key, label, icon)
+}
+
+fn name_row(mut v: ui.View<Msg>, s: App, key: str, label: str, icon: seven.Icon) {
+    let shape = seven.SidebarName { icon, hint: label.clone(), error: s.naming_trouble.clone(), busy: s.naming_turn != 0 }
+    seven.sidebar_name(mut v, s.look.own, key, label, shape, s.name, .Name(.Save), .Name(.Stop)) { move change => .Name(.Write(move change)) }
+}

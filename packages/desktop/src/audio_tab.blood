@@ -1,0 +1,165 @@
+/// The Audio Workstation tab in DevTools: live waveform, neural VAD & DRR proximity meters,
+/// mutable mic monitoring, and real-time DAW DSP knobs (also exposed via `tuning.list` / `tuning.set`).
+namespace desktop
+
+priv const AUDIO_KNOB_LEAST: f32 = 220.0
+priv const AUDIO_KNOB_MOST: f32 = 280.0
+priv const AUDIO_KNOB_APART: f32 = 24.0
+
+/// Renders the Audio Workstation DevTools dock tab.
+pub fn audio_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let look = s.look.own
+    let on = look.page
+    let narrow = is_narrow(room)
+    v.col("audio-tab", ui.Box { h: .Fill }) { v =>
+        audio_bar(mut v, s, narrow)
+        across(mut v, "bar-line", on.line)
+        v.scroll("body", ui.Box { h: .Fill }) { v =>
+            let inner_w = std.f32.max(room.w - 2.0 * TOOL_PAD, 240.0)
+            v.col("stack", ui.Box { gap: 14.0, pad: ui.Insets.all(TOOL_PAD) }) { v =>
+                audio_live_stage(mut v, s, inner_w)
+                audio_rack(mut v, s, "gate", "Gate & Neural NS", [.AudioVadThreshold, .AudioProximityGate, .AudioProximityThreshold, .AudioGtcrn], inner_w) // i18n-scan: ok
+                audio_rack(mut v, s, "dynamics", "DAW Dynamics & Expander", [.AudioExpander, .AudioCompRatio, .AudioDeesser, .AudioLimiterCeil], inner_w) // i18n-scan: ok
+                audio_rack(mut v, s, "eq", "EQ & Harmonic Air", [.AudioEqWarmth, .AudioEqMud, .AudioEqPresence, .AudioExciter], inner_w) // i18n-scan: ok
+            }
+        }
+    }
+}
+
+priv fn audio_bar(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let profiles = [VoiceProfile.Studio, VoiceProfile.Natural, VoiceProfile.Raw, VoiceProfile.Music]
+    let picked = profiles.find_index({ p => p == s.voice_settings.profile }) ?? 0
+    let unmuted = s.voice_preview.unmuted
+    let changed = s.audio_knobs_changed()
+    v.row("bar", bar(40.0, 8.0, sides(TOOL_PAD, 8.0))) { v =>
+        seven.segmented(mut v, look, on, "profile", [
+            seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileStudio) }
+            seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileNatural) }
+            seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileRaw) }
+            seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileMusic) }
+        ], picked) { i => .VoiceSettings(.Profile(profiles[i])) }
+        seven.button(
+            mut v,
+            look,
+            on,
+            "monitor",
+            if unmuted { "Monitor on" } else { "Monitor muted" }, // i18n-scan: ok
+            seven.Button {
+                size: .Small
+                kind: if unmuted { .Solid } else { .Raised }
+                icon: .Some(if unmuted { .Headphones } else { .HeadphonesOff })
+            },
+            .Some(.VoiceSettings(.TogglePreviewSound)),
+        )
+        push(mut v, "push")
+        if !narrow && changed > 0 {
+            seven.words(mut v, "count", "${changed} tuned", .Body, on.second) // i18n-scan: ok
+        }
+        if changed > 0 {
+            seven.button(mut v, look, on, "reset", "Reset", seven.Button { size: .Small }, .Some(.Tune(.ResetAll))) // i18n-scan: ok
+            seven.button(mut v, look, on, "copy", i18n.t(loc, .CommonCopy), seven.Button { size: .Small }, .Some(.Tune(.Copy)))
+        }
+    }
+}
+
+priv fn audio_live_stage(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.card
+    let vad_pct = std.f64.round(s.voice_preview.vad_prob * 100.0).to_i64()
+    let prox_pct = std.f64.round(s.voice_preview.proximity * 100.0).to_i64()
+    let vad_engine = if s.voice_preview.vad_neural { "TEN-VAD" } else { "Energy VAD" } // i18n-scan: ok
+    let gate_txt = if !s.voice_preview.vad_open { "Closed" } else if s.voice_preview.speaker_class == "other" { "Blocked (other)" } else { "Open" } // i18n-scan: ok
+    let gate_ink = if !s.voice_preview.vad_open { on.third } else if s.voice_preview.speaker_class == "other" { look.tone(.Yellow).text } else { look.tone(.Green).text }
+    let prox_ink = if s.tuned(.AudioProximityGate) > 0.5 { look.tone(.Blue).text } else { on.third }
+    let card_style = v.style(ui.Style { bg: .Some(on.fill), radius: 10.0, border: .Some(on.strong_line), border_w: 1.0 })
+    let canvas_w = std.f32.max(width - 24.0, 120.0)
+    let raw_bars = s.voice_preview.raw_bars.clone()
+    let proc_bars = s.voice_preview.proc_bars.clone()
+    let vad_prob = s.voice_preview.vad_prob.to_f32()
+    let vad_thr = s.tuned(.AudioVadThreshold)
+    let prox_val = s.voice_preview.proximity.to_f32()
+    let prox_thr = s.tuned(.AudioProximityThreshold)
+    let accent = look.tone(.Accent).mark
+
+    v.col("stage", ui.Box { style: card_style, gap: 8.0, pad: ui.Insets.all(12.0) }) { v =>
+        v.row("meters", ui.Box { align: .Center, gap: 14.0 }) { v =>
+            seven.words(mut v, "vad", "${vad_engine}: ${vad_pct}%", .Figures, on.ink) // i18n-scan: ok
+            seven.words(mut v, "gate", "Gate: ${gate_txt}", .MetaStrong, gate_ink) // i18n-scan: ok
+            seven.words(mut v, "prox", "DRR Proximity: ${prox_pct}%", .Figures, prox_ink) // i18n-scan: ok
+            push(mut v, "push")
+            if s.voice_preview.error.len() > 0 {
+                seven.words(mut v, "err", s.voice_preview.error.clone(), .Meta, look.tone(.Yellow).text)
+            }
+        }
+        let well = v.style(ui.Style { bg: .Some(look.page.fill), radius: 8.0, border: .Some(on.strong_line), border_w: 1.0 })
+        v.col("wave-box", ui.Box { style: well, gap: 4.0, pad: ui.Insets.xy(0.0, 4.0) }) { v =>
+            v.canvas("waveform", ui.Size { w: canvas_w, h: 88.0 }) { c, _ =>
+                paint_live_waveform(mut c, canvas_w, 88.0, s.voice_settings.profile, raw_bars.view_of(), proc_bars.view_of(), vad_prob, vad_thr, on.strong_line, on.third, accent, gate_ink)
+            }
+            v.canvas("prox-bar", ui.Size { w: canvas_w, h: 12.0 }) { c, _ =>
+                paint_meter_bar(mut c, canvas_w, 12.0, prox_val, prox_thr, on.strong_line, prox_ink, on.third)
+            }
+        }
+    }
+}
+
+priv fn audio_rack(mut v: ui.View<Msg>, s: App, key: str, title: str, ids: [KnobId], width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let across = std.num.max(((width + AUDIO_KNOB_APART) / (AUDIO_KNOB_LEAST + AUDIO_KNOB_APART)).to_u64(), 1)
+    let wide = std.f32.floor((width - (across - 1).to_f32() * AUDIO_KNOB_APART) / across.to_f32())
+    if across > 1 { wide = std.f32.min(wide, AUDIO_KNOB_MOST) }
+    v.col(key, ui.Box { gap: 8.0 }) { v =>
+        seven.words(mut v, "title", title, .BodyStrong, on.ink)
+        for from in 0..(ids.len() + across - 1) / across {
+            v.row_ix(from, ui.Box { gap: AUDIO_KNOB_APART }) { v =>
+                for id in ids[from * across..std.num.min((from + 1) * across, ids.len())] {
+                    audio_knob_control(mut v, s, knob_of(id), wide)
+                }
+            }
+        }
+    }
+}
+
+priv fn audio_knob_control(mut v: ui.View<Msg>, s: App, k: Knob, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let label = k.id.label(loc)
+    let value = s.tuned(k.id)
+    let was = normal(k.id, s.is_dark())
+    let changed = s.is_tuned(k.id)
+    v.col(k.name, ui.Box { w: .Fixed(wide), gap: 2.0 }) { v =>
+        v.row("line", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { v =>
+            seven.cut_words(mut v, "name", label, .Body, if changed { on.ink } else { on.second })
+            if k.step >= k.most - k.least {
+                seven.switch(mut v, look, on, "on", label, value > k.least, .Some(.Tune(.Set { id: k.id, value: if value > k.least { k.least } else { k.most } })))
+                return
+            }
+            if changed {
+                let was_txt = k.text(was)
+                seven.press(mut v, look, "reset", "Reset ${label}", seven.Press { hover: on.hover, pressed: on.pressed, radius: 4.0, ring: on.ink, out: 3.0 }, .Hug, .Fixed(20.0), ui.Box { align: .Center }, .Some(.Tune(.Reset(k.id)))) { v, over => seven.words(mut v, "text", was_txt, .Figures, if over { on.ink } else { on.third }) } // i18n-scan: ok
+            }
+            seven.words(mut v, "value", k.text(value), .Figures, on.ink)
+        }
+        if k.step >= k.most - k.least { return }
+        seven.slider(mut v, look, on, "slider", seven.Slider { label, value, least: k.least, most: k.most, step: k.step, mark: if changed { .Some(was) } else { .None } }, wide) { x => .Tune(.Set { id: k.id, value: x }) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_meter_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, val: f32, thr: f32, track_ink: ui.Color, fill_ink: ui.Color, tick_ink: ui.Color) {
+    let pad_x = 10.0
+    let usable_w = std.f32.max(w - 2.0 * pad_x, 10.0)
+    let y = h * 0.5
+    c.line(ui.canvas.Pt.new(pad_x, y), ui.canvas.Pt.new(w - pad_x, y), ui.canvas.StrokeStyle { width: 3.0, ink: track_ink, caps: ui.CAP_ROUND })
+    let v = std.f32.clamp(val, 0.0, 1.0)
+    if v > 0.01 {
+        c.line(ui.canvas.Pt.new(pad_x, y), ui.canvas.Pt.new(pad_x + usable_w * v, y), ui.canvas.StrokeStyle { width: 3.0, ink: fill_ink, caps: ui.CAP_ROUND })
+    }
+    let tx = pad_x + usable_w * std.f32.clamp(thr, 0.05, 0.95)
+    c.line(ui.canvas.Pt.new(tx, y - 4.0), ui.canvas.Pt.new(tx, y + 4.0), ui.canvas.StrokeStyle { width: 1.5, ink: tick_ink.with_alpha(0.85), caps: 0u32 })
+}

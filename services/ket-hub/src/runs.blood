@@ -1,0 +1,453 @@
+/// Follows what the workflow runner does, about once a second.
+namespace ket_hub
+
+pub const MOST_RUNS: u64 = 200
+priv const MOST_PATHS: u64 = 500
+priv const MOST_COMMITS: u64 = 50
+priv const MOST_MATCHED: u64 = 100
+priv const RECENT_COMMITS: u64 = 20
+priv const TICK_BYTES: u64 = 64_000
+/// Enough of a log to find the step that runs now.
+priv const LIVE_BYTES: u64 = 256_000
+priv const LIVE_LINES: u64 = 8
+/// A run makes its folder a moment after its process starts, and `ps` only counts whole seconds.
+priv const NEAR_MS: u64 = 5000
+
+pub struct RunReader {
+    pub config: Config
+    pub runner: RunnerFile
+    /// The runs that won't change any more.
+    done: Map<str, bool>
+    /// What was known of the runs that haven't ended.
+    before: Map<str, ket_hub.wire.Run>
+    by: Map<str, str>
+    processes: Map<str, u64>
+    /// By commit. Git never gives another answer for these.
+    workflows: Map<str, Vec<Workflow>>
+    commits: Map<str, Vec<ket_hub.wire.Commit>>
+    ticks: Vec<ket_hub.wire.Tick>
+    ticked_at: u64
+}
+
+pub fn RunReader.new(config: Config, runner: RunnerFile) -> RunReader needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let r = RunReader { config: config.clone(), runner: runner.clone(), done: Map.new(), before: Map.new(), by: Map.new(), processes: Map.new(), workflows: Map.new(), commits: Map.new(), ticks: [], ticked_at: 0 }
+    let none: Vec<Kept> = []
+    let kept = try { kept_runs(config.data)? } catch {
+        Wrong { why } => {
+            say(why)
+            none
+        }
+    }
+    for one in kept {
+        if !one.by.is_empty() { r.by.insert(one.run_id.clone(), one.by.clone()) }
+        if one.run is .Some(run) { r.before.insert(one.run_id.clone(), run.clone()) }
+    }
+    r
+}
+
+priv fn is_run_id(id: str) -> bool {
+    if id.len() != 22 || id.byte(13) != '-' { return false }
+    for i in 0..22 {
+        let b = id.byte(i)
+        if i != 13 && !std.text.is_ascii_digit(b) && (i < 13 || b < 'a' || b > 'f') { return false }
+    }
+    true
+}
+
+priv fn begins(id: str) -> u64 { std.text.parse_u64(id[..13]) ?? 0 }
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Which process does which run. A lock says it, and otherwise it's the one that started just before.
+priv fn pair(ids: Vec<str>, all: Vec<Running>, known: Map<str, u64>) -> Map<str, u64> {
+    let taken: Vec<u64> = []
+    let found: Map<str, u64> = Map.new()
+    for id in ids {
+        let pid = known.get_cloned_str(id) ?? continue
+        if all.find_index({ one => one.pid == pid }) is .Some(i) {
+            found.insert(id.clone(), i)
+            taken.push(i)
+        }
+    }
+    for id in ids {
+        if found.contains_str(id) { continue }
+        let best: Option<u64> = .None
+        for i in 0..all.len() {
+            if taken.contains(i) { continue }
+            let far = apart(begins(id), all[i].started_at)
+            if far >= NEAR_MS { continue }
+            if best is .Some(b) && apart(begins(id), all[b].started_at) <= far { continue }
+            best = .Some(i)
+        }
+        if best is .Some(i) {
+            found.insert(id.clone(), i)
+            taken.push(i)
+        }
+    }
+    found
+}
+
+priv fn RunReader.repo_of(r: RunReader, shared: str) -> Option<RepoFile> {
+    for repo in r.config.repos { if repo.shared_name() == shared { return .Some(repo.clone()) } }
+    .None
+}
+
+/// One look at everything that the runner has. `heads` has the newest commit of each repo.
+pub fn RunReader.read(mut r: RunReader, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let ids: Vec<str> = [id.clone() for id in names_in(runs_folder(r.runner), .Dir, "") if is_run_id(id)]
+    if ids.len() > MOST_RUNS { ids.drop_front(ids.len() - MOST_RUNS) }
+    let held = locks_of(r.runner)
+    for one in held { if one.lock.alive { r.processes.insert(one.lock.run_id.clone(), one.pid) } }
+
+    let fresh = [id.clone() for id in ids if !r.done.contains_str(id)]
+    let summaries: Vec<Option<Summary>> = [read_json("${runs_folder(r.runner)}/$id/run.json") for id in fresh]
+    let unfinished: Vec<str> = []
+    for i in 0..fresh.len() { if summaries[i] is .None { unfinished.push(fresh[i].clone()) } }
+    let all: Vec<Running> = if unfinished.is_empty() { [] } else { running(r.runner) }
+    let paired = pair(unfinished, all, r.processes)
+    for id in unfinished { if paired.get_cloned_str(id) is .Some(i) { r.processes.insert(id.clone(), all[i].pid) } }
+
+    // Read-only snapshot of start->run links and repo heads; mutations happen atomically below alongside b.runs.
+    let processes = r.processes.clone()
+    let (pending_links, became, heads) = board.with_mutex(|mut b| {
+        let links: Vec<(u64, str)> = []
+        let out: Vec<(str, str)> = []
+        for one in b.begun {
+            for id in processes.keys_view() {
+                if processes.get_cloned_str(id) != .Some(one.pid) { continue }
+                for start in b.starts {
+                    if start.id == one.start && start.run_id.is_empty() {
+                        links.push((start.id, id.clone()))
+                        out.push((id.clone(), start.by.clone()))
+                    }
+                }
+            }
+        }
+        for start in b.starts { if !start.run_id.is_empty() { out.push((start.run_id.clone(), start.by.clone())) } }
+        let h = [(repo.name.clone(), b.head(repo.name)) for repo in b.repos]
+        (links, out, h)
+    })
+    for (id, by) in became {
+        if r.by.contains_str(id) { continue }
+        r.by.insert(id.clone(), by.clone())
+        r.done.remove(id)
+        told(try { .Ok(keep_starter(r.config.data, id, by)?) } catch { e => .Err(e) })
+    }
+
+    let runs: Vec<ket_hub.wire.Run> = []
+    for i in 0..fresh.len() {
+        let id = fresh[i].clone()
+        let read: Option<ket_hub.wire.Run> = if summaries[i] is .Some(summary) {
+            r.finished(id, summary)
+        } else if paired.get_cloned_str(id) is .Some(at) {
+            r.live(id, all[at])
+        } else {
+            r.halted(id)
+        }
+        if read is .Some(run) { runs.push(run.clone()) }
+    }
+
+    let live = [r.tail(run) for run in runs if run.status == .Running && run.flows.len() > 0]
+    let runners = [r.about_repo(repo, heads) for repo in r.config.repos.clone()]
+    let locks = [one.lock.clone() for one in held]
+
+    let kept = ids.clone()
+    let next = runs.clone()
+    board.with_mutex(|mut b| {
+        let linked = false
+        for (start_id, run_id) in pending_links {
+            for start in mut b.starts {
+                if start.id == start_id && start.run_id.is_empty() {
+                    start.run_id = run_id.clone()
+                    linked = true
+                }
+            }
+        }
+        let changed = false
+        for run in next {
+            match b.runs.find_index({ one => one.id == run.id }) {
+                .Some(at) => if b.runs[at] != run {
+                    b.runs[at] = run.clone()
+                    changed = true
+                }
+                .None => {
+                    b.runs.push(run.clone())
+                    changed = true
+                }
+            }
+        }
+        let many = b.runs.len()
+        b.runs.retain({ one => kept.contains(one.id) || !is_run_id(one.id) })
+        if changed || b.runs.len() != many {
+            b.runs.sort_by({ one, other => other.id.cmp(one.id) })
+            b.touch_runs()
+        }
+        if linked || b.live != live || b.locks != locks || b.runners != runners {
+            b.live = live
+            b.locks = locks
+            b.runners = runners
+            b.touch()
+        }
+    })
+
+    for run in runs {
+        if run.status == .Running {
+            // Its facts are only in the list of processes, which forgets them when it stops.
+            let is_new = if r.before.get_view_str(run.id) is .Some(old) { old.flows.len() != run.flows.len() } else { true }
+            if is_new { told(try { .Ok(keep_run(r.config.data, run)?) } catch { e => .Err(e) }) }
+            r.before.insert(run.id.clone(), run.clone())
+            continue
+        }
+        r.done.insert(run.id.clone(), true)
+        r.processes.remove(run.id)
+        r.before.remove(run.id)
+    }
+}
+
+priv fn told(result: Result<(), Wrong>) needs { std.sys.Stdio } { if result is .Err(e) { say(e.why) } }
+
+priv fn capped(paths: Vec<str>, most: u64) -> Vec<str> {
+    let out = paths.clone()
+    out.truncate(most)
+    out
+}
+
+/// The parts that Git and the hub know.
+priv fn RunReader.about(mut r: RunReader, id: str, repo: RepoFile, old_sha: str, sha: str) -> ket_hub.wire.Run needs { std.sys.Process } {
+    let commits = r.commits_in(repo, old_sha, sha)
+    ket_hub.wire.Run {
+        id: id.clone()
+        repo: repo.name.clone()
+        old_sha: old_sha.clone()
+        sha: sha.clone()
+        by: r.by.get_cloned_str(id) ?? ""
+        title: if commits.is_empty() { "" } else { commits[0].title.clone() }
+        more_commits: std.u64.saturating_sub(commits.len(), MOST_COMMITS)
+        commits: {
+            let some = commits.clone()
+            some.truncate(MOST_COMMITS)
+            some
+        }
+        status: .Running
+        started_at: begins(id)
+    }
+}
+
+priv fn RunReader.finished(mut r: RunReader, id: str, summary: Summary) -> Option<ket_hub.wire.Run> needs { std.sys.Process } {
+    let repo = r.repo_of(summary.repo) ?? return .None
+    let run = r.about(id, repo, summary.old_sha, summary.sha)
+    let triggered = summary.workflows.find_index({ one => one.triggered }) is .Some(_)
+    run.domain = summary.domain.clone()
+    run.branch = summary.branch.clone()
+    run.event = summary.event.clone()
+    run.dry_run = summary.dry_run
+    run.started_at = ms_of(summary.started_at)
+    run.finished_at = ms_of(summary.finished_at)
+    run.status = if triggered { summary.status } else { .Skipped }
+    run.changed_paths = capped(summary.changed_paths, MOST_PATHS)
+    run.more_paths = std.u64.saturating_sub(summary.changed_paths.len(), MOST_PATHS)
+    run.notes = summary.annotations.clone()
+    let known = r.workflows_at(repo, summary.sha)
+    let at = run.started_at
+    for one in summary.workflows {
+        let why = why_of(named(known, one.file), Ran { event: summary.event.clone(), branch: summary.branch.clone(), paths: summary.changed_paths.clone(), triggered: one.triggered, skipped: one.skip_reason.clone() ?? "" })
+        run.flows.push(ket_hub.wire.Flow {
+            file: one.file.clone()
+            name: one.name.clone()
+            status: one.status
+            started_at: at
+            duration_ms: one.duration_ms
+            reason: why.reason.clone()
+            matched: capped(why.matched, MOST_MATCHED)
+            watches: why.watches.clone()
+            group: one.concurrency_group.clone() ?? ""
+            error: one.error.clone() ?? ""
+            has_log: one.triggered
+            jobs: [job_from(job) for job in one.jobs]
+        })
+        at += one.duration_ms
+    }
+    .Some(run)
+}
+
+priv fn job_from(job: SummaryJob) -> ket_hub.wire.Job {
+    ket_hub.wire.Job {
+        name: job.name.clone()
+        status: job.status
+        duration_ms: job.duration_ms
+        error: job.error.clone() ?? ""
+        steps: [ket_hub.wire.Step { name: step.name.clone(), status: step.status, duration_ms: step.duration_ms, error: step.error.clone() ?? "" } for step in job.steps]
+    }
+}
+
+priv fn named(known: Vec<Workflow>, file: str) -> Workflow {
+    for one in known { if one.file == file { return one.clone() } }
+    Workflow.unknown(file)
+}
+
+/// The runner takes the workflows in this order, one by one.
+priv fn RunReader.logs_of(r: RunReader, id: str) -> Vec<str> needs { std.sys.Fs } {
+    [name[..name.len() - 4].clone() for name in names_in("${runs_folder(r.runner)}/$id", .File, ".log")]
+}
+
+/// Until it ends, a run only has its logs, and what its process was started with.
+priv fn RunReader.live(mut r: RunReader, id: str, process: Running) -> Option<ket_hub.wire.Run> needs { std.sys.Fs, std.sys.Process } {
+    let repo = r.repo_of(process.arg("repo") ?? "") ?? return .None
+    let sha = process.arg("sha") ?? ""
+    let old_sha = process.arg("old-sha") ?? ""
+    let run = r.about(id, repo, old_sha, sha)
+    run.domain = process.arg("domain") ?? "default"
+    run.branch = process.arg("branch") ?? "main"
+    run.event = process.arg("event") ?? "push"
+    run.dry_run = process.arg("dry-run") is .Some(_)
+    let paths: Vec<str> = if is_sha(old_sha) && is_sha(sha) {
+        [path.clone() for path in std.text.split(r.config.git(repo).text(["diff", "--name-only", "-z", old_sha.clone(), sha.clone()]) ?? "", "\0") if !path.is_empty()]
+    } else {
+        []
+    }
+    run.changed_paths = capped(paths, MOST_PATHS)
+    run.more_paths = std.u64.saturating_sub(paths.len(), MOST_PATHS)
+    let known = r.workflows_at(repo, sha)
+    let files = r.logs_of(id)
+    let begun = run.started_at
+    for i in 0..files.len() {
+        let workflow = named(known, files[i])
+        let why = why_of(workflow, Ran { event: run.event.clone(), branch: run.branch.clone(), paths: paths.clone(), triggered: true, skipped: "" })
+        let is_last = i + 1 == files.len()
+        let ended = modified_ms("${runs_folder(r.runner)}/$id/${files[i]}.log")
+        run.flows.push(ket_hub.wire.Flow {
+            file: files[i].clone()
+            name: workflow.name.clone()
+            status: if is_last { .Running } else { .Finished }
+            started_at: begun
+            duration_ms: if is_last { 0 } else { std.u64.saturating_sub(ended, begun) }
+            reason: why.reason.clone()
+            matched: capped(why.matched, MOST_MATCHED)
+            watches: why.watches.clone()
+            has_log: true
+        })
+        begun = ended
+    }
+    .Some(run)
+}
+
+priv fn modified_ms(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return 0
+    (stat.modified.ns / 1_000_000).to_u64()
+}
+
+/// Something ended its process before it could say how it went, so what was known has to do.
+priv fn RunReader.halted(mut r: RunReader, id: str) -> Option<ket_hub.wire.Run> needs { std.sys.Fs, std.sys.Clock } {
+    if now_ms() < begins(id) + NEAR_MS { return .None }
+    // It may have finished just after this looked for its result.
+    if std.sys.Fs.exists("${runs_folder(r.runner)}/$id/run.json") ?? false { return .None }
+    let known = r.before.get_cloned_str(id)
+    if known is .None && r.config.repos.len() != 1 { return .None }
+    let run = known ?? ket_hub.wire.Run { id: id.clone(), repo: r.config.repos[0].name.clone(), status: .Stopped, started_at: begins(id), by: r.by.get_cloned_str(id) ?? "" }
+    let files = r.logs_of(id)
+    let flows: Vec<ket_hub.wire.Flow> = []
+    for i in 0..files.len() {
+        let flow = ket_hub.wire.Flow { file: files[i].clone(), name: without_yml(files[i]), status: .Finished, started_at: run.started_at, has_log: true }
+        for old in run.flows { if old.file == files[i] { flow = old.clone() } }
+        flow.status = if i + 1 == files.len() { .Stopped } else { .Finished }
+        flows.push(flow)
+    }
+    run.flows = flows
+    run.status = .Stopped
+    .Some(run)
+}
+
+priv fn without_yml(file: str) -> str {
+    let short = std.text.strip_suffix(file, ".yml") ?? file.clone()
+    std.text.strip_suffix(short, ".yaml") ?? short
+}
+
+priv fn RunReader.tail(r: RunReader, run: ket_hub.wire.Run) -> ket_hub.wire.Live needs { std.sys.Fs } {
+    let file = run.flows[run.flows.len() - 1].file.clone()
+    let part = read_part(log_file(r.runner, run.id, file), 0, LIVE_BYTES, LIVE_BYTES)
+    let log = ket_hub.wire.read_log(part.text, [], true)
+    let step = ""
+    if log.jobs.len() > 0 {
+        let steps = log.jobs[log.jobs.len() - 1].steps
+        if steps.len() > 0 { step = steps[steps.len() - 1].step.name.clone() }
+    }
+    ket_hub.wire.Live { run_id: run.id.clone(), file, step, tail: ket_hub.wire.tail_of(part.text, LIVE_LINES) }
+}
+
+priv fn commit_rows(log: str) -> Vec<ket_hub.wire.Commit> {
+    let out: Vec<ket_hub.wire.Commit> = []
+    for row in std.text.split(log, "\n") { if row.len() > 40 { out.push(ket_hub.wire.Commit { sha: row[..40].clone(), title: row[41..].clone() }) } }
+    out
+}
+
+priv fn RunReader.commits_in(mut r: RunReader, repo: RepoFile, old_sha: str, sha: str) -> Vec<ket_hub.wire.Commit> needs { std.sys.Process } {
+    let none: Vec<ket_hub.wire.Commit> = []
+    if !is_sha(sha) { return none }
+    let key = "${repo.name} $old_sha..$sha"
+    if r.commits.get_cloned_str(key) is .Some(known) { return known }
+    let git = r.config.git(repo)
+    let found = if is_sha(old_sha) { commit_rows(git.text(["log", "--format=%H%x1f%s", "-n", "1000", "$old_sha..$sha"]) ?? "") } else { none }
+    if found.is_empty() { found = commit_rows(git.text(["log", "--format=%H%x1f%s", "-n", "1", sha.clone()]) ?? return []) }
+    if r.commits.len() > 2 * MOST_RUNS { r.commits.clear() }
+    r.commits.insert(key, found.clone())
+    found
+}
+
+pub fn workflow_files(git: Git, sha: str) -> Option<Vec<Workflow>> needs { std.sys.Process } {
+    let out: Vec<Workflow> = []
+    let seen: Vec<str> = []
+    let any_ok = false
+    for folder in [".ket/workflows/", ".github/workflows/"] {
+        let list = git.text(["ls-tree", "-z", "--name-only", sha.clone(), folder.clone()]) ?? continue
+        any_ok = true
+        let prefix_len = folder.len()
+        for path in std.text.split(list, "\0") {
+            if !path.ends_with(".yml") && !path.ends_with(".yaml") { continue }
+            if path.len() <= prefix_len { continue }
+            let name = path[prefix_len..].clone()
+            if seen.contains(name) { continue }
+            let content = git.text(["cat-file", "blob", "$sha:$path"]) ?? return .None
+            seen.push(name.clone())
+            out.push(workflow_of(name, content))
+        }
+    }
+    if !any_ok { return .None }
+    .Some(out)
+}
+
+priv fn RunReader.workflows_at(mut r: RunReader, repo: RepoFile, sha: str) -> Vec<Workflow> needs { std.sys.Process } {
+    if !is_sha(sha) { return [] }
+    let key = "${repo.name} $sha"
+    if r.workflows.get_cloned_str(key) is .Some(known) { return known }
+    let found = workflow_files(r.config.git(repo), sha) ?? return []
+    if r.workflows.len() > 2 * MOST_RUNS { r.workflows.clear() }
+    r.workflows.insert(key, found.clone())
+    found
+}
+
+priv fn RunReader.about_repo(mut r: RunReader, repo: RepoFile, heads: Vec<(str, str)>) -> ket_hub.wire.Runner needs { std.sys.Fs, std.sys.Process } {
+    let head = ""
+    for (name, sha) in heads { if name == repo.name { head = sha.clone() } }
+    let recent: Vec<ket_hub.wire.Commit> = []
+    if is_sha(head) {
+        let key = "${repo.name} recent $head"
+        recent = r.commits.get_cloned_str(key) ?? commit_rows(r.config.git(repo).text(["log", "-n", "$RECENT_COMMITS", "--format=%H%x1f%s", head.clone()]) ?? "")
+        if !recent.is_empty() { r.commits.insert(key, recent.clone()) }
+    }
+    let log = "${r.runner.runtime}/logs/ket-server.log"
+    let written = modified_ms(log)
+    if written != 0 && written != r.ticked_at {
+        r.ticks = ticks_in(read_part(log, 0, TICK_BYTES, TICK_BYTES).text)
+        r.ticked_at = written
+    }
+    let workflows = [ket_hub.wire.Startable { file: one.file.clone(), name: one.name.clone() } for one in r.workflows_at(repo, head) if one.needs.is_empty()]
+    ket_hub.wire.Runner {
+        repo: repo.name.clone()
+        can_start: !r.runner.command.is_empty()
+        workflows
+        recent
+        ticks: [tick.clone() for tick in r.ticks if tick.repo == repo.shared_name()]
+        // To the minute, because the log changes all the time and each change wakes every page.
+        ticked_at: r.ticked_at / 60_000 * 60_000
+    }
+}

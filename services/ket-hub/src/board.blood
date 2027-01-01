@@ -1,0 +1,73 @@
+/// What the hub knows now. Two threads fill it, and requests read it.
+namespace ket_hub
+
+pub struct Board {
+    /// Goes up when anything here changes.
+    pub version: u64
+    pub runs_version: u64
+    pub changes_version: u64
+    pub repos: Vec<ket_hub.wire.Repo>
+    /// Newest first.
+    pub runs: Vec<ket_hub.wire.Run>
+    pub live: Vec<ket_hub.wire.Live>
+    pub locks: Vec<ket_hub.wire.Lock>
+    pub runners: Vec<ket_hub.wire.Runner>
+    pub starts: Vec<ket_hub.wire.Start>
+    /// The process of each start that hasn't ended.
+    pub begun: Vec<Begun>
+    /// What was asked for and not begun, oldest first.
+    pub waiting: Vec<Launch>
+    /// Tracks an in-flight or queued real workflow run atomically so two real runs cannot race.
+    pub active_real: bool
+    /// Number of currently running dry-run workflows.
+    pub active_dry: u64
+    pub changes: Vec<ket_hub.wire.Change>
+    /// The hub is stopping, and its threads end.
+    pub closing: bool
+}
+
+@derive(Copy, Eq)
+pub struct Begun {
+    pub start: u64
+    pub pid: u64
+}
+
+/// Versions begin at the time, so that a page that stayed open doesn't mistake a new hub for the old one.
+pub fn Board.new(now: u64) -> Board {
+    Board { version: now, runs_version: now, changes_version: now, repos: [], runs: [], live: [], locks: [], runners: [], starts: [], begun: [], waiting: [], active_real: false, active_dry: 0, changes: [], closing: false }
+}
+
+pub fn Board.touch(mut b: Board) { b.version += 1 }
+
+pub fn Board.touch_runs(mut b: Board) {
+    b.version += 1
+    b.runs_version = b.version
+}
+
+pub fn Board.touch_changes(mut b: Board) {
+    b.version += 1
+    b.changes_version = b.version
+}
+
+pub fn Board.run(b: Board, id: str) -> Option<ket_hub.wire.Run> {
+    for run in b.runs { if run.id == id { return .Some(run.clone()) } }
+    .None
+}
+
+pub fn Board.change(b: Board, id: str) -> Option<ket_hub.wire.Change> {
+    for change in b.changes { if change.id == id { return .Some(change.clone()) } }
+    if id.len() >= 7 {
+        for change in b.changes { if change.commit == id || change.commit.starts_with(id) { return .Some(change.clone()) } }
+    }
+    .None
+}
+
+pub fn Board.head(b: Board, repo: str) -> str {
+    for one in b.repos { if one.name == repo { return one.head.clone() } }
+    ""
+}
+
+pub fn Board.trunk(b: Board, repo: str) -> str {
+    for one in b.repos { if one.name == repo { return one.trunk.clone() } }
+    ""
+}

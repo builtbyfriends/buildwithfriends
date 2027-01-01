@@ -1,0 +1,177 @@
+/// Where the person writes.
+namespace desktop
+
+/// The room below the composer.
+priv const BELOW: f32 = 24.0
+
+/// It grows with the text, with the round Add (+) button on the left.
+priv fn text_room(mut v: ui.View<Msg>, s: App, look: seven.Look, t: Talk, wide: f32, end_w: f32) -> seven.ComposerText {
+    let pills = s.draft_inline_pills(t)
+    seven.composer_room(mut v, look, t.draft, wide, end_w, true, pills)
+}
+
+priv const NOTE_HEIGHT: f32 = 20.0
+priv const TRAY_NOTE_HEIGHT: f32 = 36.0
+
+/// The line over the message box: that nothing can go out, or who writes.
+priv fn App.dock_note(s: App, t: Talk) -> str {
+    if !s.shared_room() { return "" }
+    if s.multiplayer.view.link is .Lost { i18n.t(s.locale, .ComposerNoteOffline) } else if t.is_thread() { "" } else { typing_text(s.locale, s.multiplayer.view.typing) }
+}
+
+priv fn typing_text(loc: i18n.Locale, names: Vec<str>) -> str {
+    if names.len() == 0 { return "" }
+    if names.len() == 1 { return i18n.fmt(loc, .ComposerTypingOne, [("name", names[0].clone())]) }
+    if names.len() == 2 { return i18n.fmt(loc, .ComposerTypingTwo, [("first", names[0].clone()), ("second", names[1].clone())]) }
+    i18n.plural(loc, .ComposerTypingMany, names.len() - 2, [("first", names[0].clone()), ("second", names[1].clone())])
+}
+
+/// What is between the text and the button that sends: the model and the microphone.
+priv fn composer_end_width(mut v: ui.View<Msg>, s: App) -> f32 {
+    let model = if s.shared_room() { 0.0 } else { model_button_width(mut v, s) }
+    (if model > 0.0 { model + seven.GAP } else { 0.0 }) + seven.composer_button_size(s.look.own)
+}
+
+/// True when writing a follow-up while the bot is working, so the user can choose steer vs queue.
+priv fn App.shows_delivery(s: App, t: Talk) -> bool {
+    if !s.shared_room() || !s.can_send(t) || !t.bot_works() { return false }
+    t.other_delivery || std.text.trim(seven.lines_text(t.draft)).len() > 0 || t.attachments.len() > 0
+}
+
+/// True when the drawer behind the oval composer is open (voice input, follow-up delivery mode, and/or staged attachments).
+priv fn App.has_drawer(s: App, t: Talk) -> bool { s.dictates(t) || s.shows_delivery(t) || t.attachments.len() > 0 }
+
+/// As wide as the messages. Where a chat starts there are none, and the message box stands in the middle.
+pub fn App.dock_width(s: App, t: Talk, width: f32) -> f32 {
+    let wide = s.readable(width)
+    if s.starts_chat(t) { std.f32.min(wide, COLUMN) } else { wide }
+}
+
+/// A tray around the message box takes the gap on both sides of it.
+priv fn box_width(s: App, t: Talk, width: f32) -> f32 { s.dock_width(t, width) - if s.has_drawer(t) { 2.0 * seven.GAP } else { 0.0 } }
+
+pub fn dock_height(mut v: ui.View<Msg>, s: App, t: Talk, width: f32) -> f32 {
+    let end_w = composer_end_width(mut v, s)
+    let text = text_room(mut v, s, s.look.own, t, box_width(s, t, width), end_w)
+    let note = if s.dock_note(t).len() > 0 { NOTE_HEIGHT } else { 0.0 }
+    let tray = if s.has_drawer(t) {
+        2.0 * seven.GAP + if s.dictates(t) { TRAY_NOTE_HEIGHT } else { 0.0 } + if s.shows_delivery(t) { TRAY_NOTE_HEIGHT } else { 0.0 } + if t.attachments.len() > 0 { seven.COMPOSER_FILES_HEIGHT } else { 0.0 }
+    } else { 0.0 }
+    BELOW + note + tray + seven.composer_height(s.look.own, text)
+}
+
+/// What scrolls runs under it, and ends in the strip below it.
+pub fn dock(mut v: ui.View<Msg>, s: App, t: Talk, width: f32) {
+    let look = s.look.own
+    let height = dock_height(mut v, s, t, width)
+    let wide = s.dock_width(t, width)
+    v.stack("composer", ui.Box { h: .Fixed(height) }) { v =>
+        v.col("under", ui.Box { h: .Fill, justify: .End }) { v => seven.composer_edge(mut v, look, "edge", BELOW) }
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .End, pad: insets(0.0, 0.0, 0.0, BELOW) }) { v =>
+            v.col("box", ui.Box { w: .Fixed(wide) }) { v =>
+                let note = s.dock_note(t)
+                if note.len() > 0 {
+                    v.row("note", ui.Box { h: .Fixed(NOTE_HEIGHT), align: .Center, pad: sides(12.0, 12.0) }) { v => seven.words(mut v, "text", note, .Meta, look.page.second) }
+                }
+                if s.has_drawer(t) {
+                    let hue: Option<seven.Hue> = if s.dictates(t) && s.dictation.phase is .Failed { .. } { .Some(.Red) } else { .None }
+                    seven.composer_tray(mut v, look, "tray", hue, s.behind(), if s.hears(t) { .Some(s.dictation_voice(wide)) } else { .None }) { v =>
+                        if s.dictates(t) { dictation_strip(mut v, s) }
+                        if s.shows_delivery(t) { delivery_strip(mut v, s, t) }
+                        if t.attachments.len() > 0 {
+                            seven.composer_files(mut v, look, "files") { v =>
+                                for i in 0..t.attachments.len() {
+                                    let att = t.attachments[i]
+                                    seven.file_chip(mut v, look, "att-${i}", att.name, format_bytes(att.size), .Some(t.does(.Attach(.Remove(i)))), .Some(icon_of_kind(att.kind)), true, att.preview)
+                                }
+                            }
+                        }
+                        writer(mut v, s, t, box_width(s, t, width), .InTray)
+                    }
+                } else {
+                    // In the same place as in the tray, so that the keyboard stays on it.
+                    v.col("tray", ui.Box {}) { v => v.col("in", ui.Box {}) { v => writer(mut v, s, t, wide, .Floating) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn delivery_strip(mut v: ui.View<Msg>, s: App, t: Talk) {
+    let look = s.look.own
+    let loc = s.locale
+    let note = if s.queues(t) {
+        seven.Note { icon: .Some(.Clock), text: i18n.t(loc, .BuildNextWaits), action: i18n.t(loc, .BuildNextAddNow) }
+    } else {
+        seven.Note { icon: .Some(.Send), text: i18n.t(loc, .BuildNextNow), hue: .Some(.Blue), action: i18n.t(loc, .BuildNextLater), lit: true }
+    }
+    seven.composer_note(mut v, look, "delivery", note, .Some(t.does(.Shared("toggle_queue"))))
+}
+
+priv fn dictation_strip(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    match s.dictation.phase {
+        .Loading { note, .. } => {
+            seven.composer_note(mut v, look, "dictation", seven.Note { text: note.clone() }, .Some(.Dictation(.Cancel)))
+        }
+        .Armed { listening, .. } => {
+            let text = if s.shared_room() {
+                if listening { i18n.t(loc, .ComposerDictationListeningShared) } else { i18n.t(loc, .ComposerDictationArmed) }
+            } else {
+                if listening { i18n.t(loc, .ComposerDictationListeningPrivate) } else { i18n.t(loc, .ComposerDictationArmed) }
+            }
+            seven.composer_note(mut v, look, "dictation", seven.Note { icon: .Some(.Mic), text, hue: .Some(.Orange), lit: true }, .Some(.Dictation(.Cancel)))
+        }
+        .Grace { .. } => {
+            let rem_tenths = (s.dictation_grace_remaining_ms() + 99) / 100
+            let secs = rem_tenths / 10
+            let frac = rem_tenths % 10
+            let text = i18n.fmt(loc, .ComposerDictationGrace, [("secs", std.text.show(secs)), ("frac", std.text.show(frac))])
+            seven.composer_note(mut v, look, "dictation", seven.Note { icon: .Some(.Send), text, hue: .Some(.Orange), action: i18n.t(loc, .CommonCancel), lit: true }, .Some(.Dictation(.Cancel)))
+        }
+        .Failed { note } => {
+            seven.composer_note(mut v, look, "dictation", seven.Note { icon: .Some(.MicOff), text: note.clone(), hue: .Some(.Red) }, .Some(.Dictation(.Cancel)))
+        }
+        .Off => ()
+    }
+}
+
+priv fn writer(mut v: ui.View<Msg>, s: App, t: Talk, wide: f32, place: seven.ComposerPlace) {
+    let look = s.look.own
+    let empty_text = std.text.trim(seven.lines_text(t.draft)).len() == 0
+    let empty = empty_text && t.attachments.len() == 0
+    // With nothing written, the button stops the bots that answer here.
+    let shared = s.shared_room()
+    let stops = empty && if shared { s.can_send(t) && t.bot_works() } else { s.open_turns().len() > 0 }
+    let can_attach = !shared || s.can_send(t)
+    let attach: Option<Msg> = if can_attach { .Some(t.does(.Attach(.Pick))) } else { .None }
+    let send: Option<Msg> = if empty || shared && !s.can_submit(t) { .None } else { .Some(t.does(.Send)) }
+    let end_w = composer_end_width(mut v, s)
+    let text = text_room(mut v, s, look, t, wide, end_w)
+    let pills = s.draft_inline_pills(t)
+    let grace = s.dictation_grace_progress(t)
+    let active_mic = s.hears(t)
+    seven.composer(mut v, look, "composer", seven.Composer { place, text, has_files: false, end: end_w, stops, grace, behind: s.behind(), adds: true }, attach, if stops { .Some(t.does(.Stop)) } else { send.clone() }, { _ => () }, { v =>
+        v.row("tools", ui.Box { gap: seven.GAP, align: .Center }) { v =>
+            if !shared { model_button(mut v, s) }
+            let mic_label = if active_mic { i18n.t(s.locale, .ComposerMicStop) } else { i18n.t(s.locale, .ComposerMicStart) }
+            seven.composer_button(mut v, look, "mic", mic_label, .Mic, .Some(t.does(.Dictation(.Toggle))), active_mic)
+        }
+    }) { v =>
+        let commands = s.slash_menu(t)
+        let naming = commands is .None && s.mention_candidates(t) is .Some(_)
+        let keys: Vec<(ui.KeyIn, Msg)> = if commands is .Some(rows) { slash_keys(t, rows) } else if naming { mention_keys(t) } else if s.dictates(t) { [(ui.KeyIn.Escape, Msg.Dictation(.Cancel))] } else { [] }
+        seven.composer_field(mut v, look, s.placeholder(t), t.draft, text.width, if commands is .Some(_) || naming { .None } else { send.clone() }, { move change => t.does(.Type(move change)) }, keys, pills)
+    }
+}
+
+/// Where the menu of the models ends in a pane: how far from its left, and how far above its end.
+pub fn model_menu_place(mut v: ui.View<Msg>, s: App, width: f32) -> (f32, f32) {
+    (width / 2.0 + box_width(s, s.main, width) / 2.0 - seven.composer_end(s.look.own) - seven.composer_button_size(s.look.own) - 2.0 * seven.GAP, below_dock(mut v, s, width) + dock_height(mut v, s, s.main, width) + seven.GAP)
+}
+
+/// The field that `dock` draws, for the caret in it.
+pub fn composer_field(dock: ui.Id) -> ui.Id {
+    seven.composer_text(dock.child("composer").child("middle").child("box").child("tray").child("in").child("composer"))
+}

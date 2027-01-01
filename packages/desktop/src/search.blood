@@ -1,0 +1,194 @@
+/// Finds a place, a message or a setting, and runs the few actions that don't have a place of their own.
+namespace desktop
+
+pub const SEARCH: ui.Id = ui.key("window").child("search")
+
+/// How many letters it takes to look through the messages, and how many of those that fit show.
+priv const ENOUGH: u64 = 2
+pub const MOST_FOUND: u64 = 8
+
+/// One line of the search window.
+pub struct Found { heading: str, label: str, detail: str = "", icon: seven.Icon, does: Msg }
+
+/// A message with what the person looks for.
+@derive(Eq)
+pub struct FoundMessage { id: str, channel: str, name: str, text: str }
+
+/// A server full-text search hit across any workspace entity.
+@derive(Eq)
+pub struct RemoteHit { id: str, kind: str, scope_id: str, title: str, snippet: str, author_name: str }
+
+pub fn search(mut v: ui.View<Msg>, s: App) {
+    if !s.searching { return }
+    let hits: Vec<seven.Hit> = []
+    for x in s.found() { hits.push(seven.Hit { group: x.heading.clone(), label: x.label.clone(), note: x.detail.clone(), icon: x.icon }) }
+    seven.search_window(mut v, s.look.own, "search", s.query, hits, s.chosen) { move act => .Searched(move act) }
+}
+
+pub fn App.find_messages(mut s: App) {
+    let wanted = std.text.lower(std.text.trim(s.query))
+    if wanted.len() < ENOUGH {
+        s.found_messages = []
+        s.found_remote = []
+    } else {
+        s.command("find", wanted)
+    }
+}
+
+/// What the search finds, in the order of its groups.
+pub fn App.found(s: App) -> Vec<Found> {
+    let loc = s.locale
+    let all: Vec<Found> = []
+    let query = std.text.lower(std.text.trim(s.query))
+    let n = s.chats.len()
+    let chats_heading = i18n.t(loc, .SearchGroupChats)
+    let pages_heading = i18n.t(loc, .SearchGroupPages)
+    let projects_heading = i18n.t(loc, .SearchGroupProjects)
+    let channels_heading = i18n.t(loc, .SearchGroupChannels)
+    let threads_heading = i18n.t(loc, .SearchGroupThreads)
+    let issues_heading = i18n.t(loc, .SearchGroupIssues)
+    let actions_heading = i18n.t(loc, .SearchGroupActions)
+    let dev_heading = i18n.t(loc, .SearchGroupDeveloper)
+    let settings_heading = i18n.t(loc, .SearchGroupSettings)
+    let messages_heading = i18n.t(loc, .SearchGroupMessages)
+    // Without a word to look for, only the newest ones.
+    for i in 0..(if query.len() == 0 { std.num.min(n, 3) } else { n }) {
+        let chat = s.chats[n - 1 - i]
+        all.push(Found { heading: chats_heading.clone(), label: chat.title.clone(), icon: .Message, does: .Go("chat/${chat.id}") })
+    }
+    all.push(Found { heading: pages_heading.clone(), label: i18n.t(loc, .SidebarInbox), icon: .Inbox, does: .Go(INBOX_PLACE) })
+    if s.has_changes() { all.push(Found { heading: pages_heading.clone(), label: i18n.t(loc, .SidebarChanges), icon: .PullRequest, does: .Go(CHANGES) }) }
+    if s.has_issues() { all.push(Found { heading: pages_heading.clone(), label: i18n.t(loc, .SidebarIssues), icon: .Issues, does: .Go(ISSUES_PLACE) }) }
+    all.push(Found { heading: pages_heading, label: i18n.t(loc, .SidebarSettings), icon: .Settings, does: .Go("Settings") })
+    for p in s.server_projects { all.push(Found { heading: projects_heading.clone(), label: p.name.clone(), icon: p.sign(), does: .Go(project_place(p.id)) }) }
+    for ch in s.channels { all.push(Found { heading: channels_heading.clone(), label: s.channel_label(ch), detail: if ch.kind is .Voice { i18n.t(loc, .SearchChannelVoice) } else if ch.kind is .Build { i18n.t(loc, .SearchChannelBuild) } else { "" }, icon: channel_icon(ch.kind), does: .Go(channel_place(ch.id)) }) }
+    if query.len() > 0 {
+        for t in s.workspace.threads { all.push(Found { heading: threads_heading.clone(), label: t.title.clone(), icon: .Reply, does: .Go(s.thread_link_to(t.session_id)) }) }
+    }
+    if query.len() > 0 && s.has_issues() {
+        // The one with just this key comes first.
+        let ranked = [x.clone() for x in s.issues.all if std.text.lower(x.key) == query]
+        for x in s.issues.all { if std.text.lower(x.key) != query { ranked.push(x.clone()) } }
+        for x in ranked { if x.archived_at == 0 { all.push(Found { heading: issues_heading.clone(), label: x.title.clone(), detail: x.key.clone(), icon: .Issues, does: .Issues(.Open(x.id.clone())) }) } }
+    }
+    if query.len() > 0 && s.has_changes() {
+        if s.changes.list is .Some(list) {
+            let changes_heading = i18n.t(loc, .SidebarChanges)
+            for x in list.changes {
+                if std.text.contains(std.text.lower("${searched(x)}\n${x.id}"), query) {
+                    let detail = if x.branch.len() > 0 { "${x.author} · ${x.branch}" } else { "${x.author} · ${x.repo}" }
+                    all.push(Found { heading: changes_heading.clone(), label: x.name(), detail, icon: .PullRequest, does: .Changes(.Open(x.id.clone())) })
+                }
+            }
+        }
+    }
+    if s.has_issues() { all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .IssuesActionNewIssue), icon: .Add, does: .Issues(.New("")) }) }
+    all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .SidebarNewChat), icon: .NewChat, does: .NewChat })
+    all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .MenuAccountUpdateCheck), icon: .Download, does: .Update(.Check) })
+    if s.can_invite() { all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .MenuServersInvitePeople), icon: .PersonAdd, does: .Invite(.Open) }) }
+    all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .SearchActionDarkTheme), icon: .Moon, does: .Theme(.Dark) })
+    all.push(Found { heading: actions_heading, label: i18n.t(loc, .SearchActionLightTheme), icon: .Moon, does: .Theme(.Light) })
+    for key in dev_keys(s.developing) {
+        let tab = tab_of(key)
+        all.push(Found { heading: dev_heading.clone(), label: tab.label(loc), icon: tab.icon(), does: .Dev(.Show(tab)) })
+    }
+    if s.developing {
+        all.push(Found { heading: dev_heading.clone(), label: if s.tools.bar_open { "Hide the developer bar" } else { "Show the developer bar" }, icon: .Code, does: .Dev(.Bar) })
+        all.push(Found { heading: dev_heading.clone(), label: "Copy a sync report", icon: .Copy, does: .Sync(.Report) })
+        let build = s.tools.build.label()
+        if build.len() > 0 { all.push(Found { heading: dev_heading.clone(), label: "Build number", detail: build, icon: .Copy, does: .Dev(.CopyBuild) }) }
+    }
+    all.push(Found { heading: dev_heading.clone(), label: i18n.t(loc, .SearchDevSaveCapture), icon: .Download, does: .Capture(.Take) })
+    all.push(Found { heading: dev_heading.clone(), label: i18n.t(loc, .SearchDevOpenCapture), icon: .Folder, does: .Capture(.Choose) })
+    all.push(Found { heading: dev_heading, label: i18n.t(loc, .SearchDevExportLogs), icon: .Download, does: .ExportLogs })
+    let changes_heading = i18n.t(loc, .SidebarChanges)
+    all.retain({ x => std.text.contains(std.text.lower(x.label), query) || (x.heading == issues_heading && std.text.lower(x.detail).starts_with(query)) || x.heading == changes_heading })
+    if query.len() < ENOUGH { return all }
+    for x in settings_with(query, loc) { all.push(Found { heading: settings_heading.clone(), label: x.label.clone(), detail: setting_page_title(loc, x.page), icon: .Settings, does: .Setting(x.page.clone()) }) }
+    for x in s.found_messages {
+        let .Some(at) = s.channels.find_index({ c => c.id == x.channel }) else { continue }
+        all.push(Found { heading: messages_heading.clone(), label: around(x.text, query), detail: i18n.fmt(loc, .SearchMessageInChannel, [("name", x.name.clone()), ("channel", s.channels[at].name.clone())]), icon: .Message, does: .Message { place: channel_place(x.channel), id: x.id.clone() } })
+    }
+    for hit in s.found_remote {
+        if hit.kind == "message" && s.found_messages.any({ m => m.id == hit.id }) { continue }
+        if hit.kind == "issue" && s.issues.all.any({ i => i.id == hit.id }) { continue }
+        if hit.kind == "change" {
+            if s.changes.list is .Some(list) && list.changes.any({ c => c.id == hit.id }) { continue }
+        }
+        if hit.kind == "channel" || hit.kind == "project" { continue }
+        let heading = match hit.kind {
+            "message" => "More messages"
+            "issue" => "More issues"
+            "issue_comment" => "Comments"
+            "change" => "Changes"
+            "commit" => "Commits"
+            "file" => "Files"
+            "document" => "Documents"
+            "card" => "Board"
+            "decision" => "Decisions"
+            "memory" => "Memory"
+            "room_message" => "Project chat"
+            "attention" => "Inbox"
+            "media" => "Media"
+            "member" => "People"
+            _ => "Workspace"
+        }
+        let icon: seven.Icon = match hit.kind {
+            "issue" | "issue_comment" => .Issues
+            "change" | "commit" => .PullRequest
+            "file" => .Code
+            "decision" | "memory" | "room_message" | "document" | "card" => .Board
+            "attention" => .Inbox
+            "media" => .Folder
+            _ => .Message
+        }
+        let label = if hit.title.len() > 0 && hit.kind != "message" && hit.kind != "issue_comment" {
+            hit.title.clone()
+        } else if hit.snippet.len() > 0 {
+            around(hit.snippet, query)
+        } else {
+            hit.title.clone()
+        }
+        let detail = if hit.kind == "message" {
+            if s.channels.find_index({ c => c.id == hit.scope_id }) is .Some(at) {
+                "${hit.author_name} in #${s.channels[at].name}"
+            } else {
+                hit.author_name.clone()
+            }
+        } else if hit.kind == "file" {
+            hit.snippet.clone()
+        } else if hit.author_name.len() > 0 && hit.title.len() > 0 {
+            "${hit.title} · ${hit.author_name}"
+        } else if hit.author_name.len() > 0 {
+            hit.author_name.clone()
+        } else {
+            hit.snippet.clone()
+        }
+        let does: Msg = match hit.kind {
+            "message" => if hit.scope_id.len() > 0 { .Message { place: channel_place(hit.scope_id), id: hit.id.clone() } } else { .Go(INBOX_PLACE) }
+            "issue" => .Issues(.Open(hit.id.clone()))
+            "change" => .Changes(.Open(hit.id.clone()))
+            "commit" | "file" => .Go(CHANGES)
+            "attention" => .Go(INBOX_PLACE)
+            "room_message" | "decision" | "memory" | "document" | "card" => if hit.scope_id.len() > 0 && hit.scope_id != "personal" { .Go(project_place(hit.scope_id)) } else { .Go(INBOX_PLACE) }
+            _ => if hit.scope_id.len() > 0 { .Go(channel_place(hit.scope_id)) } else { .Go(INBOX_PLACE) }
+        }
+        all.push(Found { heading, label, detail, icon, does })
+    }
+    all
+}
+
+/// One line of a message with the words that were looked for near its start.
+priv fn around(text: str, query: str) -> str {
+    let line = std.text.join(text.split("\n"), " ")
+    let small = std.text.lower(line)
+    let at = small.find(query) ?? 0
+    if at <= 30 { return line }
+    // Small letters can take another number of bytes, and the words stay as many.
+    let words = line.split(" ")
+    let before = small[..at].clone()
+    let from = before.split(" ").len() - 1
+    let rest: Vec<str> = []
+    for i in from..words.len() { rest.push(words[i].clone()) }
+    "…${std.text.join(rest, " ")}"
+}

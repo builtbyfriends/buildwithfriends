@@ -1,0 +1,387 @@
+/// The Activity tab: what the sync engine did and what our servers wrote, in rows of one kind, with the details of the picked one.
+namespace desktop
+
+priv const ROW_HIGH: f32 = 28.0
+/// With the reason why it failed below.
+priv const REASON_HIGH: f32 = 20.0
+priv const ROWS_PAD: f32 = 6.0
+/// Rows that are drawn past both ends of what is seen.
+priv const SPARE: u64 = 6
+
+/// What the engine reads by the clock: the name for the worker, and the one for people.
+priv const SYNC_TIMERS: [(str, str); 6] = [("account", "Account"), ("inventory", "Channels and projects"), ("page", "This page"), ("changes", "Changes"), ("issues", "Issues"), ("prefetch", "Other channels")]
+
+priv const HERE: [(ActivityPlace, str); 5] = [(.Everything, "Everything"), (.Errors, "Errors"), (.Sockets, "Sockets"), (.Reads, "Server reads"), (.Database, "Database")]
+
+/// One line of the list: something that happened, or the same thing several times in a row.
+pub struct ActivityRow {
+    /// The oldest one stays the same while more of them come.
+    id: u64
+    newest: u64
+    at: u64
+    source: str
+    what: str
+    reason: str = ""
+    times: u64 = 1
+    took: Option<u64> = .None
+    failed: bool = false
+    raw: str = ""
+}
+
+priv fn ActivityRow.high(row: ActivityRow) -> f32 { if row.reason.len() > 0 { ROW_HIGH + REASON_HIGH } else { ROW_HIGH } }
+
+priv fn source_name(id: str) -> str {
+    match id { "account" => "Account socket", "space" => "Space socket", "spaces" => "Other spaces", "chat" => "Chat stream", "thread" => "Thread stream", "http" => "Server read", "database" => "Database", "daemon" => "Daemon", _ => "App" }
+}
+
+priv fn short_id(part: str) -> str {
+    if part.len() > 24 && part[3..4] == "_" && !std.text.contains(part, " ") { "${part[..4]}…${part[part.len() - 4..]}" } else { part.clone() }
+}
+
+/// `GET /t/ten_…/social/sync/chn_…?after=9` without the space and what follows the question mark, and with only the ends of long ids.
+/// The details have the whole.
+pub fn short_read(what: str) -> str { std.text.join([short_id(x) for x in read_path(what).split("/")], "/") }
+
+/// The same with the ids in full, which is how the servers write it.
+pub fn read_path(what: str) -> str {
+    let parts = what.split("?")[0].split("/")
+    let kept: Vec<str> = [parts[0].clone()]
+    for i in (if parts.len() > 3 && parts[1] == "t" { 3u64 } else { 1 })..std.num.max(parts.len(), 1) { kept.push(parts[i].clone()) }
+    std.text.join(kept, "/")
+}
+
+priv fn row_of(event: SyncEventRow) -> ActivityRow {
+    ActivityRow { id: event.seq, newest: event.seq, at: event.at_ms, source: source_name(event.source), what: event.detail.clone(), reason: event.reason.clone(), took: event.took_ms, failed: event.failed, raw: event.payload.clone() }
+}
+
+priv fn App.is_wanted(s: App, texts: [str]) -> bool {
+    let wanted = std.text.lower(std.text.trim(s.sync_explorer.search.value))
+    // The servers answered that one already.
+    wanted.len() == 0 || s.sync_explorer.place is .Server(_) && is_apl(wanted) || texts.any({ text => std.text.contains(std.text.lower(text), wanted) })
+}
+
+/// What the list has, the newest first. The payloads are left out.
+pub fn App.activity_rows(s: App) -> Vec<ActivityRow> {
+    let x = s.sync_explorer
+    let rows: Vec<ActivityRow> = []
+    if x.place is .Server(_) {
+        for i in 0..x.logs_rows.len() {
+            let log = x.logs_rows[i]
+            if s.is_wanted([log.service.clone(), log.message.clone(), log.reason.clone(), log.raw.clone()]) { rows.push(ActivityRow { id: i, newest: i, at: log.at ?? 0, source: log.service.clone(), what: log.message.clone(), reason: log.reason.clone(), took: log.took_ms, failed: log.failed }) }
+        }
+        return rows
+    }
+    let until = x.paused ?? x.seq
+    for back in 1..x.events.len() + 1 {
+        let event = x.events[x.events.len() - back]
+        if event.seq <= x.cleared { break }
+        if event.seq > until || !event.is_of(x.place) || !s.is_wanted([event.detail.clone(), event.reason.clone(), event.payload.clone()]) { continue }
+        let source = source_name(event.source)
+        let n = rows.len()
+        if n > 0 && rows[n - 1].what == event.detail && rows[n - 1].source == source && rows[n - 1].reason == event.reason {
+            rows[n - 1].times += 1
+            rows[n - 1].id = event.seq
+            continue
+        }
+        rows.push(ActivityRow { raw: "", ..row_of(event) })
+    }
+    rows
+}
+
+/// The row that is picked, with all that it says. A row of many has the newest of them.
+pub fn App.picked_activity(s: App) -> Option<ActivityRow> {
+    let picked = s.sync_explorer.picked?
+    let rows = s.activity_rows()
+    let at = rows.find_index({ row => row.id <= picked && picked <= row.newest })?
+    let row = rows[at].clone()
+    let x = s.sync_explorer
+    if x.place is .Server(_) { row.raw = x.logs_rows[row.id].raw.clone() } else if x.events.find_index({ event => event.seq == row.newest }) is .Some(i) { row.raw = x.events[i].payload.clone() }
+    .Some(row)
+}
+
+fn App.activity_list(s: App) -> ui.Id { s.tool_id(.Activity).child("activity").child("middle").child("list") }
+
+/// Keeps the rows that a person reads in their place while new ones come above them. True when something moved.
+pub fn App.settle_sync(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    if !s.shows_tool(.Activity) { return false }
+    let list = s.activity_list()
+    let seen = scene.rect_of(list) ?? return false
+    let at = scene.scroll_of(list)
+    let rows = s.activity_rows()
+    let high = 2.0 * ROWS_PAD
+    let now: Option<f32> = .None
+    for row in rows {
+        if s.sync_explorer.held is .Some((id, _)) && row.id <= id && id <= row.newest { now = .Some(high - ROWS_PAD) }
+        high += row.high()
+    }
+    let most = std.f32.max(high - seen.h, 0.0)
+    let by: f32 = if s.sync_explorer.to_top { -at } else if s.sync_explorer.held is .Some((_, was)) && now is .Some(top) { top - was } else { 0.0 }
+    if by.abs() >= 0.5 {
+        let _ = scene.eph.scroll_by(list, by, most, scene.now_ns)
+        at = std.f32.clamp(at + by, 0.0, most)
+    }
+    s.sync_explorer.to_top = false
+    // At the top the new ones show.
+    s.sync_explorer.held = .None
+    if at > 2.0 {
+        let top = ROWS_PAD
+        for row in rows {
+            if top + row.high() > at {
+                s.sync_explorer.held = .Some((row.newest, top))
+                break
+            }
+            top += row.high()
+        }
+    }
+    if (at - s.sync_explorer.scrolled).abs() < 0.5 && s.sync_explorer.seen == seen.h && by.abs() < 0.5 { return false }
+    s.sync_explorer.scrolled = at
+    s.sync_explorer.seen = seen.h
+    scene.invalidate()
+    true
+}
+
+/// Below this width a row has no place for its source and for milliseconds.
+priv const BRIEF: f32 = 1000.0
+
+pub fn activity_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let on = s.look.own.page
+    let narrow = is_narrow(room)
+    let picked = s.picked_activity()
+    v.row("activity", ui.Box { h: .Fill }) { v =>
+        if !narrow {
+            v.scroll("left", ui.Box { w: .Fixed(TOOL_LEFT), h: .Fill }) { v => places(mut v, s) }
+            down(mut v, "left-line", on.line)
+        }
+        v.col("middle", ui.Box { h: .Fill }) { v =>
+            activity_bar(mut v, s, narrow)
+            across(mut v, "bar-line", on.line)
+            if narrow && s.sync_explorer.place_menu { return v.scroll("places", ui.Box { h: .Fill }) { v => places(mut v, s) } }
+            activity_list(mut v, s, room.w < BRIEF)
+            if narrow {
+                across(mut v, "foot-line", on.line)
+                if picked is .Some(row) { v.col("picked", ui.Box { h: .Fixed(std.f32.round(room.h * 0.45)) }) { v => activity_details(mut v, s, row, room.w) } } else if !(s.sync_explorer.place is .Server(_)) { connection(mut v, s, room.h * 0.45) }
+            }
+        }
+        if !narrow {
+            down(mut v, "right-line", on.line)
+            v.col("right", ui.Box { w: .Fixed(tool_right(room)), h: .Fill }) { v => if picked is .Some(row) { activity_details(mut v, s, row, tool_right(room)) } else { connection(mut v, s, room.h) } }
+        }
+    }
+}
+
+pub fn here_name() -> str { if std.os.target() is .MacOs { "This Mac" } else { "This computer" } }
+
+priv fn places(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let faults = s.sync_faults()
+    v.col("rows", ui.Box { pad: insets(6.0, 4.0, 6.0, 8.0) }) { v =>
+        tool_group(mut v, look, here_name(), true)
+        for (place, name) in HERE { tool_row(mut v, look, "here/${name}", ToolRow { label: name.clone(), note: if place is .Errors && faults > 0 { grouped(faults) } else { "" }, loud: .Some(.Red), picked: s.sync_explorer.place == place }, .Sync(.Place(place))) }
+        tool_group(mut v, look, "Servers", false)
+        for i in 0..AXIOM_LOG_PRESETS.len() { tool_row(mut v, look, "server/${i}", ToolRow { label: AXIOM_LOG_PRESETS[i].0.clone(), picked: s.sync_explorer.place == .Server(i) }, .Sync(.Place(.Server(i)))) }
+    }
+}
+
+/// The name of what shows, for where the places have no column of their own.
+priv fn App.place_name(s: App) -> str {
+    match s.sync_explorer.place {
+        .Everything => here_name()
+        .Server(0) => "Servers"
+        .Server(i) => "Servers, ${std.text.lower(AXIOM_LOG_PRESETS[i].0)}"
+        place => HERE[HERE.find_index({ x => x.0 == place }) ?? 0].1.clone()
+    }
+}
+
+priv fn activity_bar(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let x = s.sync_explorer
+    let servers = x.place is .Server(_)
+    v.row("bar", bar(40.0, 4.0, sides(if narrow { 6.0 } else { 14.0 }, 8.0))) { v =>
+        if narrow { tool_choice(mut v, look, s.place_name(), x.place_menu, .Sync(.PlaceMenu(!x.place_menu))) }
+        v.row("search-icon", ui.Box { w: .Hug, pad: sides(if narrow { 6.0 } else { 0.0 }, 4.0) }) { v => seven.icon(mut v, "glass", .Search, on.third) }
+        bar_field(mut v, look, "search", if servers { "Search, Enter asks the servers" } else { "Search" }, x.search, if servers { .Some(.Sync(.LogsRun)) } else { .None }) { move change => .Sync(.Search(move change)) } // i18n-scan: ok
+        if servers {
+            if x.logs_at > 0 && !narrow { seven.words(mut v, "updated", if x.logs_loading { "Reading…" } else { "Updated ${second_time(x.logs_at.to_u64(), s.inbox.zone)}" }, .Figures, on.third) } // i18n-scan: ok
+            seven.icon_button(mut v, look, on, "again", "Read them again", .Reload, if x.logs_loading { .None } else { .Some(.Sync(.LogsRun)) }, .Ghost, .Small) // i18n-scan: ok
+            return
+        }
+        let paused = x.paused is .Some(_)
+        if paused { seven.words(mut v, "news", if s.sync_news() > 0 { "${grouped(s.sync_news())} new" } else { "Paused" }, .Figures, look.tone(.Orange).text) }
+        seven.icon_button(mut v, look, on, "pause", if paused { "Go on" } else { "Pause" }, if paused { .Play } else { .Pause }, .Some(.Sync(.Pause)), .Ghost, .Small, paused)
+        seven.icon_button(mut v, look, on, "clear", "Clear", .Trash, .Some(.Sync(.Clear)), .Ghost, .Small) // i18n-scan: ok
+    }
+}
+
+priv fn activity_list(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let x = s.sync_explorer
+    let rows = s.activity_rows()
+    if x.place is .Server(_) && x.logs_error.len() > 0 { return no_logs(mut v, s) }
+    if rows.len() == 0 { return tool_empty(mut v, look, if x.place is .Server(_) && x.logs_loading { "Reading…" } else if x.search.value.len() > 0 { "Nothing goes with this search." } else if x.place is .Errors { "Nothing went wrong." } else { "Nothing here." }) }
+    // Only what is seen is drawn.
+    let (first, above, high) = (0u64, 0.0f32, 0.0f32)
+    let last = rows.len()
+    for i in 0..rows.len() {
+        if high + rows[i].high() <= x.scrolled {
+            first = i + 1
+            above = high + rows[i].high()
+        }
+        if high > x.scrolled + x.seen && last == rows.len() { last = i }
+        high += rows[i].high()
+    }
+    for _ in 0..std.num.min(SPARE, first) {
+        first -= 1
+        above -= rows[first].high()
+    }
+    first = std.num.min(first, rows.len())
+    last = std.num.max(std.num.min(last + SPARE, rows.len()), first)
+    let below = high - above
+    for i in first..last { below -= rows[i].high() }
+    let from_app = x.place is .Everything || x.place is .Errors || x.place is .Sockets || x.place is .Server(_)
+    v.scroll("list", ui.Box { h: .Fill }) { v =>
+        v.col("rows", ui.Box { pad: insets(ROWS_PAD, ROWS_PAD + above, ROWS_PAD, ROWS_PAD + std.f32.max(below, 0.0)) }) { v => for i in first..last { activity_row(mut v, s, rows[i], narrow, from_app) } }
+    }
+}
+
+priv fn activity_row(mut v: ui.View<Msg>, s: App, row: ActivityRow, narrow: bool, sources: bool) {
+    let look = s.look.own
+    let on = look.page
+    let red = look.tone(.Red).text
+    let picked = s.sync_explorer.picked is .Some(at) && row.id <= at && at <= row.newest
+    let what = if row.source == "Server read" || row.source == "App" || row.what.starts_with("Saved /") { short_read(row.what) } else { row.what.clone() }
+    let at_wide: f32 = if narrow { 62.0 } else { 86.0 }
+    let from_wide: f32 = if narrow || !sources { 0.0 } else { 104.0 }
+    seven.press(mut v, look, "row/${row.id}", what, seven.Press { fill: if picked { on.pressed } else { ui.Color.clear() }, hover: if picked { on.pressed } else { on.hover }, pressed: on.pressed, radius: 6.0, ring: on.ink, out: 0.0 }, .Fill, .Fixed(row.high()), ui.Box { gap: 12.0, align: .Start, pad: insets(8.0, 4.0, 8.0, 0.0) }, .Some(.Sync(.Pick(.Some(row.newest))))) { v, _ =>
+        v.row("at", ui.Box { w: .Fixed(at_wide), h: .Fixed(20.0), align: .Center }) { v => seven.words(mut v, "text", if row.at == 0 { "" } else if narrow { second_time(row.at, s.inbox.zone) } else { exact_time(row.at, s.inbox.zone) }, .Figures, on.third) }
+        if from_wide > 0.0 { v.row("source", ui.Box { w: .Fixed(from_wide), h: .Fixed(20.0), align: .Center }) { v => seven.cut_words(mut v, "text", row.source, .Body, on.second) } }
+        v.col("what", ui.Box {}) { v =>
+            v.row("line", ui.Box { h: .Fixed(20.0), gap: 10.0, align: .Center }) { v =>
+                seven.cut_words(mut v, "text", what, .Body, if row.failed && row.reason.len() == 0 { red } else { on.ink })
+                if row.times > 1 { seven.words(mut v, "times", "${grouped(row.times)} times", .Figures, on.second) } // i18n-scan: ok
+                if row.took is .Some(ms) { seven.words(mut v, "took", "${grouped(ms)} ms", .Figures, if row.failed { red } else { on.third }) } // i18n-scan: ok
+            }
+            if row.reason.len() > 0 { v.row("why", ui.Box { h: .Fixed(REASON_HIGH), align: .Center }) { v => seven.cut_words(mut v, "text", row.reason, .Body, red) } }
+        }
+    }
+    if picked { v.describe(ui.SELECTED, "") }
+}
+
+/// What to do when the logs can't be read.
+priv fn no_logs(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let on = look.page
+    let unknown = s.sync_explorer.logs_error == NO_TOKEN
+    v.col("no-logs", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: sides(24.0, 24.0) }) { v =>
+        v.col("in", ui.Box { w: .Fixed(360.0), gap: 10.0 }) { v =>
+            seven.words(mut v, "title", if unknown { "The server logs need a token once" } else { "The server logs can’t be read" }, .BodyStrong, on.ink)
+            seven.paragraph(mut v, "text", if unknown { "Run this command in a terminal and paste a query token from Axiom. It keeps the token in your own vault." } else { s.sync_explorer.logs_error.clone() }, .Body, on.second)
+            v.row("acts", ui.Box { gap: 8.0, pad: insets(0.0, 4.0, 0.0, 0.0) }) { v =>
+                if unknown { seven.button(mut v, look, on, "copy", "Copy the command", seven.Button { size: .Small, icon: .Some(.Copy) }, .Some(.Sync(.LogsCopyCommand))) } // i18n-scan: ok
+                seven.button(mut v, look, on, "again", "Try again", seven.Button { size: .Small }, .Some(.Sync(.LogsRun))) // i18n-scan: ok
+            }
+        }
+    }
+}
+
+priv fn activity_details(mut v: ui.View<Msg>, s: App, row: ActivityRow, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let x = s.sync_explorer
+    let read = row.source == "Server read"
+    let short = if read { short_read(row.what) } else { row.what.clone() }
+    tool_title(mut v, look, short, .Some(.Sync(.Pick(.None)))) { v => seven.icon_button(mut v, look, on, "copy", "Copy it", .Copy, .Some(.Sync(.CopyPicked)), .Ghost, .Small) } // i18n-scan: ok
+    v.scroll("details/${row.id}", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { pad: insets(14.0, 0.0, 14.0, 14.0) }) { v =>
+        tool_fact(mut v, look, "Reason", row.reason, false, .Some(.Red))
+        tool_fact(mut v, look, "From", row.source)
+        if row.took is .Some(ms) { tool_fact(mut v, look, "Took", "${grouped(ms)} ms") }
+        let at = exact_time(row.at, s.inbox.zone)
+        tool_fact(mut v, look, "Happened", if row.times > 1 { "${grouped(row.times)} times, last at ${at}" } else { at })
+        if read && row.failed && x.engine.retry_at > s.now.to_u64() { tool_fact(mut v, look, "Next try", s.until(x.engine.retry_at)) }
+        if short != row.what { tool_fact(mut v, look, "In full", row.what, true) }
+        if read { v.row("find", ui.Box { pad: insets(0.0, 10.0, 0.0, 0.0) }) { v => seven.button(mut v, look, on, "act", "Find it in the server logs", seven.Button { size: .Small, icon: .Some(.Search) }, .Some(.Sync(.LogsFind))) } } // i18n-scan: ok
+        if x.code is .Some(code) { v.col("payload", ui.Box { pad: insets(0.0, 12.0, 0.0, 0.0) }) { v => seven.code_block(mut v, look, "code", code, wide - 28.0, .Sunk) { move act => .Code(move act) } } }
+    } }
+}
+
+/// How long until then: "In 4 s", "In 2 min 5 s". "Now" when that has passed.
+priv fn App.until(s: App, at: u64) -> str {
+    let now = s.now.to_u64()
+    if at <= now { return "Now" }
+    let left = (at - now + 999) / 1000
+    if left < 60 { "In ${left} s" } else { "In ${left / 60} min ${left % 60} s" }
+}
+
+priv fn App.socket_state(s: App, online: bool, lease: u64, again: u64) -> (str, seven.Hue) {
+    if online { return ("Live", .Green) }
+    if s.network_is_off() { return ("Off", .Gray) }
+    if again > s.now.to_u64() { return ("Next try ${std.text.lower(s.until(again))}", .Orange) }
+    if lease > 0 || again > 0 { ("Connecting", .Orange) } else { ("Closed", .Gray) }
+}
+
+/// How the engine is connected, and how the network behaves for it. Nothing is picked then.
+priv fn connection(mut v: ui.View<Msg>, s: App, most: f32) {
+    let look = s.look.own
+    let on = look.page
+    let x = s.sync_explorer
+    let e = x.engine
+    let off = s.network_is_off()
+    let (hub, hub_hue) = s.socket_state(e.hub_online, e.hub_lease, if e.hub_lease == 0 { e.account_at } else { 0 })
+    let (space, space_hue) = if e.listeners.find_index({ y => y.tenant == e.tenant }) is .Some(at) { s.socket_state(e.listeners[at].online, e.listeners[at].lease, e.listeners[at].reconnect_at) } else { ("Closed", seven.Hue.Gray) }
+    let (daemon, daemon_hue): (str, seven.Hue) = match s.daemon.link { .Connected => if s.daemon.syncing { ("Catching up", .Orange) } else { ("Running", .Green) }, .Checking => ("Looking", .Orange), .Offline => ("Not running", .Gray) }
+    let next = s.timer_at("account")
+    for (id, _) in SYNC_TIMERS { if s.timer_at(id) > 0 && (next == 0 || s.timer_at(id) < next) { next = s.timer_at(id) } }
+    v.row("connection", bar(40.0, 8.0, sides(14.0, 8.0))) { v =>
+        seven.words(mut v, "title", "Connection", .BodyStrong, on.ink) // i18n-scan: ok
+        push(mut v, "push")
+        seven.button(mut v, look, on, "again", "Sync again", seven.Button { size: .Small }, if off { .None } else { .Some(.Sync(.Again)) }) // i18n-scan: ok
+    }
+    // Under the list it is only as high as it needs to be.
+    let high = 5.0 * 28.0 + 19.0 + 30.0 + 12.0 + if x.timers { (SYNC_TIMERS.len() + 1).to_f32() * 26.0 } else { 0.0 }
+    v.scroll("state", ui.Box { h: .Fixed(std.f32.min(high, most - 40.0)) }) { v =>
+        v.col("facts", ui.Box { pad: insets(14.0, 0.0, 14.0, 12.0) }) { v =>
+            state_line(mut v, look, "Space socket", space, .Some(space_hue))
+            state_line(mut v, look, "Account socket", hub, .Some(hub_hue))
+            state_line(mut v, look, "Daemon", daemon, .Some(daemon_hue))
+            state_line(mut v, look, "Last answer", if e.last_http_ms == 0 { "Not yet" } else { "${grouped(e.last_http_ms)} ms" }, .None)
+            seven.press(mut v, look, "timers", "What is read next", seven.Press { hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink, out: 6.0 }, .Fill, .Fixed(28.0), ui.Box { gap: 6.0, align: .Center }, .Some(.Sync(.Timers))) { v, _ => // i18n-scan: ok
+                v.spacer("dot", .Fixed(8.0), .Fixed(1.0))
+                seven.cut_words(mut v, "name", "Next read", .Body, on.ink) // i18n-scan: ok
+                seven.words(mut v, "value", if off { "When online" } else { s.until(next) }, .Figures, on.second)
+                seven.icon(mut v, "arrow", if x.timers { .ChevronDown } else { .ChevronRight }, on.third, 12.0)
+            }
+            if x.timers {
+                for (id, label) in SYNC_TIMERS { timer_line(mut v, look, id, label, if off { "When online" } else if s.timer_at(id) == 0 && id == "prefetch" { "All read" } else { s.until(s.timer_at(id)) }, if off { .None } else { .Some(.Sync(.ReadNow(id.clone()))) }) }
+                timer_line(mut v, look, "daemon", "The daemon", if s.daemon.link is .Connected { "By itself" } else { "Not running" }, if s.daemon.link is .Connected && !s.daemon.syncing { .Some(.Sync(.CatchUp)) } else { .None })
+            }
+            v.row("apart", ui.Box { pad: insets(0.0, 8.0, 0.0, 10.0) }) { v => across(mut v, "line", on.line) }
+            v.row("network", ui.Box { gap: 8.0, align: .Center }) { v =>
+                seven.cut_words(mut v, "name", "Network", .Body, on.second) // i18n-scan: ok
+                seven.segmented(mut v, look, on, "modes", [seven.Segment { label: mode.label() } for mode in NETWORKS], NETWORKS.find_index({ mode => mode == x.network }) ?? 0) { i => .Sync(.Network(NETWORKS[i])) }
+            }
+        }
+    }
+}
+
+priv fn state_line(mut v: ui.View<Msg>, look: seven.Look, name: str, value: str, hue: Option<seven.Hue>) {
+    let on = look.page
+    v.row(name, ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { v =>
+        v.row("sign", ui.Box { w: .Fixed(8.0), h: .Fixed(6.0) }) { v => if hue is .Some(tone) { if tone is .Gray { v.rect("off", ui.Box { style: v.style(ui.Style { bg: .Some(on.fourth), radius: 3.0 }), w: .Fixed(6.0), h: .Fixed(6.0) }) } else { seven.dot(mut v, look, on, "dot", tone) } } }
+        seven.cut_words(mut v, "name", name, .Body, on.ink)
+        seven.words(mut v, "value", value, .Figures, if hue is .Some(.Orange) { look.tone(.Orange).text } else { on.second })
+    }
+}
+
+priv fn App.timer_at(s: App, id: str) -> u64 {
+    let e = s.sync_explorer.engine
+    match id { "account" => e.account_at, "inventory" => e.inventory_at, "page" => e.page_at, "changes" => e.changes_at, "issues" => e.issues_at, _ => e.prefetch_at }
+}
+
+priv fn timer_line(mut v: ui.View<Msg>, look: seven.Look, id: str, label: str, when: str, move msg: Option<Msg>) {
+    let on = look.page
+    v.row("timer/${id}", ui.Box { h: .Fixed(26.0), gap: 6.0, align: .Center, pad: sides(14.0, 0.0) }) { v =>
+        seven.cut_words(mut v, "label", label, .Body, on.second)
+        seven.words(mut v, "when", when, .Figures, on.second)
+        seven.icon_button(mut v, look, on, "now", "Read it now", .Reload, move msg, .Ghost, .Small) // i18n-scan: ok
+    }
+}

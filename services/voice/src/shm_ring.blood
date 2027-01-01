@@ -1,0 +1,255 @@
+namespace voice_gateway.shm_ring
+
+// ============================================================================
+// Constants & Shared Types (Matches c/shm_ring.c Layout)
+// ============================================================================
+
+pub const SHM_RING_MAGIC: u32 = 0x42574652u32
+pub const SHM_RING_VERSION: u32 = 1u32
+pub const SHM_RING_CAPACITY: u64 = 1024u64
+pub const SHM_SLOT_SIZE: u64 = 1280u64
+pub const SHM_MAX_PAYLOAD: u64 = 1200u64
+
+pub const SHM_FLAG_DTX: u8 = 1u8
+pub const SHM_FLAG_AUDIO_LEVEL: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub struct ShmStats {
+    pub write_idx: u64
+    pub read_idx: u64
+    pub dropped_oldest: u64
+    pub total_pushed: u64
+}
+
+@derive(Eq, Show)
+pub struct ShmPacket {
+    pub ssrc: u32
+    pub rtp_seq: u16
+    pub rtp_ts: u32
+    pub audio_level: u8
+    pub flags: u8
+    pub payload: Vec<u8>
+}
+
+// ============================================================================
+// Lock-Free SHM Ring C FFI Bindings
+// ============================================================================
+
+pub extern service ShmRingFfi {
+    fn open(
+        @ptr path_cstr: [u8],
+        create: i32,
+        use_posix_shm: i32,
+    ) -> u64 = "bwf_shm_ring_open";
+
+    fn close(handle: u64) = "bwf_shm_ring_close";
+
+    fn push(
+        handle: u64,
+        ssrc: u32,
+        rtp_seq: u16,
+        rtp_ts: u32,
+        audio_level: u8,
+        flags: u8,
+        @ptr payload: [u8],
+        payload_len: u32,
+    ) -> i32 = "bwf_shm_ring_push";
+
+    fn pop(
+        handle: u64,
+        @ptr mut out_meta_6: [u32],
+        @ptr mut out_payload: [u8],
+        out_cap: u32,
+    ) -> i32 = "bwf_shm_ring_pop";
+
+    fn stats(
+        handle: u64,
+        @ptr mut out_stats_4: [u64],
+    ) -> i32 = "bwf_shm_ring_stats";
+}
+
+priv fn to_cstr_bytes(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    out.push_bytes(raw)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Safe Producer & Consumer API (Used by SFU & AI bridge)
+// ============================================================================
+
+pub linear struct ShmRing {
+    priv handle: u64
+    pub path: str
+    pub is_producer: bool
+    pub posix_shm: bool
+}
+
+pub fn ShmRing.open_producer(path: str, posix_shm: bool) -> Option<ShmRing>
+needs { ShmRingFfi } {
+    if path.is_empty() {
+        return .None
+    }
+    let cpath = to_cstr_bytes(path)
+    let h = ShmRingFfi.open(cpath, 1i32, if posix_shm { 1i32 } else { 0i32 })
+    if h == 0u64 {
+        return .None
+    }
+    .Some(ShmRing {
+        handle: h,
+        path: path.clone(),
+        is_producer: true,
+        posix_shm,
+    })
+}
+
+pub fn ShmRing.open_consumer(path: str, posix_shm: bool) -> Option<ShmRing>
+needs { ShmRingFfi } {
+    if path.is_empty() {
+        return .None
+    }
+    let cpath = to_cstr_bytes(path)
+    let h = ShmRingFfi.open(cpath, 0i32, if posix_shm { 1i32 } else { 0i32 })
+    if h == 0u64 {
+        return .None
+    }
+    .Some(ShmRing {
+        handle: h,
+        path: path.clone(),
+        is_producer: false,
+        posix_shm,
+    })
+}
+
+pub fn ShmRing.raw_handle(ring: ShmRing) -> u64 {
+    ring.handle
+}
+
+pub fn push_handle(
+    handle: u64,
+    ssrc: u32,
+    rtp_seq: u16,
+    rtp_ts: u32,
+    audio_level: u8,
+    flags: u8,
+    payload: [u8],
+) -> bool
+needs { ShmRingFfi } {
+    if handle == 0u64 || payload.len() > SHM_MAX_PAYLOAD {
+        return false
+    }
+    let fallback: [u8; 1] = [0u8; 1]
+    let payload_slice = if payload.is_empty() { fallback[0..1] } else { payload }
+    let rc = ShmRingFfi.push(
+        handle,
+        ssrc,
+        rtp_seq,
+        rtp_ts,
+        audio_level,
+        flags,
+        payload_slice,
+        payload.len().to_u32(),
+    )
+    rc == 0i32
+}
+
+pub fn stats_handle(handle: u64) -> ShmStats
+needs { ShmRingFfi } {
+    let out: [u64; 4] = [0u64; 4]
+    if handle == 0u64 {
+        return ShmStats {
+            write_idx: 0u64,
+            read_idx: 0u64,
+            dropped_oldest: 0u64,
+            total_pushed: 0u64,
+        }
+    }
+    let rc = ShmRingFfi.stats(handle, mut out[0..4])
+    if rc != 0i32 {
+        return ShmStats {
+            write_idx: 0u64,
+            read_idx: 0u64,
+            dropped_oldest: 0u64,
+            total_pushed: 0u64,
+        }
+    }
+    ShmStats {
+        write_idx: out[0],
+        read_idx: out[1],
+        dropped_oldest: out[2],
+        total_pushed: out[3],
+    }
+}
+
+/// Non-blocking drop-oldest push into the shared-memory ring.
+/// Rejects payloads > 1200 B (`SHM_MAX_PAYLOAD`) and never blocks on slow consumers.
+pub fn ShmRing.push(
+    ring: ShmRing,
+    ssrc: u32,
+    rtp_seq: u16,
+    rtp_ts: u32,
+    audio_level: u8,
+    flags: u8,
+    payload: [u8],
+) -> bool
+needs { ShmRingFfi } {
+    push_handle(ring.handle, ssrc, rtp_seq, rtp_ts, audio_level, flags, payload)
+}
+
+/// Non-blocking lock-free seqlock pop for consumers (e.g. AI bridge).
+pub fn ShmRing.pop(ring: ShmRing) -> Option<ShmPacket>
+needs { ShmRingFfi } {
+    let meta: [u32; 6] = [0u32; 6]
+    let payload_buf = std.bytes.Bytes.zeroed(SHM_MAX_PAYLOAD)
+    let rc = ShmRingFfi.pop(
+        ring.handle,
+        mut meta[0..6],
+        mut payload_buf.slice_mut(0u64, SHM_MAX_PAYLOAD),
+        SHM_MAX_PAYLOAD.to_u32(),
+    )
+    if rc != 1i32 {
+        return .None
+    }
+    let plen = meta[5].to_u64()
+    let clamped_len = if plen > SHM_MAX_PAYLOAD { SHM_MAX_PAYLOAD } else { plen }
+    let trimmed = std.bytes.Bytes.with_capacity(clamped_len)
+    if clamped_len > 0u64 {
+        trimmed.push_bytes(payload_buf.view_range(0u64, clamped_len))
+    }
+    .Some(ShmPacket {
+        ssrc: meta[0],
+        rtp_seq: (meta[1] & 0xFFFFu32).to_u16(),
+        rtp_ts: meta[2],
+        audio_level: (meta[3] & 0xFFu32).to_u8(),
+        flags: (meta[4] & 0xFFu32).to_u8(),
+        payload: std.bytes.Bytes.into_vec(move trimmed),
+    })
+}
+
+pub fn ShmRing.stats(ring: ShmRing) -> ShmStats
+needs { ShmRingFfi } {
+    let out: [u64; 4] = [0u64; 4]
+    let rc = ShmRingFfi.stats(ring.handle, mut out[0..4])
+    if rc != 0i32 {
+        return ShmStats {
+            write_idx: 0u64,
+            read_idx: 0u64,
+            dropped_oldest: 0u64,
+            total_pushed: 0u64,
+        }
+    }
+    ShmStats {
+        write_idx: out[0],
+        read_idx: out[1],
+        dropped_oldest: out[2],
+        total_pushed: out[3],
+    }
+}
+
+pub fn ShmRing.close(move ring: ShmRing)
+needs { ShmRingFfi } {
+    let ShmRing { handle, path: _, is_producer: _, posix_shm: _ } = move ring
+    ShmRingFfi.close(handle)
+}

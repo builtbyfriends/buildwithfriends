@@ -1,0 +1,126 @@
+/// What the app writes down about itself while it runs, for someone who looks for the cause of a problem later.
+/// Only what is listed here gets into the log, and never what a person or a bot wrote, a name, an address or a key.
+namespace desktop
+
+/// The log starts a new file at this size and keeps the one before.
+pub const LOG_MOST: u64 = 1_048_576
+/// A frame that takes this long is noted, but not more often than `SLOW_REST`.
+priv const SLOW: u64 = 50_000_000
+priv const SLOW_REST: u64 = 10_000_000_000
+
+/// What the log said last, so that it says only what is new.
+@derive(Copy)
+pub struct Diary {
+    engine: Engine = .Disconnected
+    listens: Option<bool> = .None
+    daemon: Option<bool> = .None
+    link: Link = .Connecting
+    slow_at: u64 = 0
+    /// Slow frames since the last one that was noted.
+    unnoted: u64 = 0
+}
+
+pub fn log_file(state: str) -> str { "${state}/buildwithfriends/logs/app.jsonl" }
+
+pub fn log_start(built: str) needs { std.Log } {
+    std.Log.info("app started", [.Str("built", built), .Str("os", os_name())])
+}
+
+pub fn Diary.heard(mut d: Diary, heard: Heard) needs { std.Log } {
+    match heard {
+        // While there is no connection the app tries again every few seconds.
+        .Open | .Shut => {
+            let open = heard is .Open
+            if d.listens == .Some(open) { return }
+            let was_open = d.listens == .Some(true)
+            d.listens = .Some(open)
+            if open { std.Log.info("agent stream open") } else if was_open { std.Log.warn("agent stream closed") }
+        }
+        .Engine(engine) => if engine != d.engine {
+            d.engine = engine
+            if engine is .Failed { why } { note(.Warn, "agent failed", "why", "${why}") } else { note(.Info, "agent state", "state", engine_state(engine)) }
+        }
+        .Door { news, .. } => match news {
+            .Sent => std.Log.info("sign-in code sent")
+            .Session { .. } => std.Log.info("signed in")
+            .No { why } => note(.Warn, "sign-in refused", "why", "${why}")
+        }
+        .Signs { news, .. } => if news is .No { .. } { std.Log.warn("provider sign-in failed") }
+        .Gateway { news, .. } => match news {
+            .Failed { error } => {
+                let fault = plain("${error.fault}")
+                std.Log.warn("gateway failed", [.Str("fault", fault), .Uint("status", error.status)])
+            }
+            .MemoryConflict { .. } => std.Log.warn("memory conflict")
+            _ => ()
+        }
+        .Call { news, .. } => match news.kind {
+            "connected" | "reconnecting" => note(.Info, "voice sound", "state", news.kind)
+            "failed" => std.Log.warn("voice failed", [.Str("why", news.note.clone())])
+            _ => ()
+        }
+        .Dictation { news, .. } => match news.kind {
+            "failed" => std.Log.warn("dictation failed", [.Str("why", news.note.clone())])
+            _ => ()
+        }
+        .Daemon { news } => {
+            match news {
+                .CaughtUp { result, .. } => if !result.ok { std.Log.warn("catching up failed") }
+                .ChannelMessages { result, .. } => if !result.ok { std.Log.warn("reading messages failed") }
+                .MessageSent { result, .. } => if !result.ok { std.Log.warn("sending a message failed") }
+                .Status { .. } => ()
+            }
+            if news is .Status { snapshot } {
+                let online = snapshot.online
+                if d.daemon != .Some(online) {
+                    d.daemon = .Some(online)
+                    std.Log.info(if online { "daemon online" } else { "daemon offline" })
+                }
+            }
+        }
+        .Refused { trouble, .. } => note(.Warn, "message refused", "why", "${trouble}")
+        .Ended { end, trouble, .. } => if end is .Failed { note(.Warn, "answer failed", "why", "${trouble}") } else { note(.Info, "answer ended", "end", "${end}") }
+        _ => ()
+    }
+}
+
+/// Notes when the live connection to bwf.chat opens or is lost.
+pub fn Diary.linked(mut d: Diary, link: Link) needs { std.Log } {
+    if link == d.link { return }
+    d.link = link
+    match link {
+        .Connecting => ()
+        .Live => std.Log.info("live connection open")
+        .Lost => std.Log.warn("live connection lost")
+    }
+}
+
+/// The copy that the app keeps of its spaces doesn't work, so it can't open any.
+fn log_storage(step: str, why: str) needs { std.Log } { std.Log.error("local storage failed", [.Str("step", step), .Str("why", why)]) }
+
+priv fn note(level: std.log.Level, what: str, key: str, value: str) needs { std.Log } { std.Log.log(level, "", what, [.Str(key, plain(value))]) }
+
+/// `Offline` from `GatewayFault.Offline`.
+priv fn plain(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// Notes a frame that took so long that the person could feel it.
+pub fn Diary.frame(mut d: Diary, stages: Stages, now: u64) needs { std.Log } {
+    if stages.work() < SLOW { return }
+    if d.slow_at > 0 && now - d.slow_at < SLOW_REST {
+        d.unnoted += 1
+        return
+    }
+    std.Log.warn("slow frame", [
+        .Uint("update_ms", stages.update / 1_000_000), .Uint("view_ms", stages.view / 1_000_000), .Uint("layout_ms", stages.layout / 1_000_000)
+        .Uint("encode_ms", stages.encode / 1_000_000), .Uint("unnoted", d.unnoted)
+    ])
+    d.slow_at = now
+    d.unnoted = 0
+}
+
+pub fn engine_state(engine: Engine) -> str {
+    match engine { .Disconnected => "disconnected", .Connecting => "connecting", .Connected => "connected", .Failed { .. } => "failed" }
+}

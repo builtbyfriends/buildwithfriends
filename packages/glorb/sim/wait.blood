@@ -1,0 +1,103 @@
+namespace glorb.sim
+
+/// Each slow tick feeds the lower pool. On the turn a single swollen
+/// current wells up through the throat and carries the weight back.
+pub fn Score.wait(mut s: Score, t: f64, a: f64) {
+    let u = a % 6.4
+    let form = ramp(a, 0.073, 0.64)
+    let wave = sin(1.916 * t + 0.36 * sin(1.247 * t))
+    let eddy = sin(3.09 * t + 0.5)
+    let pour = hold(u, 0.16, 4.023, 4.39, 6.21)
+    let roll = hold(u, 4.21, 4.85, 5.45, 6.14)
+    let gulp = pulse(u, 5.161, 0.29)
+    let first = pulse(u, 1.301, 0.212)
+    let second = pulse(u, 2.581, 0.249)
+    let third = pulse(u, 3.861, 0.29)
+    let tick = first + 0.81 * second + 1.1 * third
+    let sway = 0.102 * wave + 0.19 * roll + 0.104 * tick
+    let lower = 0.851 + 0.313 * pour - 0.096 * gulp + 0.085 * tick
+    let upper = 1.149 - 0.406 * pour + 0.069 * roll + 0.042 * eddy
+    let x = 0.028 * wave - 0.041 * roll + 0.028 * eddy
+    let y = -0.082 - 0.351 * form - 0.042 * tick + 0.056 * gulp - 0.019 * eddy
+    let bx = 0.049 * eddy + 0.077 * wave + 0.049 * roll
+    let by = 0.126 + 0.327 * form + 0.028 * wave - 0.044 * tick + 0.038 * gulp
+    let neck = (x + bx) * 0.5
+    s.lens(0, x, y, 0.327 * lower, 0.266 + 0.039 * pour, 0.27, -0.133 * wave, 0.087)
+    s.lens(1, x - 0.02 * wave, y - 0.113, 0.374 * lower, 0.187, 0.163, -0.186 * wave, 0.051)
+    for i in 0..2 {
+        let side = 2.0 * i.to_f64() - 1.0
+        s.lens(
+            2 + i,
+            x + side * 0.235 * lower,
+            y - 0.087 + side * (0.043 * wave + 0.028 * tick),
+            0.201 * lower,
+            0.171 + 0.024 * side * eddy,
+            0.165,
+            -side * 0.359,
+            0.049,
+        )
+        s.lens(
+            7 + i,
+            bx + side * 0.235 * upper,
+            by + 0.088 + side * (0.047 * wave - 0.03 * tick),
+            0.203 * upper,
+            0.174 - 0.022 * side * eddy,
+            0.165,
+            side * 0.344,
+            0.047,
+        )
+    }
+    s.lens(4, x + 0.008 * wave, y + 0.142, 0.167 * lower, 0.178, 0.152, -0.24 * sway, 0.045)
+    s.lens(5, bx - 0.021 * eddy, by - 0.146, 0.161 * upper, 0.167, 0.144, sway, 0.044)
+    s.lens(6, bx, by, 0.323 * upper, 0.265, 0.231, 0.152 * wave, 0.089)
+    s.lens(9, bx, by + 0.115, 0.369 * upper, 0.193, 0.153, 0.17 * wave, 0.052)
+    s.lens(10, neck, 0.0, 0.068 + 0.014 * roll, 0.294, 0.078, 0.06 * wave + 0.11 * roll, 0.009)
+    for i in 0..3 {
+        let f = (u - 0.478 - i.to_f64() * 1.28) / 0.814
+        let amount = hold(f, -0.172, 0.156, 0.863, 1.136)
+        let r = (0.197 - 0.008 * i.to_f64()) * amount
+        s.lens(
+            13 + i,
+            neck + (0.065 - 0.052 * i.to_f64()) * sin(f * PI),
+            0.374 - 0.751 * unit(f),
+            r * 1.023,
+            r * 0.908,
+            max(0.009, r),
+            0.16 * wave,
+            r * r * 0.705,
+        )
+    }
+    let rise = ramp(u, 4.46, 5.836)
+    let swell = hold(u, 4.349, 4.799, 5.617, 6.17)
+    let r = 0.254 * swell
+    s.lens(
+        16,
+        neck - 0.067 * sin(rise * PI),
+        -0.402 + 0.827 * rise,
+        r,
+        r * 0.92,
+        max(0.009, r),
+        0.211 * eddy,
+        r * r * 0.95,
+    )
+    let follow = hold(u, 0.449, 0.658, 0.931, 1.29) +
+        hold(u, 1.729, 1.941, 2.24, 2.61) +
+        hold(u, 3.01, 3.23, 3.485, 3.83)
+    let check = hold(u, 4.76, 5.27, 5.751, 6.18)
+    let blink = max_of([pulse(u, 1.367, 0.073), pulse(u, 3.978, 0.061), pulse(u, 5.938, 0.095)])
+    let rest = hold(u, 2.704, 3.002, 3.329, 3.56)
+    let tilt = -0.117 * wave - 0.142 * follow + 0.211 * check + 0.055 * tick + 0.104 * rest
+    s.lids(0.049 * follow, 0.084 * wave, -0.061 * tick, 0.27 * check)
+    s.look_at(
+        x + 0.013 * eddy,
+        y + 0.013 + 0.019 * follow,
+        tilt,
+        (0.937 + 0.116 * follow + 0.093 * check - 0.077 * tick - 0.162 * rest) * (1.0 - 0.97 * blink),
+        0.114 * check,
+        0.016 * tick,
+        0.17 * wave - 0.193 * check + 0.622 * rest,
+        0.926 * follow + 0.889 * check - 0.26 * tick - 0.44 * rest,
+        0.24 * tick + 0.36 * gulp,
+        0.141 * tick + 0.411 * gulp,
+    )
+}

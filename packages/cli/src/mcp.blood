@@ -1,0 +1,680 @@
+/// Hosted MCP (`POST /api/mcp`) and BWF API commands — works anywhere (sandboxes, containers,
+/// developer machines) with `BWF_HOST` and `BWF_TOKEN` (`bwf_agent_*`), without needing a repo checkout.
+namespace cli
+
+pub struct McpConfig {
+    host: str
+    token: str
+    ca_cert: str
+    auth_source: str
+}
+
+pub fn resolve_mcp_config(repo_root: Option<str>) -> McpConfig needs { std.sys.Env, std.sys.Fs } {
+    let saved = load_saved_credentials()
+    let saved_host = match saved.clone() {
+        .Some(c) => c.host
+        .None => ""
+    }
+    let saved_token = match saved.clone() {
+        .Some(c) => c.token
+        .None => ""
+    }
+    let saved_ca = match saved {
+        .Some(c) => c.ca_cert
+        .None => ""
+    }
+
+    let env_host = std.sys.Env.var_non_empty("BWF_HOST")
+        ?? std.sys.Env.var_non_empty("BWF_URL")
+        ?? ""
+    let raw_host = if env_host.len() > 0 {
+        env_host
+    } else if saved_host.len() > 0 {
+        saved_host
+    } else {
+        "https://app.bwf.chat"
+    }
+    let host = trim_trailing_slash(raw_host)
+
+    let env_token = std.sys.Env.var_non_empty("BWF_TOKEN")
+        ?? std.sys.Env.var_non_empty("BWF_AGENT_TOKEN")
+        ?? ""
+    let (token, auth_source) = if env_token.len() > 0 {
+        (env_token, "env")
+    } else if saved_token.len() > 0 {
+        (saved_token, "credentials")
+    } else {
+        ("", "none")
+    }
+
+    let env_ca = std.sys.Env.var_non_empty("BWF_CA_CERT")
+        ?? std.sys.Env.var_non_empty("SSL_CERT_FILE")
+        ?? ""
+    let ca_cert = if env_ca.len() > 0 {
+        env_ca
+    } else if saved_ca.len() > 0 {
+        saved_ca
+    } else if host.starts_with("https://localhost") || host.starts_with("https://127.0.0.1") {
+        match repo_root {
+            .Some(root) => {
+                let candidate = "${root}/.cloudflare/dev-backend/tls.crt"
+                let found = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+                if found { candidate } else { "" }
+            }
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    McpConfig { host, token, ca_cert, auth_source }
+}
+
+pub fn trim_trailing_slash(url: str) -> str {
+    let end = url.len()
+    let bytes: [u8] = url
+    while end > 0 && bytes[end - 1] == '/' {
+        end -= 1
+    }
+    slice_str(url, 0, end)
+}
+
+pub fn mcp_call(
+    config: McpConfig,
+    method: str,
+    params_json: str,
+) -> Option<HttpAnswer> needs { std.sys.Process } {
+    let url = "${config.host}/api/mcp"
+    let payload = jsonrpc_request(1, method, params_json)
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("MCP-Protocol-Version", "2025-11-25"),
+    ]
+    if config.token.len() > 0 {
+        headers.push(("Authorization", "Bearer ${config.token}"))
+    }
+    http_request("POST", url, headers, payload, config.ca_cert, 60)
+}
+
+pub fn mcp_tool_call(
+    config: McpConfig,
+    tool_name: str,
+    arguments_json: str,
+) -> Option<HttpAnswer> needs { std.sys.Process } {
+    let params = json_obj([
+        ("name", json_str(tool_name)),
+        ("arguments", arguments_json.clone()),
+    ])
+    mcp_call(config, "tools/call", params)
+}
+
+pub fn run_status(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    let cfg = resolve_mcp_config(repo_root)
+    let has_token = cfg.token.len() > 0
+    let repo_str = match repo_root {
+        .Some(r) => r
+        .None => ""
+    }
+    let mcp_ok = false
+    let mcp_status: u64 = 0
+    if has_token {
+        match mcp_call(cfg, "tools/list", "{}") {
+            .Some(ans) => {
+                mcp_status = ans.status
+                mcp_ok = ans.status >= 200 && ans.status < 300
+            }
+            .None => ()
+        }
+    }
+    if json_mode {
+        let out = json_obj([
+            ("ok", "true"),
+            ("host", json_str(cfg.host)),
+            ("authenticated", if has_token { "true" } else { "false" }),
+            ("auth_source", json_str(cfg.auth_source)),
+            ("ca_cert", json_str(cfg.ca_cert)),
+            ("repo_root", json_str(repo_str)),
+            ("mcp_reachable", if mcp_ok { "true" } else { "false" }),
+            ("mcp_status", "${mcp_status}"),
+        ])
+        write_stdout("${out}\n")
+        return 0
+    }
+    let auth_label = if cfg.auth_source == "env" {
+        i18n.t(locale, .CliStatusAuthEnv)
+    } else if cfg.auth_source == "credentials" {
+        i18n.t(locale, .CliStatusAuthCredentials)
+    } else {
+        i18n.t(locale, .CliStatusAuthNone)
+    }
+    write_stdout(i18n.t(locale, .CliStatusHeading))
+    write_stdout(i18n.fmt(locale, .CliStatusHost, [("host", cfg.host)]))
+    write_stdout(i18n.fmt(locale, .CliStatusAuth, [("auth", auth_label)]))
+    if cfg.ca_cert.len() > 0 {
+        write_stdout(i18n.fmt(locale, .CliStatusCa, [("ca", cfg.ca_cert)]))
+    }
+    if repo_str.len() > 0 {
+        write_stdout(i18n.fmt(locale, .CliStatusRepo, [("repo", repo_str.clone())]))
+    } else {
+        write_stdout(i18n.t(locale, .CliStatusRepoNone))
+    }
+    if has_token {
+        if mcp_ok {
+            write_stdout(i18n.fmt(locale, .CliStatusMcpReachable, [("status", "${mcp_status}")]))
+        } else {
+            write_stdout(i18n.fmt(locale, .CliStatusMcpUnreachable, [("status", "${mcp_status}")]))
+        }
+    }
+    0
+}
+
+pub fn run_mcp_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliMcpHelp))
+        return 0
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+    if sub == "serve" {
+        return run_mcp_serve(rest)
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    if cfg.token.len() == 0 {
+        return fail_msg(1, i18n.t(locale, .CliMcpErrorTokenRequired), has_flag(args, "--json"))
+    }
+    if sub == "tools" {
+        return emit_http_answer(locale, mcp_call(cfg, "tools/list", "{}"), has_flag(rest, "--json"))
+    }
+    if sub == "discover" {
+        let fields: Vec<(str, str)> = []
+        if flag_value(rest, "--domain") is .Some(v) { fields.push(("domain", json_str(v))) }
+        if flag_value(rest, "--query") is .Some(v) { fields.push(("query", json_str(v))) }
+        if flag_value(rest, "--tool") is .Some(v) { fields.push(("tool", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "discover_tools", json_obj(fields.view_of())), has_flag(rest, "--json"))
+    }
+    if sub == "call" {
+        if rest.is_empty() {
+            return fail_msg(2, i18n.t(locale, .CliMcpErrorCallUsage), has_flag(args, "--json"))
+        }
+        let tool = rest[0]
+        let payload = if rest.len() > 1 && !rest[1].starts_with("--") { rest[1] } else { "{}" }
+        return emit_http_answer(locale, mcp_tool_call(cfg, tool, payload), has_flag(rest, "--json"))
+    }
+    fail_msg(2, i18n.fmt(locale, .CliMcpErrorUnknownSubcommand, [("subcommand", sub.clone())]), has_flag(args, "--json"))
+}
+
+pub fn run_account_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout("usage: bwf account <emails|link|verify|alias|primary|unlink> [options]\n\n  emails                                      List linked emails and optional usernames\n  link <email>                                Send a 6-digit verification code to link an email\n  verify <email> --code <6-digits> [--name N] Verify code and link email (with optional username)\n  alias <email> [--name N]                    Set or clear (--name \"\") optional username for an email\n  primary <email>                             Make a linked email your primary address\n  unlink <email>                              Unlink a non-primary email\n")
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, "BWF_TOKEN (bwf_agent_*) is required for account commands", json_mode)
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+
+    if sub == "emails" || sub == "list" {
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "list_linked_emails", "{}"), json_mode)
+    }
+    if sub == "link" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf account link <email>", json_mode)
+        }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "request_email_link_code", json_obj([("email", json_str(pos[0]))])), json_mode)
+    }
+    if sub == "verify" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf account verify <email> --code <6-digits> [--name N]", json_mode)
+        }
+        let code = match flag_value(rest, "--code") {
+            .Some(v) => v
+            .None => return fail_msg(2, "bwf account verify requires --code <6-digits>", json_mode)
+        }
+        let fields: Vec<(str, str)> = [("email", json_str(pos[0])), ("code", json_str(code))]
+        if flag_value(rest, "--name") is .Some(v) { fields.push(("display_name", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "verify_email_link", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "alias" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf account alias <email> --name <display-name>", json_mode)
+        }
+        let name = flag_value(rest, "--name") ?? ""
+        let fields: Vec<(str, str)> = [
+            ("email", json_str(pos[0])),
+            ("display_name", if name.len() == 0 { "null" } else { json_str(name) }),
+        ]
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "update_linked_email", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "primary" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf account primary <email>", json_mode)
+        }
+        let payload = json_obj([("email", json_str(pos[0])), ("is_primary", "true")])
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "update_linked_email", payload), json_mode)
+    }
+    if sub == "unlink" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf account unlink <email>", json_mode)
+        }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "unlink_email", json_obj([("email", json_str(pos[0]))])), json_mode)
+    }
+    fail_msg(2, "unknown account subcommand: ${sub}", json_mode)
+}
+
+pub fn run_space_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout("usage: bwf space list [--json]\n")
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, "BWF_TOKEN (bwf_agent_*) is required for space commands", json_mode)
+    }
+    let sub = if args.is_empty() || args[0].starts_with("--") { "list" } else { args[0] }
+    if sub == "list" {
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "list_spaces", "{}"), json_mode)
+    }
+    fail_msg(2, "unknown space subcommand: ${sub}", json_mode)
+}
+
+pub fn run_project_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout("usage: bwf project <list|get|create|update|delete> [options]\n\n  list [--space S] [--status ST] [--query Q]\n  get <id-or-slug> [--space S]\n  create --name N --slug SL [--space S] [--status ST] [--summary SUM] [--repo R]\n  update <id-or-slug> [--space S] [--name N] [--status ST] [--summary SUM] [--repo R]\n  delete <id-or-slug> [--space S]\n")
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, "BWF_TOKEN (bwf_agent_*) is required for project commands", json_mode)
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+
+    if sub == "list" {
+        let fields: Vec<(str, str)> = []
+        if flag_value(rest, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+        let statuses = flag_values(rest, "--status")
+        if !statuses.is_empty() { fields.push(("status", json_str_array(statuses.view_of()))) }
+        if flag_value(rest, "--query") is .Some(v) { fields.push(("query", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "list_projects", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "get" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf project get <id-or-slug> [--space S]", json_mode)
+        }
+        let fields: Vec<(str, str)> = [("project", json_str(pos[0]))]
+        if flag_value(rest, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "get_project", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "create" {
+        let name = match flag_value(rest, "--name") {
+            .Some(v) => v
+            .None => return fail_msg(2, "bwf project create requires --name", json_mode)
+        }
+        let slug = match flag_value(rest, "--slug") {
+            .Some(v) => v
+            .None => return fail_msg(2, "bwf project create requires --slug", json_mode)
+        }
+        let fields: Vec<(str, str)> = [("name", json_str(name)), ("slug", json_str(slug))]
+        if flag_value(rest, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+        if flag_value(rest, "--status") is .Some(v) { fields.push(("status", json_str(v))) }
+        if flag_value(rest, "--summary") is .Some(v) { fields.push(("summary", json_str(v))) }
+        if flag_value(rest, "--instructions") is .Some(v) { fields.push(("instructions", json_str(v))) }
+        if flag_value(rest, "--repo") is .Some(v) { fields.push(("repo", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "create_project", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "update" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf project update <id-or-slug> [--name N] [--status ST] ...", json_mode)
+        }
+        let fields: Vec<(str, str)> = [("project", json_str(pos[0]))]
+        if flag_value(rest, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+        if flag_value(rest, "--name") is .Some(v) { fields.push(("name", json_str(v))) }
+        if flag_value(rest, "--status") is .Some(v) { fields.push(("status", json_str(v))) }
+        if flag_value(rest, "--summary") is .Some(v) { fields.push(("summary", json_str(v))) }
+        if flag_value(rest, "--instructions") is .Some(v) { fields.push(("instructions", json_str(v))) }
+        if flag_value(rest, "--repo") is .Some(v) { fields.push(("repo", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "update_project", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "delete" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, "usage: bwf project delete <id-or-slug> [--space S]", json_mode)
+        }
+        let fields: Vec<(str, str)> = [("project", json_str(pos[0]))]
+        if flag_value(rest, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "delete_project", json_obj(fields.view_of())), json_mode)
+    }
+    fail_msg(2, "unknown project subcommand: ${sub}", json_mode)
+}
+
+pub fn run_issue_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliIssueHelp))
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, i18n.t(locale, .CliIssueErrorTokenRequired), json_mode)
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+
+    if sub == "list" {
+        let fields: Vec<(str, str)> = []
+        if flag_value(rest, "--project") is .Some(v) { fields.push(("project", json_str(v))) }
+        if flag_value(rest, "--status") is .Some(v) { fields.push(("status", json_str(v))) }
+        if flag_value(rest, "--priority") is .Some(v) { fields.push(("priority", json_str(v))) }
+        if flag_value(rest, "--assignee") is .Some(v) { fields.push(("assignee", json_str(v))) }
+        if flag_value(rest, "--query") is .Some(v) { fields.push(("query", json_str(v))) }
+        return emit_http_answer(locale, mcp_tool_call(cfg, "list_issues", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "get" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, i18n.t(locale, .CliIssueErrorGetUsage), json_mode)
+        }
+        return emit_http_answer(locale, mcp_tool_call(cfg, "get_issue", json_obj([("id", json_str(pos[0]))])), json_mode)
+    }
+    if sub == "save" {
+        let fields: Vec<(str, str)> = []
+        if flag_value(rest, "--id") is .Some(v) { fields.push(("id", json_str(v))) }
+        if flag_value(rest, "--version") is .Some(v) {
+            let parsed: Option<u64> = try std.num.parse_u64(v)
+            match parsed {
+                .Some(n) => fields.push(("expectedVersion", "${n}"))
+                .None => return fail_msg(2, i18n.t(locale, .CliIssueErrorInvalidVersion), json_mode)
+            }
+        }
+        if flag_value(rest, "--title") is .Some(v) { fields.push(("title", json_str(v))) }
+        if flag_value(rest, "--description") is .Some(v) { fields.push(("description", json_str(v))) }
+        if flag_value(rest, "--project") is .Some(v) { fields.push(("project", json_str(v))) }
+        if flag_value(rest, "--status") is .Some(v) { fields.push(("status", json_str(v))) }
+        if flag_value(rest, "--priority") is .Some(v) { fields.push(("priority", json_str(v))) }
+        if fields.is_empty() {
+            return fail_msg(2, i18n.t(locale, .CliIssueErrorSaveRequired), json_mode)
+        }
+        return emit_http_answer(locale, mcp_tool_call(cfg, "save_issue", json_obj(fields.view_of())), json_mode)
+    }
+    if sub == "comment" {
+        let pos = positional_args(rest)
+        if pos.len() < 2 {
+            return fail_msg(2, i18n.t(locale, .CliIssueErrorCommentUsage), json_mode)
+        }
+        let body_parts = pos[1..pos.len()]
+        let body = std.text.join(body_parts.to_vec(), " ")
+        let payload = json_obj([
+            ("issueID", json_str(pos[0])),
+            ("body", json_str(body)),
+        ])
+        return emit_http_answer(locale, mcp_tool_call(cfg, "comment_issue", payload), json_mode)
+    }
+    if sub == "delete" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, i18n.t(locale, .CliIssueErrorDeleteUsage), json_mode)
+        }
+        let ver_str = match flag_value(rest, "--version") {
+            .Some(v) => v
+            .None => return fail_msg(2, i18n.t(locale, .CliIssueErrorDeleteVersionRequired), json_mode)
+        }
+        let parsed_ver: Option<u64> = try std.num.parse_u64(ver_str)
+        let ver = match parsed_ver {
+            .Some(n) => n
+            .None => return fail_msg(2, i18n.t(locale, .CliIssueErrorInvalidVersion), json_mode)
+        }
+        let mode = if has_flag(rest, "--archive") { "archive" } else { "cancel" }
+        let payload = json_obj([
+            ("id", json_str(pos[0])),
+            ("expectedVersion", "${ver}"),
+            ("mode", json_str(mode)),
+        ])
+        return emit_http_answer(locale, mcp_tool_call(cfg, "delete_issue", payload), json_mode)
+    }
+    fail_msg(2, i18n.fmt(locale, .CliIssueErrorUnknownSubcommand, [("subcommand", sub.clone())]), json_mode)
+}
+
+pub fn run_changes_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout("usage: bwf changes [id] [options]\n\n  bwf changes [--space S] [--limit N] [--json]\n  bwf changes <change-id> [--space S] [--json]\n")
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, "BWF_TOKEN (bwf_agent_*) is required for changes commands", json_mode)
+    }
+    let pos = positional_args(args)
+    let fields: Vec<(str, str)> = []
+    if flag_value(args, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+
+    if pos.is_empty() || pos[0] == "list" {
+        if flag_value(args, "--limit") is .Some(v) {
+            let parsed: Option<u64> = try std.num.parse_u64(v)
+            match parsed {
+                .Some(n) => fields.push(("limit", "${n}"))
+                .None => return fail_msg(2, "--limit must be a positive integer", json_mode)
+            }
+        }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "list_changes", json_obj(fields.view_of())), json_mode)
+    }
+
+    let change_id = if pos[0] == "get" {
+        if pos.len() < 2 {
+            return fail_msg(2, "usage: bwf changes <change-id> [--space S] [--json]", json_mode)
+        }
+        pos[1]
+    } else {
+        pos[0]
+    }
+    fields.push(("change_id", json_str(change_id)))
+    emit_http_answer(cli_locale(), mcp_tool_call(cfg, "get_change", json_obj(fields.view_of())), json_mode)
+}
+
+pub fn run_runs_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout("usage: bwf runs [id] [--log <workflow>] [options]\n\n  bwf runs [--space S] [--limit N] [--json]\n  bwf runs <run-id> [--space S] [--json]\n  bwf runs <run-id> --log <workflow> [--offset N] [--space S] [--json]\n")
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, "BWF_TOKEN (bwf_agent_*) is required for runs commands", json_mode)
+    }
+    let pos = positional_args(args)
+    let fields: Vec<(str, str)> = []
+    if flag_value(args, "--space") is .Some(v) { fields.push(("target_space_id", json_str(v))) }
+
+    let log_workflow = flag_value(args, "--log")
+    if pos.is_empty() || pos[0] == "list" {
+        if log_workflow is .Some(_) {
+            return fail_msg(2, "usage: bwf runs <run-id> --log <workflow> [--offset N] [--space S] [--json]", json_mode)
+        }
+        if flag_value(args, "--limit") is .Some(v) {
+            let parsed: Option<u64> = try std.num.parse_u64(v)
+            match parsed {
+                .Some(n) => fields.push(("limit", "${n}"))
+                .None => return fail_msg(2, "--limit must be a positive integer", json_mode)
+            }
+        }
+        return emit_http_answer(cli_locale(), mcp_tool_call(cfg, "list_runs", json_obj(fields.view_of())), json_mode)
+    }
+
+    let run_id = if pos[0] == "get" {
+        if pos.len() < 2 {
+            return fail_msg(2, "usage: bwf runs <run-id> [--log <workflow>] [--space S] [--json]", json_mode)
+        }
+        pos[1]
+    } else {
+        pos[0]
+    }
+    fields.push(("run_id", json_str(run_id)))
+
+    if log_workflow is .Some(wf) {
+        fields.push(("workflow", json_str(wf)))
+        if flag_value(args, "--offset") is .Some(v) {
+            let parsed: Option<u64> = try std.num.parse_u64(v)
+            match parsed {
+                .Some(n) => fields.push(("offset", "${n}"))
+                .None => return fail_msg(2, "--offset must be a non-negative integer", json_mode)
+            }
+        }
+        let ans_opt = mcp_tool_call(cfg, "get_run_log", json_obj(fields.view_of()))
+        if !json_mode {
+            if ans_opt.clone() is .Some(ans) {
+                if ans.status >= 200 && ans.status < 300 {
+                    if json_parse(ans.body) is .Some(parsed) {
+                        let text = json_text_at(parsed, ["result", "text"])
+                        if text.len() > 0 {
+                            write_stdout(text)
+                            if !text.ends_with("\n") {
+                                write_stdout("\n")
+                            }
+                            return 0
+                        }
+                    }
+                }
+            }
+        }
+        return emit_http_answer(cli_locale(), ans_opt, json_mode)
+    }
+
+    emit_http_answer(cli_locale(), mcp_tool_call(cfg, "get_run", json_obj(fields.view_of())), json_mode)
+}
+
+pub fn run_decision_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliDecisionHelp))
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, i18n.t(locale, .CliDecisionErrorTokenRequired), json_mode)
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+    if sub == "post" {
+        let key = match flag_value(rest, "--key") {
+            .Some(v) => v
+            .None => return fail_msg(2, i18n.t(locale, .CliDecisionErrorKeyRequired), json_mode)
+        }
+        let title = match flag_value(rest, "--title") {
+            .Some(v) => v
+            .None => return fail_msg(2, i18n.t(locale, .CliDecisionErrorTitleRequired), json_mode)
+        }
+        let context = match flag_value(rest, "--context") {
+            .Some(v) => v
+            .None => return fail_msg(2, i18n.t(locale, .CliDecisionErrorContextRequired), json_mode)
+        }
+        let options = flag_values(rest, "--option")
+        if options.is_empty() {
+            return fail_msg(2, i18n.t(locale, .CliDecisionErrorOptionRequired), json_mode)
+        }
+        let payload = json_obj([
+            ("dedup_key", json_str(key)),
+            ("title", json_str(title)),
+            ("context", json_str(context)),
+            ("options", json_str_array(options.view_of())),
+        ])
+        return emit_http_answer(locale, mcp_tool_call(cfg, "post_decision", payload), json_mode)
+    }
+    if sub == "poll" {
+        let pos = positional_args(rest)
+        if pos.is_empty() {
+            return fail_msg(2, i18n.t(locale, .CliDecisionErrorPollUsage), json_mode)
+        }
+        let payload = json_obj([("dedup_key", json_str(pos[0]))])
+        return emit_http_answer(locale, mcp_tool_call(cfg, "poll_decision", payload), json_mode)
+    }
+    fail_msg(2, i18n.fmt(locale, .CliDecisionErrorUnknownSubcommand, [("subcommand", sub.clone())]), json_mode)
+}
+
+pub fn run_checklist_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliChecklistHelp))
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    let json_mode = has_flag(args, "--json")
+    if cfg.token.len() == 0 {
+        return fail_msg(1, i18n.t(locale, .CliChecklistErrorTokenRequired), json_mode)
+    }
+    let rest = if args[0] == "update" {
+        if args.len() > 1 { args[1..args.len()] } else { [] }
+    } else {
+        args
+    }
+    let key = match flag_value(rest, "--key") {
+        .Some(v) => v
+        .None => return fail_msg(2, i18n.t(locale, .CliChecklistErrorKeyRequired), json_mode)
+    }
+    let context = match flag_value(rest, "--context") {
+        .Some(v) => v
+        .None => return fail_msg(2, i18n.t(locale, .CliChecklistErrorContextRequired), json_mode)
+    }
+    let steps = flag_values(rest, "--step")
+    let payload = json_obj([
+        ("dedup_key", json_str(key)),
+        ("context", json_str(context)),
+        ("done_steps", json_str_array(steps.view_of())),
+    ])
+    emit_http_answer(locale, mcp_tool_call(cfg, "update_checklist", payload), json_mode)
+}
+
+pub fn run_prefs_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliPrefsHelp))
+        return 0
+    }
+    let cfg = resolve_mcp_config(repo_root)
+    if cfg.token.len() == 0 {
+        return fail_msg(1, i18n.t(locale, .CliPrefsErrorTokenRequired), json_mode)
+    }
+    let pos = positional_args(args)
+    let scope = if pos.is_empty() { "all" } else { pos[0] }
+    let payload = json_obj([("scope", json_str(scope))])
+    emit_http_answer(locale, mcp_tool_call(cfg, "read_standing_preferences", payload), json_mode)
+}
+
+priv fn emit_http_answer(locale: i18n.Locale, ans_opt: Option<HttpAnswer>, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    match ans_opt {
+        .None => fail_msg(1, i18n.t(locale, .CliHttpErrorRequestFailed), json_mode)
+        .Some(ans) => {
+            if ans.body.len() > 0 {
+                write_stdout(ans.body)
+                if !ans.body.ends_with("\n") {
+                    write_stdout("\n")
+                }
+            }
+            if ans.status >= 200 && ans.status < 300 {
+                0
+            } else {
+                if ans.body.len() == 0 {
+                    return fail_msg(1, i18n.fmt(locale, .CliHttpErrorStatus, [("status", "${ans.status}")]), json_mode)
+                }
+                1
+            }
+        }
+    }
+}

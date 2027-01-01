@@ -1,0 +1,220 @@
+/// Background worker service installer for macOS (launchd), Windows (Scheduled Task), and Linux (systemd user).
+namespace disci
+
+pub struct ServiceSpec {
+    pub exe: str
+    pub hub_url: str
+    pub token: str
+    pub label_csv: str
+    pub work_root: str
+}
+
+priv fn has_disallowed_service_char(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 0x20 || u == 0x7f || u == 0x22 { return true }
+        // Reject Unicode smart quotes (U+2018..U+201F) that PowerShell treats as quote delimiters.
+        if u >= 0x2018 && u <= 0x201f { return true }
+    }
+    false
+}
+
+pub fn validate_service_spec(spec: ServiceSpec) fails { Wrong } {
+    if spec.hub_url.is_empty() || !is_valid_public_url(spec.hub_url) {
+        fail Wrong { why: "Invalid hub URL for service install" }
+    }
+    if has_disallowed_service_char(spec.exe) || has_disallowed_service_char(spec.hub_url) || has_disallowed_service_char(spec.token) || has_disallowed_service_char(spec.label_csv) || has_disallowed_service_char(spec.work_root) {
+        fail Wrong { why: "Control characters, double quotes, and smart quotes are not permitted in service installer fields" }
+    }
+}
+
+pub fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+pub fn escape_systemd_arg(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$$", "$$$$")
+    "\"$escaped\""
+}
+
+pub fn cmd_install(hub_url: str, token: str, bin_path: str, extra_labels: Vec<str>, work_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    if hub_url.is_empty() {
+        fail Wrong { why: "Pass --hub https://... (or set DISCI_HUB) when installing the worker service" }
+    }
+    let host = detect_host(extra_labels)
+    let exe = if !bin_path.is_empty() { bin_path.clone() } else { resolve_binary_path(host.os) }
+    let label_csv = std.text.join(extra_labels, ",")
+    let spec = ServiceSpec {
+        exe
+        hub_url: hub_url.clone()
+        token: token.clone()
+        label_csv
+        work_root: work_root.clone()
+    }
+    validate_service_spec(spec)?
+
+    if host.os == "macos" {
+        install_launchd(spec)?
+    } else if host.os == "windows" {
+        install_windows_task(spec)?
+    } else {
+        install_systemd_user(spec)?
+    }
+}
+
+priv fn install_launchd(spec: ServiceSpec) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let home = std.sys.Env.var("HOME") ?? fail Wrong { why: "HOME is not set" }
+    let agents_dir = std.path.join(home, "Library/LaunchAgents")
+    std.sys.Fs.make_dir_all(agents_dir) ?? fail Wrong { why: "Cannot create $agents_dir" }
+    let plist_path = std.path.join(agents_dir, "dev.buildwithfriends.disci.plist")
+    let log_out = std.path.join(spec.work_root, "worker.out.log")
+    let log_err = std.path.join(spec.work_root, "worker.err.log")
+    std.sys.Fs.make_dir_all(spec.work_root) ?? ()
+
+    let label_arg = if spec.label_csv.is_empty() { "" } else { "    <string>--label</string>\n    <string>${escape_xml(spec.label_csv)}</string>\n" }
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key>
+  <string>dev.buildwithfriends.disci</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escape_xml(spec.exe)}</string>
+    <string>worker</string>
+    <string>--hub</string>
+    <string>${escape_xml(spec.hub_url)}</string>
+    <string>--work-dir</string>
+    <string>${escape_xml(spec.work_root)}</string>
+$label_arg  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DISCI_TOKEN</key>
+    <string>${escape_xml(spec.token)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${escape_xml(log_out)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escape_xml(log_err)}</string>
+</dict>
+</plist>
+"
+    write_private_file(plist_path, std.bytes.of_str(plist))?
+    let unload = std.sys.command("launchctl")
+    for a in ["unload", plist_path.clone()] { std.sys.arg(mut unload, a) }
+    let _ = run_best_effort(unload)
+
+    let load = std.sys.command("launchctl")
+    for a in ["load", "-w", plist_path.clone()] { std.sys.arg(mut load, a) }
+    if !run_best_effort(load) {
+        std.sys.Stdio.eprintln("disci install: launchctl load returned nonzero; plist written at $plist_path")
+    }
+    std.sys.Stdio.write_out("Installed and loaded macOS LaunchAgent: $plist_path\n") ?? ()
+}
+
+priv fn install_windows_task(spec: ServiceSpec) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let ps = "
+$$ErrorActionPreference = 'Stop'
+$$exe = $$env:DISCI_INSTALL_EXE
+$$hub = $$env:DISCI_INSTALL_HUB
+$$tok = $$env:DISCI_INSTALL_TOKEN
+$$work = $$env:DISCI_INSTALL_WORK
+$$lbl = $$env:DISCI_INSTALL_LABEL
+$$env:DISCI_TOKEN = $$tok
+[Environment]::SetEnvironmentVariable('DISCI_HUB', $$hub, 'User')
+[Environment]::SetEnvironmentVariable('DISCI_TOKEN', $$tok, 'User')
+$$argStr = 'worker --hub \"' + $$hub + '\" --work-dir \"' + $$work + '\"'
+if ($$lbl -and $$lbl.Length -gt 0) {
+  $$argStr = $$argStr + ' --label \"' + $$lbl + '\"'
+}
+$$action = New-ScheduledTaskAction -Execute $$exe -Argument $$argStr
+$$trigger = New-ScheduledTaskTrigger -AtLogOn
+$$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'DisciWorker' -Action $$action -Trigger $$trigger -Settings $$settings -Force | Out-Null
+Start-ScheduledTask -TaskName 'DisciWorker'
+"
+    let cmd = std.sys.command("powershell")
+    for a in ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps] { std.sys.arg(mut cmd, a) }
+    let env_list: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        env_list.push("$k=$v")
+    }
+    env_list.push("DISCI_INSTALL_EXE=${spec.exe}")
+    env_list.push("DISCI_INSTALL_HUB=${spec.hub_url}")
+    env_list.push("DISCI_INSTALL_TOKEN=${spec.token}")
+    env_list.push("DISCI_INSTALL_WORK=${spec.work_root}")
+    env_list.push("DISCI_INSTALL_LABEL=${spec.label_csv}")
+    cmd.env = .Some(env_list)
+    if !run_best_effort(cmd) {
+        fail Wrong { why: "Failed registering Windows Scheduled Task 'DisciWorker'" }
+    }
+    std.sys.Stdio.write_out("Installed and started Windows Scheduled Task 'DisciWorker'\n") ?? ()
+}
+
+priv fn install_systemd_user(spec: ServiceSpec) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let home = std.sys.Env.var("HOME") ?? fail Wrong { why: "HOME is not set" }
+    let dir = std.path.join(home, ".config/systemd/user")
+    std.sys.Fs.make_dir_all(dir) ?? fail Wrong { why: "Cannot create $dir" }
+    let unit_path = std.path.join(dir, "disci-worker.service")
+    let label_flag = if spec.label_csv.is_empty() { "" } else { " --label ${escape_systemd_arg(spec.label_csv)}" }
+    let unit = "[Unit]
+Description=disci distributed CI worker
+After=network-online.target
+
+[Service]
+ExecStart=${escape_systemd_arg(spec.exe)} worker --hub ${escape_systemd_arg(spec.hub_url)} --work-dir ${escape_systemd_arg(spec.work_root)}$label_flag
+Environment=${escape_systemd_arg("DISCI_TOKEN=${spec.token}")}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"
+    write_private_file(unit_path, std.bytes.of_str(unit))?
+    let reload = std.sys.command("systemctl")
+    for a in ["--user", "daemon-reload"] { std.sys.arg(mut reload, a) }
+    let _ = run_best_effort(reload)
+
+    let enable = std.sys.command("systemctl")
+    for a in ["--user", "enable", "--now", "disci-worker.service"] { std.sys.arg(mut enable, a) }
+    if !run_best_effort(enable) {
+        std.sys.Stdio.eprintln("disci install: systemctl enable returned nonzero; unit written at $unit_path")
+    }
+    std.sys.Stdio.write_out("Installed and started systemd user service: $unit_path\n") ?? ()
+}
+
+priv fn resolve_binary_path(os: str) -> str needs { std.sys.Process } {
+    let probe = if os == "windows" {
+        let c = std.sys.command("where")
+        std.sys.arg(mut c, "disci")
+        c
+    } else {
+        let c = std.sys.command("which")
+        std.sys.arg(mut c, "disci")
+        c
+    }
+    let out = std.sys.Process.run(probe) catch {
+        std.sys.IoError { .. } => return "/usr/local/bin/disci"
+        std.sys.Nonzero { .. } => return "/usr/local/bin/disci"
+    }
+    let first = std.text.trim(std.text.from_utf8_lossy(out.stdout))
+    if (try std.text.split_once(first, "\n")) is .Ok(p) {
+        let line = std.text.trim(p.before)
+        if !line.is_empty() { return line }
+    }
+    if !first.is_empty() { first } else { "/usr/local/bin/disci" }
+}
+
+priv fn run_best_effort(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}

@@ -1,0 +1,461 @@
+namespace voice_gateway.gateway
+
+// ============================================================================
+// TenantSocialDO Single-Authority Coordination (Outside Core Mutex)
+// ============================================================================
+
+priv fn gateway_sync_identify(
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    session_id: u64,
+    shard_idx: u64,
+    payload: voice.proto.IdentifyPayload,
+    now_ms: u64,
+    now_secs: i64,
+) -> voice.proto.SignalFrame
+needs { std.sys.Net }
+fails { GatewayError } {
+    let social_cfg_opt = std.sync.Shared.with_mutex<Core, Option<voice_gateway.social_client.SocialClientConfig>>(
+        state,
+        |mut core: Core| { gateway_social_client_cfg(core) },
+    )
+    let .Some(social_cfg) = move social_cfg_opt else {
+        let local_res = std.sync.Shared.with_mutex<Core, Result<voice.proto.SignalFrame, GatewayError>>(
+            state,
+            |mut core: Core| {
+                let f = try {
+                    core.handle_identify(session_id, shard_idx, payload.clone(), now_ms, now_secs)?
+                } catch {
+                    err => return .Err(err)
+                }
+                .Ok(move f)
+            },
+        )
+        return match move local_res {
+            .Ok(f) => f,
+            .Err(e) => fail e,
+        }
+    }
+
+    let is_resume = !payload.resume_token.is_empty()
+    let tenant_id = payload.tenant_id.clone()
+    let channel_id = payload.channel_id.clone()
+    let participant_id = payload.participant_id.clone()
+    let member_name = participant_id.clone()
+    let member_role = "member"
+
+    if !is_resume {
+        let auth_res = std.sync.Shared.with_mutex<Core, Result<(str, str, str), GatewayError>>(
+            state,
+            |mut core: Core| {
+                let claims = try {
+                    voice_gateway.token.verify_edge_voice_token(voice_gateway.token.VerifyTokenInput {
+                        token: payload.token.clone(),
+                        secret: core.config.jwt_secret.clone(),
+                        expected_tenant_id: payload.tenant_id.clone(),
+                        expected_channel_id: payload.channel_id.clone(),
+                        now_secs,
+                    })?
+                } catch {
+                    err => {
+                        core.tokens_rejected = core.tokens_rejected + 1u64
+                        return .Err(GatewayError.AuthFailed { reason: std.text.show<voice_gateway.token.TokenError>(err) })
+                    }
+                }
+                core.tokens_verified = core.tokens_verified + 1u64
+                let pid = if !payload.participant_id.is_empty() {
+                    payload.participant_id.clone()
+                } else {
+                    claims.sub.clone()
+                }
+                let disp = if !claims.name.is_empty() { claims.name.clone() } else { pid.clone() }
+                .Ok((pid, disp, claims.role.clone()))
+            },
+        )
+        match move auth_res {
+            .Ok(tup) => {
+                participant_id = tup.0
+                member_name = tup.1
+                member_role = tup.2
+            },
+            .Err(e) => fail e,
+        }
+    }
+
+    let room_key = "$tenant_id:$channel_id"
+    let prep = std.sync.Shared.with_mutex<Core, (bool, Option<u64>, str, str, str, str, u32, str)>(
+        state,
+        |mut core: Core| {
+            let has_r = core.has_room(room_key)
+            let exp = core.room_epoch(room_key)
+            let sfu = pick_healthy_sfu(core.sfus)
+            let (sfu_id, sfu_ep) = match move sfu {
+                .Some(s) => (s.sfu_id, s.endpoint),
+                .None => ("sfu-primary-1", "10.0.1.10:50000"),
+            }
+            (
+                !has_r,
+                exp,
+                core.config.node_id.clone(),
+                sfu_id,
+                sfu_ep,
+                core.config.turn_url.clone(),
+                core.config.heartbeat_interval_ms,
+                core.config.node_id.clone(),
+            )
+        },
+    )
+    let need_hydration = prep.0
+    let expected_epoch = prep.1
+    let home_node_id = prep.2
+    let default_sfu_id = prep.3
+    let default_sfu_ep = prep.4
+    let turn_url = prep.5
+    let hb_ms = prep.6
+
+    // Per-tenant lazy hydration on first sighting of `(tenant_id, channel_id)`.
+    if need_hydration {
+        let fetched = voice_gateway.social_client.get_room(social_cfg, tenant_id, channel_id)
+        std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+            core.social_sync_requests = core.social_sync_requests + 1u64
+            match fetched {
+                .Ok { room: .Some(r), .. } => {
+                    core.lazy_hydrations = core.lazy_hydrations + 1u64
+                    core.hydrate_from_social_room(tenant_id, r, now_ms)
+                },
+                _ => {},
+            }
+        })
+        let refreshed_ep = std.sync.Shared.with_mutex<Core, Option<u64>>(state, |mut core: Core| {
+            core.room_epoch(room_key)
+        })
+        expected_epoch = refreshed_ep
+    }
+
+    let outcome = if is_resume {
+        let cur_exp = expected_epoch
+        let res = voice_gateway.social_client.SocialOutcome.TransportError { detail: "uninitialized" }
+        for attempt in 0..8u64 {
+            let send_exp: Option<u64> = if attempt == 7u64 { .None } else { cur_exp }
+            let attempt_res = voice_gateway.social_client.resume_member(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                voice_gateway.social_client.ResumeMemberReq {
+                    resume_token: payload.resume_token.clone(),
+                    user_id: participant_id.clone(),
+                    home_node_id: home_node_id.clone(),
+                    expected_epoch: send_exp,
+                },
+            )
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+            })
+            match move attempt_res {
+                .Conflict { current_epoch, room: conf_room } => {
+                    std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                        core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                        if move conf_room is .Some(cr) {
+                            core.hydrate_from_social_room(tenant_id, cr, now_ms)
+                        }
+                    })
+                    cur_exp = .Some(current_epoch)
+                    res = .Conflict { current_epoch, room: .None }
+                },
+                other => {
+                    res = move other
+                    break
+                },
+            }
+        }
+        res
+    } else {
+        let (use_sfu_id, use_sfu_ep) = std.sync.Shared.with_mutex<Core, (str, str)>(state, |mut core: Core| {
+            if core.rooms.get_view(room_key) is .Some(r) {
+                (r.sfu_id.clone(), r.sfu_endpoint.clone())
+            } else {
+                (default_sfu_id.clone(), default_sfu_ep.clone())
+            }
+        })
+        let cur_exp = expected_epoch
+        let res = voice_gateway.social_client.SocialOutcome.TransportError { detail: "uninitialized" }
+        for attempt in 0..8u64 {
+            let send_exp: Option<u64> = if attempt == 7u64 { .None } else { cur_exp }
+            let attempt_res = voice_gateway.social_client.join_room(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                voice_gateway.social_client.JoinRoomReq {
+                    user_id: participant_id.clone(),
+                    name: member_name.clone(),
+                    role: member_role.clone(),
+                    is_ai: false,
+                    model: "",
+                    home_node_id: home_node_id.clone(),
+                    sfu_id: use_sfu_id.clone(),
+                    sfu_endpoint: use_sfu_ep.clone(),
+                    dave_epoch: 1u32,
+                    expected_epoch: send_exp,
+                },
+            )
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+            })
+            match move attempt_res {
+                .Conflict { current_epoch, room: conf_room } => {
+                    std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                        core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                        if move conf_room is .Some(cr) {
+                            core.hydrate_from_social_room(tenant_id, cr, now_ms)
+                        }
+                    })
+                    cur_exp = .Some(current_epoch)
+                    res = .Conflict { current_epoch, room: .None }
+                },
+                other => {
+                    res = move other
+                    break
+                },
+            }
+        }
+        res
+    }
+
+    match move outcome {
+        .Ok { epoch, room: .Some(r), member: .Some(m) } => {
+            let ready = std.sync.Shared.with_mutex<Core, voice.proto.SignalFrame>(state, |mut core: Core| {
+                core.hydrate_from_social_room(tenant_id, r, now_ms)
+                let uid = m.userID.clone()
+                if core.rooms.remove(room_key) is .Some(rm) {
+                    if rm.members.remove(uid) is .Some(dm) {
+                        let bound = DurableMember {
+                            participant_id: dm.participant_id,
+                            tenant_id: dm.tenant_id,
+                            channel_id: dm.channel_id,
+                            role: dm.role,
+                            ssrc: dm.ssrc,
+                            resume_token: dm.resume_token,
+                            home_node_id: core.config.node_id.clone(),
+                            dave_epoch: dm.dave_epoch,
+                            connected: true,
+                            active_session_id: session_id,
+                            last_seen_ms: now_ms,
+                            push_to_address: dm.push_to_address,
+                            is_ai: dm.is_ai,
+                        }
+                        rm.members.insert(uid.clone(), move bound)
+                    }
+                    let sfu_ep = rm.sfu_endpoint.clone()
+                    let dave_ep = rm.dave_epoch
+                    let roster_ep = rm.roster_epoch
+                    core.rooms.insert(room_key.clone(), move rm)
+                    core.sessions.insert(
+                        session_id,
+                        SessionBinding {
+                            session_id,
+                            shard_idx,
+                            room_key: room_key.clone(),
+                            participant_id: uid,
+                            ssrc: m.ssrc,
+                        },
+                    )
+                    if is_resume {
+                        core.resumes_succeeded = core.resumes_succeeded + 1u64
+                    }
+                    let seq = core.next_seq
+                    core.next_seq = core.next_seq + 1u64
+                    return voice.proto.new_signal_frame(
+                        seq,
+                        .Ready(voice.proto.ReadyPayload {
+                            ssrc: m.ssrc,
+                            ice_ufrag: "ufrag_${m.ssrc}",
+                            ice_pwd: "pwd_${m.ssrc}_$seq",
+                            sfu_endpoint: sfu_ep,
+                            resume_token: m.resumeToken.clone(),
+                            heartbeat_interval_ms: hb_ms,
+                            dave_epoch: dave_ep,
+                            roster_epoch: if epoch > 0u64 { epoch } else { roster_ep },
+                            turn_url: turn_url.clone(),
+                        }),
+                    )
+                }
+                let seq = core.next_seq
+                core.next_seq = core.next_seq + 1u64
+                voice.proto.new_signal_frame(
+                    seq,
+                    .Ready(voice.proto.ReadyPayload {
+                        ssrc: m.ssrc,
+                        ice_ufrag: "ufrag_${m.ssrc}",
+                        ice_pwd: "pwd_${m.ssrc}_$seq",
+                        sfu_endpoint: default_sfu_ep.clone(),
+                        resume_token: m.resumeToken.clone(),
+                        heartbeat_interval_ms: hb_ms,
+                        dave_epoch: 1u32,
+                        roster_epoch: epoch,
+                        turn_url: turn_url.clone(),
+                    }),
+                )
+            })
+            ready
+        },
+        .NotFound | .Unauthorized => {
+            if is_resume {
+                std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                    core.resumes_rejected = core.resumes_rejected + 1u64
+                })
+                fail GatewayError.InvalidResumeToken
+            }
+            fail GatewayError.AuthFailed { reason: "social_unauthorized" }
+        },
+        .Conflict { .. } => {
+            fail GatewayError.ProtocolError { detail: "social_epoch_conflict" }
+        },
+        .Ok { .. } => {
+            fail GatewayError.ProtocolError { detail: "social_incomplete_snapshot" }
+        },
+        .TransportError { detail } => {
+            fail GatewayError.ProtocolError { detail }
+        },
+    }
+}
+
+priv fn gateway_sync_leave(
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    session_id: u64,
+    kind: DisconnectKind,
+    sync_remote: bool,
+    now_ms: u64,
+)
+needs { std.sys.Net } {
+    let info = std.sync.Shared.with_mutex<Core, (Option<voice_gateway.social_client.SocialClientConfig>, Option<(str, str, str, u64, bool)>)>(
+        state,
+        |mut core: Core| {
+            let cfg = gateway_social_client_cfg(core)
+            let left = gateway_disconnect_session_with_info(mut core, session_id, kind)
+            (cfg, left)
+        },
+    )
+    if !sync_remote {
+        return
+    }
+    let .Some(social_cfg) = info.0 else {
+        return
+    }
+    let .Some(left) = info.1 else {
+        return
+    }
+    let tid = left.0
+    let cid = left.1
+    let uid = left.2
+    let exp = left.3
+    let explicit = left.4
+
+    let cur_exp: Option<u64> = .Some(exp)
+    let final_leave = voice_gateway.social_client.SocialOutcome.TransportError { detail: "uninitialized" }
+    for attempt in 0..8u64 {
+        let send_exp: Option<u64> = if attempt == 7u64 { .None } else { cur_exp }
+        let attempt_res = voice_gateway.social_client.leave_room(
+            social_cfg,
+            tid,
+            cid,
+            uid,
+            explicit,
+            send_exp,
+        )
+        std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+            core.social_sync_requests = core.social_sync_requests + 1u64
+        })
+        match move attempt_res {
+            .Conflict { current_epoch, room: _ } => {
+                std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                    core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                })
+                cur_exp = .Some(current_epoch)
+                final_leave = .Conflict { current_epoch, room: .None }
+            },
+            other => {
+                final_leave = move other
+                break
+            },
+        }
+    }
+
+    let rk = "$tid:$cid"
+    match move final_leave {
+        .Ok { epoch, room: .None, .. } => {
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                if core.rooms.remove(rk) is .Some(existing) {
+                    let has_active = for mk in existing.members.keys_view() {
+                        if existing.members.get_view(mk) is .Some(m) {
+                            if m.connected && m.active_session_id > 0u64 {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if has_active {
+                        let kept_room = DurableRoom {
+                            room_key: existing.room_key,
+                            tenant_id: existing.tenant_id,
+                            channel_id: existing.channel_id,
+                            sfu_id: existing.sfu_id,
+                            sfu_endpoint: existing.sfu_endpoint,
+                            migration_id: existing.migration_id,
+                            dave_epoch: existing.dave_epoch,
+                            roster_epoch: if epoch > existing.roster_epoch { epoch } else { existing.roster_epoch },
+                            floor_state: existing.floor_state,
+                            floor_holder_ssrc: existing.floor_holder_ssrc,
+                            floor_holder_id: existing.floor_holder_id,
+                            ai_raised_hand: existing.ai_raised_hand,
+                            media_key: existing.media_key,
+                            members: existing.members,
+                        }
+                        core.rooms.insert(rk, move kept_room)
+                    } else {
+                        for mk in existing.members.keys_view() {
+                            if existing.members.get_view(mk) is .Some(m) {
+                                let _ = core.resume_index.remove(m.resume_token)
+                            }
+                        }
+                        core.rooms_cleaned_up = core.rooms_cleaned_up + 1u64
+                    }
+                }
+            })
+        },
+        .Ok { epoch, room: .Some(_), .. } => {
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                if core.rooms.remove(rk) is .Some(existing) {
+                    let bumped_room = DurableRoom {
+                        room_key: existing.room_key,
+                        tenant_id: existing.tenant_id,
+                        channel_id: existing.channel_id,
+                        sfu_id: existing.sfu_id,
+                        sfu_endpoint: existing.sfu_endpoint,
+                        migration_id: existing.migration_id,
+                        dave_epoch: existing.dave_epoch,
+                        roster_epoch: if epoch > existing.roster_epoch { epoch } else { existing.roster_epoch },
+                        floor_state: existing.floor_state,
+                        floor_holder_ssrc: existing.floor_holder_ssrc,
+                        floor_holder_id: existing.floor_holder_id,
+                        ai_raised_hand: existing.ai_raised_hand,
+                        media_key: existing.media_key,
+                        members: existing.members,
+                    }
+                    core.rooms.insert(rk, move bumped_room)
+                }
+            })
+        },
+        _ => {},
+    }
+}
+
+priv fn gateway_evict_stale_room(mut core: Core, room_key: str) {
+    if core.rooms.remove(room_key) is .Some(existing) {
+        for mk in existing.members.keys_view() {
+            if existing.members.get_view(mk) is .Some(m) {
+                let _ = core.resume_index.remove(m.resume_token)
+            }
+        }
+        core.rooms_cleaned_up = core.rooms_cleaned_up + 1u64
+    }
+}

@@ -1,0 +1,209 @@
+/// What each story shows. A press on it says what the component sent, and goes no further.
+namespace desktop
+
+priv fn heard(what: str) -> Option<Msg> { .Some(.Story(.Heard(what.clone()))) }
+
+priv fn set(name: str, value: f32) -> Msg { .Story(.Set { name: name.clone(), value }) }
+
+priv fn flip(x: Story, name: str) -> Msg { set(name, if x.on(name) { 0.0 } else { 1.0 }) }
+
+priv fn ground(look: seven.Look, x: Story) -> seven.Ground { match x.pick("On") { 0 => look.page, 1 => look.card, 2 => look.tray, 3 => look.base, _ => look.sidebar } }
+
+priv fn nobody() -> seven.Face { seven.Face.person("Person", .Cyan) }
+
+/// The surface that a component lies on, when it isn't the page.
+priv fn on_ground(mut v: ui.View<Msg>, look: seven.Look, x: Story, body: |mut ui.View<Msg>, seven.Ground| -> ()) {
+    let on = ground(look, x)
+    if x.pick("On") == 0 { return body(mut v, on) }
+    v.col("ground", ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(on.fill), radius: 12.0, border_w: 1.0, border: .Some(look.card_line) }), pad: ui.Insets.all(24.0) }) { v => body(mut v, on) }
+}
+
+pub fn draw_story(mut v: ui.View<Msg>, s: App, look: seven.Look, x: Story, width: f32) {
+    let page = look.page
+    let bot = seven.Author { name: "Bot", face: s.look.bot(UNKNOWN_BOT, .Portrait), bot: true }
+    match x.path {
+        "Controls/Button" => on_ground(mut v, look, x) { v, on =>
+            let kinds = [seven.ButtonKind.Raised, .Solid, .Accent, .Ghost, .Destructive]
+            let shape = seven.Button { kind: kinds[x.pick("Kind")], size: size_of(x), icon: if x.on("Icon") { .Some(.Add) } else { .None }, wide: x.on("Wide"), loading: x.on("Loading"), on_tray: x.pick("On") == 2 }
+            if x.on("Wide") { v.col("wide", ui.Box { w: .Fixed(280.0) }) { v => seven.button(mut v, look, on, "it", x.text("Label"), shape, if x.on("Disabled") { .None } else { heard("Pressed") }) } } else { seven.button(mut v, look, on, "it", x.text("Label"), shape, if x.on("Disabled") { .None } else { heard("Pressed") }) }
+        }
+        "Controls/Icon button" => on_ground(mut v, look, x) { v, on => seven.icon_button(mut v, look, on, "it", i18n.t(s.locale, .UiActionMore), .More, if x.on("Disabled") { .None } else { heard("Pressed") }, [seven.ButtonKind.Ghost, .Raised, .Solid][x.pick("Kind")], size_of(x)) }
+        "Controls/Switch" => on_ground(mut v, look, x) { v, on => seven.switch(mut v, look, on, "it", i18n.t(s.locale, .UiControlSwitch), x.on("Checked"), if x.on("Disabled") { .None } else { .Some(flip(x, "Checked")) }) }
+        "Controls/Segmented control" => on_ground(mut v, look, x) { v, on =>
+            let icons = x.on("Icons")
+            let parts = [seven.Segment { label: name.clone(), icon: if icons { .Some(sign) } else { .None }, unread: if x.on("Unread") && name == "Third" { .Some(.Orange) } else { .None } } for (name, sign) in [("First", seven.Icon.List), ("Second", .Board), ("Third", .Inbox)]]
+            seven.segmented(mut v, look, on, "it", parts, x.pick("Picked")) { i => set("Picked", i.to_f32()) }
+        }
+        "Controls/Tabs" => on_ground(mut v, look, x) { v, on =>
+            let icons = x.on("Icons")
+            let pages = [seven.Tab { label: name.clone(), icon: if icons { .Some(sign) } else { .None }, count: if name == "Second" { x.pick("Count") } else { 0 } } for (name, sign) in [("First", seven.Icon.Message), ("Second", .List), ("Third", .File)]]
+            seven.tabs(mut v, look, on, "it", pages, x.pick("Picked")) { i => set("Picked", i.to_f32()) }
+        }
+        "Controls/Slider" => on_ground(mut v, look, x) { v, on => seven.slider(mut v, look, on, "it", seven.Slider { label: "Value", value: x.value("Value"), least: 0.0, most: 100.0, step: 1.0 }, x.value("Width")) { to => set("Value", to) } }
+        "Controls/Text field" => on_ground(mut v, look, x) { v, on =>
+            v.col("room", ui.Box { w: .Fixed(280.0) }) { v =>
+                let below = x.pick("Below")
+                let shape = seven.Field { label: x.text("Label"), hint: x.text("Hint"), help: if below == 1 { "What it is for" } else { "" }, error: if below == 2 { "What is wrong with it" } else { "" }, icon: if x.on("Icon") { .Some(.Search) } else { .None }, disabled: x.on("Disabled") }
+                seven.text_field(mut v, look, on, "it", shape, x.field("Text"), heard("Enter")) { move change => .Story(.Write { name: "Text", change: move change }) }
+            }
+        }
+        "Controls/Code field" => {
+            let below = x.pick("Below")
+            let shape = seven.CodeField { label: "Code", help: if below == 1 { "From your email" } else { "" }, error: if below == 2 { "This isn’t the code" } else { "" } }
+            v.col("room", ui.Box { w: .Fixed(std.f32.min(width, 320.0)) }) { v => seven.code_field(mut v, look, page, "it", shape, x.field("Code"), heard("Enter")) { move change => .Story(.Write { name: "Code", change: move change }) } }
+        }
+        "Parts/Avatar" => {
+            let hue = STORY_HUES[x.pick("Hue")]
+            let face: seven.Face = match x.pick("Who") { 0 => seven.Face.person("Person", hue), 1 => s.look.bot(.Sun, .Page), 2 => s.look.server(0), 3 => .Project { icon: .Star, hue }, _ => .Maker { logo: s.look.logo("anthropic") } }
+            seven.avatar(mut v, look, page, "it", face, x.value("Size"), match x.pick("Presence") { 1 => .Some(.Online), 2 => .Some(.Away), 3 => .Some(.Busy), _ => .None })
+        }
+        "Parts/Pill" => seven.pill(mut v, look, "it", x.text("Text"), if x.on("Dot") { .Some(STORY_HUES[x.pick("Hue")]) } else { .None })
+        "Parts/Chip" => match x.pick("Kind") {
+            0 => seven.chip(mut v, look, "it", x.text("Text"))
+            1 => seven.icon_chip(mut v, look, "it", x.text("Text"), .Bolt)
+            2 => seven.file_chip(mut v, look, "it", x.text("Text"), "4 KB", heard("Removed"))
+            _ => seven.diff_chip(mut v, look, "it", x.pick("Added"), x.pick("Removed"))
+        }
+        "Parts/Reaction" => seven.reaction(mut v, look, "it", x.text("Emoji"), x.pick("Count"), x.on("Mine"), .Some(flip(x, "Mine")))
+        "Parts/Status" => on_ground(mut v, look, x) { v, on => seven.status_icon(mut v, look, on, "it", STORY_STATUS[x.pick("Status")]) }
+        "Parts/Spinner" => seven.spinner(mut v, look, "it", page.ink, x.value("Size"))
+        "Parts/Divider" => seven.divider(mut v, page, "it", x.text("Text"))
+        "Floating/Menu" => story_menu(mut v, look, x, s.locale)
+        "Floating/Question" => seven.button(mut v, look, page, "open", i18n.t(s.locale, .UiActionOpen), seven.Button {}, .Some(set("Open", 1.0)))
+        "Floating/Notice" => v.stack("place", ui.Box { w: .Fixed(width), h: .Fixed(120.0) }) { v =>
+            if x.on("Shown") { seven.notice(mut v, look, "it", x.text("Text"), 0.0, width, 92.0, if x.on("Undo") { heard("Undo") } else { .None }, if x.on("Sign") { .Some(.StatusDone) } else { .None }) }
+        }
+        "Floating/Problem" => v.stack("place", ui.Box { w: .Fixed(width), h: .Fixed(160.0) }) { v =>
+            seven.problem(mut v, look, "it", x.text("Title"), x.text("Text"), width, 148.0, .Story(.Heard("Closed"))) { v =>
+                seven.button(mut v, look, look.card, "do", x.text("Button"), seven.Button { size: .Small }, heard("Pressed"))
+            }
+        }
+        "Floating/Tooltip" => seven.tooltip(mut v, look, "it", x.text("Text"), x.text("Keys"))
+        "Chat/Your message" => {
+            let wide = std.f32.min(width, COLUMN)
+            let me = seven.Author { name: "Ada", face: seven.Face.person("Ada", .Blue) }
+            v.col("room", ui.Box { w: .Fixed(wide) }) { v => seven.message(mut v, look, page, "it", me, x.text("Time")) { v => seven.prose(mut v, look, page, "text", [seven.plain(x.text("Text"))], .Message, page.ink, wide) } }
+        }
+        "Chat/Bot answer" => story_answer(mut v, look, x, bot, std.f32.min(width, COLUMN))
+        "Chat/Steps" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, COLUMN)) }) { v =>
+            seven.step_fold(mut v, look, page, "it", x.text("Text"), [seven.Step { icon: .File, text: "Read home.tsx" }, seven.Step { icon: .Terminal, text: "Ran the tests", failed: x.on("Failed") }], x.on("Open"), flip(x, "Open"))
+        }
+        "Chat/Changed files" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, COLUMN)) }) { v =>
+            if x.on("Undone") { return seven.undone_card(mut v, look, "it", "Ada undid this", "Put back", x.on("Busy"), if x.on("Disabled") { .None } else { .Some(flip(x, "Undone")) }) }
+            let files = [seven.ChangedFile { path: "src/theme.css", note: "New", added: x.pick("Added") }, seven.ChangedFile { path: "src/home.css", added: x.pick("Added") / 2, removed: x.pick("Removed") }]
+            seven.changed_card(mut v, look, "it", "Changed 2 files", files, seven.ChangeState { open: x.on("Open"), busy: x.on("Busy") }, flip(x, "Open"), "Undo", if x.on("Disabled") { .None } else { .Some(flip(x, "Undone")) }) { i => .Story(.Heard("File ${i + 1}")) }
+        }
+        "Chat/Error of an app" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, COLUMN)) }) { v => seven.error_box(mut v, look, "it", x.text("Text")) }
+        "Chat/Side row" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, seven.COLUMN_WIDTH)) }) { v =>
+            seven.side_row(mut v, look, "it", seven.SideRow { text: x.text("Text"), icon: .Globe, detail: x.text("Detail"), note: x.text("Note"), hue: if x.on("Broken") { .Some(.Red) } else { .None }, busy: x.on("Busy"), menu: x.on("Menu") }, heard("Pressed"))
+        }
+        "Chat/Message box" => story_box(mut v, look, x, std.f32.min(width, COLUMN))
+        "Chat/Bot question" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, 360.0)) }) { v =>
+            let answers = [seven.Answer { title: "First", text: "What it means" }, seven.Answer { title: "Second", text: "What it means" }, seven.Answer { title: "Something else", text: "Say it in your own words" }]
+            seven.question(mut v, look, "it", seven.Asked { answers, picked: x.pick("Picked"), hint: "Your own words", later: x.on("Later") }, x.field("Own"), { move act => match move act {
+                .Pick { at, .. } => set("Picked", at.to_f32())
+                .Write(change) => .Story(.Write { name: "Own", change })
+                .Send => .Story(.Heard("Send"))
+                .Later => .Story(.Heard("Later"))
+            } }) { v, i => if i < 2 { seven.answer_picture(mut v, look, i + 1) } }
+        }
+        "Chat/Quick question" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, 480.0)) }) { v =>
+            let all = ["First", "Second", "Third", "Fourth", "Fifth"]
+            let answers = [seven.Answer { title: all[i].clone(), text: if x.pick("Answers") == 0 { "What it means" } else { "" } } for i in 0..[2u64, 5, 0][x.pick("Answers")]]
+            seven.quick_ask(mut v, look, "it", seven.QuickAsk { prompt: x.text("Prompt"), answers, many: x.on("Several"), picked: [0], hint: "Something else", back: x.on("Back") }, x.field("Own")) { move act => match move act {
+                .Write(change) => .Story(.Write { name: "Own", change })
+                .Choose(at) => .Story(.Heard("Answer ${at + 1}"))
+                .Go(id) => .Focus(id)
+                .Send => .Story(.Heard("Send"))
+                .Back => .Story(.Heard("Back"))
+                .Skip => .Story(.Heard("Skip"))
+            } }
+        }
+        "Chat/Helpers" => {
+            let helpers = [seven.Helper { text: "Part ${i + 1} of the work", status: if i < x.pick("Done") { .Done } else { .Working } } for i in 0..x.pick("Count")]
+            seven.helpers(mut v, look, page, "it", helpers, x.on("Open"), flip(x, "Open"))
+        }
+        "Chat/Replies" => seven.replies(mut v, look, "it", [nobody(), s.look.bot(.Sun, .Portrait)], x.pick("Count"), "Last at 9:24 AM", x.on("Open"), flip(x, "Open"))
+        "Threads/Thread row" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, 640.0)) }) { v =>
+            seven.tray(mut v, look, "tray") { v =>
+                seven.thread_row(mut v, look, "it", seven.ThreadRow { thread: story_thread(x), parent: x.text("Parent"), open: x.on("Open"), first: true, last: true }, flip(x, "Open")) { v => seven.thread_owner(mut v, look, .Some(nobody()), "Person", "Dec 11", width < 420.0) }
+            }
+        }
+        "Threads/Board card" => v.col("room", ui.Box { w: .Fixed(280.0) }) { v =>
+            seven.board_card(mut v, look, "it", seven.BoardCard { thread: story_thread(x), parent: x.text("Parent"), owner: .Some(nobody()), foot: x.on("Foot") }, .Story(.Heard("Opened"))) { v => seven.diff_chip(mut v, look, "diff", 24, 5) }
+        }
+        "Threads/Setting" => v.col("room", ui.Box { w: .Fixed(std.f32.min(width, 560.0)) }) { v =>
+            let off = x.on("Disabled")
+            seven.settings_list(mut v, look, "tray", "") { v => seven.setting(mut v, look, "it", seven.Setting { title: x.text("Title"), text: x.text("Text"), disabled: off, first: true }) { v => seven.switch(mut v, look, look.card, "on", x.text("Title"), x.on("Checked"), if off { .None } else { .Some(flip(x, "Checked")) }) } }
+        }
+        "Sidebar/Row" => in_sidebar(mut v, look) { v =>
+            let shape = seven.SidebarRow { icon: .Message, open: x.on("Open"), nested: x.on("Nested"), unread: match x.pick("Unread") { 1 => .Some(.Gray), 2 => .Some(.Orange), _ => .None } }
+            seven.sidebar_row(mut v, look, "it", x.text("Label"), shape, flip(x, "Open"))
+        }
+        "Sidebar/Section" => in_sidebar(mut v, look) { v =>
+            seven.sidebar_section(mut v, look, "it", x.text("Label"), seven.SidebarSection { open: x.on("Open"), first: true }, flip(x, "Open"), heard("Add"))
+            if x.on("Open") { for name in ["First", "Second"] { seven.sidebar_row(mut v, look, name, name, seven.SidebarRow { icon: .Message }, .Story(.Heard(name.clone()))) } }
+        }
+        _ => ()
+    }
+}
+
+/// What lies over the whole window.
+pub fn draw_story_over(mut v: ui.View<Msg>, s: App, look: seven.Look, x: Story) {
+    if x.path == "Floating/Question" && x.on("Open") {
+        seven.confirm(mut v, look, "over ${s.stories.take}", seven.Question { title: x.text("Title"), text: x.text("Text"), act: x.text("Button") }, set("Open", 0.0), set("Open", 0.0))
+    }
+}
+
+priv fn size_of(x: Story) -> seven.Size { [seven.Size.Small, .Regular, .Large, .Tall][x.pick("Size")] }
+
+priv fn story_thread(x: Story) -> seven.Thread { seven.Thread { id: "T-1", title: x.text("Title"), status: STORY_STATUS[x.pick("Status")], priority: [seven.Priority.None, .Low, .Medium, .High, .Urgent][x.pick("Priority")] } }
+
+priv fn in_sidebar(mut v: ui.View<Msg>, look: seven.Look, body: |mut ui.View<Msg>| -> ()) {
+    v.col("sidebar", ui.Box { w: .Fixed(240.0), style: v.style(ui.Style { bg: .Some(look.sidebar.fill), radius: 12.0 }), pad: ui.Insets.all(8.0) }) { v => body(mut v) }
+}
+
+priv fn story_menu(mut v: ui.View<Msg>, look: seven.Look, x: Story, loc: i18n.Locale) {
+    let (icons, keys) = (x.on("Icons"), x.on("Keys"))
+    seven.base(mut v, look, "it", 248.0) { v =>
+        seven.menu_label(mut v, look, "Menu")
+        seven.menu_panel(mut v, look, "one") { v =>
+            for (name, sign, key) in [("First", seven.Icon.Edit, "⌘1"), ("Second", .Copy, "⌘2"), ("Third", .Settings, "")] {
+                seven.menu_item(mut v, look, name, name, seven.MenuItem { icon: if icons { .Some(sign) } else { .None }, keys: if keys { key.clone() } else { "" }, checked: x.on("Checked") && name == "First" }, heard(name))
+            }
+        }
+        if x.on("Delete") { seven.menu_panel(mut v, look, "two") { v => seven.menu_item(mut v, look, "delete", i18n.t(loc, .CommonDelete), seven.MenuItem { icon: if icons { .Some(.Trash) } else { .None }, destructive: true }, heard("Delete")) } }
+    }
+}
+
+priv fn story_answer(mut v: ui.View<Msg>, look: seven.Look, x: Story, bot: seven.Author, width: f32) {
+    let going = x.pick("Stage") == 0
+    v.col("room", ui.Box { w: .Fixed(width) }) { v =>
+        seven.answer(mut v, look, look.page, "it", bot, seven.Work { time: duration(x.pick("Seconds")), going, open: x.on("Steps") }, flip(x, "Steps")) { v =>
+            if x.on("Steps") { seven.steps(mut v, look, look.page, ["Read a file", "Searched the code"], if going { "Running a command" } else { "" }) }
+            if !going { seven.markdown(mut v, look, look.page, "text", seven.read_markdown(x.text("Text"), false), width, width, { _ => heard("Open a page") }, { move act => .Code(move act) }) { _ => heard("Open a diagram") } }
+        }
+    }
+}
+
+priv fn story_box(mut v: ui.View<Msg>, look: seven.Look, x: Story, width: f32) {
+    let note = x.pick("Note")
+    v.col("room", ui.Box { w: .Fixed(width) }) { v =>
+        if note == 0 { return box_field(mut v, look, x, .Floating, width) }
+        let (sign, hue, words) = [(seven.Icon.Info, seven.Hue.Blue, "Something to know"), (.Warning, .Yellow, "Something to look out for"), (.Error, .Red, "Something went wrong")][note - 1]
+        seven.composer_tray(mut v, look, "tray", .Some(hue)) { v =>
+            seven.composer_note(mut v, look, "note", seven.Note { icon: .Some(sign), text: words.clone(), hue: .Some(hue), action: "Do it" }, heard("Do it"))
+            box_field(mut v, look, x, .InTray, width)
+        }
+    }
+}
+
+priv fn box_field(mut v: ui.View<Msg>, look: seven.Look, x: Story, place: seven.ComposerPlace, width: f32) {
+    let value = x.field("Text")
+    let (adds, stops) = (x.on("Adds"), x.on("Stops"))
+    let send: Option<Msg> = if stops { heard("Stop") } else if value.value.len() > 0 { heard("Send") } else { .None }
+    let text = seven.composer_room(mut v, look, value, width, 0.0, adds)
+    seven.composer(mut v, look, "box", seven.Composer { place, text, stops, adds }, if adds { heard("Add") } else { .None }, send.clone(), { _ => () }, { _ => () }) { v =>
+        seven.composer_field(mut v, look, x.text("Hint"), value, text.width, send.clone()) { move change => .Story(.Lines(move change)) }
+    }
+}

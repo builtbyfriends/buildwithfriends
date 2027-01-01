@@ -1,0 +1,194 @@
+/// The issues on a board: a column for each group, and cards that the pointer carries from one to the other.
+namespace desktop
+
+priv const BOARD_SIDE: f32 = 8.0
+/// How near to an edge a held card has to be for the board to move.
+priv const SCROLL_EDGE: f32 = 60.0
+
+pub fn App.issue_board_id(s: App) -> ui.Id { s.issues_root().child("board") }
+
+priv fn App.cards_shown(s: App, key: str) -> u64 { if s.board.more.find_index({ x => x.0 == key }) is .Some(at) { s.board.more[at].1 } else { CARDS_AT_ONCE } }
+
+/// The columns that the board only names: those that the person hid, and the canceled ones.
+priv fn App.unseen_lanes(s: App, view: IssuesViewState) -> Vec<(str, u64)> {
+    let out = [(x.key.clone(), x.rows.len()) for x in s.board.lanes if x.hidden]
+    if view.group is .Status && !view.shows_canceled() { out.push(("canceled", s.board.left_out)) }
+    out
+}
+
+priv fn App.board_wide(s: App, view: IssuesViewState) -> f32 {
+    let columns = [x.key.clone() for x in s.board.lanes if !x.hidden].len().to_f32()
+    2.0 * BOARD_SIDE + columns * (seven.ISSUE_COLUMN + seven.ISSUE_COLUMNS_GAP) + if s.unseen_lanes(view).len() > 0 { seven.HIDDEN_WIDTH } else { -seven.ISSUE_COLUMNS_GAP }
+}
+
+pub fn issue_board(mut v: ui.View<Msg>, s: App, view: IssuesViewState, width: f32) {
+    let look = s.look.own
+    let across = std.f32.min(s.board.across, std.f32.max(s.board_wide(view) - width, 0.0))
+    let held: Vec<str> = if s.board.drag is .Some(drag) && drag.moving { drag.ids.clone() } else { [] }
+    let over: str = if s.board.drag is .Some(drag) && drag.moving && drag.spot is .Some(spot) { spot.lane.clone() } else { "nothing is held" }
+    v.stack("board", ui.Box { h: .Fill }) { v =>
+        v.row("cut", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { v =>
+            v.row("all", ui.Box { w: .Fixed(width + across), h: .Fill, gap: seven.ISSUE_COLUMNS_GAP, pad: insets(BOARD_SIDE, 4.0, 0.0, BOARD_SIDE) }) { v =>
+                for lane in s.board.lanes {
+                    if lane.hidden { continue }
+                    // With a computed order the column takes a card as a whole, and it says so.
+                    seven.issue_column(mut v, look, "lane/${lane.key}", lane.key == over && !(view.order is .Manual), { v => lane_head(mut v, s, view, lane, "head") }) { v =>
+                        for i in 0..std.num.min(lane.rows.len(), s.cards_shown(lane.key)) {
+                            if lane.rows[i] < s.issues.all.len() { board_card(mut v, s, view, s.issues.all[lane.rows[i]], lane.key, has(held, s.issues.all[lane.rows[i]].id)) }
+                        }
+                    }
+                }
+                let unseen = s.unseen_lanes(view)
+                if unseen.len() > 0 { v.col("unseen", ui.Box { w: .Fixed(seven.HIDDEN_WIDTH), h: .Fill }) { v =>
+                    seven.hidden_lanes(mut v, look, "tray") { v => for (key, count) in unseen { seven.hidden_lane(mut v, look, "lane/${key}", s.value_sign(view.group, key), s.lane_name(view.group, key), count, key == over, .Issues(.Unhide(key.clone()))) } }
+                } }
+            }
+        }
+    }
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dx, dy, .. } => wheel_across(dx, dy)
+        _ => .Pass
+    } }
+}
+
+priv fn board_card(mut v: ui.View<Msg>, s: App, view: IssuesViewState, issue: Issue, lane: str, held: bool) {
+    let style = v.style(ui.Style { opacity: if held { 0.4 } else { 1.0 } })
+    v.col("issue/${issue.id}", ui.Box { style }) { v =>
+        seven.issue_card(mut v, s.look.own, "card", s.issue_face(issue, view), s.issue_stand(view, issue.id, lane), { part => part_act(part, issue.id) }) { ev => .Some(.Issues(.Drag(ev, issue.id.clone(), lane.clone()))) }
+    }
+    v.on_input { move ev => issue_pointer(ev, issue.id, lane) }
+}
+
+/// The cards that are held and the line where they go, over everything else.
+pub fn issues_held(mut v: ui.View<Msg>, s: App) {
+    let .Some(drag) = s.board.drag else { return }
+    if !drag.moving { return }
+    let look = s.look.own
+    v.key(.Escape, ui.Mods {}, .Issues(.LetGo))
+    if drag.spot is .Some(spot) && spot.line.w > 0.0 {
+        v.stack("issue-line", ui.Box { pad: insets(spot.line.x, spot.line.y, 0.0, 0.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { v => v.row("at", ui.Box { w: .Fixed(spot.line.w), h: .Fixed(2.0) }) { v => seven.drop_line(mut v, look, "line") } }
+        v.decorative()
+    }
+    if s.issues.issue(drag.id) is .Some(issue) { seven.held_card(mut v, look, "issue-held", drag.x - drag.grip_x, drag.y - drag.grip_y, s.issue_face(issue, s.issue_view()), drag.ids.len()) }
+}
+
+/// Where the held cards would go, more cards where the person gets to the end of a column, and the focused one in sight.
+fn App.settle_board(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    let view = s.issue_view()
+    let .Some(seen) = scene.rect_of(s.issue_board_id()) else { return false }
+    let most = std.f32.max(s.board_wide(view) - seen.w, 0.0)
+    let moved = false
+    if s.board.across > most {
+        s.board.across = most
+        moved = true
+    }
+    for lane in s.board.lanes {
+        let shown = s.cards_shown(lane.key)
+        if lane.hidden || lane.rows.len() <= shown { continue }
+        let list = s.issue_lane_id(lane.key).child("cards")
+        if scene.rect_of(list) is .Some(window) && scene.rect_of(list.child("in")) is .Some(all) && all.y + all.h < window.y + 2.0 * window.h {
+            s.board.more.retain({ x => x.0 != lane.key })
+            s.board.more.push((lane.key.clone(), shown + CARDS_AT_ONCE))
+            moved = true
+        }
+    }
+    if s.board.seek && s.seek_card(mut scene, view, seen, most) { moved = true }
+    if std.mem.replace(mut s.board.drag, .None) is .Some(drag) {
+        let next = drag
+        if next.moving {
+            let spot = s.drop_spot(scene, view, next)
+            if spot != next.spot {
+                next.spot = spot
+                moved = true
+            }
+        }
+        let (dropped, moving, x, y) = (next.dropped, next.moving, next.x, next.y)
+        let over: str = if next.spot is .Some(spot) { spot.lane.clone() } else { "" }
+        s.board.drag = .Some(next)
+        if dropped {
+            s.drop_issues()
+            return true
+        }
+        if moving {
+            let pull = edge_pull(x, seen.x, seen.w)
+            let across = std.f32.max(0.0, std.f32.min(s.board.across + pull, most))
+            if across != s.board.across {
+                s.board.across = across
+                scene.invalidate()
+            }
+            let list = s.issue_lane_id(over).child("cards")
+            if scene.rect_of(list) is .Some(window) {
+                let dy = edge_pull(y, window.y, window.h)
+                if dy != 0.0 {
+                    let _ = scene.eph.scroll_by(list, dy, scene.scroll_of(list) + dy, scene.now_ns)
+                    scene.invalidate()
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// How fast something scrolls while a card is held this near to its edge.
+priv fn edge_pull(at: f32, from: f32, size: f32) -> f32 {
+    if at < from + SCROLL_EDGE { -(from + SCROLL_EDGE - at) / 6.0 } else if at > from + size - SCROLL_EDGE { (at - from - size + SCROLL_EDGE) / 6.0 } else { 0.0 }
+}
+
+priv fn App.seek_card(mut s: App, mut scene: ui.Scene<Msg>, view: IssuesViewState, seen: ui.Rect, most: f32) -> bool {
+    let columns = [x.key.clone() for x in s.board.lanes if !x.hidden]
+    let .Some(at) = columns.find_index({ x => x == view.lane }) else {
+        s.board.seek = false
+        return false
+    }
+    let .Some(lane) = s.board.lanes.find_index({ x => x.key == view.lane }) else { return false }
+    let .Some(row) = s.board.lanes[lane].rows.find_index({ i => s.issues.all[i].id == view.here }) else {
+        s.board.seek = false
+        return false
+    }
+    if row >= s.cards_shown(view.lane) {
+        s.board.more.retain({ x => x.0 != view.lane })
+        s.board.more.push((view.lane.clone(), row + CARDS_AT_ONCE))
+        return true
+    }
+    let left = BOARD_SIDE + at.to_f32() * (seven.ISSUE_COLUMN + seven.ISSUE_COLUMNS_GAP)
+    let across = std.f32.max(0.0, std.f32.min(std.f32.min(std.f32.max(s.board.across, left + seven.ISSUE_COLUMN + BOARD_SIDE - seen.w), left - BOARD_SIDE), most))
+    let moved = across != s.board.across
+    s.board.across = across
+    let list = s.issue_lane_id(view.lane).child("cards")
+    // Its place is known after it was drawn once.
+    let .Some(window) = scene.rect_of(list) else { return moved }
+    let .Some(card) = scene.rect_of(s.issue_row_id(view.lane, view.here)) else { return moved }
+    s.board.seek = false
+    scroll_into(mut scene, list, window, card, 4.0) || moved
+}
+
+/// The column under the pointer, and the place in it for what is held.
+priv fn App.drop_spot(s: App, scene: ui.Scene<Msg>, view: IssuesViewState, drag: IssueDrag) -> Option<DropSpot> {
+    let tray = s.issue_board_id().child("cut").child("all").child("unseen").child("tray")
+    for (key, _) in s.unseen_lanes(view) {
+        if scene.rect_of(tray.child("lane/${key}")) is .Some(at) && within(at, drag.x, drag.y) { return .Some(DropSpot { lane: key.clone() }) }
+    }
+    for lane in s.board.lanes {
+        if lane.hidden { continue }
+        let .Some(column) = scene.rect_of(s.issue_lane_id(lane.key)) else { continue }
+        if !within(column, drag.x, drag.y) { continue }
+        if !(view.order is .Manual) { return .Some(DropSpot { lane: lane.key.clone() }) }
+        let place = 0u64
+        let y: f32 = column.y + seven.ISSUE_HEAD
+        for i in 0..std.num.min(lane.rows.len(), s.cards_shown(lane.key)) {
+            let id = s.issues.all[lane.rows[i]].id.clone()
+            let .Some(card) = scene.rect_of(s.issue_row_id(lane.key, id)) else { continue }
+            if drag.y < card.y + card.h / 2.0 {
+                y = card.y - seven.ISSUE_CARDS_GAP / 2.0 - 1.0
+                break
+            }
+            y = card.y + card.h + seven.ISSUE_CARDS_GAP / 2.0 - 1.0
+            if !has(drag.ids, id) { place += 1 }
+        }
+        let y = std.f32.max(std.f32.min(y, column.y + column.h - 6.0), column.y + seven.ISSUE_HEAD - 2.0)
+        return .Some(DropSpot { lane: lane.key.clone(), at: .Some(place), line: ui.Rect.new(column.x + 6.0, y, column.w - 12.0, 2.0) })
+    }
+    .None
+}
+
+priv fn within(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }

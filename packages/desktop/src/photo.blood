@@ -1,0 +1,272 @@
+/// A photo for a profile: reading it, the dialog where the person fits it, and the square that goes to the service.
+namespace desktop
+
+/// How many pixels wide the square is that others get.
+priv const PHOTO_PIXELS: u64 = 256
+/// A face is at most 48 points wide, on a screen with two pixels per point.
+priv const FACE_PIXELS: u64 = 96
+/// What the dialog shows has at most about this many pixels on its longer side.
+priv const SHOWN_PIXELS: u64 = 1024
+
+/// The room for the photo in the dialog, and the circle in its middle that others see.
+priv const PHOTO_ROOM: ui.Size = ui.Size { w: 320.0, h: 280.0 }
+priv const PHOTO_CIRCLE: f32 = 240.0
+priv const MOST_ZOOM: f32 = 4.0
+
+/// The photo that the person fits. The middle of the circle is at `x` and `y` of it, from 0 to 1.
+pub struct PhotoFit {
+    who: str
+    path: str
+    id: str
+    zoom: f32 = 1.0
+    x: f32 = 0.5
+    y: f32 = 0.5
+    /// Where the middle was when the pointer went down.
+    held_x: f32 = 0.5
+    held_y: f32 = 0.5
+    sending: bool = false
+}
+
+/// The part of a photo that goes to the service. `side` is the share of its shorter side.
+@derive(Eq)
+pub struct PhotoCut { path: str, side: f32, x: f32, y: f32 }
+
+@derive(Copy)
+pub enum PhotoAct {
+    Pick
+    Hold
+    /// How far the pointer went since it went down.
+    Move { dx: f32, dy: f32 }
+    Zoom(f32)
+    Use
+    Close
+}
+
+fn photo_face(hash: str) -> str { "face-${hash}" }
+
+/// Draws that much of a picture as a square. Each pixel is the average of what it covers.
+priv fn squared(from: [u8], w: u64, h: u64, left: f32, top: f32, side: f32, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size * size * 4)
+    let step = side / size.to_f32()
+    for y in 0..size { for x in 0..size {
+        let x0 = std.num.min((left + x.to_f32() * step).to_u64(), w - 1)
+        let y0 = std.num.min((top + y.to_f32() * step).to_u64(), h - 1)
+        let x1 = std.num.max(std.num.min((left + (x + 1).to_f32() * step).to_u64(), w), x0 + 1)
+        let y1 = std.num.max(std.num.min((top + (y + 1).to_f32() * step).to_u64(), h), y0 + 1)
+        let sums: [u64; 4] = [0, 0, 0, 0]
+        for py in y0..y1 { for px in x0..x1 { for part in 0..4u64 { sums[part] += from[(py * w + px) * 4 + part].to_u64() } } }
+        let count = (x1 - x0) * (y1 - y0)
+        for part in 0..4u64 { out.push((sums[part] / count).to_u8()) }
+    } }
+    out
+}
+
+/// Cuts a circle out of a square, with a soft edge.
+priv fn rounded(mut pixels: Vec<u8>, size: u64) {
+    let middle = size.to_f32() / 2.0
+    for y in 0..size { for x in 0..size {
+        let (dx, dy) = (x.to_f32() + 0.5 - middle, y.to_f32() + 0.5 - middle)
+        let there = std.f32.clamp(middle + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+        let at = (y * size + x) * 4 + 3
+        pixels[at] = (pixels[at].to_f32() * there).to_u8()
+    } }
+}
+
+/// A face as it shows, from what the service has for it.
+pub fn face_pixels(from: [u8], w: u64, h: u64) -> Vec<u8> {
+    let side = std.num.min(w, h)
+    let out = squared(from, w, h, ((w - side) / 2).to_f32(), ((h - side) / 2).to_f32(), side.to_f32(), FACE_PIXELS)
+    rounded(mut out, FACE_PIXELS)
+    out
+}
+
+pub fn face_size() -> u64 { FACE_PIXELS }
+
+priv fn two_bytes(bytes: [u8], at: u64, little: bool) -> u64 {
+    if at + 2 > bytes.len() { return 0 }
+    let (a, b) = (bytes[at].to_u64(), bytes[at + 1].to_u64())
+    if little { b * 256 + a } else { a * 256 + b }
+}
+
+/// How a camera held the photo, from 1 to 8. It is in the first part of a JPEG, and 1 is upright.
+priv fn held_as(bytes: [u8]) -> u64 {
+    if two_bytes(bytes, 0, false) != 0xFFD8 { return 1 }
+    let at = 2u64
+    while at + 4 < bytes.len() && bytes[at] == 0xFF {
+        let (kind, size) = (bytes[at + 1], two_bytes(bytes, at + 2, false))
+        if kind == 0xDA || size < 2 { return 1 }
+        // "Exif", two zeros, and then the head of a TIFF.
+        if kind == 0xE1 && at + 18 < bytes.len() && bytes[at + 4] == 'E' && bytes[at + 5] == 'x' {
+            let head = at + 10
+            let little = bytes[head] == 'I'
+            let list = head + if little { two_bytes(bytes, head + 4, true) } else { two_bytes(bytes, head + 6, false) }
+            for i in 0..two_bytes(bytes, list, little) {
+                let entry = list + 2 + i * 12
+                if two_bytes(bytes, entry, little) == 0x0112 { return std.num.clamp(two_bytes(bytes, entry + 8, little), 1, 8) }
+            }
+            return 1
+        }
+        at += 2 + size
+    }
+    1
+}
+
+test "a photo says how the camera was held" {
+    let big: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]
+    assert held_as(big.view_of()) == 6
+    assert held_as(big.view_of()[..12]) == 1
+    assert held_as([0x89, 'P', 'N', 'G']) == 1
+}
+
+/// The pixels of a photo, upright.
+priv struct Photo { pixels: Vec<u8>, w: u64, h: u64 }
+
+priv fn read_photo(path: str) -> Option<Photo> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    let decoded = image.decode(bytes.view_of(), image.Caps {}) ?? return .None
+    let (w, h) = (decoded.w.to_u64(), decoded.h.to_u64())
+    if w == 0 || h == 0 { return .None }
+    let held = held_as(bytes.view_of())
+    if held == 1 { return .Some(Photo { pixels: move decoded.pixels, w, h }) }
+    let (wide, high) = if held >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..high { for x in 0..wide {
+        let (fx, fy) = match held {
+            2 => (w - 1 - x, y)
+            3 => (w - 1 - x, h - 1 - y)
+            4 => (x, h - 1 - y)
+            5 => (y, x)
+            6 => (y, h - 1 - x)
+            7 => (w - 1 - y, h - 1 - x)
+            _ => (w - 1 - y, x)
+        }
+        let at = (fy * w + fx) * 4
+        for part in 0..4u64 { out.push(decoded.pixels[at + part]) }
+    } }
+    .Some(Photo { pixels: out, w: wide, h: high })
+}
+
+/// The photo for the dialog, not larger than it needs.
+pub fn shown_photo(ask: MediaFetchAsk) -> MediaFetchResult needs { std.sys.Fs } {
+    let none = MediaFetchResult { id: ask.id.clone(), name: ask.name.clone(), kind: ask.kind.clone() }
+    let photo = read_photo(ask.url) ?? return none
+    let step = std.num.max(std.num.max(photo.w, photo.h) / SHOWN_PIXELS, 1)
+    let (w, h) = (photo.w / step, photo.h / step)
+    if w == 0 || h == 0 { return none }
+    MediaFetchResult { local_path: ask.url.clone(), ok: true, width: w, height: h, pixels: if step == 1 { photo.pixels } else { smaller(photo.pixels.view_of(), photo.w, photo.h, step) }, ..none }
+}
+
+/// Writes the square of a photo as a PNG.
+pub fn cut_photo(cut: PhotoCut, to: str) -> bool needs { std.sys.Fs } {
+    let photo = read_photo(cut.path) ?? return false
+    let side = std.f32.max(std.num.min(photo.w, photo.h).to_f32() * cut.side, 1.0)
+    let left = std.f32.clamp(cut.x * photo.w.to_f32() - side / 2.0, 0.0, photo.w.to_f32() - side)
+    let top = std.f32.clamp(cut.y * photo.h.to_f32() - side / 2.0, 0.0, photo.h.to_f32() - side)
+    let square = image.Image { w: PHOTO_PIXELS.to_u32(), h: PHOTO_PIXELS.to_u32(), pixels: squared(photo.pixels.view_of(), photo.w, photo.h, left, top, side, PHOTO_PIXELS) }
+    let png = image.png_encode(square) ?? return false
+    std.sys.Fs.write(to, png) ?? return false
+    true
+}
+
+test "the square of a picture has the average of what it covers" {
+    let from: Vec<u8> = [0, 0, 0, 255, 100, 40, 8, 255, 0, 0, 0, 255, 100, 40, 8, 255]
+    assert squared(from.view_of(), 2, 2, 0.0, 0.0, 2.0, 1) == [50, 20, 4, 255]
+}
+
+/// How wide and high the photo is in the dialog.
+priv fn PhotoFit.drawn(fit: PhotoFit, photo: LoadedImage) -> ui.Size {
+    let (w, h) = (photo.width.to_f32(), photo.height.to_f32())
+    let by = PHOTO_CIRCLE / std.f32.min(w, h) * fit.zoom
+    ui.Size { w: w * by, h: h * by }
+}
+
+/// Keeps the circle full.
+priv fn PhotoFit.keep(mut fit: PhotoFit, size: ui.Size) {
+    let (edge_x, edge_y) = (PHOTO_CIRCLE / 2.0 / size.w, PHOTO_CIRCLE / 2.0 / size.h)
+    fit.x = std.f32.clamp(fit.x, edge_x, 1.0 - edge_x)
+    fit.y = std.f32.clamp(fit.y, edge_y, 1.0 - edge_y)
+}
+
+pub fn App.photo_act(mut s: App, act: PhotoAct) {
+    if act is .Pick {
+        s.media.want_photo = true
+        return
+    }
+    let .Some(fit) = std.mem.replace(mut s.profiles.photo, .None) else { return }
+    let next = fit
+    if act is .Close && !next.sending {
+        s.media.drop_photo(next.id)
+        return
+    }
+    let loaded = s.media.image_of(next.id)
+    if loaded is .Some(photo) && !next.sending {
+        let size = next.drawn(photo)
+        match act {
+            .Hold => {
+                next.held_x = next.x
+                next.held_y = next.y
+            }
+            .Move { dx, dy } => {
+                next.x = next.held_x - dx / size.w
+                next.y = next.held_y - dy / size.h
+            }
+            .Zoom(zoom) => next.zoom = std.f32.clamp(zoom, 1.0, MOST_ZOOM)
+            .Use => {
+                next.sending = true
+                s.send_photo(next.who, PhotoCut { path: next.path.clone(), side: 1.0 / next.zoom, x: next.x, y: next.y })
+            }
+            .Pick | .Close => ()
+        }
+        next.keep(next.drawn(photo))
+    }
+    s.profiles.photo = .Some(move next)
+}
+
+/// The file couldn't be read as a picture.
+pub fn App.miss_photo(mut s: App) {
+    s.profiles.photo = .None
+    s.say_later(i18n.t(s.locale, .SettingsProfilesPhotoFailed))
+}
+
+/// The person chose this file for the profile that is open.
+pub fn App.fit_photo(mut s: App, path: str) {
+    let id = "photo-${s.now}"
+    s.media.pending.push(id.clone())
+    s.media.asks.push(MediaFetchAsk { id: id.clone(), name: file_basename(path), url: path.clone(), kind: "photo" })
+    s.profiles.photo = .Some(PhotoFit { who: s.profiles.who.clone(), path: path.clone(), id })
+}
+
+pub fn photo_dialog(mut v: ui.View<Msg>, s: App) {
+    let .Some(fit) = s.profiles.photo else { return }
+    let look = s.look.own
+    let loc = s.locale
+    let photo = s.media.image_of(fit.id)
+    let ready = photo is .Some(_)
+    let sending = fit.sending
+    seven.short_dialog(mut v, look, "photo", PHOTO_ROOM.w + 32.0, i18n.t(loc, .SettingsProfilesPhotoTitle), .Photo(.Close), { v =>
+        v.stack("room", ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill), radius: seven.PANEL_RADIUS, clip_children: true }), w: .Fixed(PHOTO_ROOM.w), h: .Fixed(PHOTO_ROOM.h) }) { v =>
+            let .Some(shown) = photo else {
+                v.row("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => seven.spinner(mut v, look, "spin", look.page.second) }
+                return
+            }
+            let size = fit.drawn(shown)
+            v.stack("at", ui.Box { pad: ui.Insets { left: PHOTO_ROOM.w / 2.0 - fit.x * size.w, top: PHOTO_ROOM.h / 2.0 - fit.y * size.h, right: 0.0, bottom: 0.0 } }) { v => v.image("photo", size, shown.image) }
+            // What others don't see is under a veil with a round hole.
+            v.canvas_static("veil", PHOTO_ROOM) { c =>
+                let reach = PHOTO_ROOM.w
+                c.arc(ui.canvas.Pt.new(PHOTO_ROOM.w / 2.0, PHOTO_ROOM.h / 2.0), (PHOTO_CIRCLE + reach) / 2.0, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: reach, ink: look.page.fill.with_alpha(0.72) })
+                c.arc(ui.canvas.Pt.new(PHOTO_ROOM.w / 2.0, PHOTO_ROOM.h / 2.0), PHOTO_CIRCLE / 2.0, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(0xffffffu32, 0.9) })
+            }
+            v.decorative()
+            v.rect("hand", ui.Box { h: .Fill })
+            v.on_drag({ e => if e.kind is .Start { .Some(.Photo(.Hold)) } else if e.kind is .Cancel { .None } else { .Some(.Photo(.Move { dx: e.x - e.start_x, dy: e.y - e.start_y })) } })
+        }
+        v.row("zoom", ui.Box { h: .Fixed(28.0), gap: 12.0, align: .Center, pad: insets(0.0, 4.0, 0.0, 0.0) }) { v =>
+            seven.words(mut v, "label", i18n.t(loc, .SettingsProfilesPhotoZoom), .Body, look.base.second)
+            seven.slider(mut v, look, look.base, "slider", seven.Slider { label: i18n.t(loc, .SettingsProfilesPhotoZoom), value: fit.zoom, least: 1.0, most: MOST_ZOOM, step: 0.05 }, 268.0) { zoom => .Photo(.Zoom(zoom)) }
+        }
+    }) { v =>
+        seven.button(mut v, look, look.base, "no", i18n.t(loc, .CommonCancel), seven.Button {}, if sending { .None } else { .Some(.Photo(.Close)) })
+        seven.button(mut v, look, look.base, "yes", i18n.t(loc, .SettingsProfilesPhotoUse), seven.Button { kind: .Solid, loading: sending }, if ready { .Some(.Photo(.Use)) } else { .None })
+    }
+}

@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: bwf-voice-sfu
+  namespace: bwf-voice
+  labels:
+    app: bwf-voice-sfu
+spec:
+  selector:
+    matchLabels:
+      app: bwf-voice-sfu
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: bwf-voice-sfu
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: sysctl-udp-buffers
+          image: busybox:1.36
+          securityContext:
+            privileged: true
+          command:
+            - sh
+            - -c
+            - |
+              sysctl -w net.core.rmem_max=4194304
+              sysctl -w net.core.wmem_max=4194304
+              sysctl -w net.core.rmem_default=1048576
+              sysctl -w net.core.wmem_default=1048576
+              sysctl -w net.core.netdev_max_backlog=8192
+      volumes:
+        - name: shm-ipc
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+      containers:
+        - name: voice-sfu
+          image: ghcr.io/buildwithfriends/bwf-voice-sfu:latest
+          args:
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "50000"
+            - "--admin-port"
+            - "50080"
+            - "--workers"
+            - "4"
+            - "--top-n"
+            - "4"
+            - "--rcvbuf"
+            - "4194304"
+            - "--sndbuf"
+            - "4194304"
+            - "--shm-path"
+            - "/dev/shm/bwf-voice-sfu.shm"
+          env:
+            - name: BWF_SFU_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: BWF_VOICE_SHM_PATH
+              value: "/dev/shm/bwf-voice-sfu.shm"
+          ports:
+            - name: sfu-udp
+              containerPort: 50000
+              hostPort: 50000
+              protocol: UDP
+            - name: sfu-admin
+              containerPort: 50080
+              hostPort: 50080
+              protocol: TCP
+          volumeMounts:
+            - name: shm-ipc
+              mountPath: /dev/shm
+          securityContext:
+            capabilities:
+              add:
+                - NET_BIND_SERVICE
+                - NET_ADMIN
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 50080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 50080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "512Mi"
+            limits:
+              cpu: "4000m"
+              memory: "1Gi"

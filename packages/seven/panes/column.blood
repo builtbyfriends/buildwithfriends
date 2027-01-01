@@ -1,0 +1,69 @@
+/// A narrow column beside a chat: what it works with, a line for each thing.
+namespace seven
+
+/// How wide the column is.
+pub const COLUMN_WIDTH: f32 = 300.0
+/// How far its rows are from its sides. What they say starts 8 further in.
+priv const ROW_SIDE_GAP: f32 = 12.0
+
+/// The id of what stands in one part of the column. `column` is the id of the column.
+pub fn side_place(column: ui.Id, part: str) -> ui.Id { column.child("scroll").child("in").child(part) }
+
+/// The column itself, which scrolls when it is higher than its place. `top` stays free for the bar over it.
+@inline
+pub fn side_column<Msg>(mut v: ui.View<Msg>, key: str, top: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(COLUMN_WIDTH), h: .Fill }) { v =>
+        v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+            v.col("in", ui.Box { pad: insets(ROW_SIDE_GAP, top + 8.0, ROW_SIDE_GAP, 24.0) }) { v => body(mut v) }
+        }
+    }
+}
+
+/// Lines that belong together, below their name. `end` draws a `quiet_button` next to it.
+@inline
+pub fn side_part<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, first: bool, end: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { pad: insets(0.0, if first { 0.0 } else { 10.0 }, 0.0, 0.0) }) { v =>
+        if !first { v.row("above", ui.Box { pad: insets(8.0, 0.0, 8.0, 8.0) }) { v => across(mut v, "line", look.page.strong_line) } }
+        v.row("title", bar(32.0, 8.0, sides(8.0, 2.0))) { v =>
+            words(mut v, "text", title, .BodyStrong, look.page.ink)
+            push(mut v, "rest")
+            end(mut v)
+        }
+        body(mut v)
+    }
+}
+
+pub struct SideRow {
+    text: str
+    icon: Icon = .File
+    logo: Option<Logo> = .None
+    /// Something is on its way, so a spinner takes the place of the icon.
+    busy: bool = false
+    /// Quiet words right after the text.
+    detail: str = ""
+    /// What a press does, or how it stands, at the end.
+    note: str = ""
+    hue: Option<Hue> = .None
+    /// It opens a menu below it.
+    menu: bool = false
+    open: bool = false
+}
+
+/// Without a message it only says something.
+pub fn side_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, row: SideRow, move msg: Option<Msg>) {
+    let on = look.page
+    let can = msg is .Some(_)
+    let shape = if row.open { Press { fill: on.pressed, hover: on.pressed, pressed: on.pressed, ring: on.ink, out: RING_IN } } else if can { Press { hover: on.hover, pressed: on.pressed, ring: on.ink, out: RING_IN } } else { Press { ring: ui.Color.clear() } }
+    row_of(mut v, look, key, if row.note.len() > 0 { "${row.text}, ${row.note}" } else { row.text }, shape, 32.0, ui.Box { gap: 10.0, align: .Center, pad: sides(8.0, 8.0) }, move msg) { v, over =>
+        if row.busy { spinner(mut v, look, "busy", on.second) } else { logo_or_icon(mut v, look, row.logo, row.icon, on.second) }
+        v.row("text", ui.Box { gap: 6.0, align: .Center }) { v =>
+            if row.detail.len() > 0 {
+                words(mut v, "name", row.text, .Body, on.ink)
+                cut_words(mut v, "detail", row.detail, .Body, on.third)
+            } else { cut_words(mut v, "name", row.text, .Body, on.ink) }
+        }
+        if row.note.len() > 0 { words(mut v, "note", row.note, .Body, if row.hue is .Some(own) { look.tone(own).text } else if over && can { on.ink } else { on.second }) }
+        if row.menu { icon(mut v, "menu", .ChevronDown, if over { on.ink } else { on.third }) }
+    }
+    if row.menu { v.describe(if row.open { ui.EXPANDED } else { 0u8 }, "") }
+}

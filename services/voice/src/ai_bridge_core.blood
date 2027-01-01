@@ -1,0 +1,480 @@
+namespace voice_gateway.ai_bridge
+
+// ============================================================================
+// Control Commands (Admin HTTP -> Hot Loop)
+// ============================================================================
+
+@derive(Eq, Show)
+priv enum ControlCmd {
+    SetChannelAddressed { addressed: bool }
+    SetSpeakerAddressed { speaker_ssrc: u32, addressed: bool }
+    SetPushToAddress { speaker_ssrc: u32, active: bool }
+    InviteAi
+    DismissAi
+    EndTurn
+    SetMute { muted: bool }
+    SetDeafen { deafened: bool }
+    RegisterTool { call_id: u64, tool_name: str }
+    CommitTool { call_id: u64, turn_epoch: u64 }
+}
+
+// ============================================================================
+// Core 3-Rate AI Voice Bridge State Machine
+// ============================================================================
+
+priv struct SpeakerTrack {
+    ssrc: u32
+    frames_rx: u64
+    speech_frames_rx: u64
+    silence_frames_rx: u64
+    frames_forwarded: u64
+    last_seq: u16
+    last_audio_level: u8
+    speaking: bool
+    addressed: bool
+    push_to_address: bool
+    consecutive_silence: u64
+    last_speech_ns: u64
+    last_rate2_eval_ns: u64
+    last_vad_prob_permille: u16
+    last_smart_turn_permille: u16
+    last_muvap_yield_permille: u16
+    role_u8: u8
+}
+
+priv struct OutboundAudioFrame {
+    turn_epoch: u64
+    turn_id: u64
+    audio_level: u8
+    payload: Vec<u8>
+}
+
+pub struct AiBridgeCore {
+    pub config: AiBridgeConfig
+    turn_ctx_handle: u64
+    vad_model_loaded: bool
+    smart_turn_model_loaded: bool
+    shm_enabled: bool
+    shm_packets_popped: u64
+    shm_dropped_oldest: u64
+    turn_state: TurnState
+    turn_epoch: u64
+    floor_epoch: u64
+    ai_speaking: bool
+    ai_invited: bool
+    ai_raised_hand: bool
+    muted: bool
+    deafened: bool
+    channel_addressed: bool
+    stun_bound: bool
+    backend_connected: bool
+    gateway_connected: bool
+    outbound_paused: bool
+    active_turn_id: u64
+    cancelled_turn_id: u64
+    active_speaker_ssrc: u32
+    turn_first_audio_ns: u64
+    turn_end_ns: u64
+    ttfa_recorded_for_turn: bool
+    turn_done_received: bool
+    speculative_start_ns: u64
+    speculative_last_speech_ns: u64
+    speculative_speaker_ssrc: u32
+    speculative_vad_active_frames: u64
+    speculative_silence_frames: u64
+    speculative_peak_vad_permille: u16
+    last_thought_ns: u64
+    last_raise_hand_ns: u64
+    tx_seq: u16
+    tx_timestamp: u32
+    next_tx_ns: u64
+    signal_seq: u64
+    speakers: Vec<SpeakerTrack>
+    speaker_ssrc_to_idx: Map<u32, u64>
+    outbound_queue: Vec<OutboundAudioFrame>
+    signal_events: Vec<str>
+    tool_ledger: Vec<ToolCallEntry>
+    total_human_frames_rx: u64
+    silence_frames_gated: u64
+    unaddressed_frames_gated: u64
+    cost_gated_frames: u64
+    ai_frames_forwarded: u64
+    ai_bytes_forwarded: u64
+    ai_chunks_received: u64
+    ai_rtp_packets_sent: u64
+    ai_rtp_bytes_sent: u64
+    outbound_queue_flushed_total: u64
+    last_barge_in_flushed_frames: u64
+    barge_in_count: u64
+    speculative_barge_in_count: u64
+    speculative_resume_count: u64
+    speculative_confirm_count: u64
+    last_pause_duck_ns: u64
+    last_barge_in_flush_ns: u64
+    max_barge_in_flush_ns: u64
+    stale_ai_chunks_dropped: u64
+    last_ttfa_ns: u64
+    tx_suppressed_muted: u64
+    rx_suppressed_deafened: u64
+    ai_join_emitted: u64
+    ai_interrupt_emitted: u64
+    speaking_events_emitted: u64
+    inner_thoughts_emitted: u64
+    raise_hand_emitted: u64
+    transcripts_received: u64
+    tool_calls_committed: u64
+    tool_calls_aborted: u64
+    stale_tool_commits_rejected: u64
+    pmtu_oversize_dropped: u64
+    last_vad_prob_permille: u16
+    last_smart_turn_permille: u16
+    last_muvap_yield_permille: u16
+}
+
+pub fn AiBridgeCore.new(move config: AiBridgeConfig) -> AiBridgeCore {
+    let clamped_win = clamp_speculative_window_ms(config.speculative_window_ms)
+    config.speculative_window_ms = clamped_win
+    let shm_en = !config.shm_path.is_empty()
+    AiBridgeCore {
+        config,
+        turn_ctx_handle: 0u64,
+        vad_model_loaded: false,
+        smart_turn_model_loaded: false,
+        shm_enabled: shm_en,
+        shm_packets_popped: 0u64,
+        shm_dropped_oldest: 0u64,
+        turn_state: .Idle,
+        turn_epoch: 1u64,
+        floor_epoch: 1u64,
+        ai_speaking: false,
+        ai_invited: false,
+        ai_raised_hand: false,
+        muted: false,
+        deafened: false,
+        channel_addressed: false,
+        stun_bound: false,
+        backend_connected: false,
+        gateway_connected: false,
+        outbound_paused: false,
+        active_turn_id: 0u64,
+        cancelled_turn_id: 0u64,
+        active_speaker_ssrc: 0u32,
+        turn_first_audio_ns: 0u64,
+        turn_end_ns: 0u64,
+        ttfa_recorded_for_turn: false,
+        turn_done_received: false,
+        speculative_start_ns: 0u64,
+        speculative_last_speech_ns: 0u64,
+        speculative_speaker_ssrc: 0u32,
+        speculative_vad_active_frames: 0u64,
+        speculative_silence_frames: 0u64,
+        speculative_peak_vad_permille: 0u16,
+        last_thought_ns: 0u64,
+        last_raise_hand_ns: 0u64,
+        tx_seq: 1u16,
+        tx_timestamp: 0u32,
+        next_tx_ns: 0u64,
+        signal_seq: 0u64,
+        speakers: [],
+        speaker_ssrc_to_idx: Map.new<u32, u64>(),
+        outbound_queue: Vec.with_capacity<OutboundAudioFrame>(128u64),
+        signal_events: Vec.with_capacity<str>(MAX_SIGNAL_EVENTS_RETAINED),
+        tool_ledger: Vec.with_capacity<ToolCallEntry>(32u64),
+        total_human_frames_rx: 0u64,
+        silence_frames_gated: 0u64,
+        unaddressed_frames_gated: 0u64,
+        cost_gated_frames: 0u64,
+        ai_frames_forwarded: 0u64,
+        ai_bytes_forwarded: 0u64,
+        ai_chunks_received: 0u64,
+        ai_rtp_packets_sent: 0u64,
+        ai_rtp_bytes_sent: 0u64,
+        outbound_queue_flushed_total: 0u64,
+        last_barge_in_flushed_frames: 0u64,
+        barge_in_count: 0u64,
+        speculative_barge_in_count: 0u64,
+        speculative_resume_count: 0u64,
+        speculative_confirm_count: 0u64,
+        last_pause_duck_ns: 0u64,
+        last_barge_in_flush_ns: 0u64,
+        max_barge_in_flush_ns: 0u64,
+        stale_ai_chunks_dropped: 0u64,
+        last_ttfa_ns: 0u64,
+        tx_suppressed_muted: 0u64,
+        rx_suppressed_deafened: 0u64,
+        ai_join_emitted: 0u64,
+        ai_interrupt_emitted: 0u64,
+        speaking_events_emitted: 0u64,
+        inner_thoughts_emitted: 0u64,
+        raise_hand_emitted: 0u64,
+        transcripts_received: 0u64,
+        tool_calls_committed: 0u64,
+        tool_calls_aborted: 0u64,
+        stale_tool_commits_rejected: 0u64,
+        pmtu_oversize_dropped: 0u64,
+        last_vad_prob_permille: 0u16,
+        last_smart_turn_permille: 0u16,
+        last_muvap_yield_permille: 0u16,
+    }
+}
+
+priv fn AiBridgeCore.pending_tool_count(core: AiBridgeCore) -> u64 {
+    let cnt: u64 = 0u64
+    for e in core.tool_ledger {
+        if e.status == .Pending {
+            cnt = cnt + 1u64
+        }
+    }
+    cnt
+}
+
+pub fn AiBridgeCore.metrics(core: AiBridgeCore) -> AiBridgeMetrics {
+    let pending_tools = core.pending_tool_count()
+    AiBridgeMetrics {
+        node_id: core.config.node_id.clone(),
+        room_id: core.config.room_id.clone(),
+        ai_id: core.config.ai_id.clone(),
+        ai_ssrc: core.config.ai_ssrc,
+        model: core.config.model.clone(),
+        backend_mode: core.config.backend_mode,
+        turn_state: core.turn_state,
+        turn_epoch: core.turn_epoch,
+        floor_epoch: core.floor_epoch,
+        ai_speaking: core.ai_speaking,
+        ai_invited: core.ai_invited,
+        ai_raised_hand: core.ai_raised_hand,
+        muted: core.muted,
+        deafened: core.deafened,
+        channel_addressed: core.channel_addressed,
+        stun_bound: core.stun_bound,
+        backend_connected: core.backend_connected,
+        gateway_connected: core.gateway_connected,
+        shm_enabled: core.shm_enabled,
+        shm_packets_popped: core.shm_packets_popped,
+        shm_dropped_oldest: core.shm_dropped_oldest,
+        vad_model_loaded: core.vad_model_loaded,
+        smart_turn_model_loaded: core.smart_turn_model_loaded,
+        tracked_speakers: core.speakers.len(),
+        total_human_frames_rx: core.total_human_frames_rx,
+        silence_frames_gated: core.silence_frames_gated,
+        unaddressed_frames_gated: core.unaddressed_frames_gated,
+        cost_gated_frames: core.cost_gated_frames,
+        ai_frames_forwarded: core.ai_frames_forwarded,
+        ai_bytes_forwarded: core.ai_bytes_forwarded,
+        ai_chunks_received: core.ai_chunks_received,
+        ai_rtp_packets_sent: core.ai_rtp_packets_sent,
+        ai_rtp_bytes_sent: core.ai_rtp_bytes_sent,
+        outbound_queue_len: core.outbound_queue.len(),
+        outbound_queue_flushed_total: core.outbound_queue_flushed_total,
+        last_barge_in_flushed_frames: core.last_barge_in_flushed_frames,
+        barge_in_count: core.barge_in_count,
+        speculative_barge_in_count: core.speculative_barge_in_count,
+        speculative_resume_count: core.speculative_resume_count,
+        speculative_confirm_count: core.speculative_confirm_count,
+        last_pause_duck_ns: core.last_pause_duck_ns,
+        last_barge_in_flush_ns: core.last_barge_in_flush_ns,
+        max_barge_in_flush_ns: core.max_barge_in_flush_ns,
+        stale_ai_chunks_dropped: core.stale_ai_chunks_dropped,
+        last_ttfa_ns: core.last_ttfa_ns,
+        tx_suppressed_muted: core.tx_suppressed_muted,
+        rx_suppressed_deafened: core.rx_suppressed_deafened,
+        ai_join_emitted: core.ai_join_emitted,
+        ai_interrupt_emitted: core.ai_interrupt_emitted,
+        speaking_events_emitted: core.speaking_events_emitted,
+        inner_thoughts_emitted: core.inner_thoughts_emitted,
+        raise_hand_emitted: core.raise_hand_emitted,
+        transcripts_received: core.transcripts_received,
+        active_turn_id: core.active_turn_id,
+        tool_calls_pending: pending_tools,
+        tool_calls_committed: core.tool_calls_committed,
+        tool_calls_aborted: core.tool_calls_aborted,
+        stale_tool_commits_rejected: core.stale_tool_commits_rejected,
+        pmtu_oversize_dropped: core.pmtu_oversize_dropped,
+        last_vad_prob_permille: core.last_vad_prob_permille,
+        last_smart_turn_permille: core.last_smart_turn_permille,
+        last_muvap_yield_permille: core.last_muvap_yield_permille,
+    }
+}
+
+pub fn AiBridgeCore.speaker_snapshots(core: AiBridgeCore) -> Vec<SpeakerSnapshot> {
+    let out: Vec<SpeakerSnapshot> = Vec.with_capacity<SpeakerSnapshot>(core.speakers.len())
+    for sp in core.speakers {
+        out.push(SpeakerSnapshot {
+            ssrc: sp.ssrc,
+            frames_rx: sp.frames_rx,
+            speech_frames_rx: sp.speech_frames_rx,
+            silence_frames_rx: sp.silence_frames_rx,
+            frames_forwarded: sp.frames_forwarded,
+            last_seq: sp.last_seq,
+            last_audio_level: sp.last_audio_level,
+            speaking: sp.speaking,
+            addressed: sp.addressed,
+            push_to_address: sp.push_to_address,
+            last_vad_prob_permille: sp.last_vad_prob_permille,
+            last_smart_turn_permille: sp.last_smart_turn_permille,
+            last_muvap_yield_permille: sp.last_muvap_yield_permille,
+        })
+    }
+    out
+}
+
+priv fn bridge_social_cfg(core: AiBridgeCore) -> Option<voice_gateway.social_client.SocialClientConfig> {
+    if core.config.social_url.is_empty() {
+        return .None
+    }
+    .Some(voice_gateway.social_client.SocialClientConfig {
+        base_url: core.config.social_url.clone(),
+        secret: core.config.social_secret.clone(),
+    })
+}
+
+priv fn bridge_emit_signal_frame(
+    mut core: AiBridgeCore,
+    move payload: voice.proto.SignalPayload,
+    move gateway_link: Option<GatewayLink>,
+) -> Option<GatewayLink>
+needs { std.sys.Net } {
+    core.signal_seq = core.signal_seq + 1u64
+    let frame = voice.proto.new_signal_frame(core.signal_seq, move payload)
+    match frame.op {
+        .AiJoin => core.ai_join_emitted = core.ai_join_emitted + 1u64,
+        .AiInterrupt => core.ai_interrupt_emitted = core.ai_interrupt_emitted + 1u64,
+        .Speaking => core.speaking_events_emitted = core.speaking_events_emitted + 1u64,
+        .AiInnerThought => core.inner_thoughts_emitted = core.inner_thoughts_emitted + 1u64,
+        .AiRaiseHand => core.raise_hand_emitted = core.raise_hand_emitted + 1u64,
+        _ => {},
+    }
+    let json = voice.proto.encode_signal_frame(frame)
+    if core.signal_events.len() >= MAX_SIGNAL_EVENTS_RETAINED {
+        let kept: Vec<str> = Vec.with_capacity<str>(MAX_SIGNAL_EVENTS_RETAINED)
+        for i in 1..core.signal_events.len() {
+            kept.push(core.signal_events[i].clone())
+        }
+        core.signal_events = move kept
+    }
+    core.signal_events.push(json.clone())
+
+    match move gateway_link {
+        .Some(link) => {
+            if gateway_link_send_line(link, json) {
+                .Some(move link)
+            } else {
+                gateway_link_close(move link)
+                core.gateway_connected = false
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn bridge_ensure_speaker_idx(mut core: AiBridgeCore, ssrc: u32) -> u64 {
+    match core.speaker_ssrc_to_idx.lookup(ssrc) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = core.speakers.len()
+            core.speakers.push(SpeakerTrack {
+                ssrc,
+                frames_rx: 0u64,
+                speech_frames_rx: 0u64,
+                silence_frames_rx: 0u64,
+                frames_forwarded: 0u64,
+                last_seq: 0u16,
+                last_audio_level: 0u8,
+                speaking: false,
+                addressed: false,
+                push_to_address: false,
+                consecutive_silence: 0u64,
+                last_speech_ns: 0u64,
+                last_rate2_eval_ns: 0u64,
+                last_vad_prob_permille: 0u16,
+                last_smart_turn_permille: 0u16,
+                last_muvap_yield_permille: 0u16,
+                role_u8: 0u8,
+            })
+            core.speaker_ssrc_to_idx.insert(ssrc, idx)
+            idx
+        },
+    }
+}
+
+// ============================================================================
+// turn_epoch-Fenced ToolCallLedger
+// ============================================================================
+
+priv fn AiBridgeCore.trim_tool_ledger(mut core: AiBridgeCore) {
+    if core.tool_ledger.len() <= MAX_TOOL_LEDGER_RETAINED {
+        return
+    }
+    let kept: Vec<ToolCallEntry> = Vec.with_capacity<ToolCallEntry>(MAX_TOOL_LEDGER_RETAINED)
+    let drop_target = core.tool_ledger.len() - MAX_TOOL_LEDGER_RETAINED
+    let dropped: u64 = 0u64
+    for e in move std.mem.take(mut core.tool_ledger) {
+        if e.status != .Pending && dropped < drop_target {
+            dropped = dropped + 1u64
+            continue
+        }
+        kept.push(move e)
+    }
+    core.tool_ledger = move kept
+}
+
+priv fn bridge_register_tool_call(
+    mut core: AiBridgeCore,
+    call_id: u64,
+    tool_name: str,
+    now_ms: u64,
+) {
+    let resolved_id = if call_id == 0u64 { core.tool_ledger.len() + 1u64 } else { call_id }
+    for e in core.tool_ledger {
+        if e.call_id == resolved_id && e.turn_epoch == core.turn_epoch && e.status == .Pending {
+            return
+        }
+    }
+    core.tool_ledger.push(ToolCallEntry {
+        call_id: resolved_id,
+        turn_epoch: core.turn_epoch,
+        turn_id: core.active_turn_id,
+        tool_name: tool_name.clone(),
+        status: .Pending,
+        started_at_ms: now_ms,
+        resolved_at_ms: 0u64,
+    })
+    core.trim_tool_ledger()
+}
+
+priv fn bridge_abort_pending_tools(mut core: AiBridgeCore, new_epoch: u64, now_ms: u64) {
+    for e in mut core.tool_ledger {
+        if e.status == .Pending && e.turn_epoch < new_epoch {
+            e.status = .Aborted
+            e.resolved_at_ms = now_ms
+            core.tool_calls_aborted = core.tool_calls_aborted + 1u64
+        }
+    }
+}
+
+priv fn bridge_commit_tool_result(
+    mut core: AiBridgeCore,
+    call_id: u64,
+    msg_turn_epoch: u64,
+    now_ms: u64,
+) -> bool {
+    if msg_turn_epoch < core.turn_epoch {
+        core.stale_tool_commits_rejected = core.stale_tool_commits_rejected + 1u64
+        return false
+    }
+    if msg_turn_epoch > core.turn_epoch {
+        core.stale_tool_commits_rejected = core.stale_tool_commits_rejected + 1u64
+        return false
+    }
+    for e in mut core.tool_ledger {
+        if e.call_id == call_id && e.turn_epoch == core.turn_epoch && e.status == .Pending {
+            e.status = .Committed
+            e.resolved_at_ms = now_ms
+            core.tool_calls_committed = core.tool_calls_committed + 1u64
+            return true
+        }
+    }
+    core.stale_tool_commits_rejected = core.stale_tool_commits_rejected + 1u64
+    false
+}

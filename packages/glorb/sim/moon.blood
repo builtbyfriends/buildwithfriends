@@ -1,0 +1,81 @@
+namespace glorb.sim
+
+/// Pour the sleeping glass into an arc. Each side overruns the head, then
+/// breathes with a slight delay. A yawn lifts the top tip before it curls in.
+/// `a` is where the take is, and `o` is the clock its breathing runs on. They are
+/// the same for a nap that ends, and `a` stops for a sleep that doesn't.
+pub fn Score.moon(mut s: Score, t: f64, a: f64, o: f64) {
+    let nod = pulse(a, 0.456, 0.24)
+    let flick = pulse(a, 0.864, 0.174)
+    let yawn = pulse(a, 1.13, 0.408)
+    let rest = hold(a, 0.32, 1.521, 4.223, 5.431)
+    let sleep = hold(a, 1.186, 1.801, 4.346, 4.835)
+    let wake = pulse(a, 4.812, 0.345)
+    let blink = pulse(a, 5.416, 0.094)
+    let sink = pulse(a, 5.26, 0.28)
+    let breath = sin((o - 1.3) * 3.059)
+    let drift_x = sin(1.7 * t)
+    let cx = 0.034 * drift_x + 0.128 * rest + 0.048 * flick - 0.074 * wake
+    let cy = -0.046 -
+        0.163 * nod +
+        0.091 * yawn +
+        0.058 * breath * sleep +
+        0.067 * rest +
+        0.154 * wake -
+        0.109 * sink
+    let roll = -0.636 +
+        rest * (0.135 * sin(2.72 * o - 0.814) + 0.038 * drift_x) +
+        0.17 * yawn -
+        0.19 * wake
+    // Arc order runs from one tip through the cheek to the other.
+    // Both tips drift past the face before settling back into the pool.
+    for k in 0..MOON_ARC.len() {
+        let i: u64 = MOON_ARC[k]
+        let v = (7.0 - k.to_f64()) / 7.0
+        let d = abs(v)
+        let drape = hold(
+            a,
+            0.27 + 0.271 * d - 0.109 * v,
+            1.148 + 0.212 * d - 0.127 * v,
+            4.081 + 0.31 * d + 0.097 * v,
+            5.186 + 0.382 * d + 0.11 * v,
+        )
+        let wave = sin(2.84 * o - 1.506 * d + 0.553 * v)
+        let r = 0.257 -
+            0.175 * d * d +
+            0.011 * wave +
+            0.006 * drift_x * (1.0 - d) +
+            0.013 * d * d * sin(3.18 * o - 0.693 * v) +
+            0.01 * (1.0 - d) * breath
+        let angle = roll +
+            v * (2.16 - 0.176 * d * d) +
+            0.073 * v * wave +
+            0.077 * d * d * sin(3.23 * o - 1.56 * v)
+        let c = cos(angle)
+        let sine = sin(angle)
+        let spine = 0.662 - r + 0.015 * sin(t + 1.76 * v) + 0.018 * cos(2.55 * o - 3.39 * v) * rest
+        let x = cx - spine * c * drape + 0.131 * v * (1.0 - drape)
+        let y = cy + spine * sine * drape + 0.149 * v * (1.0 - drape)
+        let width = 0.35 - 0.233 * d
+        let radius = width + (r - width) * drape
+        // Stretch along the local tangent to keep a rounded, connected arc.
+        let long = radius + (0.086 - 0.05 * d * d * d) * drape
+        let h = sqrt(radius * radius * sine * sine + long * long * c * c)
+        let shear = (long * long - radius * radius) * sine * c / (h * h)
+        s.lens(i, x, y, radius * long / h, h, radius, shear, 1.04 * radius * radius)
+    }
+    let shut = max_of([0.84 * nod, sleep, blink])
+    s.lids(-0.103 * rest, 0.197 * nod, -0.14 * rest, -0.86 * rest)
+    s.look_at(
+        s.values[0] + 0.03 * sleep,
+        s.values[1] + 0.045 * sleep + 0.018 * breath * rest,
+        -0.225 * rest - 0.194 * nod + 0.135 * wake + 0.088 * breath * sleep,
+        (0.884 - 0.528 * yawn + 0.225 * wake) * (1.0 - 0.977 * shut),
+        0.03 * rest,
+        -0.048,
+        0.33 * flick,
+        0.28 * yawn - 0.45 * nod,
+        0.32 * wake,
+        0.5 * yawn,
+    )
+}

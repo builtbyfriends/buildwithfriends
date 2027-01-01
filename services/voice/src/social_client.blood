@@ -1,0 +1,651 @@
+namespace voice_gateway.social_client
+
+// ============================================================================
+// Configuration, Snapshots & Outcome Types
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SocialClientConfig {
+    pub base_url: str
+    pub secret: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SocialMemberSnapshot {
+    pub channelID: str = ""
+    pub userID: str = ""
+    pub name: str = ""
+    pub avatarURL: str = ""
+    pub role: str = "member"
+    pub ssrc: u32 = 0u32
+    pub isAI: bool = false
+    pub model: str = ""
+    pub resumeToken: str = ""
+    pub homeNodeID: str = ""
+    pub joinedEpoch: u64 = 0u64
+    pub pushToAddress: bool = false
+    pub muted: bool = false
+    pub deafened: bool = false
+    pub connected: bool = false
+    pub lastSeenAt: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SocialRoomSnapshot {
+    pub channelID: str = ""
+    pub epoch: u64 = 0u64
+    pub floorState: str = "idle"
+    pub floorHolderUserID: str = ""
+    pub floorHolderSSRC: u32 = 0u32
+    pub aiRaisedHand: bool = false
+    pub aiRaisedTopic: str = ""
+    pub aiInvited: bool = false
+    pub daveEpoch: u32 = 1u32
+    pub sfuID: str = ""
+    pub sfuEndpoint: str = ""
+    pub migrationID: u64 = 0u64
+    pub updatedAt: u64 = 0u64
+    pub members: Vec<SocialMemberSnapshot> = []
+}
+
+@derive(Eq, Show)
+pub struct JoinRoomReq {
+    pub user_id: str
+    pub name: str
+    pub role: str
+    pub is_ai: bool = false
+    pub model: str = ""
+    pub home_node_id: str = ""
+    pub sfu_id: str = ""
+    pub sfu_endpoint: str = ""
+    pub dave_epoch: u32 = 1u32
+    pub expected_epoch: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ResumeMemberReq {
+    pub resume_token: str
+    pub user_id: str = ""
+    pub home_node_id: str = ""
+    pub expected_epoch: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub enum SocialOutcome {
+    Ok {
+        epoch: u64
+        room: Option<SocialRoomSnapshot>
+        member: Option<SocialMemberSnapshot>
+    }
+    NotFound
+    Unauthorized
+    Conflict {
+        current_epoch: u64
+        room: Option<SocialRoomSnapshot>
+    }
+    TransportError {
+        detail: str
+    }
+}
+
+// ============================================================================
+// Wire Request & Response Structs (Matches TenantSocialDO /internal/voice/*)
+// ============================================================================
+
+@derive(std.Json)
+priv struct JoinBodyNoEpoch {
+    userID: str
+    name: str
+    role: str
+    isAI: bool
+    homeNodeID: str
+    sfuID: str
+    sfuEndpoint: str
+    daveEpoch: u32
+}
+
+@derive(std.Json)
+priv struct JoinBodyWithEpoch {
+    userID: str
+    name: str
+    role: str
+    isAI: bool
+    homeNodeID: str
+    sfuID: str
+    sfuEndpoint: str
+    daveEpoch: u32
+    expectedEpoch: u64
+}
+
+@derive(std.Json)
+priv struct ResumeBodyNoEpoch {
+    resumeToken: str
+    homeNodeID: str
+}
+
+@derive(std.Json)
+priv struct ResumeBodyWithEpoch {
+    resumeToken: str
+    homeNodeID: str
+    expectedEpoch: u64
+}
+
+@derive(std.Json)
+priv struct LeaveBodyNoEpoch {
+    userID: str
+    explicit: bool
+}
+
+@derive(std.Json)
+priv struct LeaveBodyWithEpoch {
+    userID: str
+    explicit: bool
+    expectedEpoch: u64
+}
+
+@derive(std.Json)
+priv struct FloorSfuBody {
+    expectedEpoch: u64
+    sfuID: str
+    sfuEndpoint: str
+    allocateMigrationID: bool
+}
+
+@derive(Copy, std.Json)
+priv struct FloorDaveBody {
+    expectedEpoch: u64
+    daveEpoch: u32
+}
+
+@derive(std.Json)
+priv struct PushToAddressItem {
+    userID: str
+    active: bool
+}
+
+@derive(std.Json)
+priv struct FloorPtaBody {
+    expectedEpoch: u64
+    pushToAddress: PushToAddressItem
+}
+
+@derive(std.Json)
+priv struct FloorStateClearHolderBody {
+    expectedEpoch: u64
+    floorState: str
+    floorHolderSSRC: u32
+}
+
+@derive(std.Json)
+priv struct FloorStateWithHolderBody {
+    expectedEpoch: u64
+    floorState: str
+    floorHolderUserID: str
+    floorHolderSSRC: u32
+}
+
+@derive(std.Json)
+priv struct AiThoughtBody {
+    type: str
+    aiID: str
+    turnEpoch: u64
+    turnID: u64
+    thoughtText: str
+    confidence: f64
+    timestampMs: u64
+}
+
+@derive(std.Json)
+priv struct AiRaiseHandBody {
+    type: str
+    aiID: str
+    turnEpoch: u64
+    topic: str
+    confidence: f64
+    raised: bool
+    timestampMs: u64
+}
+
+@derive(std.Json)
+priv struct AiBargeInBody {
+    type: str
+    phase: str
+    speakerSSRC: u32
+    aiSSRC: u32
+    turnEpoch: u64
+    turnID: u64
+}
+
+@derive(std.Json)
+priv struct AiInterruptBody {
+    type: str
+    speakerSSRC: u32
+    turnEpoch: u64
+}
+
+@derive(std.Json)
+priv struct RoomsListEnvelope {
+    rooms: Vec<SocialRoomSnapshot> = []
+}
+
+@derive(std.Json)
+priv struct MutationOkEnvelope {
+    epoch: u64 = 0u64
+    member: Option<SocialMemberSnapshot> = .None
+    room: Option<SocialRoomSnapshot> = .None
+}
+
+@derive(std.Json)
+priv struct ConflictEnvelope {
+    conflict: bool = false
+    currentEpoch: u64 = 0u64
+    room: Option<SocialRoomSnapshot> = .None
+}
+
+// ============================================================================
+// Public TenantSocialDO Client API (Used by voice gateway & AI bridge)
+// ============================================================================
+
+pub fn get_room(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let resp_res = http_request(config, HttpReq {
+        method: "GET",
+        path: "/internal/voice/rooms/$channel_id",
+        tenant_id: tenant_id.clone(),
+        body_json: "",
+    })
+    let resp = match move resp_res {
+        .Ok(r) => r,
+        .Err(detail) => return .TransportError { detail },
+    }
+    if resp.status == 404u16 {
+        return .NotFound
+    }
+    if resp.status == 401u16 || resp.status == 403u16 {
+        return .Unauthorized
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .TransportError { detail: "http_${resp.status}" }
+    }
+    let room_opt: Option<SocialRoomSnapshot> = try {
+        Option.Some(std.json.decode<SocialRoomSnapshot>(resp.body)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    match move room_opt {
+        .Some(room) => .Ok {
+            epoch: room.epoch,
+            room: .Some(move room),
+            member: .None,
+        },
+        .None => .TransportError { detail: "invalid_room_json" },
+    }
+}
+
+pub fn list_rooms(
+    config: SocialClientConfig,
+    tenant_id: str,
+) -> Result<Vec<SocialRoomSnapshot>, str>
+needs { std.sys.Net } {
+    let resp = http_request(config, HttpReq {
+        method: "GET",
+        path: "/internal/voice/rooms",
+        tenant_id: tenant_id.clone(),
+        body_json: "",
+    })?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("http_${resp.status}")
+    }
+    let env_opt: Option<RoomsListEnvelope> = try {
+        Option.Some(std.json.decode<RoomsListEnvelope>(resp.body)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    match move env_opt {
+        .Some(env) => .Ok(move env.rooms),
+        .None => .Err("invalid_rooms_json"),
+    }
+}
+
+pub fn join_room(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    req: JoinRoomReq,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = match req.expected_epoch {
+        .Some(exp) => std.json.encode<JoinBodyWithEpoch>(JoinBodyWithEpoch {
+            userID: req.user_id.clone(),
+            name: req.name.clone(),
+            role: req.role.clone(),
+            isAI: req.is_ai,
+            homeNodeID: req.home_node_id.clone(),
+            sfuID: req.sfu_id.clone(),
+            sfuEndpoint: req.sfu_endpoint.clone(),
+            daveEpoch: req.dave_epoch,
+            expectedEpoch: exp,
+        }),
+        .None => std.json.encode<JoinBodyNoEpoch>(JoinBodyNoEpoch {
+            userID: req.user_id.clone(),
+            name: req.name.clone(),
+            role: req.role.clone(),
+            isAI: req.is_ai,
+            homeNodeID: req.home_node_id.clone(),
+            sfuID: req.sfu_id.clone(),
+            sfuEndpoint: req.sfu_endpoint.clone(),
+            daveEpoch: req.dave_epoch,
+        }),
+    }
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/join",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn resume_member(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    req: ResumeMemberReq,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = match req.expected_epoch {
+        .Some(exp) => std.json.encode<ResumeBodyWithEpoch>(ResumeBodyWithEpoch {
+            resumeToken: req.resume_token.clone(),
+            homeNodeID: req.home_node_id.clone(),
+            expectedEpoch: exp,
+        }),
+        .None => std.json.encode<ResumeBodyNoEpoch>(ResumeBodyNoEpoch {
+            resumeToken: req.resume_token.clone(),
+            homeNodeID: req.home_node_id.clone(),
+        }),
+    }
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/resume",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn leave_room(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    user_id: str,
+    explicit: bool,
+    expected_epoch: Option<u64>,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = match expected_epoch {
+        .Some(exp) => std.json.encode<LeaveBodyWithEpoch>(LeaveBodyWithEpoch {
+            userID: user_id.clone(),
+            explicit,
+            expectedEpoch: exp,
+        }),
+        .None => std.json.encode<LeaveBodyNoEpoch>(LeaveBodyNoEpoch {
+            userID: user_id.clone(),
+            explicit,
+        }),
+    }
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/leave",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn update_floor_state(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    expected_epoch: u64,
+    floor_state: str,
+    holder_user_id: str,
+    holder_ssrc: u32,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = if holder_user_id.is_empty() {
+        let fs_json = std.json.encode<str>(floor_state)
+        "{\"expectedEpoch\":$expected_epoch,\"floorState\":$fs_json,\"floorHolderUserID\":null,\"floorHolderSSRC\":$holder_ssrc}"
+    } else {
+        std.json.encode<FloorStateWithHolderBody>(FloorStateWithHolderBody {
+            expectedEpoch: expected_epoch,
+            floorState: floor_state.clone(),
+            floorHolderUserID: holder_user_id.clone(),
+            floorHolderSSRC: holder_ssrc,
+        })
+    }
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/floor",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn update_floor_sfu(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    expected_epoch: u64,
+    sfu_id: str,
+    sfu_endpoint: str,
+    allocate_migration_id: bool,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<FloorSfuBody>(FloorSfuBody {
+        expectedEpoch: expected_epoch,
+        sfuID: sfu_id.clone(),
+        sfuEndpoint: sfu_endpoint.clone(),
+        allocateMigrationID: allocate_migration_id,
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/floor",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn update_floor_dave(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    expected_epoch: u64,
+    dave_epoch: u32,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<FloorDaveBody>(FloorDaveBody {
+        expectedEpoch: expected_epoch,
+        daveEpoch: dave_epoch,
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/floor",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn update_push_to_address(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    expected_epoch: u64,
+    user_id: str,
+    active: bool,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<FloorPtaBody>(FloorPtaBody {
+        expectedEpoch: expected_epoch,
+        pushToAddress: PushToAddressItem {
+            userID: user_id.clone(),
+            active,
+        },
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/floor",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn post_ai_thought(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    ai_id: str,
+    turn_epoch: u64,
+    turn_id: u64,
+    thought_text: str,
+    confidence: f64,
+    timestamp_ms: u64,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<AiThoughtBody>(AiThoughtBody {
+        type: "thought",
+        aiID: ai_id.clone(),
+        turnEpoch: turn_epoch,
+        turnID: turn_id,
+        thoughtText: thought_text.clone(),
+        confidence,
+        timestampMs: timestamp_ms,
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/ai-event",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn post_ai_raise_hand(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    ai_id: str,
+    turn_epoch: u64,
+    topic: str,
+    confidence: f64,
+    raised: bool,
+    timestamp_ms: u64,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<AiRaiseHandBody>(AiRaiseHandBody {
+        type: "raise_hand",
+        aiID: ai_id.clone(),
+        turnEpoch: turn_epoch,
+        topic: topic.clone(),
+        confidence,
+        raised,
+        timestampMs: timestamp_ms,
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/ai-event",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn post_ai_speculative_barge_in(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    phase: str,
+    speaker_ssrc: u32,
+    ai_ssrc: u32,
+    turn_epoch: u64,
+    turn_id: u64,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<AiBargeInBody>(AiBargeInBody {
+        type: "speculative_barge_in",
+        phase: phase.clone(),
+        speakerSSRC: speaker_ssrc,
+        aiSSRC: ai_ssrc,
+        turnEpoch: turn_epoch,
+        turnID: turn_id,
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/ai-event",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}
+
+pub fn post_ai_interrupt(
+    config: SocialClientConfig,
+    tenant_id: str,
+    channel_id: str,
+    speaker_ssrc: u32,
+    turn_epoch: u64,
+) -> SocialOutcome
+needs { std.sys.Net } {
+    let json = std.json.encode<AiInterruptBody>(AiInterruptBody {
+        type: "interrupt",
+        speakerSSRC: speaker_ssrc,
+        turnEpoch: turn_epoch,
+    })
+    let resp_res = http_request(config, HttpReq {
+        method: "POST",
+        path: "/internal/voice/rooms/$channel_id/ai-event",
+        tenant_id: tenant_id.clone(),
+        body_json: json,
+    })
+    match move resp_res {
+        .Ok(resp) => decode_mutation_outcome(resp),
+        .Err(detail) => .TransportError { detail },
+    }
+}

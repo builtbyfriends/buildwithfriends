@@ -1,0 +1,346 @@
+namespace voice_gateway.social_client
+
+// ============================================================================
+// HTTP/1.1 Over std.sys.Net Helpers
+// ============================================================================
+
+@derive(Eq, Show)
+priv struct ParsedHttpUrl {
+    host: str
+    port: u16
+    base_path: str
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn parse_http_url(url: str) -> Option<ParsedHttpUrl> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let rest = if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else if trimmed.starts_with("https://") {
+        // Internal gateway->DO hop uses local HTTP or sidecar; TLS not supported directly in std.sys.Net.
+        return .None
+    } else {
+        trimmed.clone()
+    }
+
+    let base_path = ""
+    let host_port = rest.clone()
+    let slash_opt: Option<u64> = try {
+        Option.Some(rest.find("/")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if slash_opt is .Some(slash_idx) {
+        host_port = rest[0..slash_idx].clone()
+        let raw_path = rest[slash_idx..rest.len()].clone()
+        if raw_path != "/" {
+            base_path = if raw_path.ends_with("/") {
+                raw_path[0..(raw_path.len() - 1u64)].clone()
+            } else {
+                raw_path
+            }
+        }
+    }
+
+    let host = host_port.clone()
+    let port: u16 = 80u16
+    let colon_opt: Option<u64> = try {
+        Option.Some(host_port.find(":")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if colon_opt is .Some(colon_idx) {
+        host = host_port[0..colon_idx].clone()
+        let port_str = host_port[(colon_idx + 1u64)..host_port.len()].clone()
+        let .Some(p64) = parse_u64_strict(port_str) else {
+            return .None
+        }
+        if p64 == 0u64 || p64 > 65535u64 {
+            return .None
+        }
+        port = p64.to_u16()
+    }
+
+    if host == "localhost" {
+        host = "127.0.0.1"
+    }
+    if host.is_empty() {
+        return .None
+    }
+
+    .Some(ParsedHttpUrl {
+        host,
+        port,
+        base_path,
+    })
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    try {
+        std.text.from_utf8(vec)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn decode_chunked_body(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    let raw_bytes = std.bytes.of_str(raw)
+    let total = raw_bytes.len()
+    while pos < total {
+        // Read hex chunk size line up to CRLF.
+        let line_end = pos
+        while line_end + 1u64 < total {
+            if raw_bytes[line_end] == 13u8 && raw_bytes[line_end + 1u64] == 10u8 {
+                break
+            }
+            line_end = line_end + 1u64
+        }
+        if line_end + 1u64 >= total {
+            break
+        }
+        let size_str = try {
+            std.text.from_utf8_slice(raw_bytes[pos..line_end])?.trim()
+        } catch {
+            std.Malformed { .. } => break
+        }
+        // Strip chunk extensions if present.
+        let semi_opt: Option<u64> = try {
+            Option.Some(size_str.find(";")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let hex_only = if semi_opt is .Some(si) {
+            size_str[0..si].trim()
+        } else {
+            size_str
+        }
+        let chunk_len: u64 = 0u64
+        for hb in std.bytes.of_str(hex_only) {
+            let v: u64 = if hb >= 48u8 && hb <= 57u8 {
+                (hb - 48u8).to_u64()
+            } else if hb >= 65u8 && hb <= 70u8 {
+                (hb - 55u8).to_u64()
+            } else if hb >= 97u8 && hb <= 102u8 {
+                (hb - 87u8).to_u64()
+            } else {
+                0u64
+            }
+            chunk_len = (chunk_len * 16u64) + v
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            break
+        }
+        if pos + chunk_len > total {
+            out.push_bytes(raw_bytes[pos..total])
+            break
+        }
+        out.push_bytes(raw_bytes[pos..(pos + chunk_len)])
+        pos = pos + chunk_len + 2u64
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    try {
+        std.text.from_utf8(vec)?
+    } catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+@derive(Eq, Show)
+priv struct HttpResp {
+    status: u16
+    body: str
+}
+
+priv struct HttpReq {
+    method: str
+    path: str
+    tenant_id: str
+    body_json: str
+}
+
+priv fn http_request(
+    cfg: SocialClientConfig,
+    req: HttpReq,
+) -> Result<HttpResp, str>
+needs { std.sys.Net } {
+    let .Some(parsed) = parse_http_url(cfg.base_url) else {
+        return .Err("invalid_social_url")
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(parsed.host)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid_social_host_ip")
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: parsed.port }
+    let fd_res: Result<std.os.Fd, std.sys.IoKind> = try {
+        Result.Ok(std.sys.Net.connect(addr, .None)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(kind)
+    }
+    let .Ok(fd) = move fd_res else {
+        return .Err("connect_failed")
+    }
+    defer {
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let full_path = "${parsed.base_path}${req.path}"
+    let host_hdr = "${parsed.host}:${parsed.port}"
+    let secret = cfg.secret.clone()
+    let tenant_id = req.tenant_id.clone()
+    let body_bytes = std.bytes.of_str(req.body_json)
+    let blen = body_bytes.len()
+
+    let req_head = if req.method == "GET" {
+        "GET $full_path HTTP/1.1\r\nHost: $host_hdr\r\nx-bwf-tenant-id: $tenant_id\r\nx-bwf-voice-secret: $secret\r\nConnection: close\r\n\r\n"
+    } else {
+        "POST $full_path HTTP/1.1\r\nHost: $host_hdr\r\nx-bwf-tenant-id: $tenant_id\r\nx-bwf-voice-secret: $secret\r\nContent-Type: application/json\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n"
+    }
+
+    let req_buf = std.bytes.Bytes.with_capacity(req_head.len() + blen)
+    req_buf.push_str(req_head)
+    if blen > 0u64 && req.method != "GET" {
+        req_buf.push_bytes(body_bytes)
+    }
+
+    let sent_ok = try {
+        std.sys.Net.send(fd, req_buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent_ok {
+        return .Err("send_failed")
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+        let n_res: Result<u64, std.sys.IoKind> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut tmp, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err(kind)
+        }
+        match n_res {
+            .Ok(0u64) => break,
+            .Ok(_) => rx.push_bytes(tmp.view_of()),
+            .Err(_) => break,
+        }
+    }
+
+    let .Some(hdr_end) = voice_gateway.transport.find_http_header_end(rx.view_of()) else {
+        return .Err("malformed_http_response")
+    }
+    let head_str = try {
+        std.text.from_utf8_slice(rx.view_of()[0..hdr_end])?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid_http_header_utf8")
+    }
+    let raw_body = try {
+        std.text.from_utf8_slice(rx.view_of()[hdr_end..rx.len()])?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid_http_body_utf8")
+    }
+
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        return .Err("empty_http_status")
+    }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2u64 {
+        return .Err("bad_status_line")
+    }
+    let .Some(status_u64) = parse_u64_strict(status_parts[1]) else {
+        return .Err("bad_status_code")
+    }
+
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() {
+            break
+        }
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => continue
+        }
+        let name = ascii_lower(line[0..colon].trim())
+        let val = ascii_lower(line[(colon + 1u64)..line.len()].trim())
+        if name == "transfer-encoding" && val.contains("chunked") {
+            is_chunked = true
+        }
+    }
+
+    let body = if is_chunked { decode_chunked_body(raw_body) } else { raw_body }
+    .Ok(HttpResp {
+        status: status_u64.to_u16(),
+        body,
+    })
+}
+
+priv fn decode_mutation_outcome(resp: HttpResp) -> SocialOutcome {
+    if resp.status == 401u16 || resp.status == 403u16 {
+        return .Unauthorized
+    }
+    if resp.status == 404u16 {
+        return .NotFound
+    }
+    if resp.status == 409u16 {
+        let parsed_opt: Option<ConflictEnvelope> = try {
+            Option.Some(std.json.decode<ConflictEnvelope>(resp.body)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        return match move parsed_opt {
+            .Some(c) => .Conflict {
+                current_epoch: c.currentEpoch,
+                room: c.room,
+            },
+            .None => .Conflict {
+                current_epoch: 0u64,
+                room: .None,
+            },
+        }
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        let parsed_opt: Option<MutationOkEnvelope> = try {
+            Option.Some(std.json.decode<MutationOkEnvelope>(resp.body)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        return match move parsed_opt {
+            .Some(ok) => .Ok {
+                epoch: ok.epoch,
+                room: ok.room,
+                member: ok.member,
+            },
+            .None => .TransportError { detail: "invalid_mutation_json" },
+        }
+    }
+    .TransportError { detail: "http_${resp.status}" }
+}

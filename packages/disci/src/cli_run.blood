@@ -1,0 +1,586 @@
+/// CLI workflow execution (`disci run`, `disci exec`, `disci wait`, `disci status`, `disci logs`, `disci workers`).
+/// Automatically runs any jobs matching the current machine right here (zero setup) while
+/// fanning out non-matching jobs to remote workers through the hub and reporting everything back.
+namespace disci
+
+pub struct RunCliOptions {
+    pub workflow_path: str
+    pub hub_url: str
+    pub token: str
+    pub dirty: bool
+    pub local_only: bool
+    pub no_local: bool
+    pub detach: bool
+    pub json_out: bool
+    pub filter_job: str
+    pub extra_labels: Vec<str>
+    pub pull_artifacts: Vec<str>
+    pub secrets: Vec<KeyVal>
+}
+
+priv struct LocalRunSpec {
+    wf_name: str
+    wf_file: str
+    cwd: str
+    repo: str
+    sha: str
+    branch: str
+}
+
+pub fn cmd_run(options: RunCliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Wrong } {
+    let text = std.sys.Fs.read_text(options.workflow_path) catch { _ => fail Wrong { why: "Cannot read workflow file ${options.workflow_path}" } }
+    let wf = parse_workflow(options.workflow_path, text)?
+    let planned = plan_workflow(wf)
+    if !options.filter_job.is_empty() {
+        let filtered: Vec<PlannedJob> = []
+        for pj in planned {
+            if pj.id == options.filter_job || pj.job_key == options.filter_job {
+                filtered.push(pj.clone())
+            }
+        }
+        if filtered.is_empty() {
+            fail Wrong { why: "No job matching '${options.filter_job}' in ${options.workflow_path}" }
+        }
+        planned = filtered
+    }
+    execute_planned_workflow(wf.name, wf.file, wf.concurrency, planned, options)?
+}
+
+pub fn cmd_exec(runs_on: Vec<str>, command: str, options: RunCliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Wrong } {
+    let step = StepDef {
+        id: "exec"
+        name: command.clone()
+        run: command.clone()
+        uses: ""
+        shell: ""
+        working_directory: ""
+        cond: ""
+        env: []
+        with_args: []
+    }
+    let job = PlannedJob {
+        id: "exec"
+        job_key: "exec"
+        name: "exec"
+        runs_on: runs_on.clone()
+        needs: []
+        cond: ""
+        shell: ""
+        working_directory: ""
+        env: []
+        matrix: []
+        steps: [step]
+    }
+    execute_planned_workflow("disci exec", "inline", ConcurrencyDef { group: "", cancel_in_progress: false }, [job], options)?
+}
+
+priv fn execute_planned_workflow(wf_name: str, wf_file: str, concurrency: ConcurrencyDef, planned: Vec<PlannedJob>, options: RunCliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Wrong } {
+    let host = detect_host(options.extra_labels)
+    let cwd = current_dir()
+    let (repo, sha, branch) = detect_git_info(cwd)
+
+    let local_job_ids: Vec<str> = []
+    let has_remote_jobs = false
+    for pj in planned {
+        if !options.no_local && !options.detach && labels_match(pj.runs_on, host.labels) {
+            local_job_ids.push(pj.id.clone())
+        } else {
+            has_remote_jobs = true
+        }
+    }
+
+    let use_hub = !options.local_only && !options.hub_url.is_empty()
+    if has_remote_jobs && !use_hub {
+        fail Wrong { why: "Workflow has jobs that do not match this machine (${host.os}/${host.arch}) and no --hub / DISCI_HUB is set." }
+    }
+
+    if !use_hub {
+        let spec = LocalRunSpec { wf_name: wf_name.clone(), wf_file: wf_file.clone(), cwd, repo, sha, branch }
+        return run_pure_local(spec, planned, host, options)
+    }
+
+    let bundle_id = ""
+    if has_remote_jobs && (options.dirty || repo.is_empty()) {
+        bundle_id = upload_source_bundle(options.hub_url, options.token, cwd)?
+    }
+
+    let local_worker_id = "local-${sanitize_path_part(host.hostname)}-${now_ms()}"
+    let cg = eval_concurrency_group(concurrency.group, branch, sha, [])
+    let create_req = CreateRunReq {
+        workflow_name: wf_name.clone()
+        workflow_file: wf_file.clone()
+        repo: repo.clone()
+        sha: sha.clone()
+        branch: branch.clone()
+        bundle_id: bundle_id.clone()
+        concurrency_group: cg
+        cancel_in_progress: concurrency.cancel_in_progress
+        triggered_by: host.hostname.clone()
+        local_worker_id: local_worker_id.clone()
+        local_worker_name: host.hostname.clone()
+        local_job_ids: local_job_ids.clone()
+        jobs: planned.clone()
+    }
+    let ans = http_json(HttpJsonRequest {
+        method: "POST"
+        url: "${options.hub_url}/api/runs"
+        token: options.token.clone()
+        body: std.json.encode(create_req)
+        max_time_secs: 30
+    })?
+    if ans.status < 200 || ans.status >= 300 {
+        fail Wrong { why: "Failed creating run on hub (HTTP ${ans.status}): ${ans.body}" }
+    }
+    let created = std.json.decode<CreateRunResp>(ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid CreateRunResp from hub" } }
+    let run_id = created.run_id.clone()
+
+    if !options.json_out {
+        std.sys.Stdio.write_out("disci run $run_id ($wf_name)\n") ?? ()
+        for j in created.jobs {
+            let where = if str_in(local_job_ids, j.job_key) { "local (${host.hostname})" } else { "remote [${std.text.join(j.runs_on, ",")}]" }
+            std.sys.Stdio.write_out("  job ${j.job_key}: $where\n") ?? ()
+        }
+    }
+
+    if options.detach && local_job_ids.is_empty() {
+        if options.json_out {
+            std.sys.Stdio.write_out("${std.json.encode(created)}\n") ?? ()
+        } else {
+            std.sys.Stdio.write_out("detached; run 'disci wait $run_id' to follow.\n") ?? ()
+        }
+        return 0
+    }
+
+    let done_local: Vec<str> = []
+    let log_cursor: u64 = 0
+    while true {
+        let get_ans = http_json(HttpJsonRequest {
+            method: "GET"
+            url: "${options.hub_url}/api/runs/$run_id"
+            token: options.token.clone()
+            body: ""
+            max_time_secs: 20
+        })?
+        if get_ans.status != 200 {
+            fail Wrong { why: "Failed polling run $run_id (HTTP ${get_ans.status})" }
+        }
+        let run = std.json.decode<RunRecord>(get_ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid RunRecord from hub" } }
+
+        for j in run.jobs {
+            if str_in(local_job_ids, j.job_key) && !str_in(done_local, j.id) {
+                if (j.status == "running" || (j.status == "queued" && needs_ready(j, run.jobs))) {
+                    if j.status == "queued" {
+                        let claim_req = ClaimJobReq {
+                            worker_id: local_worker_id.clone()
+                            worker_name: host.hostname.clone()
+                            labels: host.labels.clone()
+                            cached_repos: []
+                        }
+                        let _ = try {
+                            http_json(HttpJsonRequest {
+                                method: "POST"
+                                url: "${options.hub_url}/api/workers/claim"
+                                token: options.token.clone()
+                                body: std.json.encode(claim_req)
+                                max_time_secs: 15
+                            })?
+                        } catch {
+                            Wrong { .. } => HttpAnswer { status: 0, body: "" }
+                        }
+                    }
+                    let needs_out = gather_needs_outputs(j, run.jobs)
+                    let dep_failed = has_dep_failure(j, run.jobs)
+                    let job_opts = RunJobOptions {
+                        hub_url: options.hub_url.clone()
+                        token: options.token.clone()
+                        worker_id: local_worker_id.clone()
+                        host: host.clone()
+                        work_root: ""
+                        local_dir: cwd.clone()
+                        repo: repo.clone()
+                        sha: sha.clone()
+                        branch: branch.clone()
+                        bundle_id: ""
+                        print_local: !options.json_out
+                        secrets: options.secrets.clone()
+                        needs_outputs: needs_out
+                        dep_failed
+                    }
+                    let res = execute_job(j, job_opts)
+                    done_local.push(j.id.clone())
+                    let upd = UpdateJobReq {
+                        status: res.status.clone()
+                        worker_id: local_worker_id.clone()
+                        worker_name: host.hostname.clone()
+                        exit_code: res.exit_code
+                        outputs: res.outputs
+                    }
+                    let _ = try {
+                        http_json(HttpJsonRequest {
+                            method: "POST"
+                            url: "${options.hub_url}/api/jobs/${j.id}/update"
+                            token: options.token.clone()
+                            body: std.json.encode(upd)
+                            max_time_secs: 15
+                        })?
+                    } catch {
+                        Wrong { why } => {
+                            std.sys.Stdio.eprintln("disci: failed reporting local job status: $why")
+                            HttpAnswer { status: 0, body: "" }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !options.json_out {
+            let log_ans = try {
+                http_json(HttpJsonRequest {
+                    method: "GET"
+                    url: "${options.hub_url}/api/runs/$run_id/logs?after=$log_cursor"
+                    token: options.token.clone()
+                    body: ""
+                    max_time_secs: 15
+                })?
+            } catch {
+                Wrong { why } => {
+                    std.sys.Stdio.eprintln("disci: log poll error: $why")
+                    HttpAnswer { status: 0, body: "" }
+                }
+            }
+            if log_ans.status == 200 {
+                if (try std.json.decode<RunLogsResp>(log_ans.body)) is .Ok(lr) {
+                    log_cursor = lr.next_seq
+                    for ch in lr.chunks {
+                        if !str_in(done_local, ch.job_id) {
+                            for line in ch.text.lines() {
+                                std.sys.Stdio.write_out("[${ch.worker_name}/${ch.job_name}] $line\n") ?? ()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if run.status == "success" || run.status == "failure" || run.status == "cancelled" {
+            for art in options.pull_artifacts {
+                let dest = std.path.join(cwd, "${sanitize_path_part(art)}.tar.gz")
+                let url = "${options.hub_url}/api/artifacts/$run_id/${sanitize_path_part(art)}"
+                let code = http_download_file(url, options.token, dest, 300)?
+                if !options.json_out {
+                    if code == 200 {
+                        std.sys.Stdio.write_out("pulled artifact '$art' -> $dest\n") ?? ()
+                    } else {
+                        std.sys.Stdio.eprintln("failed to pull artifact '$art' (HTTP $code)")
+                    }
+                }
+            }
+            if options.json_out {
+                std.sys.Stdio.write_out("${std.json.encode(run)}\n") ?? ()
+            } else {
+                std.sys.Stdio.write_out("run $run_id finished: ${run.status}\n") ?? ()
+            }
+            return if run.status == "success" { 0 } else { 1 }
+        }
+
+        std.time.sleep(std.time.millis(500))
+    }
+    0
+}
+
+priv fn run_pure_local(spec: LocalRunSpec, planned: Vec<PlannedJob>, host: HostIdentity, options: RunCliOptions) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let run_id = "local-${now_ms()}"
+    let jobs: Vec<JobRecord> = []
+    for pj in planned {
+        jobs.push(JobRecord {
+            id: "${run_id}--${sanitize_path_part(pj.id)}"
+            run_id: run_id.clone()
+            job_key: pj.id.clone()
+            name: pj.name.clone()
+            runs_on: pj.runs_on.clone()
+            needs: pj.needs.clone()
+            cond: pj.cond.clone()
+            shell: pj.shell.clone()
+            working_directory: pj.working_directory.clone()
+            env: pj.env.clone()
+            matrix: pj.matrix.clone()
+            steps: pj.steps.clone()
+            status: "queued"
+            worker_id: "local"
+            worker_name: host.hostname.clone()
+            exit_code: 0
+            outputs: []
+            started_ms: 0
+            finished_ms: 0
+        })
+    }
+
+    let any_failed = false
+    let progress = true
+    while progress {
+        progress = false
+        for i in 0..jobs.len() {
+            if jobs[i].status != "queued" { continue }
+            let dep_failed = has_dep_failure(jobs[i], jobs)
+            let runs_on_fail = std.text.contains(jobs[i].cond, "always()") || std.text.contains(jobs[i].cond, "failure()")
+            if dep_failed && !runs_on_fail {
+                jobs[i].status = "skipped"
+                progress = true
+                continue
+            }
+            if !needs_ready(jobs[i], jobs) { continue }
+            progress = true
+            let needs_out = gather_needs_outputs(jobs[i], jobs)
+            jobs[i].started_ms = now_ms()
+            let job_opts = RunJobOptions {
+                hub_url: ""
+                token: ""
+                host: host.clone()
+                work_root: ""
+                local_dir: spec.cwd.clone()
+                repo: spec.repo.clone()
+                sha: spec.sha.clone()
+                branch: spec.branch.clone()
+                bundle_id: ""
+                print_local: !options.json_out
+                secrets: options.secrets.clone()
+                needs_outputs: needs_out
+                dep_failed
+            }
+            let res = execute_job(jobs[i], job_opts)
+            jobs[i].status = res.status.clone()
+            jobs[i].exit_code = res.exit_code
+            jobs[i].outputs = res.outputs
+            jobs[i].finished_ms = now_ms()
+            if res.status == "failure" { any_failed = true }
+        }
+    }
+
+    let run = RunRecord {
+        id: run_id
+        workflow_name: spec.wf_name.clone()
+        workflow_file: spec.wf_file.clone()
+        repo: spec.repo.clone()
+        sha: spec.sha.clone()
+        branch: spec.branch.clone()
+        bundle_id: ""
+        status: if any_failed { "failure" } else { "success" }
+        triggered_by: host.hostname.clone()
+        created_ms: 0
+        finished_ms: now_ms()
+        jobs
+    }
+    if options.json_out {
+        std.sys.Stdio.write_out("${std.json.encode(run)}\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("local run finished: ${run.status}\n") ?? ()
+    }
+    if any_failed { 1 } else { 0 }
+}
+
+pub fn cmd_workers(hub_url: str, token: str, json_out: bool) needs { std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let ans = http_json(HttpJsonRequest { method: "GET", url: "$hub_url/api/workers", token: token.clone(), body: "", max_time_secs: 15 })?
+    if ans.status != 200 { fail Wrong { why: "GET /api/workers failed (HTTP ${ans.status}): ${ans.body}" } }
+    if json_out {
+        std.sys.Stdio.write_out("${ans.body}\n") ?? ()
+        return
+    }
+    let resp = std.json.decode<WorkersResp>(ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid WorkersResp" } }
+    if resp.workers.is_empty() {
+        std.sys.Stdio.write_out("No workers registered.\n") ?? ()
+        return
+    }
+    for w in resp.workers {
+        let eph = if w.ephemeral { " [ephemeral]" } else { "" }
+        std.sys.Stdio.write_out("${w.name}  ${w.status}  ${w.os}/${w.arch}$eph  labels=[${std.text.join(w.labels, ",")}]\n") ?? ()
+    }
+}
+
+pub fn cmd_status(hub_url: str, token: str, run_id: str, json_out: bool) needs { std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    if run_id.is_empty() {
+        let ans = http_json(HttpJsonRequest { method: "GET", url: "$hub_url/api/runs", token: token.clone(), body: "", max_time_secs: 15 })?
+        if ans.status != 200 { fail Wrong { why: "GET /api/runs failed (HTTP ${ans.status})" } }
+        if json_out {
+            std.sys.Stdio.write_out("${ans.body}\n") ?? ()
+            return
+        }
+        let resp = std.json.decode<RunsResp>(ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid RunsResp" } }
+        for r in resp.runs {
+            std.sys.Stdio.write_out("${r.id}  ${r.status}  ${r.workflow_name}  (${r.jobs.len()} jobs)\n") ?? ()
+        }
+        return
+    }
+    let ans = http_json(HttpJsonRequest { method: "GET", url: "$hub_url/api/runs/$run_id", token: token.clone(), body: "", max_time_secs: 15 })?
+    if ans.status != 200 { fail Wrong { why: "GET /api/runs/$run_id failed (HTTP ${ans.status})" } }
+    if json_out {
+        std.sys.Stdio.write_out("${ans.body}\n") ?? ()
+        return
+    }
+    let r = std.json.decode<RunRecord>(ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid RunRecord" } }
+    std.sys.Stdio.write_out("${r.id}  ${r.status}  ${r.workflow_name}\n") ?? ()
+    for j in r.jobs {
+        std.sys.Stdio.write_out("  ${j.job_key}  ${j.status}  worker=${j.worker_name}  exit=${j.exit_code}\n") ?? ()
+    }
+}
+
+pub fn cmd_logs(hub_url: str, token: str, run_id: str) needs { std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    let ans = http_json(HttpJsonRequest { method: "GET", url: "$hub_url/api/runs/$run_id/logs?after=0", token: token.clone(), body: "", max_time_secs: 20 })?
+    if ans.status != 200 { fail Wrong { why: "GET logs failed (HTTP ${ans.status})" } }
+    let lr = std.json.decode<RunLogsResp>(ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid RunLogsResp" } }
+    for ch in lr.chunks {
+        for line in ch.text.lines() {
+            std.sys.Stdio.write_out("[${ch.worker_name}/${ch.job_name}] $line\n") ?? ()
+        }
+    }
+}
+
+pub fn cmd_wait(hub_url: str, token: str, run_id: str, json_out: bool) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Wrong } {
+    let cursor: u64 = 0
+    while true {
+        if !json_out {
+            let log_ans = try {
+                http_json(HttpJsonRequest { method: "GET", url: "$hub_url/api/runs/$run_id/logs?after=$cursor", token: token.clone(), body: "", max_time_secs: 15 })?
+            } catch {
+                Wrong { why } => {
+                    std.sys.Stdio.eprintln("disci wait: log poll error: $why")
+                    HttpAnswer { status: 0, body: "" }
+                }
+            }
+            if log_ans.status == 200 {
+                if (try std.json.decode<RunLogsResp>(log_ans.body)) is .Ok(lr) {
+                    cursor = lr.next_seq
+                    for ch in lr.chunks {
+                        for line in ch.text.lines() {
+                            std.sys.Stdio.write_out("[${ch.worker_name}/${ch.job_name}] $line\n") ?? ()
+                        }
+                    }
+                }
+            }
+        }
+        let ans = http_json(HttpJsonRequest { method: "GET", url: "$hub_url/api/runs/$run_id", token: token.clone(), body: "", max_time_secs: 15 })?
+        if ans.status != 200 { fail Wrong { why: "Run $run_id not found (HTTP ${ans.status})" } }
+        let r = std.json.decode<RunRecord>(ans.body) catch { std.json.Bad { .. } => fail Wrong { why: "Invalid RunRecord" } }
+        if r.status == "success" || r.status == "failure" || r.status == "cancelled" {
+            if json_out { std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? () }
+            return if r.status == "success" { 0 } else { 1 }
+        }
+        std.time.sleep(std.time.millis(500))
+    }
+    0
+}
+
+priv fn upload_source_bundle(hub_url: str, token: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Wrong } {
+    let id = "b-${now_ms()}-${rand_hex(16)?}"
+    let priv_dir = std.path.join(temp_dir(), "disci-bundle-$id")
+    std.sys.Fs.create_dir_mode(priv_dir, 448) catch { std.sys.IoError { .. } => fail Wrong { why: "Cannot create private temp dir for bundle" } }
+    defer { let _ = std.sys.Fs.remove_tree(priv_dir) ?? () }
+    let tmp = std.path.join(priv_dir, "bundle.tar.gz")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384) catch { std.sys.IoError { .. } => fail Wrong { why: "Cannot create private temp bundle file" } }
+    let _ = std.sys.Fs.close(move fd) ?? ()
+    let tar = std.sys.command("tar")
+    for a in ["--exclude=.git", "--exclude=node_modules", "--exclude=target", "--exclude=.disci-meta", "-czf", tmp.clone(), "-C", cwd.clone(), "."] {
+        std.sys.arg(mut tar, a)
+    }
+    let _ = std.sys.Process.run(tar) catch { _ => fail Wrong { why: "Failed packing source bundle with tar" } }
+    let ans = http_upload_file("$hub_url/api/bundles/$id", token, tmp, 300)?
+    if ans.status < 200 || ans.status >= 300 {
+        fail Wrong { why: "Bundle upload failed (HTTP ${ans.status}): ${ans.body}" }
+    }
+    id
+}
+
+priv fn temp_dir() -> str needs { std.sys.Env } {
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if std.sys.Env.var(key) is .Some(v) {
+            if !v.is_empty() { return v }
+        }
+    }
+    "/tmp"
+}
+
+priv fn current_dir() -> str needs { std.sys.Env, std.sys.Process } {
+    for key in ["PWD", "CD"] {
+        if std.sys.Env.var(key) is .Some(p) {
+            if !p.is_empty() { return p }
+        }
+    }
+    let cmd = if std.sys.Env.var("WINDIR") is .Some(_) {
+        let c = std.sys.command("cmd")
+        for a in ["/C", "cd"] { std.sys.arg(mut c, a) }
+        c
+    } else {
+        std.sys.command("pwd")
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "."
+        std.sys.Nonzero { .. } => return "."
+    }
+    let s = std.text.trim(std.text.from_utf8_lossy(out.stdout))
+    if s.is_empty() { "." } else { s }
+}
+
+priv fn detect_git_info(cwd: str) -> (str, str, str) needs { std.sys.Process } {
+    let repo = git_out(cwd, ["remote", "get-url", "origin"])
+    let sha = git_out(cwd, ["rev-parse", "HEAD"])
+    let branch = git_out(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])
+    (repo, sha, branch)
+}
+
+priv fn git_out(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    std.text.trim(std.text.from_utf8_lossy(res.stdout))
+}
+
+priv fn all_deps_ok(job: JobRecord, all: Vec<JobRecord>) -> bool {
+    for dep in job.needs {
+        let found = false
+        for other in all {
+            if other.job_key == dep {
+                found = true
+                if other.status != "success" { return false }
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn any_dep_failed(job: JobRecord, all: Vec<JobRecord>) -> bool {
+    for dep in job.needs {
+        for other in all {
+            if other.job_key == dep && (other.status == "failure" || other.status == "skipped" || other.status == "cancelled") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_needs_outputs(job: JobRecord, all: Vec<JobRecord>) -> Vec<KeyVal> {
+    let out: Vec<KeyVal> = []
+    for dep in job.needs {
+        for other in all {
+            if other.job_key == dep {
+                for kv in other.outputs {
+                    kv_set(mut out, "${dep}.outputs.${kv.key}", kv.value)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn str_in(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}

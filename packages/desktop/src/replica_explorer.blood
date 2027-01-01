@@ -1,0 +1,315 @@
+/// Reads the local database for the Sync Engine Explorer, and moves a checkpoint back for it (development builds only).
+namespace desktop.replica
+
+@derive(std.Json, Eq)
+pub struct CursorRow {
+    tenant: str = ""
+    channel: str = ""
+    position: str = ""
+    first_id: str = ""
+    message_count: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct DocumentRow {
+    tenant: str = ""
+    resource: str = ""
+    query: str = ""
+    position: str = ""
+    bytes: u64 = 0
+    preview: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct MessageRow {
+    tenant: str = ""
+    channel: str = ""
+    id: str = ""
+    author_name: str = ""
+    created_at: u64 = 0
+    body: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Snapshot {
+    db_path: str = ""
+    db_bytes: u64 = 0
+    wal_bytes: u64 = 0
+    doc_count: u64 = 0
+    cursor_count: u64 = 0
+    message_count: u64 = 0
+    cursors: Vec<CursorRow> = []
+    documents: Vec<DocumentRow> = []
+    messages: Vec<MessageRow> = []
+}
+
+priv fn clip_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    "${s[..end]}…"
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(c) = rows.cell(row, col) else { return "" }
+    c.as_str() ?? ""
+}
+
+priv fn cell_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let .Some(c) = rows.cell(row, col) else { return 0 }
+    (c.as_i64() ?? 0).to_u64()
+}
+
+/// Reads a bounded read-only snapshot of local SQLite replica tables for the Sync Explorer.
+pub fn inspect_replica(db_path: str, limit: u64 = 100) -> Snapshot needs { std.sys.Fs } {
+    let snap = Snapshot { db_path: db_path.clone() }
+    if db_path.len() == 0 { return snap }
+    if (try std.sys.Fs.stat(db_path)).ok() is .Some(st) { snap.db_bytes = st.len }
+    if (try std.sys.Fs.stat("${db_path}-wal")).ok() is .Some(st) { snap.wal_bytes = st.len }
+    let db = bsqlite.Database.open(db_path) ?? return snap
+    db.set_busy_timeout(std.time.millis(300))
+    defer bsqlite.Database.close(move db)
+    if (try db.query("SELECT COUNT(*) FROM documents")).ok() is .Some(r) && r.cell(0, 0) is .Some(c) {
+        snap.doc_count = (c.as_i64() ?? 0).to_u64()
+    }
+    if (try db.query("SELECT COUNT(*) FROM chat_cursors")).ok() is .Some(r) && r.cell(0, 0) is .Some(c) {
+        snap.cursor_count = (c.as_i64() ?? 0).to_u64()
+    }
+    if (try db.query("SELECT COUNT(*) FROM chat_messages")).ok() is .Some(r) && r.cell(0, 0) is .Some(c) {
+        snap.message_count = (c.as_i64() ?? 0).to_u64()
+    }
+    if (try db.query_params("SELECT c.tenant, c.channel, c.position, c.first_id, (SELECT COUNT(*) FROM chat_messages m WHERE m.origin=c.origin AND m.account=c.account AND m.tenant=c.tenant AND m.channel=c.channel) FROM chat_cursors c ORDER BY c.tenant ASC, c.channel ASC LIMIT ?", [bsqlite.OwnedVal.Int(limit.to_i64())])).ok() is .Some(rows) {
+        for i in 0..rows.len() {
+            snap.cursors.push(CursorRow {
+                tenant: cell_str(rows, i, 0)
+                channel: cell_str(rows, i, 1)
+                position: cell_str(rows, i, 2)
+                first_id: cell_str(rows, i, 3)
+                message_count: cell_u64(rows, i, 4)
+            })
+        }
+    }
+    if (try db.query_params("SELECT tenant, resource, query, position, length(data), substr(data, 1, 2048) FROM documents ORDER BY tenant ASC, resource ASC, query ASC LIMIT ?", [bsqlite.OwnedVal.Int(limit.to_i64())])).ok() is .Some(rows) {
+        for i in 0..rows.len() {
+            let raw = cell_str(rows, i, 5)
+            snap.documents.push(DocumentRow {
+                tenant: cell_str(rows, i, 0)
+                resource: cell_str(rows, i, 1)
+                query: cell_str(rows, i, 2)
+                position: cell_str(rows, i, 3)
+                bytes: cell_u64(rows, i, 4)
+                preview: clip_utf8(raw, 2000)
+            })
+        }
+    }
+    if (try db.query_params("SELECT tenant, channel, id, author_name, created_at, substr(body, 1, 512) FROM chat_messages ORDER BY created_at DESC, id DESC LIMIT ?", [bsqlite.OwnedVal.Int(limit.to_i64())])).ok() is .Some(rows) {
+        for i in 0..rows.len() {
+            let body = cell_str(rows, i, 5)
+            snap.messages.push(MessageRow {
+                tenant: cell_str(rows, i, 0)
+                channel: cell_str(rows, i, 1)
+                id: cell_str(rows, i, 2)
+                author_name: cell_str(rows, i, 3)
+                created_at: cell_u64(rows, i, 4)
+                body: clip_utf8(body, 400)
+            })
+        }
+    }
+    snap
+}
+
+@derive(std.Json, Eq)
+pub struct SqlResult {
+    ok: bool = true
+    ran: bool = false
+    error: str = ""
+    elapsed_us: u64 = 0
+    total_rows: u64 = 0
+    columns: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+}
+
+priv fn val_to_text(v: bsqlite.OwnedVal, longest: u64) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(n) => "${n}"
+        .Real(f) => "${f}"
+        .Text(bytes) => clip_utf8(std.text.from_utf8(bytes) ?? "<utf8?>", longest)
+        .Blob(bytes) => "<blob ${bytes.len()}B>"
+    }
+}
+
+/// Runs a read-only SQL query (`SELECT`, `PRAGMA`, `WITH`) against the local SQLite replica. `zone` is how many minutes
+/// the person's clock is ahead of UTC, for `localtime`.
+pub fn run_readonly_sql(db_path: str, sql: str, limit: u64 = 100, longest: u64 = 240, zone: i64 = 0) -> SqlResult needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = std.text.trim(sql)
+    if trimmed.len() == 0 {
+        return SqlResult { ok: false, ran: true, error: "Write a query that starts with SELECT, WITH or PRAGMA." }
+    }
+    let lower = std.text.lower(trimmed)
+    let allowed = lower.starts_with("select") || lower.starts_with("pragma") || lower.starts_with("with")
+    if !allowed {
+        return SqlResult { ok: false, ran: true, error: "Only reading works here: SELECT, WITH and PRAGMA." }
+    }
+    if db_path.len() == 0 {
+        return SqlResult { ok: false, ran: true, error: "The database isn’t open yet." }
+    }
+    // A connection from `open` only reads: the engine refuses every write on it.
+    let db = bsqlite.Database.open(db_path) ?? return SqlResult { ok: false, ran: true, error: "The database can’t be opened." }
+    db.set_busy_timeout(std.time.millis(300))
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.time.wall_ns())
+    db.set_zone_offset_s(zone * 60)
+    let timer = std.time.Timer.start()
+    match try db.query(trimmed) {
+        .Err(err) => SqlResult { ok: false, ran: true, error: why(err, trimmed), elapsed_us: timer.elapsed_ns() / 1_000 }
+        .Ok(res) => {
+            let elapsed_us = timer.elapsed_ns() / 1_000
+            let columns: Vec<str> = []
+            for c in res.columns { columns.push(c.name.clone()) }
+            let total_rows = res.len()
+            let take = std.num.min(total_rows, limit)
+            let rows: Vec<Vec<str>> = []
+            for r in 0..take {
+                let row: Vec<str> = []
+                for c in 0..columns.len() {
+                    if res.cell(r, c) is .Some(val) { row.push(val_to_text(val, longest)) } else { row.push("") }
+                }
+                rows.push(move row)
+            }
+            SqlResult { ok: true, ran: true, elapsed_us, total_rows, columns, rows }
+        }
+    }
+}
+
+/// What went wrong, in words. The engine only says where it stopped reading.
+priv fn why(err: bsqlite.Error, sql: str) -> str {
+    match err {
+        .Sql { at } => {
+            let near = std.text.trim(sql[sql.floor_char_boundary(std.num.min(at, sql.len()))..])
+            let word = if near.split(" ").len() > 0 { clip_utf8(near.split(" ")[0], 40) } else { "" }
+            if word.len() == 0 { "This SQL ends too early." } else { "The SQL stops making sense at “${word}”." }
+        }
+        .NotFound => "There is no table or column with this name."
+        .Ambiguous => "More than one table has a column with this name."
+        .Unsupported => "The app’s database engine doesn’t have this."
+        .Busy => "The database is busy. Try again."
+        .Usage => "Only reading works here."
+        _ => "It didn’t work: ${err}"
+    }
+}
+
+/// The messages that a search finds, the best first, and what it asks the index for.
+pub fn try_search(db_path: str, wanted: str, limit: u64 = 100) -> (SqlResult, str) needs { std.sys.Fs, std.sys.Clock } {
+    let ask = fts_query_for(wanted)
+    if ask.len() == 0 { return (SqlResult { ok: false, ran: true, error: "Type a word to search for. The index only holds letters and digits." }, "") }
+    let quoted = std.text.replace(ask, "'", "''")
+    (run_readonly_sql(db_path, "SELECT round(bm25(chat_messages_fts), 2) AS rank, m.author_name, m.body, m.channel, m.id FROM chat_messages_fts JOIN chat_messages m ON m.rowid = chat_messages_fts.rowid WHERE chat_messages_fts MATCH '${quoted}' ORDER BY bm25(chat_messages_fts), m.created_at DESC", limit, 4000), ask)
+}
+
+@derive(Eq)
+pub struct TableCount { name: str, rows: u64 }
+
+/// What the Explorer always shows of the database.
+@derive(Eq)
+pub struct Overview {
+    db_bytes: u64 = 0
+    wal_bytes: u64 = 0
+    messages: u64 = 0
+    tables: Vec<TableCount> = []
+    cursors: Vec<CursorRow> = []
+    /// The channels and projects that have documents here.
+    kept: Vec<str> = []
+}
+
+pub fn overview(db_path: str) -> Overview needs { std.sys.Fs } {
+    let all = Overview {}
+    if db_path.len() == 0 { return all }
+    if (try std.sys.Fs.stat(db_path)).ok() is .Some(st) { all.db_bytes = st.len }
+    if (try std.sys.Fs.stat("${db_path}-wal")).ok() is .Some(st) { all.wal_bytes = st.len }
+    let db = bsqlite.Database.open(db_path) ?? return all
+    db.set_busy_timeout(std.time.millis(100))
+    defer bsqlite.Database.close(move db)
+    // The tables that the search index keeps for itself have the name of the index in front.
+    if (try db.query("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '%\\_fts%' ESCAPE '\\' ORDER BY name")).ok() is .Some(names) {
+        for i in 0..names.len() {
+            let name = cell_str(names, i, 0)
+            if (try db.query("SELECT COUNT(*) FROM \"${std.text.replace(name, "\"", "\"\"")}\"")).ok() is .Some(count) {
+                let rows = cell_u64(count, 0, 0)
+                if name == "chat_messages" { all.messages = rows }
+                all.tables.push(TableCount { name, rows })
+            }
+        }
+    }
+    all.tables.sort_by({ a, b => b.rows.cmp(a.rows) })
+    if (try db.query("SELECT c.tenant, c.channel, c.position, c.first_id, (SELECT COUNT(*) FROM chat_messages m WHERE m.origin=c.origin AND m.account=c.account AND m.tenant=c.tenant AND m.channel=c.channel) FROM chat_cursors c")).ok() is .Some(rows) {
+        for i in 0..rows.len() {
+            all.cursors.push(CursorRow { tenant: cell_str(rows, i, 0), channel: cell_str(rows, i, 1), position: cell_str(rows, i, 2), first_id: cell_str(rows, i, 3), message_count: cell_u64(rows, i, 4) })
+        }
+    }
+    if (try db.query("SELECT DISTINCT resource FROM documents")).ok() is .Some(rows) {
+        for i in 0..rows.len() { all.kept.push(cell_str(rows, i, 0)) }
+    }
+    all
+}
+
+priv fn refused(why: str) -> SqlResult { SqlResult { ok: false, ran: true, error: why.clone() } }
+
+/// The messages that only one of the two databases on this computer has: the app's own, and the daemon's.
+pub fn compare_with(db_path: str, other_path: str, tenant: str, names: [(str, str)]) -> SqlResult needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let here = bsqlite.Database.open(db_path) ?? return refused("The app’s database can’t be opened.")
+    defer bsqlite.Database.close(move here)
+    let there = bsqlite.Database.open(other_path) ?? return refused("The daemon’s database can’t be opened: ${other_path}")
+    defer bsqlite.Database.close(move there)
+    here.set_busy_timeout(std.time.millis(300))
+    there.set_busy_timeout(std.time.millis(300))
+    let idx = Map.new<str, u64>()
+    let ours_by: Vec<Set<str>> = []
+    let theirs_by: Vec<Set<str>> = []
+    for i in 0..names.len() {
+        let (channel, _) = names[i]
+        idx.insert(channel.clone(), i)
+        ours_by.push(Set.new<str>())
+        theirs_by.push(Set.new<str>())
+    }
+    if names.len() > 0 {
+        let ours = (try here.query_params("SELECT channel, id FROM chat_messages WHERE tenant=?", [bsqlite.OwnedVal.text(tenant)])).ok() ?? return refused("The app’s messages can’t be read.")
+        let theirs = (try there.query_params("SELECT channel_id, id FROM sync_message WHERE tenant_id=?", [bsqlite.OwnedVal.text(tenant)])).ok() ?? return refused("The daemon’s messages can’t be read.")
+        for i in 0..ours.len() {
+            if idx.lookup(cell_str(ours, i, 0)) is .Some(at) {
+                let _ = ours_by[at].insert(cell_str(ours, i, 1))
+            }
+        }
+        for i in 0..theirs.len() {
+            if idx.lookup(cell_str(theirs, i, 0)) is .Some(at) {
+                let _ = theirs_by[at].insert(cell_str(theirs, i, 1))
+            }
+        }
+    }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..names.len() {
+        let (channel, name) = names[i]
+        let both = 0u64
+        for id in ours_by[i].items_view() {
+            if theirs_by[i].contains(id) { both += 1 }
+        }
+        let (only_here, only_there) = (ours_by[i].len() - both, theirs_by[i].len() - both)
+        rows.push([name.clone(), if only_here + only_there == 0 { "Same" } else { "Different" }, "${only_here}", "${only_there}", "${both}", channel.clone()])
+    }
+    SqlResult { ran: true, elapsed_us: timer.elapsed_ns() / 1_000, total_rows: rows.len(), columns: ["channel", "state", "only app", "only daemon", "both", "id"], rows }
+}
+
+/// Moves the checkpoint of a channel back by so many messages, so that the next read brings them again. Says where it is now.
+pub fn rewind_cursor(mut db: bsqlite.Database, scope: Scope, back: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let old = load_chat_cursor(mut db, scope)?
+    let .Some((epoch, head)) = checkpoint(old.position) else { return .None }
+    let position = "${epoch}:${head - std.num.min(back, head)}"
+    let _ = db.exec_params("UPDATE chat_cursors SET position=? WHERE origin=? AND account=? AND tenant=? AND channel=?",
+        [bsqlite.OwnedVal.text(position), .text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    .Some(position)
+}

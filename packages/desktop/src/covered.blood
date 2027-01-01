@@ -1,0 +1,33 @@
+/// Whether other windows hide the app, so that it can rest. `ui` doesn't tell an app, so this asks the system.
+namespace desktop
+
+@derive(Copy) @repr(transparent)
+pub struct MacObject { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service MacApp {
+    @objc_class("NSApplication") fn application_class() -> MacObject
+    @objc("sharedApplication") fn shared(class: MacObject) -> MacObject
+    /// Non-zero while buildwithfriends is the frontmost app.
+    @objc("isActive") fn active(app: MacObject) -> u8
+    /// Has `VISIBLE` in it while some part of a window can be seen.
+    @objc("occlusionState") fn occlusion(app: MacObject) -> u64
+}
+
+priv const VISIBLE: u64 = 2
+
+/// False where the computer doesn't say. Call it from the loop of the window, as AppKit wants.
+pub fn is_covered() -> bool needs { MacApp } {
+    match std.os.target() {
+        .MacOs => MacApp.occlusion(MacApp.shared(MacApp.application_class())) & VISIBLE == 0
+        _ => false
+    }
+}
+
+/// Whether buildwithfriends is the active app. `.None` where the computer doesn't say.
+pub fn is_active() -> Option<bool> needs { MacApp } {
+    match std.os.target() {
+        .MacOs => .Some(MacApp.active(MacApp.shared(MacApp.application_class())) != 0u8)
+        _ => .None
+    }
+}

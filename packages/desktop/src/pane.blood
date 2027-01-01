@@ -1,0 +1,124 @@
+/// A part of the window: its bar with tabs and buttons, what it holds, and the composer below that.
+namespace desktop
+
+/// How far a bar is from the sides of its pane.
+pub const SIDES: f32 = 12.0
+/// The room for the buttons of the window, when the sidebar is hidden.
+pub const WINDOW_BUTTONS: f32 = 69.0
+
+/// The smallest window, and how wide it is when there is room for the sidebar next to a page.
+pub const LEAST_WIDTH: f32 = 620.0
+pub const LEAST_HEIGHT: f32 = 440.0
+priv const ROOMY: f32 = 860.0
+
+/// Hides the sidebar as the window gets small, and brings it back with the room. True when that changed something.
+/// Whoever opens it in a small window keeps it until they close it.
+pub fn App.fit_sidebar(mut s: App, before: f32, now: f32) -> bool {
+    if now < ROOMY && before >= ROOMY && !s.sidebar_hidden {
+        s.sidebar_hidden = true
+        s.sidebar_tucked = true
+        return true
+    }
+    if now >= ROOMY && s.sidebar_tucked {
+        s.sidebar_hidden = false
+        s.sidebar_tucked = false
+        return true
+    }
+    false
+}
+
+/// What the page is in.
+pub const OPEN_PAGE: ui.Id = ui.key("window").child("root").child("page").child("panel")
+
+/// Where the page is in the window: next to the sidebar, with the ground of the window around it, or all there is without the sidebar.
+pub fn App.page_area(s: App, window: ui.Size) -> ui.Rect {
+    let size = s.free(window)
+    if s.sidebar_hidden { return ui.Rect.new(0.0, 0.0, size.w, size.h) }
+    let left = s.sidebar_width()
+    ui.Rect.new(left, seven.PAGE_GAP, size.w - left - seven.PAGE_GAP, size.h - 2.0 * seven.PAGE_GAP)
+}
+
+/// How far what is in a pane is from its sides.
+priv const EDGE: f32 = 16.0
+
+/// The width of what is in a pane.
+pub fn inner(width: f32) -> f32 { width - 2.0 * EDGE }
+
+/// The bar at the top. `first` is what brings the sidebar back.
+@inline
+pub fn pane_bar(mut v: ui.View<Msg>, s: App, first: bool, start: |mut ui.View<Msg>| -> (), end: |mut ui.View<Msg>| -> ()) {
+    let hidden = first && s.sidebar_hidden
+    seven.header_bar(mut v, s.look.own, "bar", 44.0, 4.0, sides(if hidden { SIDES + WINDOW_BUTTONS } else { SIDES - 1.0 }, SIDES), s.behind()) { v =>
+        if hidden { seven.icon_button(mut v, s.look.own, s.look.own.page, "sidebar", i18n.t(s.locale, .PaneShowSidebar), .Sidebar, .Some(.ToggleSidebar)) }
+        v.row("start", ui.Box { h: .Fill, gap: 4.0, align: .Center }) { v => start(mut v) }
+        end(mut v)
+    }
+}
+
+/// A pane with the header over the start and the composer over the end of what scrolls.
+@inline
+pub fn talk_pane(mut v: ui.View<Msg>, s: App, key: str, width: f32, first: bool, start: |mut ui.View<Msg>| -> (), end: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        talk_body(mut v, s, s.main, width, 44.0) { v => body(mut v) }
+        pane_bar(mut v, s, first, { v => start(mut v) }, { v => end(mut v) })
+    }
+}
+
+/// The same without its bar, for the talk of the page or the open thread.
+@inline
+pub fn talk_body(mut v: ui.View<Msg>, s: App, t: Talk, width: f32, top: f32 = 0.0, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("talk", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.scroll("content", ui.Box { h: .Fill }) { v =>
+            if top > 0.0 { gap(mut v, "above", top) }
+            body(mut v)
+            let room = dock_height(mut v, s, t, width)
+            gap(mut v, "below", room)
+        }
+        if s.shared_room() && !s.can_write(t) { return }
+        let fresh = s.starts_chat(t)
+        v.col("dock", ui.Box { h: .Fill }) { v =>
+            push(mut v, "push")
+            if s.slash_menu(t) is .Some(rows) { command_menu(mut v, s, t, rows, width) } else if fresh {
+                v.col("hello", ui.Box { gap: 4.0, align: .Center, pad: insets(16.0, 0.0, 16.0, 24.0) }) { v =>
+                    seven.words(mut v, "title", i18n.t(s.locale, .PaneNewChatTitle), .PageTitle, s.look.own.page.ink)
+                    seven.words(mut v, "text", i18n.t(s.locale, .PaneNewChatSubtitle), .Message, s.look.own.page.second)
+                }
+            } else if s.mention_candidates(t) is .Some(items) { mention_list(mut v, s, t, items, width) } else if t.reel.away {
+                let count = s.missed(t)
+                v.row("jump", ui.Box { justify: .Center }) { v => seven.jump(mut v, s.look.own, "jump", if count == 0 { i18n.t(s.locale, .PaneJumpNewest) } else { i18n.plural(s.locale, .PaneJumpUnread, count) }, count > 0, t.does(.Newest)) }
+            }
+            dock(mut v, s, t, width)
+            if fresh { gap(mut v, "under", below_dock(mut v, s, width)) }
+        }
+    }
+}
+
+/// The page of a new chat, before its first message.
+pub fn App.starts_chat(s: App, t: Talk) -> bool { !t.is_thread() && s.place == NEW_CHAT }
+
+/// How far the message box is from the end of its page. Where a chat starts it stands in the middle, with room above it
+/// for the commands.
+pub fn below_dock(mut v: ui.View<Msg>, s: App, width: f32) -> f32 {
+    if s.place != NEW_CHAT { return 0.0 }
+    let high = v.vp().h
+    std.f32.max(0.0, std.f32.min(high * 0.4, high * 0.5 - dock_height(mut v, s, s.main, width) - 60.0))
+}
+
+/// A page with nothing to scroll says one thing in its middle.
+/// `acts` draws what can be done about it.
+pub fn empty_page(mut v: ui.View<Msg>, s: App, width: f32, title: str, text: str, acts: |mut ui.View<Msg>| -> ()) {
+    let t = s.look
+    v.col("empty", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        if s.sidebar_hidden { pane_bar(mut v, s, true, { _ => () }, { _ => () }) }
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { v =>
+            seven.words(mut v, "title", title, .PanelTitle, t.own.page.ink)
+            seven.words(mut v, "text", text, .Message, t.own.page.second)
+            acts(mut v)
+        }
+    }
+}
+
+/// The name of a pane, at the start of its bar.
+pub fn title(mut v: ui.View<Msg>, on: seven.Ground, text: str) {
+    v.row("title", ui.Box { w: .Hug, pad: sides(5.0, 8.0) }) { v => seven.words(mut v, "text", text, .BodyStrong, on.ink) }
+}

@@ -1,0 +1,270 @@
+/// The code of a change, one part at a time: a function, a type, or a file where nobody knows its parts.
+/// They stand in the order of the guide, and the person marks each one as read.
+namespace desktop
+
+/// How many lines of a part are drawn at once.
+const PAGE_LINES: u64 = 400
+/// So many lines around an edit stay with it, where no part has them.
+priv const AROUND: u64 = 3
+
+/// What a change did with one function or type (`Change.Part`).
+@derive(Eq)
+pub struct ChangePart {
+    edit: seven.PartEdit
+    /// Such as "function".
+    kind: str
+    name: str
+    /// Its name or its file before.
+    old: str = ""
+    file: str
+    /// Its lines in the new file, or in the old one when it was removed.
+    first: u64
+    last: u64
+}
+
+/// What a person reads at once.
+pub struct CodePiece {
+    /// Where its file is in the change.
+    file: u64
+    /// None for a whole file, and for the lines that belong to no part.
+    part: Option<ChangePart>
+    /// The rest of a file whose other lines are in parts.
+    rest: bool = false
+    line: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+    code: seven.Code
+    /// The rows with a discussion, and which one it is.
+    notes: Vec<(u64, u64)>
+    shown: u64 = PAGE_LINES
+}
+
+/// Parts that belong together, under one name in the list. `chapter` is where the guide says something about them.
+pub struct PieceGroup { title: str, chapter: Option<u64> = .None, pieces: Vec<u64> }
+
+/// Lines of one part, while they are sorted.
+priv struct Pile { part: Option<u64>, rows: Vec<seven.CodeRow>, line: u64 = 0, last: u64 = 0, added: u64 = 0, removed: u64 = 0 }
+
+priv fn Pile.add(mut pile: Pile, move line: seven.CodeLine, at: u64) {
+    // What is between two pieces of the same part isn't in the diff.
+    if pile.last > 0 && at > pile.last + 1 { pile.rows.push(.Unchanged(at - pile.last - 1)) }
+    if pile.line == 0 { pile.line = at }
+    pile.last = if line.edit is .Removed { std.num.max(at, 1) - 1 } else { at }
+    match line.edit {
+        .Added => pile.added += 1
+        .Removed => pile.removed += 1
+        .Same => ()
+    }
+    pile.rows.push(.Line(move line))
+}
+
+/// The smallest of these parts that has the line, because one can be in another.
+priv fn part_at(parts: [ChangePart], line: u64, removed: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if (part.edit is .Removed) != removed || line < part.first || line > part.last { continue }
+        if best is .Some(b) && parts[b].last - parts[b].first <= part.last - part.first { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+/// Gives every line of a file to the part that it is in. What no part has comes last, with the lines around it.
+priv fn split_file(move rows: Vec<seven.CodeRow>, parts: [ChangePart]) -> Vec<Pile> {
+    let piles: Vec<Pile> = [Pile { part: .Some(i), rows: [] } for i in 0..parts.len()]
+    let rest = Pile { part: .None, rows: [] }
+    // Which lines are close to an edit that no part has.
+    let owners: Vec<Option<u64>> = []
+    let near: Vec<bool> = [false for _ in 0..rows.len()]
+    let new = 0u64
+    let places: Vec<u64> = []
+    for i in 0..rows.len() {
+        let (at, owner): (u64, Option<u64>) = match rows[i] {
+            .Line(line) => if line.edit is .Removed {
+                // It stood where the next line is now, or at the end of what is above it.
+                (new + 1, first_of(part_at(parts, line.old, true), first_of(part_at(parts, new + 1, false), part_at(parts, new, false))))
+            } else {
+                new = line.new
+                (line.new, part_at(parts, line.new, false))
+            }
+            .Unchanged(count) => {
+                new += count
+                (0, .None)
+            }
+            .File(_) | .Note => (0, .None)
+        }
+        if at > 0 && owner is .None && rows[i] is .Line(line) && !(line.edit is .Same) { for k in i.saturating_sub(AROUND)..std.num.min(i + AROUND + 1, rows.len()) { near[k] = true } }
+        places.push(at)
+        owners.push(owner)
+    }
+    let i = 0u64
+    for row in move rows {
+        match move row {
+            .Line(line) => if owners[i] is .Some(owner) { piles[owner].add(move line, places[i]) } else if near[i] { rest.add(move line, places[i]) }
+            _ => ()
+        }
+        i += 1
+    }
+    if rest.rows.len() > 0 { piles.push(move rest) }
+    piles
+}
+
+/// The parts of a change, file by file.
+pub fn pieces_of(change: ChangeDetail) -> Vec<CodePiece> {
+    let pieces: Vec<CodePiece> = []
+    for at in 0..change.files.len() {
+        let file = change.files[at]
+        let parts = [x.clone() for x in change.parts if x.file == file.path]
+        let read = seven.read_patch(file.patch, file.path)
+        let from = pieces.len()
+        // A diff that was too long to send still has its names.
+        if parts.len() == 0 { pieces.push(CodePiece { file: at, part: .None, added: file.added, removed: file.removed, code: seven.Code.changed(move read), notes: [] }) } else {
+            let piles = split_file(move read, parts)
+            for pile in move piles {
+                let line = if pile.part is .Some(i) { parts[i].first } else { pile.line }
+                let own: Option<ChangePart> = if pile.part is .Some(i) { .Some(parts[i].clone()) } else { .None }
+                pieces.push(CodePiece { file: at, part: own, rest: pile.part is .None, line, added: pile.added, removed: pile.removed, code: seven.Code.changed(pile.rows), notes: [] })
+            }
+        }
+        // Each discussion is in the part with its line, or in the last one.
+        for i in 0..change.discussions.len() {
+            let talk = change.discussions[i]
+            if talk.path != file.path { continue }
+            let to = pieces.len() - 1
+            for k in from..pieces.len() { if pieces[k].code.rows.any({ x => x is .Line(line) && !(line.edit is .Removed) && line.new == talk.line }) { to = k } }
+            pieces[to].take_note(i, talk.line)
+        }
+    }
+    pieces
+}
+
+/// Puts a row for a discussion below the line that it is about, or at the end.
+priv fn CodePiece.take_note(mut piece: CodePiece, talk: u64, line: u64) {
+    let at = seven.take_note(mut piece.code.rows, line)
+    for x in mut piece.notes { if x.0 >= at { x.0 += 1 } }
+    piece.notes.push((at, talk))
+}
+
+pub fn CodePiece.edit(piece: CodePiece, file: ChangeFile) -> seven.PartEdit { if piece.part is .Some(part) { part.edit } else if file.created && !piece.rest { .Added } else { .Changed } }
+
+/// Such as "+12 −3".
+pub fn CodePiece.size(piece: CodePiece) -> str { lines_size(piece.added, piece.removed) }
+
+pub fn lines_size(added: u64, removed: u64) -> str {
+    if added > 0 && removed > 0 { "+${added} −${removed}" } else if added > 0 { "+${added}" } else if removed > 0 { "−${removed}" } else { "" }
+}
+
+/// Puts the parts of the open change in the order of its guide, or of its files without one.
+pub fn App.sort_pieces(mut s: App) {
+    s.changes.groups = []
+    let .Some(change) = s.changes.detail else { return }
+    let groups: Vec<PieceGroup> = []
+    if s.changes.guide is .Some(guide) {
+        for i in 0..guide.chapters.len() {
+            let pieces: Vec<u64> = []
+            for file in guide.chapters[i].files { for at in change.pieces_in(file) { pieces.push(at) } }
+            groups.push(PieceGroup { title: guide.chapters[i].title.clone(), chapter: .Some(i), pieces })
+        }
+    } else {
+        for at in 0..change.source.files.len() {
+            let path = change.source.files[at].path
+            let pieces = change.pieces_in(at)
+            // A file with parts has its own name in the list. The others are together under that of their folder.
+            let title = if pieces.any({ x => change.pieces[x].part is .Some(_) }) { path.clone() } else { folder_of(path) }
+            if groups.find_index({ x => x.title == title }) is .Some(g) { for x in pieces { groups[g].pieces.push(x) } } else { groups.push(PieceGroup { title, pieces }) }
+        }
+    }
+    groups.retain({ x => x.pieces.len() > 0 })
+    s.changes.groups = groups
+    let order = s.pieces_in_order()
+    if s.changes.piece is .Some(at) && order.any({ x => x == at }) { return }
+    s.changes.piece = first_of(s.next_piece(0), if order.len() > 0 { .Some(order[0]) } else { .None })
+}
+
+priv fn OpenChange.pieces_in(change: OpenChange, file: u64) -> Vec<u64> { [i for i in 0..change.pieces.len() if change.pieces[i].file == file] }
+
+/// Such as "packages/seven/threads", or "/" for a file that is in none.
+priv fn folder_of(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    if cut == 0 { "/" } else { path[..cut - 1].clone() }
+}
+
+pub fn App.pieces_in_order(s: App) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for group in s.changes.groups { for at in group.pieces { all.push(at) } }
+    all
+}
+
+/// What the part is called in the list and above its code.
+pub fn OpenChange.piece_name(change: OpenChange, at: u64) -> str {
+    let piece = change.pieces[at]
+    if piece.part is .Some(part) { part.name.clone() } else { file_basename(change.source.files[piece.file].path) }
+}
+
+// -- Reading ----------------------------------------------------------------------------------
+
+/// New commits have to be read again.
+priv fn OpenChange.mark_of(change: OpenChange, at: u64) -> str {
+    let piece = change.pieces[at]
+    "${change.source.info.id}@${change.source.sha}/${change.source.files[piece.file].path}${if piece.part is .Some(part) { "#${part.name}" } else { "" }}"
+}
+
+pub fn App.is_read(s: App, at: u64) -> bool { s.changes.detail is .Some(change) && has(s.guides.reviewed, change.mark_of(at)) }
+
+/// The first part from this place in the order on that nobody read yet.
+priv fn App.next_piece(s: App, from: u64) -> Option<u64> {
+    let order = s.pieces_in_order()
+    for i in from..order.len() { if !s.is_read(order[i]) { return .Some(order[i]) } }
+    .None
+}
+
+/// Marks the open part as read and goes to the next one, or takes the mark away.
+pub fn App.read_piece(mut s: App) {
+    let .Some(at) = s.changes.piece else { return }
+    let mark = if s.changes.detail is .Some(change) { change.mark_of(at) } else { return }
+    if has(s.guides.reviewed, mark) {
+        s.guides.reviewed.retain({ x => x != mark })
+        return
+    }
+    s.guides.reviewed.push(mark)
+    if s.guides.reviewed.len() > MARKS { s.guides.reviewed.drop_front(s.guides.reviewed.len() - MARKS) }
+    let place = s.pieces_in_order().find_index({ x => x == at }) ?? 0
+    if first_of(s.next_piece(place + 1), s.next_piece(0)) is .Some(next) { s.changes.piece = .Some(next) }
+}
+
+/// Goes to the part that is so many rows on.
+pub fn App.step_piece(mut s: App, by: i64) {
+    let order = s.pieces_in_order()
+    if order.len() == 0 { return }
+    let at = order.find_index({ x => s.changes.piece == Option.Some(x) }) ?? 0
+    s.changes.piece = .Some(order[std.num.clamp(at.to_i64() + by, 0, order.len().to_i64() - 1).to_u64()])
+}
+
+test "the lines of a file go to its parts" {
+    let patch = "@@ -1,12 +1,14 @@\n use std\n-use old\n+use new\n \n fn a() {\n-    1\n+    2\n }\n \n+fn b() {\n+    3\n+}\n \n-fn gone() {\n-}\n fn c() {}"
+    let parts: Vec<ChangePart> = [
+        ChangePart { edit: .Changed, kind: "function", name: "a", file: "x.blood", first: 4, last: 6 }
+        ChangePart { edit: .Added, kind: "function", name: "b", file: "x.blood", first: 8, last: 10 }
+        ChangePart { edit: .Removed, kind: "function", name: "gone", file: "x.blood", first: 9, last: 10 }
+    ]
+    let piles = split_file(seven.read_patch(patch, "x.blood"), parts)
+    assert piles.len() == 4
+    assert std.text.join(["${x.added} ${x.removed} ${x.rows.len()}" for x in piles], ",") == "1 1 4,3 0 3,0 2 2,1 1 4"
+    assert piles[3].part is .None
+    // The function next to it isn't a part, and nobody changed it.
+    assert !piles[3].rows.any({ x => x is .Line(line) && line.text == "fn c() {}" })
+}
+
+test "a part inside of another one has its own lines" {
+    let parts: Vec<ChangePart> = [
+        ChangePart { edit: .Changed, kind: "class", name: "A", file: "a.ts", first: 1, last: 20 }
+        ChangePart { edit: .Changed, kind: "method", name: "A.b", file: "a.ts", first: 5, last: 9 }
+    ]
+    assert part_at(parts, 6, false) == .Some(1)
+    assert part_at(parts, 12, false) == .Some(0)
+    assert part_at(parts, 30, false) is .None
+}

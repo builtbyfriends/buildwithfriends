@@ -1,0 +1,562 @@
+/// Pure-Blood (`caps: []`) real-time voice mastering DSP chain and per-speaker RX loudness leveler.
+///
+/// Zero FFI, zero heap allocations in the per-sample loop, zero added frame latency:
+///   StudioVoiceChain: 85 Hz HPF -> 3-band Downward Expander + Air Exciter ->
+///                     3-band Voice EQ -> Split-band De-Esser ->
+///                     2.5:1 Soft-Knee Compressor -> -1.0 dBTP Peak Limiter.
+///   RxLoudnessLeveler: per-speaker active-speech loudness follower targeting -18 LUFS.
+namespace voice.dsp
+
+// ============================================================================
+// Voice Profile & Biquad Filter (Direct Form II Transposed, RBJ Cookbook)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum VoiceProfile {
+    Raw
+    Natural
+    Studio
+}
+
+@derive(Copy, Show)
+pub struct Biquad {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+    z1: f64
+    z2: f64
+}
+
+pub fn Biquad.bypass() -> Biquad {
+    Biquad {
+        b0: 1.0f64,
+        b1: 0.0f64,
+        b2: 0.0f64,
+        a1: 0.0f64,
+        a2: 0.0f64,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn Biquad.highpass(sample_rate: f64, freq_hz: f64, q: f64) -> Biquad {
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 / (2.0f64 * q)
+    let a0 = 1.0f64 + alpha
+    Biquad {
+        b0: ((1.0f64 + cos_w0) * 0.5f64) / a0,
+        b1: -(1.0f64 + cos_w0) / a0,
+        b2: ((1.0f64 + cos_w0) * 0.5f64) / a0,
+        a1: (-2.0f64 * cos_w0) / a0,
+        a2: (1.0f64 - alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn Biquad.bandpass(sample_rate: f64, freq_hz: f64, q: f64) -> Biquad {
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 / (2.0f64 * q)
+    let a0 = 1.0f64 + alpha
+    Biquad {
+        b0: alpha / a0,
+        b1: 0.0f64,
+        b2: -alpha / a0,
+        a1: (-2.0f64 * cos_w0) / a0,
+        a2: (1.0f64 - alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn Biquad.peaking(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Biquad {
+    let a = std.f64.pow(10.0f64, gain_db / 40.0f64)
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 / (2.0f64 * q)
+    let a0 = 1.0f64 + alpha / a
+    Biquad {
+        b0: (1.0f64 + alpha * a) / a0,
+        b1: (-2.0f64 * cos_w0) / a0,
+        b2: (1.0f64 - alpha * a) / a0,
+        a1: (-2.0f64 * cos_w0) / a0,
+        a2: (1.0f64 - alpha / a) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn Biquad.low_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> Biquad {
+    let a = std.f64.pow(10.0f64, gain_db / 40.0f64)
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 * 0.5f64 * std.f64.sqrt(2.0f64)
+    let two_sqrt_a_alpha = 2.0f64 * std.f64.sqrt(a) * alpha
+    let a0 = (a + 1.0f64) + (a - 1.0f64) * cos_w0 + two_sqrt_a_alpha
+    Biquad {
+        b0: (a * ((a + 1.0f64) - (a - 1.0f64) * cos_w0 + two_sqrt_a_alpha)) / a0,
+        b1: (2.0f64 * a * ((a - 1.0f64) - (a + 1.0f64) * cos_w0)) / a0,
+        b2: (a * ((a + 1.0f64) - (a - 1.0f64) * cos_w0 - two_sqrt_a_alpha)) / a0,
+        a1: (-2.0f64 * ((a - 1.0f64) + (a + 1.0f64) * cos_w0)) / a0,
+        a2: ((a + 1.0f64) + (a - 1.0f64) * cos_w0 - two_sqrt_a_alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn Biquad.high_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64) -> Biquad {
+    let a = std.f64.pow(10.0f64, gain_db / 40.0f64)
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 * 0.5f64 * std.f64.sqrt(2.0f64)
+    let two_sqrt_a_alpha = 2.0f64 * std.f64.sqrt(a) * alpha
+    let a0 = (a + 1.0f64) - (a - 1.0f64) * cos_w0 + two_sqrt_a_alpha
+    Biquad {
+        b0: (a * ((a + 1.0f64) + (a - 1.0f64) * cos_w0 + two_sqrt_a_alpha)) / a0,
+        b1: (-2.0f64 * a * ((a - 1.0f64) + (a + 1.0f64) * cos_w0)) / a0,
+        b2: (a * ((a + 1.0f64) + (a - 1.0f64) * cos_w0 - two_sqrt_a_alpha)) / a0,
+        a1: (2.0f64 * ((a - 1.0f64) - (a + 1.0f64) * cos_w0)) / a0,
+        a2: ((a + 1.0f64) - (a - 1.0f64) * cos_w0 - two_sqrt_a_alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn Biquad.step(mut f: Biquad, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+// ============================================================================
+// Real-Time Studio / Broadcast Voice Mastering Chain (TX)
+// ============================================================================
+
+priv fn db_to_lin(db: f64) -> f64 {
+    std.f64.pow(10.0f64, db / 20.0f64)
+}
+
+priv fn lin_to_db(lin: f64) -> f64 {
+    if lin <= 0.0000158489f64 {
+        -96.0f64
+    } else {
+        20.0f64 * std.f64.log10(lin)
+    }
+}
+
+priv fn float_to_i16(x: f64) -> i16 {
+    let scaled = std.f64.clamp(std.f64.round(x * 32767.0f64), -32768.0f64, 32767.0f64)
+    scaled.to_i64().to_i16()
+}
+
+@derive(Copy, Show)
+pub struct StudioTuning {
+    pub eq_warmth_db: f64 = 1.0f64
+    pub eq_mud_db: f64 = -2.0f64
+    pub eq_presence_db: f64 = 1.8f64
+    pub deesser_amount: f64 = 0.55f64
+    pub comp_ratio: f64 = 2.5f64
+    pub expander_depth: f64 = 0.65f64
+    pub exciter_amount: f64 = 0.45f64
+    pub limiter_ceil_db: f64 = -1.0f64
+}
+
+pub struct StudioVoiceChain {
+    profile: VoiceProfile
+    sample_rate: f64
+    tuning: StudioTuning
+    hpf: Biquad
+    eq_warmth: Biquad
+    eq_mud: Biquad
+    eq_presence: Biquad
+    deess_bp: Biquad
+    exp_sub_lp: Biquad
+    exp_air_hp: Biquad
+    exc_bp: Biquad
+    exc_hp: Biquad
+    exp_env_sub: f64
+    exp_env_mid: f64
+    exp_env_air: f64
+    exp_g_sub: f64
+    exp_g_mid: f64
+    exp_g_air: f64
+    deess_env: f64
+    full_env: f64
+    comp_env_db: f64
+    comp_attack_coeff: f64
+    comp_release_coeff: f64
+    deess_attack_coeff: f64
+    deess_release_coeff: f64
+    lim_gain: f64
+    lim_release_coeff: f64
+    last_deess_gr_db: f64
+    last_comp_gr_db: f64
+}
+
+pub fn StudioVoiceChain.new(sample_rate: u32, profile: VoiceProfile) -> StudioVoiceChain {
+    let sr = if sample_rate == 0u32 { 48000.0f64 } else { sample_rate.to_f64() }
+    let tuning = StudioTuning {}
+    StudioVoiceChain {
+        profile,
+        sample_rate: sr,
+        tuning,
+        hpf: Biquad.highpass(sr, 85.0f64, 0.70710678f64),
+        eq_warmth: Biquad.low_shelf(sr, 130.0f64, tuning.eq_warmth_db),
+        eq_mud: Biquad.peaking(sr, 300.0f64, 1.2f64, tuning.eq_mud_db),
+        eq_presence: Biquad.peaking(sr, 3500.0f64, 1.0f64, tuning.eq_presence_db),
+        deess_bp: Biquad.bandpass(sr, 6500.0f64, 1.6f64),
+        exp_sub_lp: Biquad.lowpass(sr, 120.0f64, 0.70710678f64),
+        exp_air_hp: Biquad.highpass(sr, 4500.0f64, 0.70710678f64),
+        exc_bp: Biquad.bandpass(sr, 3000.0f64, 1.0f64),
+        exc_hp: Biquad.highpass(sr, 6000.0f64, 0.70710678f64),
+        exp_env_sub: 0.0f64,
+        exp_env_mid: 0.0f64,
+        exp_env_air: 0.0f64,
+        exp_g_sub: 1.0f64,
+        exp_g_mid: 1.0f64,
+        exp_g_air: 1.0f64,
+        deess_env: 0.0f64,
+        full_env: 0.0f64,
+        comp_env_db: -96.0f64,
+        comp_attack_coeff: std.f64.exp(-1.0f64 / (0.006f64 * sr)),
+        comp_release_coeff: std.f64.exp(-1.0f64 / (0.080f64 * sr)),
+        deess_attack_coeff: std.f64.exp(-1.0f64 / (0.002f64 * sr)),
+        deess_release_coeff: std.f64.exp(-1.0f64 / (0.035f64 * sr)),
+        lim_gain: 1.0f64,
+        lim_release_coeff: std.f64.exp(-1.0f64 / (0.040f64 * sr)),
+        last_deess_gr_db: 0.0f64,
+        last_comp_gr_db: 0.0f64,
+    }
+}
+
+pub fn Biquad.lowpass(sample_rate: f64, freq_hz: f64, q: f64) -> Biquad {
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let alpha = sin_w0 / (2.0f64 * q)
+    let a0 = 1.0f64 + alpha
+    Biquad {
+        b0: ((1.0f64 - cos_w0) * 0.5f64) / a0,
+        b1: (1.0f64 - cos_w0) / a0,
+        b2: ((1.0f64 - cos_w0) * 0.5f64) / a0,
+        a1: (-2.0f64 * cos_w0) / a0,
+        a2: (1.0f64 - alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+pub fn StudioVoiceChain.set_profile(mut chain: StudioVoiceChain, profile: VoiceProfile) {
+    chain.profile = profile
+}
+
+pub fn StudioVoiceChain.set_tuning(mut chain: StudioVoiceChain, tuning: StudioTuning) {
+    let clamped = StudioTuning {
+        eq_warmth_db: std.f64.clamp(tuning.eq_warmth_db, -6.0f64, 6.0f64),
+        eq_mud_db: std.f64.clamp(tuning.eq_mud_db, -6.0f64, 6.0f64),
+        eq_presence_db: std.f64.clamp(tuning.eq_presence_db, -6.0f64, 6.0f64),
+        deesser_amount: std.f64.clamp(tuning.deesser_amount, 0.0f64, 1.0f64),
+        comp_ratio: std.f64.clamp(tuning.comp_ratio, 1.0f64, 6.0f64),
+        expander_depth: std.f64.clamp(tuning.expander_depth, 0.0f64, 1.0f64),
+        exciter_amount: std.f64.clamp(tuning.exciter_amount, 0.0f64, 1.0f64),
+        limiter_ceil_db: std.f64.clamp(tuning.limiter_ceil_db, -6.0f64, -0.5f64),
+    }
+    if std.f64.abs(clamped.eq_warmth_db - chain.tuning.eq_warmth_db) > 0.01f64 {
+        chain.eq_warmth = Biquad.low_shelf(chain.sample_rate, 130.0f64, clamped.eq_warmth_db)
+    }
+    if std.f64.abs(clamped.eq_mud_db - chain.tuning.eq_mud_db) > 0.01f64 {
+        chain.eq_mud = Biquad.peaking(chain.sample_rate, 300.0f64, 1.2f64, clamped.eq_mud_db)
+    }
+    if std.f64.abs(clamped.eq_presence_db - chain.tuning.eq_presence_db) > 0.01f64 {
+        chain.eq_presence = Biquad.peaking(chain.sample_rate, 3500.0f64, 1.0f64, clamped.eq_presence_db)
+    }
+    chain.tuning = clamped
+}
+
+pub fn StudioVoiceChain.last_comp_gr_db(chain: StudioVoiceChain) -> f64 {
+    chain.last_comp_gr_db
+}
+
+pub fn StudioVoiceChain.last_deess_gr_db(chain: StudioVoiceChain) -> f64 {
+    chain.last_deess_gr_db
+}
+
+/// Processes one frame of mono 16-bit PCM through the configured voice profile.
+pub fn StudioVoiceChain.process_frame(mut chain: StudioVoiceChain, pcm: [i16]) -> Vec<i16> {
+    if chain.profile is .Raw {
+        let copy: Vec<i16> = Vec.with_capacity<i16>(pcm.len())
+        for s in pcm {
+            copy.push(s)
+        }
+        return copy
+    }
+
+    let out: Vec<i16> = Vec.with_capacity<i16>(pcm.len())
+    let lim_ceiling = db_to_lin(chain.tuning.limiter_ceil_db)
+    let max_deess_gr_db: f64 = 0.0f64
+    let max_comp_gr_db: f64 = 0.0f64
+    let exp_depth = chain.tuning.expander_depth
+    let exc_amt = chain.tuning.exciter_amount
+
+    for s in pcm {
+        let x = s.to_f64() / 32768.0f64
+
+        // Stage 1: 85 Hz Butterworth HPF (cuts desk thumps, plosives, HVAC sub-rumble)
+        let y = chain.hpf.step(x)
+
+        if chain.profile is .Studio {
+            // Stage 1b: Complementary 3-Band DAW Downward Expander + Harmonic Air Exciter
+            // Exact complementary split (`sub + mid + air == y`) guarantees 0.0 dB speech phase loss.
+            if exp_depth > 0.01f64 || exc_amt > 0.01f64 {
+                let sub = chain.exp_sub_lp.step(y)
+                let air = chain.exp_air_hp.step(y)
+                let mid = y - sub - air
+                chain.exp_env_sub = chain.exp_env_sub * 0.994f64 + std.f64.abs(sub) * 0.006f64
+                chain.exp_env_mid = chain.exp_env_mid * 0.994f64 + std.f64.abs(mid) * 0.006f64
+                chain.exp_env_air = chain.exp_env_air * 0.994f64 + std.f64.abs(air) * 0.006f64
+                let floor_min = 1.0f64 - exp_depth * 0.85f64
+                let t_sub = if chain.exp_env_sub < 0.014f64 { std.f64.max(floor_min, std.f64.pow(chain.exp_env_sub / 0.014f64, 1.5f64)) } else { 1.0f64 }
+                let t_mid = if chain.exp_env_mid < 0.012f64 { std.f64.max(floor_min, std.f64.pow(chain.exp_env_mid / 0.012f64, 1.5f64)) } else { 1.0f64 }
+                let t_air = if chain.exp_env_air < 0.0025f64 { std.f64.max(floor_min, std.f64.pow(chain.exp_env_air / 0.0025f64, 1.35f64)) } else { 1.0f64 }
+                chain.exp_g_sub = chain.exp_g_sub * 0.985f64 + t_sub * 0.015f64
+                chain.exp_g_mid = chain.exp_g_mid * 0.985f64 + t_mid * 0.015f64
+                chain.exp_g_air = chain.exp_g_air * 0.985f64 + t_air * 0.015f64
+                let mid_g = mid * chain.exp_g_mid
+                let exc_src = chain.exc_bp.step(mid_g)
+                let driven = exc_src * 4.0f64
+                let soft = driven / (1.0f64 + std.f64.abs(driven))
+                let air_gen = if chain.exp_env_mid > 0.016f64 && exc_amt > 0.01f64 {
+                    chain.exc_hp.step(soft - exc_src * 0.7f64) * (exc_amt * 0.55f64)
+                } else {
+                    let _ = chain.exc_hp.step(0.0f64)
+                    0.0f64
+                }
+                y = sub * chain.exp_g_sub + mid_g + air * chain.exp_g_air + air_gen
+            }
+
+            // Stage 2: 3-band Voice EQ (warmth + mud cut + presence)
+            y = chain.eq_warmth.step(y)
+            y = chain.eq_mud.step(y)
+            y = chain.eq_presence.step(y)
+
+            // Stage 3: Split-band dynamic de-esser (6.5 kHz sidechain)
+            let sib = chain.deess_bp.step(y)
+            let abs_sib = std.f64.abs(sib)
+            let abs_full = std.f64.abs(y)
+            let d_coeff = if abs_sib > chain.deess_env { chain.deess_attack_coeff } else { chain.deess_release_coeff }
+            chain.deess_env = d_coeff * chain.deess_env + (1.0f64 - d_coeff) * abs_sib
+            let f_coeff = if abs_full > chain.full_env { chain.deess_attack_coeff } else { chain.deess_release_coeff }
+            chain.full_env = f_coeff * chain.full_env + (1.0f64 - f_coeff) * abs_full
+
+            let sib_db = lin_to_db(chain.deess_env)
+            if chain.tuning.deesser_amount > 0.01f64 && sib_db > -24.0f64 && chain.deess_env > chain.full_env * 0.30f64 {
+                let excess = sib_db - (-24.0f64)
+                let gr_db = std.f64.min(6.0f64, excess * chain.tuning.deesser_amount)
+                if gr_db > max_deess_gr_db {
+                    max_deess_gr_db = gr_db
+                }
+                let sib_gain = db_to_lin(-gr_db)
+                y = y - (1.0f64 - sib_gain) * sib
+            }
+
+            // Stage 4: Soft-knee vocal compressor (tunable ratio, -18 dBFS threshold, 6 dB knee)
+            let in_db = lin_to_db(std.f64.abs(y))
+            let c_coeff = if in_db > chain.comp_env_db { chain.comp_attack_coeff } else { chain.comp_release_coeff }
+            chain.comp_env_db = c_coeff * chain.comp_env_db + (1.0f64 - c_coeff) * in_db
+
+            let thresh = -18.0f64
+            let knee = 6.0f64
+            let ratio = std.f64.max(chain.tuning.comp_ratio, 1.0f64)
+            let slope = 1.0f64 - (1.0f64 / ratio)
+            let delta = chain.comp_env_db - thresh
+            let gr_db = if delta <= -(knee * 0.5f64) {
+                0.0f64
+            } else if delta >= (knee * 0.5f64) {
+                delta * slope
+            } else {
+                let t = delta + knee * 0.5f64
+                (slope * t * t) / (2.0f64 * knee)
+            }
+            if gr_db > max_comp_gr_db {
+                max_comp_gr_db = gr_db
+            }
+            // Only apply makeup gain on active speech (> -45 dBFS) so noise floor is never boosted.
+            let makeup_db = if chain.comp_env_db > -45.0f64 {
+                let blend = std.f64.clamp((chain.comp_env_db - (-45.0f64)) / 10.0f64, 0.0f64, 1.0f64)
+                2.5f64 * blend
+            } else {
+                0.0f64
+            }
+            y = y * db_to_lin(makeup_db - gr_db)
+        }
+
+        // Stage 5: -1.0 dBTP Peak Limiter (instant attack, 40 ms release)
+        let peak = std.f64.abs(y)
+        let needed_gain = if peak > lim_ceiling { lim_ceiling / peak } else { 1.0f64 }
+        if needed_gain < chain.lim_gain {
+            chain.lim_gain = needed_gain
+        } else {
+            chain.lim_gain = chain.lim_release_coeff * chain.lim_gain + (1.0f64 - chain.lim_release_coeff) * 1.0f64
+        }
+        y = std.f64.clamp(y * chain.lim_gain, -0.99f64, 0.99f64)
+        out.push(float_to_i16(y))
+    }
+
+    chain.last_deess_gr_db = max_deess_gr_db
+    chain.last_comp_gr_db = max_comp_gr_db
+    out
+}
+
+// ============================================================================
+// Per-Speaker RX Loudness Leveler (Targets -18 LUFS on Active Speech Only)
+// ============================================================================
+
+pub struct RxLoudnessLeveler {
+    target_lufs: f64
+    k_hpf: Biquad
+    k_shelf: Biquad
+    est_lufs: f64
+    current_gain_lin: f64
+}
+
+pub fn RxLoudnessLeveler.new(sample_rate: u32, target_lufs: f64) -> RxLoudnessLeveler {
+    let sr = if sample_rate == 0u32 { 48000.0f64 } else { sample_rate.to_f64() }
+    RxLoudnessLeveler {
+        target_lufs,
+        k_hpf: Biquad.highpass(sr, 100.0f64, 0.70710678f64),
+        k_shelf: Biquad.high_shelf(sr, 2000.0f64, 4.0f64),
+        est_lufs: target_lufs,
+        current_gain_lin: 1.0f64,
+    }
+}
+
+pub fn RxLoudnessLeveler.current_gain_db(lvl: RxLoudnessLeveler) -> f64 {
+    lin_to_db(lvl.current_gain_lin)
+}
+
+/// Smoothly normalizes an incoming remote speaker frame toward `target_lufs` (-18 LUFS).
+/// Freezes gain adaptation during silence (<= -42 dBFS) so remote noise floor is never pumped.
+pub fn RxLoudnessLeveler.process_frame(mut lvl: RxLoudnessLeveler, pcm: [i16]) -> Vec<i16> {
+    if pcm.is_empty() {
+        return []
+    }
+    let k_sq: f64 = 0.0f64
+    for s in pcm {
+        let x = s.to_f64() / 32768.0f64
+        let kw = lvl.k_shelf.step(lvl.k_hpf.step(x))
+        k_sq = k_sq + kw * kw
+    }
+    let frame_lufs = lin_to_db(std.f64.sqrt(k_sq / pcm.len().to_f64()))
+
+    // Update loudness estimate only on active speech frames.
+    if frame_lufs > -42.0f64 {
+        lvl.est_lufs = lvl.est_lufs + 0.05f64 * (frame_lufs - lvl.est_lufs)
+    }
+    let desired_gain_db = std.f64.clamp(lvl.target_lufs - lvl.est_lufs, -10.0f64, 12.0f64)
+    let target_lin = db_to_lin(desired_gain_db)
+
+    let out: Vec<i16> = Vec.with_capacity<i16>(pcm.len())
+    let ceiling = db_to_lin(-1.5f64)
+    for s in pcm {
+        lvl.current_gain_lin = lvl.current_gain_lin + 0.002f64 * (target_lin - lvl.current_gain_lin)
+        let y = (s.to_f64() / 32768.0f64) * lvl.current_gain_lin
+        let clamped = if std.f64.abs(y) > ceiling {
+            if y < 0.0f64 { -ceiling } else { ceiling }
+        } else {
+            y
+        }
+        out.push(float_to_i16(clamped))
+    }
+    out
+}
+
+// ============================================================================
+// Hearing-Aid DRR / Near-Field Proximity Detector (Pure Blood)
+// ============================================================================
+
+/// Distinguishes close-mic near-field speech (~40 cm) from distant TV/roommate bleed (~2-4 m)
+/// using SNR margin above noise floor, low-mid proximity warmth ratio, and direct-path pitch coherence.
+pub struct DrrProximity {
+    lp_low: Biquad
+    hp_low: Biquad
+    bp_mid: Biquad
+}
+
+pub fn DrrProximity.new(sample_rate: u32) -> DrrProximity {
+    let sr = if sample_rate == 0u32 { 48000.0f64 } else { sample_rate.to_f64() }
+    DrrProximity {
+        lp_low: Biquad.lowpass(sr, 550.0f64, 0.70710678f64),
+        hp_low: Biquad.highpass(sr, 95.0f64, 0.70710678f64),
+        bp_mid: Biquad.bandpass(sr, 2200.0f64, 0.8f64),
+    }
+}
+
+/// Evaluates near-field proximity confidence in `[0.0, 1.0]` for one 20 ms 48 kHz frame.
+pub fn DrrProximity.score_frame(
+    mut det: DrrProximity,
+    pcm: [i16],
+    dbfs: f64,
+    noise_floor_dbfs: f64,
+) -> f64 {
+    if pcm.len() < 300u64 {
+        return 0.0f64
+    }
+    let low_sq: f64 = 0.0f64
+    let mid_sq: f64 = 0.0f64
+    for s in pcm {
+        let x = s.to_f64() / 32768.0f64
+        let lo = det.hp_low.step(det.lp_low.step(x))
+        let mi = det.bp_mid.step(x)
+        low_sq += lo * lo
+        mid_sq += mi * mi
+    }
+    let n16 = std.num.min(pcm.len() / 3u64, 320u64)
+    let s16: Vec<f64> = Vec.with_capacity<f64>(n16)
+    for i in 0..n16 {
+        let b = i * 3u64
+        let avg = (pcm[b].to_f64() + pcm[b + 1u64].to_f64() + pcm[b + 2u64].to_f64()) / (3.0f64 * 32768.0f64)
+        s16.push(avg)
+    }
+    let best_corr: f64 = 0.0f64
+    let lag = 40u64
+    while lag <= 180u64 && lag < n16 / 2u64 {
+        let num: f64 = 0.0f64
+        let e1: f64 = 0.0f64
+        let e2: f64 = 0.0f64
+        let k = 0u64
+        let lim = n16 - lag
+        while k < lim {
+            let a = s16[k]
+            let b = s16[k + lag]
+            num += a * b
+            e1 += a * a
+            e2 += b * b
+            k += 2u64
+        }
+        let denom = std.f64.sqrt(e1 * e2)
+        if denom > 1e-9f64 {
+            let corr = num / denom
+            if corr > best_corr {
+                best_corr = corr
+            }
+        }
+        lag += 2u64
+    }
+
+    let snr_margin = dbfs - noise_floor_dbfs
+    let low_ratio_db = 10.0f64 * std.f64.log10((low_sq + 1e-12f64) / (mid_sq + 1e-12f64))
+    let snr_part = if snr_margin >= 10.0f64 { 0.40f64 } else { std.f64.clamp((snr_margin - 3.0f64) / 17.5f64, 0.0f64, 0.40f64) }
+    let corr_part = if best_corr >= 0.45f64 { 0.35f64 } else { std.f64.clamp((best_corr - 0.15f64) * 1.15f64, 0.0f64, 0.35f64) }
+    let warm_part = if low_ratio_db > -4.0f64 { 0.25f64 } else { std.f64.clamp((low_ratio_db + 12.0f64) / 32.0f64, 0.0f64, 0.25f64) }
+    std.f64.clamp(snr_part + corr_part + warm_part, 0.0f64, 1.0f64)
+}

@@ -1,0 +1,305 @@
+/// The tools for developers: seven tabs in a dock below the app and one at its right, and what the tabs share.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum DevTab { Activity, Data, Performance, Replay, Design, Audio, Flags }
+
+priv const DEV_TABS: [DevTab; 7] = [.Activity, .Data, .Performance, .Replay, .Design, .Audio, .Flags]
+
+pub const DEVTOOLS: ui.Id = ui.key("window").child("devtools")
+
+pub fn DevTab.key(tab: DevTab) -> str { match tab { .Activity => "activity", .Data => "data", .Performance => "performance", .Replay => "replay", .Design => "design", .Audio => "audio", .Flags => "flags" } }
+
+pub fn DevTab.label(tab: DevTab, loc: i18n.Locale) -> str {
+    match tab {
+        .Activity => "Activity"
+        .Data => "Data"
+        .Performance => i18n.t(loc, .PerfTitle)
+        .Replay => i18n.t(loc, .RewindTitle)
+        .Design => i18n.t(loc, .TuningTitle)
+        .Audio => "Audio" // i18n-scan: ok
+        .Flags => "Flags"
+    }
+}
+
+/// What a tab is for.
+pub fn DevTab.about(tab: DevTab, loc: i18n.Locale) -> str {
+    match tab {
+        .Activity => "What the sync engine and our servers did, and what went wrong."
+        .Data => "The channels and the database on this computer, and a query for it."
+        .Performance => i18n.t(loc, .SettingsDeveloperPerformanceDescription)
+        .Replay => i18n.t(loc, .SettingsDeveloperRewindDescription)
+        .Design => i18n.t(loc, .SettingsDeveloperTuningDescription)
+        .Audio => "Live audio workstation: tune neural VAD, DRR proximity, expander, EQ, and exciter in real time." // i18n-scan: ok
+        .Flags => "The switches of the app that only we need, and what is on at our servers."
+    }
+}
+
+pub fn DevTab.icon(tab: DevTab) -> seven.Icon { match tab { .Activity => .List, .Data => .Database, .Performance => .Chart, .Replay => .Clock, .Design => .Sliders, .Audio => .Mic, .Flags => .Flag } }
+
+/// A released app has only what needs no server and no database to look into.
+priv fn DevTab.is_released(tab: DevTab) -> bool { tab is .Performance || tab is .Replay || tab is .Design || tab is .Audio }
+
+pub fn tab_of(key: str) -> DevTab { DEV_TABS[DEV_TABS.find_index({ tab => tab.key() == key }) ?? 0] }
+
+pub fn dev_keys(developing: bool) -> Vec<str> { [tab.key() for tab in DEV_TABS if developing || tab.is_released()] }
+
+/// What Design shows: the numbers of the app, or its components one by one.
+@derive(Copy, Eq)
+pub enum DesignView { Numbers, Components }
+
+pub struct DevTools {
+    design: DesignView = .Numbers
+    docks: seven.Docks = seven.Docks.restore(seven.DocksKept {}, dev_keys(true))
+    /// The bar below them. Only in development builds.
+    bar_open: bool = true
+    /// What `Drawer` opens again.
+    closed: Vec<seven.DockSide> = [.Bottom]
+    build: DevBuild = DevBuild {}
+    glance: Glance = Glance {}
+    began: u64 = 0
+    look_at: u64 = 0
+    /// The last event that was there while Activity showed. Older failures aren't news.
+    seen: u64 = 0
+    picker: PickerStage = .Off
+}
+
+pub enum DevAct {
+    /// Shows a tab, or hides its dock when it shows already.
+    Toggle(DevTab)
+    Show(DevTab)
+    /// The same for one of the two views of Design.
+    Design(DesignView)
+    /// Goes to one of them.
+    View(DesignView)
+    Dock(seven.DocksAct)
+    /// Hides both docks, and brings back the ones that were open.
+    Drawer
+    Bar
+    /// Opens Activity at a failure, by its number.
+    Event(u64)
+    /// Opens Performance at a frame, by when it was done.
+    Frame(u64)
+    CopyBuild
+    Pick
+    Flags(FlagAct)
+}
+
+/// The tabs that this build has. The app only knows which one it is after it started.
+pub fn App.fit_tools(mut s: App) { s.tools.docks = seven.Docks.restore(s.tools.docks.kept(), dev_keys(s.developing)) }
+
+pub fn App.shows_tool(s: App, tab: DevTab) -> bool { s.gate is .None && s.tools.docks.shows(tab.key()) }
+
+pub fn App.shows_tools(s: App) -> bool { s.gate is .None && (s.tools.docks.is_open(.Bottom) || s.tools.docks.is_open(.Right)) }
+
+pub fn App.dev_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: DevAct) {
+    let before = [s.shows_tool(tab) for tab in DEV_TABS]
+    let measured = s.measures()
+    match move act {
+        .Toggle(tab) => if s.shows_tool(tab) { s.tools.docks.hide(s.tools.docks.side_of(tab.key()) ?? .Bottom) } else { s.tools.docks.show(tab.key()) }
+        .Design(view) => {
+            if s.shows_tool(.Design) && s.tools.design == view { s.tools.docks.hide(s.tools.docks.side_of(DevTab.Design.key()) ?? .Bottom) } else { s.tools.docks.show(DevTab.Design.key()) }
+            s.tools.design = view
+        }
+        .View(view) => { s.tools.design = view }
+        .Show(tab) => s.tools.docks.show(tab.key())
+        .Dock(does) => if s.tools.docks.take(move does) is .Some(id) { cmds.focus(id) }
+        .Drawer => {
+            let open = [side for side in seven.DOCK_SIDES if s.tools.docks.is_open(side)]
+            if open.len() > 0 {
+                for side in open { s.tools.docks.hide(side) }
+                s.tools.closed = move open
+            } else { for side in s.tools.closed { s.tools.docks.show(s.tools.docks.shown(side)) } }
+        }
+        .Bar => s.tools.bar_open = !s.tools.bar_open
+        .Event(seq) => {
+            s.tools.docks.show(DevTab.Activity.key())
+            s.sync_explorer.search.set("")
+            s.sync_act(mut cmds, .Place(.Errors))
+            s.sync_act(mut cmds, .Pick(.Some(seq)))
+        }
+        .Frame(at) => {
+            s.tools.docks.show(DevTab.Performance.key())
+            s.perf.picked = .Some(at)
+        }
+        .CopyBuild => {
+            s.copied = s.tools.build.text(s.tools.glance.age)
+            s.say(mut cmds, "Copied")
+        }
+        .Pick => s.tools.picker.toggle()
+        .Flags(does) => s.flag_act(mut cmds, move does)
+    }
+    for i in 0..DEV_TABS.len() { if s.shows_tool(DEV_TABS[i]) && !before[i] { s.arrive_at_tool(mut cmds, DEV_TABS[i]) } }
+    if before[0] || s.shows_tool(.Activity) { s.tools.seen = s.sync_explorer.seq }
+    // It is only measured how fast the app is while somebody looks at that.
+    let measures = s.shows_tool(.Performance)
+    if measures && !measured { s.perf = Perf {} }
+    s.perf.open = measures
+}
+
+/// Gets what a tab needs that shows now.
+priv fn App.arrive_at_tool(mut s: App, mut cmds: ui.Cmds<Msg>, tab: DevTab) {
+    match tab {
+        .Activity => {
+            s.sync_explorer.to_top = true
+            s.refresh_daemon()
+            if s.sync_explorer.place is .Server(_) { s.run_axiom_logs() }
+        }
+        .Data => {
+            s.sync_explorer.stale = true
+            s.refresh_daemon()
+            // The first look starts with something to see.
+            if !s.sync_explorer.result.ran && s.sync_explorer.sql.value.len() == 0 { s.sync_act(mut cmds, .Saved(0)) }
+        }
+        .Performance => ()
+        .Replay => if s.rewind.stage is .Off { s.rewind = Rewind { stage: .Recording } }
+        .Design => if s.stories.story.values.len() == 0 { s.stories.show(0) }
+        .Audio => ()
+        .Flags => ()
+    }
+}
+
+/// The room that the tools take from the app: at the right, and at the bottom.
+pub fn App.docked(s: App, window: ui.Size = ui.Size { w: 1280.0, h: 800.0 }) -> (f32, f32) {
+    if s.gate is .Some(_) { return (0.0, 0.0) }
+    let (right, bottom) = s.tools.docks.room(window)
+    (right, bottom + s.dev_bar_room())
+}
+
+/// What is left of the window for the app.
+pub fn App.free(s: App, window: ui.Size) -> ui.Size {
+    let (right, bottom) = s.docked(window)
+    ui.Size { w: window.w - right, h: window.h - bottom }
+}
+
+pub fn dev_docks(mut v: ui.View<Msg>, s: App) {
+    if !s.shows_tools() { return }
+    seven.docks(mut v, s.look.own, "devtools", s.tools.docks, std.f32.max(s.dev_bar_room(), seven.PAGE_GAP), { key => s.dev_face(tab_of(key)) }, { move act => .Dev(.Dock(move act)) }, 28.0, { v => dev_select_button(mut v, s, s.look.own.page, 28.0) }, { v, room => dev_rest(mut v, s, s.look.own.page, room, false) }) { v, key, wide, high =>
+        let room = ui.Size { w: wide, h: high }
+        match tab_of(key) {
+            .Activity => activity_tab(mut v, s, room)
+            .Data => data_tab(mut v, s, room)
+            .Performance => performance_tab(mut v, s, room)
+            .Replay => replay_tab(mut v, s, room)
+            .Design => design_tab(mut v, s, room)
+            .Audio => audio_tab(mut v, s, room)
+            .Flags => flags_tab(mut v, s, room)
+        }
+    }
+}
+
+/// What is in a tab, by its id.
+pub fn App.tool_id(s: App, tab: DevTab) -> ui.Id { s.tools.docks.body(DEVTOOLS, tab.key()) }
+
+// What the tabs share.
+
+/// Below this width a tab has one column.
+priv const NARROW: f32 = 720.0
+
+pub fn is_narrow(room: ui.Size) -> bool { room.w < NARROW }
+
+/// The column at the left.
+pub const TOOL_LEFT: f32 = 208.0
+/// How wide the column at the right is. Next to a dock at the right there is less for it.
+pub fn tool_right(room: ui.Size) -> f32 { std.f32.round(std.f32.clamp(room.w * 0.27, 264.0, 344.0)) }
+
+/// Around what is in a tab.
+pub const TOOL_PAD: f32 = 14.0
+
+pub fn across(mut v: ui.View<Msg>, key: str, ink: ui.Color) { v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(ink) }), h: .Fixed(1.0) }) }
+
+pub struct ToolRow { label: str, note: str = "", loud: Option<seven.Hue> = .None, picked: bool = false }
+
+/// A row at the left, which picks what is in the middle.
+pub fn tool_row(mut v: ui.View<Msg>, look: seven.Look, key: str, row: ToolRow, move msg: Msg) {
+    let on = look.page
+    seven.press(mut v, look, key, row.label, seven.Press { fill: if row.picked { on.pressed } else { ui.Color.clear() }, hover: if row.picked { on.pressed } else { on.hover }, pressed: on.pressed, radius: 6.0, ring: on.ink, out: 0.0 }, .Fill, .Fixed(26.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, over =>
+        seven.cut_words(mut v, "label", row.label, .Body, if row.picked || over { on.ink } else { on.second })
+        if row.note.len() > 0 { seven.words(mut v, "note", row.note, .Figures, if row.loud is .Some(hue) { look.tone(hue).text } else { on.third }) }
+    }
+    if row.picked { v.describe(ui.SELECTED, "") }
+}
+
+pub fn tool_group(mut v: ui.View<Msg>, look: seven.Look, name: str, first: bool) {
+    v.row("group/${name}", ui.Box { h: .Fixed(if first { 26.0 } else { 34.0 }), align: .End, pad: insets(8.0, 0.0, 8.0, 4.0) }) { v => seven.words(mut v, "text", name, .Meta, look.page.third) }
+}
+
+/// What takes the place of the rows at the left when there is no room for them: its name opens them.
+pub fn tool_choice(mut v: ui.View<Msg>, look: seven.Look, name: str, open: bool, move msg: Msg) {
+    let on = look.page
+    seven.press(mut v, look, "choice", name, seven.Press { fill: if open { on.pressed } else { ui.Color.clear() }, hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink }, .Hug, .Fixed(26.0), ui.Box { gap: 5.0, align: .Center, pad: sides(8.0, 6.0) }, .Some(move msg)) { v, _ =>
+        seven.words(mut v, "name", name, .BodyStrong, on.ink)
+        seven.icon(mut v, "arrow", .ChevronDown, on.second, 12.0)
+    }
+}
+
+/// A line of the details: what it is, and its value.
+pub fn tool_fact(mut v: ui.View<Msg>, look: seven.Look, label: str, value: str, mono: bool = false, loud: Option<seven.Hue> = .None) {
+    if value.len() == 0 { return }
+    let on = look.page
+    v.row("fact/${label}", ui.Box { gap: 12.0, pad: insets(0.0, 2.0, 0.0, 2.0) }) { v =>
+        v.row("label", ui.Box { w: .Fixed(104.0) }) { v => seven.cut_words(mut v, "text", label, .Body, on.second) }
+        v.col("value", ui.Box {}) { v => seven.paragraph(mut v, "text", value, if mono { .Code } else { .Body }, if loud is .Some(hue) { look.tone(hue).text } else { on.ink }) }
+    }
+}
+
+/// The head of the details, with what can be done there at its end.
+pub fn tool_title(mut v: ui.View<Msg>, look: seven.Look, title: str, close: Option<Msg>, does: |mut ui.View<Msg>| -> ()) {
+    v.row("title", bar(40.0, 4.0, sides(14.0, 8.0))) { v =>
+        seven.cut_words(mut v, "text", title, .BodyStrong, look.page.ink)
+        does(mut v)
+        if close is .Some(msg) { seven.icon_button(mut v, look, look.page, "close", "Close the details", .Close, .Some(msg.clone()), .Ghost, .Small) } // i18n-scan: ok
+    }
+}
+
+/// A line in the middle of an empty tab.
+pub fn tool_empty(mut v: ui.View<Msg>, look: seven.Look, text: str, wrong: bool = false) {
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: sides(24.0, 24.0) }) { v => seven.words(mut v, "text", text, .Body, if wrong { look.tone(.Red).text } else { look.page.third }) }
+}
+
+/// A field that is part of its bar: without a box of its own.
+pub fn bar_field(mut v: ui.View<Msg>, look: seven.Look, key: str, hint: str, value: ui.TextField, move enter: Option<Msg>, send: |move ui.FieldChange| -> Msg) {
+    let on = look.page
+    v.stack(key, ui.Box { h: .Fixed(28.0) }) { v =>
+        if value.value.len() == 0 {
+            v.row("hint", ui.Box { h: .Fill, align: .Center, pad: sides(3.0, 0.0) }) { v => seven.cut_words(mut v, "text", hint, .Body, on.third) }
+            v.decorative()
+        }
+        let ink = if value.value.len() == 0 { ui.Color.clear() } else { on.ink }
+        let style = v.style(ui.Style { color: .Some(ink), hover_color: .Some(ink), pressed_color: .Some(ink), caret_ink: .Some(on.ink), bg: .Some(ui.Color.clear()), font: seven.Type.Body.font(), text_align: .Some(.Left), pad: insets(3.0, 5.0, 0.0, 5.0) })
+        v.text_field("press", hint, value, ui.FieldSpec { w: .Fill, h: .Fill, style }, { move change => send(move change) })
+        if move enter is .Some(msg) { v.on_key(.Enter, ui.Mods {}, move msg) }
+    }
+}
+
+pub fn plural(count: u64, one: str, many: str) -> str { "${grouped(count)} ${if count == 1 { one } else { many }}" }
+
+/// 1469 is "1,469".
+pub fn grouped(count: u64) -> str {
+    let digits = "${count}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn sync_bytes_label(bytes: u64) -> str {
+    if bytes >= 1_048_576 { "${bytes / 1_048_576}.${(bytes % 1_048_576) * 10 / 1_048_576} MB" } else if bytes >= 1024 { "${bytes / 1024} KB" } else { "${bytes} B" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `7:44:12`, where the person is.
+pub fn second_time(at: u64, zone: i64) -> str {
+    let s = ((at.to_i64() / 1000 + zone * 60) % 86_400).to_u64()
+    let hour = s / 3600 % 12
+    "${if hour == 0 { 12 } else { hour }}:${two(s / 60 % 60)}:${two(s % 60)}"
+}
+
+/// `7:44:12.062`
+pub fn exact_time(at: u64, zone: i64) -> str {
+    let rest = at % 1000
+    "${second_time(at, zone)}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}${rest}"
+}

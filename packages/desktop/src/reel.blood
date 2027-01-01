@@ -1,0 +1,270 @@
+/// Draws only the messages of a chat that are near what is seen, and keeps the rest still while their heights become known.
+namespace desktop
+
+/// Where the messages scroll.
+pub fn App.messages(s: App) -> ui.Id { s.talk().child("content") }
+
+pub fn rows(messages: ui.Id) -> ui.Id { messages.child("messages").child("column") }
+
+/// How far from the end still counts as there.
+priv const NEAR_END: f32 = 48.0
+
+/// How far from the end there is a button that goes there.
+priv const AWAY: f32 = 240.0
+
+/// What is free around something that just opened.
+priv const OPENED_ROOM: f32 = 12.0
+
+/// What the person just opened in a list, which may be out of sight there.
+@derive(Copy)
+pub enum Unfolded { Nothing, Message(ui.Id), Found(ui.Id), Thread(ui.Id) }
+
+/// Which messages are drawn. The rows are those of `App.sent`, and a height includes the gap below.
+pub struct Reel {
+    room: str = ""
+    /// Guessed from the length of the text until the row is drawn for the first time.
+    heights: Vec<f32> = []
+    first: u64 = 0
+    /// Without a window, all of them are.
+    end: u64 = std.u64.MAX
+    /// How high the messages before and after those are.
+    above: f32 = 0.0
+    below: f32 = 0.0
+    /// What is over the first message.
+    lead: f32 = 0.0
+    /// How far the talk can scroll.
+    most: f32 = 0.0
+    /// The room at its end, which grows with the message box over it.
+    dock: f32 = 0.0
+    /// How much room there is to read. Another width makes other lines.
+    wide: f32 = 0.0
+    /// Where it was scrolled after the last layout.
+    scroll: f32 = 0.0
+    /// The person is at the end and goes with it, until they scroll up.
+    follows: bool = true
+    /// The person opened or closed something in a message, and reads there if the end went out of sight.
+    turned: bool = false
+    /// The talk got longer.
+    grew: bool = false
+    /// The messages before the first one are on their way.
+    asked: bool = false
+    /// The first message in sight and how far down the talk it is, so that it stays there when others come above it.
+    held: str = ""
+    held_at: f32 = 0.0
+    /// The message that the person looks for, until it is in sight.
+    wanted: str = ""
+    /// The end is out of sight, and this is the last message that the person saw there.
+    away: bool = false
+    last_seen: str = ""
+}
+
+/// A guess for a message in lines as wide as `width`.
+priv fn guess(item: Sent, width: f32) -> f32 {
+    let own = 32.0 + guess_text(item.text, width * 0.8)
+    if item.reply is .Some(reply) { own + 48.0 + guess_text(reply.text(), width) } else { own }
+}
+
+/// A letter is about 7 wide and a line 22 high.
+priv fn guess_text(text: str, width: f32) -> f32 { std.f32.ceil(text.len().to_f32() * 7.0 / std.f32.max(width, 1.0)) * 22.0 }
+
+/// Chooses the messages to draw for where the talk is scrolled now. True when that changed.
+pub fn App.aim(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let messages = s.messages()
+    let now = scene.scroll_of(messages)
+    if now < s.main.reel.scroll { s.main.reel.follows = false } else if now > s.main.reel.scroll && now + NEAR_END >= s.main.reel.most { s.main.reel.follows = true }
+    if s.main.reel.grew && s.main.reel.follows { s.main.to_end = true }
+    s.main.reel.grew = false
+    let room = s.room()
+    let width = if scene.rect_of(rows(messages)) is .Some(at) { at.w } else { COLUMN }
+    if s.main.reel.heights.len() > s.sent.len() { s.main.reel = Reel {} }
+    for i in s.main.reel.heights.len()..s.sent.len() { s.main.reel.heights.push(guess(s.sent[i], width)) }
+    let high = if scene.rect_of(messages) is .Some(seen) { seen.h } else { scene.vp().h }
+    let all: f32 = 0.0
+    if s.main.to_end { for i in 0..s.sent.len() { if s.sent[i].place == room { all += s.main.reel.heights[i] } } }
+    let top = if s.main.to_end { all - high } else { now - s.main.reel.lead }
+    // Those that must be drawn, and a few more, so that not every turn of the wheel changes them.
+    let must = s.rows_in(room, top - high / 2.0, top + high * 1.5)
+    if s.main.reel.room != room || must.0 < s.main.reel.first || must.1 > s.main.reel.end {
+        let more = s.rows_in(room, top - high, top + high * 2.0)
+        s.main.reel.first = more.0
+        s.main.reel.end = more.1
+        s.main.reel.room = room.clone()
+        s.main.reel.above = -1.0
+    }
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    for i in 0..s.sent.len() {
+        if s.sent[i].place != room { continue }
+        if i < s.main.reel.first { above += s.main.reel.heights[i] } else if i >= s.main.reel.end { below += s.main.reel.heights[i] }
+    }
+    let changed = above != s.main.reel.above || below != s.main.reel.below
+    s.main.reel.above = above
+    s.main.reel.below = below
+    s.hold(scene, now, high) || changed
+}
+
+/// Notes what is in sight, and asks for older messages before the person gets to the first one. True when the end came into sight or left it.
+priv fn App.hold(mut s: App, scene: ui.Scene<Msg>, now: f32, high: f32) -> bool {
+    let away = !s.main.to_end && s.main.reel.most - now > AWAY
+    let changed = away != s.main.reel.away
+    s.main.reel.away = away
+    if !s.shared_room() || s.main.to_end { return changed }
+    let view = s.main.view
+    let live = s.multiplayer.view.link is .Live
+    if s.main.reel.wanted.len() > 0 && view.rows.len() > 0 && live { return s.reach(scene) }
+    if !away && view.rows.len() > 0 { s.main.reel.last_seen = view.rows[view.rows.len() - 1].id.clone() }
+    if view.more && !s.main.reel.asked && live && now < high && s.main.reel.held.len() > 0 {
+        s.main.reel.asked = true
+        s.command(EARLIER, "", if s.main.is_thread() { EARLIER_ASIDE } else { EARLIER })
+    }
+    changed
+}
+
+/// Brings the message that the person looks for into sight, and reads older ones until it is there.
+priv fn App.reach(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let id = s.message_place(s.main.reel.wanted)
+    if s.main.view.rows.any({ x => x.id == s.main.reel.wanted }) {
+        if scene.rect_of(id) is .None { return true }
+        s.main.reel.follows = false
+        s.opened = .Found(id)
+    } else if s.main.view.more {
+        if !s.main.reel.asked {
+            s.main.reel.asked = true
+            s.command(EARLIER, "", if s.main.is_thread() { EARLIER_ASIDE } else { EARLIER })
+        }
+        return false
+    }
+    s.main.reel.wanted = ""
+    true
+}
+
+/// Opens a channel at one of its messages.
+pub fn App.go_to_message(mut s: App, move place: str, move id: str) {
+    s.go(move place)
+    s.main.reel.wanted = move id
+}
+
+/// How many messages of others came in while the person read older ones.
+pub fn App.missed(s: App, t: Talk) -> u64 {
+    if !s.shared_room() || !t.reel.away { return 0 }
+    let at = t.view.rows.find_index({ x => x.id == t.reel.last_seen }) ?? return 0
+    let count = 0u64
+    for row in t.view.rows[at + 1..] { if row.author_id.len() == 0 || row.author_id != s.multiplayer.view.user_id { count += 1 } }
+    count
+}
+
+/// The rows of a room that reach into `from..to`, from the first to one past the last.
+priv fn App.rows_in(s: App, room: str, from: f32, to: f32) -> (u64, u64) {
+    let y: f32 = 0.0
+    let first = s.sent.len()
+    let end = 0u64
+    for i in 0..s.sent.len() {
+        if s.sent[i].place != room { continue }
+        let bottom = y + s.main.reel.heights[i]
+        if bottom >= from && y <= to {
+            first = std.num.min(first, i)
+            end = i + 1
+        }
+        y = bottom
+    }
+    if end == 0 { (0, 0) } else { (first, end) }
+}
+
+/// Learns the heights of the messages that were just laid out, and gives back how far that moved what is seen.
+priv fn App.learn(mut s: App, scene: ui.Scene<Msg>) -> f32 {
+    let messages = s.messages()
+    let rows = rows(messages)
+    let .Some(seen) = scene.rect_of(messages) else { return 0.0 }
+    let scroll = scene.scroll_of(messages)
+    let gap = s.tuned(.Between)
+    let top = scroll - s.main.reel.lead
+    let old = s.main.reel.above
+    let new = s.main.reel.above
+    let moved: f32 = 0.0
+    for i in s.main.reel.first..std.num.min(s.main.reel.end, s.sent.len()) {
+        if s.sent[i].place != s.main.reel.room { continue }
+        let .Some(start) = scene.rect_of(rows.child(sent_key(i))) else { continue }
+        let last = if s.sent[i].reply is .Some(reply) { scene.rect_of(rows.child(reply_key(reply.turn))) ?? start } else { start }
+        let is = last.y + last.h - start.y + gap
+        if new == s.main.reel.above { s.main.reel.lead = start.y - seen.y + scroll - new }
+        let was = s.main.reel.heights[i]
+        if old + was <= top { moved += is - was }
+        old += was
+        new += is
+        s.main.reel.heights[i] = is
+    }
+    moved
+}
+
+/// After a layout and before anyone sees it: keeps what is read in its place, or goes to the end if that was asked for.
+/// True when it has to be laid out again.
+pub fn App.settle(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    let messages = s.messages()
+    // The panel was just opened, and its thread isn’t laid out before the next turn.
+    if s.main.is_thread() && scene.rect_of(messages) is .None { return true }
+    let moved = s.learn(scene)
+    if s.place_in_talk(scene, s.main.reel.held) is .Some(y) { moved += y - s.main.reel.held_at }
+    let dock = if scene.rect_of(messages.child("below")) is .Some(room) { room.h } else { 0.0 }
+    if s.main.reel.follows && dock > s.main.reel.dock { s.main.to_end = true }
+    s.main.reel.dock = dock
+    let wide = if scene.rect_of(messages) is .Some(seen) { seen.w } else { 0.0 }
+    if s.main.reel.follows && wide != s.main.reel.wide { s.main.to_end = true }
+    s.main.reel.wide = wide
+    let dy = if s.main.to_end { to_end(scene, messages) } else { moved }
+    s.main.reel.most = scene.scroll_of(messages) + to_end(scene, messages)
+    if s.main.reel.turned && to_end(scene, messages) > NEAR_END { s.main.reel.follows = false }
+    s.main.reel.turned = false
+    if s.main.to_end { s.main.reel.follows = true }
+    s.main.to_end = false
+    // Where things are is known only until the talk scrolls.
+    let (held, held_at) = s.first_in_view(scene, dy)
+    s.main.reel.held = held
+    s.main.reel.held_at = held_at
+    scroll(mut scene, messages, dy)
+    s.main.reel.scroll = scene.scroll_of(messages)
+    let aimed = s.aim(scene)
+    if aimed { scene.invalidate() }
+    // What just scrolled has to be laid out again before it can say where something is.
+    let shown = dy.abs() < 0.5 && s.show_opened(mut scene)
+    aimed || shown || dy.abs() >= 0.5
+}
+
+/// Scrolls just as far as it takes to see what the person opened. True when that moved something.
+priv fn App.show_opened(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    // What opens above the messages of a thread is shown when it is the turn of the thread.
+    if s.opened is .Thread(_) && s.reads_thread() { return false }
+    let middle = s.opened is .Found(_)
+    // The name of a thread lies over the start of its messages.
+    let over: f32 = if s.main.is_thread() { THREAD_BAR } else { 0.0 }
+    let room = if scene.rect_of(s.messages().child("below")) is .Some(below) { below.h } else { 0.0 }
+    let (list, it, under): (ui.Id, ui.Id, f32) = match std.mem.replace(mut s.opened, .Nothing) {
+        .Nothing => return false
+        // The message box lies over the end of the talk.
+        .Message(id) | .Found(id) => (s.messages(), id, room)
+        .Thread(id) => if s.main.is_thread() { (s.messages(), id, room) } else { (s.panes.body(PANES, "threads").child("scroll"), id, 0.0) }
+    }
+    let .Some(seen) = scene.rect_of(list) else { return false }
+    let .Some(at) = scene.rect_of(it) else { return false }
+    let past = at.y + at.h + OPENED_ROOM - (seen.y + seen.h - under)
+    // The start of something higher than the list counts more than its end.
+    let dy = if middle { at.y + at.h / 2.0 - seen.y - (seen.h - under) / 2.0 } else { std.f32.min(std.f32.max(past, 0.0), at.y - OPENED_ROOM - seen.y - over) }
+    if dy.abs() < 0.5 { return false }
+    scroll(mut scene, list, dy)
+    if list == s.messages() { s.main.reel.scroll = scene.scroll_of(list) }
+    true
+}
+
+/// How far it is from what is seen to the end of the talk.
+priv fn to_end(scene: ui.Scene<Msg>, messages: ui.Id) -> f32 {
+    let .Some(seen) = scene.rect_of(messages) else { return 0.0 }
+    let .Some(last) = scene.rect_of(messages.child("below")) else { return 0.0 }
+    std.f32.max(last.y + last.h - seen.y - seen.h, -scene.scroll_of(messages))
+}
+
+priv fn scroll(mut scene: ui.Scene<Msg>, messages: ui.Id, dy: f32) {
+    if dy.abs() < 0.5 { return }
+    let _ = scene.eph.scroll_by(messages, dy, std.f32.max(scene.scroll_of(messages) + dy, 0.0), scene.now_ns)
+    scene.invalidate()
+}
+
+pub fn App.scroll_to_end(s: App, mut scene: ui.Scene<Msg>) { scroll(mut scene, s.messages(), to_end(scene, s.messages())) }

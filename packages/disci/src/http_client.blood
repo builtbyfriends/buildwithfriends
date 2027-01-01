@@ -1,0 +1,203 @@
+/// Outbound HTTP/HTTPS client using system `curl --config -` over stdin.
+/// Works identically over port 443 on macOS, Linux, Windows 10/11, and remote cloud sandboxes.
+namespace disci
+
+pub struct HttpAnswer {
+    pub status: u64
+    pub body: str
+}
+
+pub struct HttpJsonRequest {
+    pub method: str
+    pub url: str
+    pub token: str
+    pub body: str
+    pub max_time_secs: u64 = 60
+}
+
+pub fn http_json(req: HttpJsonRequest) -> HttpAnswer needs { std.sys.Process } fails { Wrong } {
+    validate_curl_field("url", req.url)?
+    validate_curl_field("method", req.method)?
+    validate_curl_field("token", req.token)?
+    let lines: Vec<str> = [
+        "url = ${curl_quote(req.url)}"
+        "request = ${curl_quote(req.method)}"
+        "header = ${curl_quote("Content-Type: application/json")}"
+    ]
+    if !req.token.is_empty() {
+        lines.push("header = ${curl_quote("Authorization: Bearer ${req.token}")}")
+    }
+    if !req.body.is_empty() {
+        lines.push("data-raw = ${curl_quote(req.body)}")
+    }
+    run_curl(lines, req.max_time_secs)?
+}
+
+pub fn http_upload_file(url: str, token: str, file_path: str, max_time_secs: u64 = 300) -> HttpAnswer needs { std.sys.Process } fails { Wrong } {
+    validate_curl_field("url", url)?
+    validate_curl_field("token", token)?
+    let lines: Vec<str> = [
+        "url = ${curl_quote(url)}"
+        "request = ${curl_quote("POST")}"
+        "header = ${curl_quote("Content-Type: application/octet-stream")}"
+        "data-binary = ${curl_quote("@$file_path")}"
+    ]
+    if !token.is_empty() {
+        lines.push("header = ${curl_quote("Authorization: Bearer $token")}")
+    }
+    run_curl(lines, max_time_secs)?
+}
+
+pub fn http_download_file(url: str, token: str, dest_path: str, max_time_secs: u64 = 300) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Wrong } {
+    validate_curl_field("url", url)?
+    validate_curl_field("token", token)?
+    let part_path = "${dest_path}.part"
+    let _ = std.sys.Fs.remove(part_path) ?? ()
+    let lines: Vec<str> = [
+        "url = ${curl_quote(url)}"
+        "request = ${curl_quote("GET")}"
+        "output = ${curl_quote(part_path)}"
+        "write-out = ${curl_quote("%{http_code}")}"
+    ]
+    if !token.is_empty() {
+        lines.push("header = ${curl_quote("Authorization: Bearer $token")}")
+    }
+    let settings = std.text.join(lines, "\n")
+    let cmd = base_curl_cmd(max_time_secs, false)
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) ?? fail Wrong { why: "Failed to spawn curl" }
+    child.write_all(std.bytes.of_str(settings)) ?? {
+        (move child).abort()
+        let _ = std.sys.Fs.remove(part_path) ?? ()
+        fail Wrong { why: "Failed to write curl config" }
+    }
+    let done = (move child).close() ?? {
+        let _ = std.sys.Fs.remove(part_path) ?? ()
+        fail Wrong { why: "curl download failed" }
+    }
+    let code_str = std.text.trim(done.stdout)
+    let code = std.num.parse_u64(code_str) ?? 0
+    if code != 200 {
+        let _ = std.sys.Fs.remove(part_path) ?? ()
+        return code
+    }
+    std.sys.Fs.rename(part_path, dest_path) catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sys.Fs.remove(part_path) ?? ()
+            fail Wrong { why: "Failed moving downloaded file into place" }
+        }
+    }
+    code
+}
+
+priv fn run_curl(lines: Vec<str>, max_time_secs: u64) -> HttpAnswer needs { std.sys.Process } fails { Wrong } {
+    let settings = std.text.join(lines, "\n")
+    let cmd = base_curl_cmd(max_time_secs, true)
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) ?? fail Wrong { why: "Failed to spawn curl" }
+    child.write_all(std.bytes.of_str(settings)) ?? {
+        (move child).abort()
+        fail Wrong { why: "Failed to write curl config" }
+    }
+    let done = (move child).close() ?? fail Wrong { why: "curl request failed" }
+    parse_curl_response(done.stdout)?
+}
+
+priv fn base_curl_cmd(max_time_secs: u64, include_headers: bool) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for word in [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--proto",
+        "=https,http",
+        "--connect-timeout",
+        "10",
+    ] {
+        std.sys.arg(mut cmd, word)
+    }
+    if include_headers {
+        std.sys.arg(mut cmd, "--include")
+        std.sys.arg(mut cmd, "--suppress-connect-headers")
+    }
+    if max_time_secs > 0 {
+        std.sys.arg(mut cmd, "--max-time")
+        std.sys.arg(mut cmd, "${max_time_secs}")
+    }
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    cmd
+}
+
+priv fn parse_curl_response(text: str) -> HttpAnswer fails { Wrong } {
+    let sep = "\r\n\r\n"
+    let head = ""
+    let body = ""
+    if (try std.text.split_once(text, sep)) is .Ok(p) {
+        head = p.before.clone()
+        body = p.after.clone()
+    } else if (try std.text.split_once(text, "\n\n")) is .Ok(p) {
+        head = p.before.clone()
+        body = p.after.clone()
+    } else {
+        fail Wrong { why: "Malformed HTTP response from hub" }
+    }
+    // Handle HTTP 100 Continue headers if present.
+    while head.starts_with("HTTP/1.1 100") || head.starts_with("HTTP/2 100") {
+        if (try std.text.split_once(body, sep)) is .Ok(p) {
+            head = p.before.clone()
+            body = p.after.clone()
+        } else if (try std.text.split_once(body, "\n\n")) is .Ok(p) {
+            head = p.before.clone()
+            body = p.after.clone()
+        } else {
+            break
+        }
+    }
+    let first_line = if (try std.text.split_once(head, "\n")) is .Ok(p) { std.text.trim(p.before) } else { std.text.trim(head) }
+    let parts = std.text.split(first_line, " ")
+    let status: u64 = if parts.len() >= 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    HttpAnswer { status, body }
+}
+
+pub fn validate_curl_field(label: str, val: str) fails { Wrong } {
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail Wrong { why: "Invalid control character in HTTP $label" }
+        }
+    }
+}
+
+pub fn curl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}

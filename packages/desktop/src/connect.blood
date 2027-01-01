@@ -1,0 +1,189 @@
+/// The dialog that connects a model: everything there is to connect in one list with a search, and for each of them its accounts and the ways in.
+namespace desktop
+
+priv const WIDE: f32 = 520.0
+/// The list keeps this height while a search makes it shorter, so that the dialog stays where it is.
+priv const HIGH: f32 = 420.0
+
+pub enum ConnectAct {
+    Open
+    /// The page of one provider.
+    Look(str)
+    /// The same, and what signs someone in there starts at once.
+    SignIn(str)
+    /// The accounts of one provider answer from now on with this one.
+    Use(str)
+    Close
+}
+
+/// `s.connect` has the provider whose page is open, or nothing for the list.
+pub fn App.connect_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ConnectAct) {
+    match move act {
+        .Open => {
+            s.sign(.Cancel)
+            s.provider_search.set("")
+            s.connect = .Some("")
+            s.look_again()
+            cmds.focus(ui.key("window").child("connect").child("place").child("frame").child("search").child("box").child("press"))
+        }
+        .Look(id) => {
+            s.sign(.Cancel)
+            s.connect = .Some(move id)
+            s.look_again()
+        }
+        .SignIn(id) => {
+            s.connect = .Some(id.clone())
+            s.look_again()
+            // A key is something to type or paste first.
+            if s.provider_at(id) is .Some(at) && s.providers[at].ways.any({ x => !x.key }) { s.sign(.Start(id)) }
+        }
+        .Use(account) => s.asks.push(.UseAccount { account })
+        .Close => s.close_connect()
+    }
+}
+
+/// Asks for the list right away, and for the state of the worker.
+priv fn App.look_again(mut s: App) {
+    s.listed = 0
+    s.freshen_worker()
+}
+
+pub fn App.close_connect(mut s: App) {
+    if s.connect is .None { return }
+    s.sign(.Cancel)
+    s.connect = .None
+    s.provider_search.set("")
+}
+
+pub fn connect_dialog(mut v: ui.View<Msg>, s: App) {
+    let .Some(id) = s.connect else { return }
+    let width = std.f32.min(WIDE, v.vp().w - 48.0)
+    let high = std.f32.min(HIGH, v.vp().h - 220.0)
+    seven.dialog(mut v, s.look.own, "connect", width, .Connect(.Close)) { v => if id.len() == 0 { provider_list(mut v, s, high) } else { provider_ways(mut v, s, id) } }
+}
+
+/// The title, with a way back to the list on the page of one provider.
+priv fn connect_head(mut v: ui.View<Msg>, s: App, title: str, back: bool) {
+    let look = s.look.own
+    v.row("head", bar(36.0, 6.0, sides(if back { 4.0 } else { 12.0 }, 4.0))) { v =>
+        if back { seven.icon_button(mut v, look, look.base, "back", i18n.t(s.locale, .CommonBack), .ChevronLeft, .Some(.Connect(.Open)), .Ghost, .Small) }
+        seven.cut_words(mut v, "title", title, .DialogTitle, look.base.ink)
+        seven.icon_button(mut v, look, look.base, "close", i18n.t(s.locale, .CommonClose), .Close, .Some(.Connect(.Close)), .Ghost, .Small)
+    }
+}
+
+/// Some of the list, below its name.
+priv struct ConnectGroup { name: str, ids: Vec<str> }
+
+/// What answers already comes first, then what most people have, and then the rest.
+priv fn App.connect_groups(s: App) -> Vec<ConnectGroup> {
+    let loc = s.locale
+    let found = [x.id.clone() for x in s.found_providers()]
+    let taken: Vec<str> = []
+    let (signed, _) = s.used_providers()
+    // The tools on this computer have the sign-in that is there.
+    for id in found { if has(signed, id) || place_of_tool(id) == .Some(.Computer) && s.source_state(id) is .Ready { taken.push(id.clone()) } }
+    let groups: Vec<ConnectGroup> = [ConnectGroup { name: i18n.t(loc, .ModelsConnected), ids: taken.clone() }]
+    let plans = pick_new([id.clone() for id in PLANS], found, mut taken)
+    let by_use = pick_new([id.clone() for id in BY_USE], found, mut taken)
+    groups.push(ConnectGroup { name: i18n.t(loc, .ModelsGroupPlans), ids: move plans })
+    groups.push(ConnectGroup { name: i18n.t(loc, .ModelsGroupPayByUse), ids: move by_use })
+    groups.push(ConnectGroup { name: i18n.t(loc, .ConnectGroupAll), ids: [id.clone() for id in found if !has(taken, id)] })
+    groups.retain({ x => x.ids.len() > 0 })
+    groups
+}
+
+/// Those of `ids` that are there and not in another part of the list.
+priv fn pick_new(ids: [str], found: Vec<str>, mut taken: Vec<str>) -> Vec<str> {
+    let list = [id.clone() for id in ids if has(found, id) && !has(taken, id)]
+    for id in list { taken.push(id.clone()) }
+    list
+}
+
+priv fn provider_list(mut v: ui.View<Msg>, s: App, high: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let groups = s.connect_groups()
+    connect_head(mut v, s, i18n.t(loc, .ConnectTitle), false)
+    seven.text_field(mut v, look, look.base, "search", seven.Field { label: "", hint: i18n.t(loc, .ConnectSearch), icon: .Some(.Search) }, s.provider_search, if groups.len() > 0 { .Some(.Connect(.Look(groups[0].ids[0].clone()))) } else { .None }) { move change => .Sign(.Search(move change)) }
+    seven.menu_panel(mut v, look, "all") { v =>
+        if groups.len() == 0 {
+            v.row("none", ui.Box { h: .Fixed(high), align: .Center, justify: .Center }) { v => seven.words(mut v, "text", if s.providers.len() == 0 { i18n.t(loc, .CommonLoading) } else { i18n.t(loc, .SettingsSearchEmpty) }, .Body, look.card.second) }
+            return
+        }
+        // What another search finds starts at the top again.
+        v.scroll("list ${s.provider_search.value}", ui.Box { h: .Fixed(high), gap: 2.0 }) { v =>
+            let rows: Vec<ui.Id> = []
+            for g in groups { for id in g.ids { rows.push(v.scope_id().child(id).child("press")) } }
+            seven.menu_keys(mut v, look, rows, 0, { id => .Focus(id) })
+            for g in groups {
+                v.row("name ${g.name}", bar(28.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", g.name.upper(), .Label, look.card.second) }
+                for id in g.ids {
+                    let state = s.source_state(id)
+                    let signed = s.provider_at(id) is .Some(at) && s.providers[at].accounts.len() > 0
+                    let note = if signed || state is .Missing | .Away { .. } | .Expired { .. } || state is .Ready && place_of_tool(id) is .Some(_) { state.words(loc) } else { "" }
+                    seven.menu_item(mut v, look, id, s.provider_name(id), seven.MenuItem { icon: .Some(.Bot), logo: s.look.provider_logo(id), note, more: true }, .Some(.Connect(.Look(id.clone()))))
+                }
+            }
+        }
+    }
+}
+
+/// One provider: who is signed in, and how to sign in. While someone does that, only its steps are there.
+priv fn provider_ways(mut v: ui.View<Msg>, s: App, id: str) {
+    let look = s.look.own
+    let loc = s.locale
+    connect_head(mut v, s, s.provider_name(id), true)
+    let .Some(at) = s.provider_at(id) else { return seven.words(mut v, "wait", i18n.t(loc, .CommonLoading), .Body, look.base.second) }
+    let one = s.providers[at]
+    if s.signing is .Some(now) && now.provider == id {
+        return seven.card(mut v, look, "steps") { v => signing_part(mut v, s, one, now.step, true) }
+    }
+    let state = s.source_state(id)
+    let trouble = !state.can_answer() && !(state is .SignedOut)
+    if one.accounts.len() > 0 {
+        accounts(mut v, s, one, state)
+    } else if trouble || place_of_tool(id) == .Some(.Computer) {
+        seven.card(mut v, look, "state") { v =>
+            seven.setting(mut v, look, "now", seven.Setting { title: s.provider_name(id), text: s.state_help(id, state), logo: .Some(s.look.provider_logo(id)), first: true }) { v => seven.state_words(mut v, look, "state", state.hue(), state.words(loc)) }
+        }
+    }
+    // Nothing gets to a tool that isn't there.
+    if one.ways.len() == 0 || state is .Missing { return }
+    seven.card(mut v, look, "ways") { v =>
+        // The browser first, because the plan that someone pays for is there.
+        let order = [i for i in 0..one.ways.len() if !one.ways[i].key]
+        for i in 0..one.ways.len() { if one.ways[i].key { order.push(i) } }
+        for n in 0..order.len() {
+            let i = order[n]
+            let way = one.ways[i]
+            let title = if one.ways.len() == 1 && state is .Expired { .. } { i18n.t(loc, .ModelsSignInAgain) } else if one.ways.len() == 1 && one.accounts.len() > 0 { i18n.t(loc, .ConnectAddAccount) } else if way.key { i18n.t(loc, .ConnectByKey) } else if place_of_tool(one.id) is .Some(_) { i18n.t(loc, .SigninActionSignIn) } else { way_label(loc, one.id, way) }
+            seven.setting_link(mut v, look, "way ${i}", seven.SettingLink { title, text: "", icon: .Some(if way.key { .Key } else { .Globe }), first: n == 0, last: n + 1 == order.len() }, .Sign(.With(id.clone(), i)))
+        }
+    }
+}
+
+/// An account that didn't say who it is has only the start of its id, and that matters when there are several.
+priv fn account_name(loc: i18n.Locale, one: Provider, at: u64) -> str {
+    let label = one.accounts[at].label.clone()
+    if label.starts_with("account-") && one.accounts.len() > 1 { return i18n.fmt(loc, .ConnectAccount, [("name", label["account-".len()..].clone())]) }
+    if label.len() == 0 || label == one.name || label.starts_with("account-") { i18n.t(loc, .SigninStateSignedIn) } else { label }
+}
+
+/// The first one is in use.
+priv fn accounts(mut v: ui.View<Msg>, s: App, one: Provider, state: SourceState) {
+    let look = s.look.own
+    let loc = s.locale
+    seven.card(mut v, look, "accounts") { v =>
+        for i in 0..one.accounts.len() {
+            let account = one.accounts[i]
+            let title = account_name(loc, one, i)
+            seven.setting(mut v, look, "account ${account.id}", seven.Setting { title, text: if i == 0 { s.state_help(one.id, state) } else { "" }, logo: .Some(s.look.provider_logo(one.id)), first: i == 0 }) { v =>
+                if i == 0 { seven.state_words(mut v, look, "state", state.hue(), if one.accounts.len() > 1 && state.can_answer() { i18n.t(loc, .ConnectInUse) } else { state.words(loc) }) } else {
+                    seven.button(mut v, look, look.card, "use", i18n.t(loc, .ConnectUse), seven.Button { size: .Small }, .Some(.Connect(.Use(account.id.clone()))))
+                }
+                seven.icon_button(mut v, look, look.card, "out", i18n.t(loc, .ModelsAccountsSignOut), .SignOut, .Some(.Sign(.Out(account.id.clone()))), .Ghost, .Small)
+            }
+        }
+    }
+}

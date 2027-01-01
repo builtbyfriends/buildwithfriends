@@ -1,0 +1,732 @@
+/// Local CLI profile probing, streaming execution, and login flows for the reverse tunnel.
+namespace desktop
+
+priv fn is_valid_cli_profile(profile: str) -> bool {
+    profile == "claude" || profile == "codex" || profile == "agy"
+}
+
+priv fn binary_for_profile(profile: str) -> str {
+    match profile {
+        "claude" => "claude"
+        "codex" => "codex"
+        "agy" => "agy"
+        _ => ""
+    }
+}
+
+priv fn label_for_profile(profile: str) -> str {
+    match profile {
+        "claude" => "Claude Code (Sub)"
+        "codex" => "Codex (Sub)"
+        "agy" => "Antigravity (Sub)"
+        _ => profile.clone()
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    (try std.sys.Fs.stat(path)) is .Ok(_)
+}
+
+priv fn resolve_cli_binary(home: str, binary: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if binary.len() == 0 { return "" }
+    let candidates: Vec<str> = [
+        "/opt/homebrew/bin/${binary}",
+        "/usr/local/bin/${binary}",
+    ]
+    if home.len() > 0 {
+        candidates.push("${home}/.local/bin/${binary}")
+        candidates.push("${home}/.bun/bin/${binary}")
+    }
+    for candidate in candidates {
+        if path_exists(candidate) { return candidate.clone() }
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "command -v ${binary} 2>/dev/null")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let out = std.sys.Process.run(cmd) ?? return ""
+    if out.status != (.Code { code: 0u8 }) { return "" }
+    std.text.trim(out.stdout)
+}
+
+priv fn is_binary_installed(home: str, binary: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    resolve_cli_binary(home, binary).len() > 0
+}
+
+priv fn has_local_auth(home: str, profile: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if home.len() == 0 { return false }
+    match profile {
+        "claude" => path_exists("${home}/.claude") || path_exists("${home}/.claude.json")
+        "codex" => path_exists("${home}/.codex")
+        "agy" => {
+            let binary = resolve_cli_binary(home, "agy")
+            if binary.len() == 0 { return false }
+            let cmd = std.sys.command(binary)
+            std.sys.arg(mut cmd, "login")
+            std.sys.arg(mut cmd, "--status")
+            std.sys.timeout(mut cmd, 2_000_000_000)
+            let out = std.sys.Process.run(cmd) ?? return false
+            out.status == (.Code { code: 0u8 })
+        }
+        _ => false
+    }
+}
+
+/// Probes local installation and sign-in status for `claude`, `codex`, and `agy`.
+pub fn probe_local_cli_profiles(home: str) -> Vec<DaemonCliProfile> needs { std.sys.Process, std.sys.Fs } {
+    let ids: Vec<str> = ["claude", "codex", "agy"]
+    let out: Vec<DaemonCliProfile> = []
+    for id in ids {
+        let installed = is_binary_installed(home, binary_for_profile(id))
+        let authenticated = has_local_auth(home, id)
+        out.push(DaemonCliProfile {
+            id: id.clone()
+            label: label_for_profile(id)
+            installed
+            authenticated
+        })
+    }
+    out
+}
+
+priv fn encode_profiles_json(profiles: Vec<DaemonCliProfile>) -> str {
+    let items: Vec<str> = []
+    for p in profiles {
+        let inst = if p.installed { "true" } else { "false" }
+        let auth = if p.authenticated { "true" } else { "false" }
+        items.push("{\"id\":${std.json.encode(p.id)},\"label\":${std.json.encode(p.label)},\"installed\":${inst},\"authenticated\":${auth}}")
+    }
+    "{\"profiles\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn encode_hello_frame(profiles: Vec<DaemonCliProfile>) -> str {
+    let items: Vec<str> = []
+    for p in profiles {
+        let inst = if p.installed { "true" } else { "false" }
+        let auth = if p.authenticated { "true" } else { "false" }
+        items.push("{\"id\":${std.json.encode(p.id)},\"label\":${std.json.encode(p.label)},\"installed\":${inst},\"authenticated\":${auth}}")
+    }
+    "{\"type\":\"hello\",\"client\":\"bwf-desktop\",\"egress\":true,\"cliExec\":false,\"profiles\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn probe_local_models_json(home: str, profile: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let binary = resolve_cli_binary(home, binary_for_profile(profile))
+    if binary.len() == 0 { return "{\"models\":[]}" }
+    if profile == "claude" {
+        // Claude Code CLI discovers models dynamically via SDK or uses default; return empty so server catalog applies.
+        return "{\"models\":[]}"
+    }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "models")
+    if profile != "agy" {
+        std.sys.arg(mut cmd, "--json")
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+    }) ?? return "{\"models\":[]}"
+    let buf = std.bytes.Bytes.new()
+    let raw = ""
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < 3_000_000_000 {
+        buf.clear()
+        let n = try { child.read_stdout_within(mut buf, 200_000_000)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { break }
+        }
+        if n == 0 { break }
+        raw = "${raw}${std.text.from_utf8_lossy(buf.view_of())}"
+    }
+    (move child).abort()
+    let text = std.text.trim(raw)
+    if text.starts_with("{") && std.text.contains(text, "\"models\"") {
+        return text
+    }
+    if profile == "agy" && text.len() > 0 {
+        let items: Vec<str> = []
+        for raw_line in text.split("\n") {
+            let line = std.text.trim(raw_line)
+            if line.len() == 0 || line.ends_with(":") || line.starts_with("-") || line.starts_with("=") { continue }
+            let slug = try {
+                let split = std.text.split_once(line, " ")?
+                std.text.trim(split.before)
+            } catch {
+                std.NotFound { .. } => line.clone()
+            }
+            if slug.len() == 0 || slug == "model" || slug == "models" || slug == "Available" { continue }
+            items.push("{\"id\":${std.json.encode(slug)},\"name\":${std.json.encode(slug)}}")
+        }
+        if items.len() > 0 {
+            return "{\"models\":[${std.text.join(items, ",")}]}"
+        }
+    }
+    "{\"models\":[]}"
+}
+
+priv struct CliStreamRequest {
+    id: str
+    profile: str
+    body: str
+}
+
+priv fn start_cli_stream(
+    home: str,
+    req: CliStreamRequest,
+    mut outbound: Vec<str>,
+    mut streams: Vec<ActiveStream>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let id = req.id
+    let profile = req.profile
+    let body = req.body
+    let bin_name = binary_for_profile(profile)
+    let binary = resolve_cli_binary(home, bin_name)
+    if binary.len() == 0 {
+        outbound.push(encode_res_frame(
+            id,
+            503,
+            "application/json",
+            "{\"message\":${std.json.encode("${label_for_profile(profile)} (${bin_name}) is not installed on this laptop.")}}",
+        ))
+        return
+    }
+    let req_json = parsed(body) ?? {
+        outbound.push(encode_res_frame(id, 400, "application/json", "{\"message\":\"Invalid stream JSON payload.\"}"))
+        return
+    }
+    let content = text_at(req_json, ["content"])
+    let model = text_at(req_json, ["model"])
+    let system_prompt = text_at(req_json, ["systemPrompt"])
+
+    let sys_file = ""
+    let cmd = std.sys.command(binary)
+    let stdin_payload = ""
+
+    if profile == "claude" {
+        for word in ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"] {
+            std.sys.arg(mut cmd, word)
+        }
+        if model.len() > 0 {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, model)
+        }
+        if system_prompt.len() > 0 {
+            let rand = std.sys.Random.bytes(8) ?? []
+            let hex = bytes_to_hex(rand)
+            sys_file = "/tmp/bwf-cli-sys-${hex}.txt"
+            let _ = std.sys.Fs.write_atomic(sys_file, std.bytes.of_str(system_prompt).view_of()) ?? ()
+            std.sys.arg(mut cmd, "--append-system-prompt-file")
+            std.sys.arg(mut cmd, sys_file)
+        }
+        stdin_payload = content.clone()
+    } else if profile == "codex" {
+        for word in ["exec", "--json", "--skip-git-repo-check"] {
+            std.sys.arg(mut cmd, word)
+        }
+        if model.len() > 0 {
+            std.sys.arg(mut cmd, "-m")
+            std.sys.arg(mut cmd, model)
+        }
+        std.sys.arg(mut cmd, "-")
+        stdin_payload = if system_prompt.len() > 0 {
+            "<system>\n${system_prompt}\n</system>\n\n${content}"
+        } else {
+            content.clone()
+        }
+    } else {
+        let combined = if system_prompt.len() > 0 {
+            "<system>\n${system_prompt}\n</system>\n\n${content}"
+        } else {
+            content.clone()
+        }
+        for word in ["--input-format", "stream-json", "--output-format", "stream-json"] {
+            std.sys.arg(mut cmd, word)
+        }
+        if model.len() > 0 {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, model)
+        }
+        stdin_payload = "{\"event\":\"user\",\"message\":{\"content\":${std.json.encode(combined)}}}\n"
+    }
+
+    let uses_stdin = true
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if uses_stdin { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+    }) ?? {
+        if sys_file.len() > 0 { std.sys.Fs.remove(sys_file) ?? () }
+        outbound.push(encode_res_frame(id, 502, "application/json", "{\"message\":\"Failed to spawn ${binary}.\"}"))
+        return
+    }
+
+    if uses_stdin {
+        let _ = child.write_all(std.bytes.of_str(stdin_payload)) ?? ()
+        child.close_stdin()
+    }
+
+    outbound.push(encode_stream_start(id))
+    outbound.push(encode_stream_chunk(id, ": connected\n\n"))
+    streams.push(ActiveStream {
+        id: id.clone()
+        profile: profile.clone()
+        child: move child
+        line_buf: ""
+        emitted_delta: false
+        emitted_error: false
+        sys_file
+    })
+}
+
+priv fn pump_active_streams(
+    mut streams: Vec<ActiveStream>,
+    mut outbound: Vec<str>,
+) needs { std.sys.Fs, std.sys.Process } {
+    if streams.len() == 0 { return }
+    let kept: Vec<ActiveStream> = []
+    let buf = std.bytes.Bytes.new()
+    for s in move std.mem.take(mut streams) {
+        buf.clear()
+        let read_res: ReadOutcome = try {
+            let n = s.child.read_stdout_within(mut buf, 5_000_000)?
+            if n == 0 { .Eof } else { .Bytes(n) }
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .WouldBlock } else { .Eof }
+        }
+        match read_res {
+            .Bytes(_) => {
+                s.line_buf = "${s.line_buf}${std.text.from_utf8_lossy(buf.view_of())}"
+                loop {
+                    let next_line: Option<str> = try {
+                        let split = std.text.split_once(s.line_buf, "\n")?
+                        let line = split.before.clone()
+                        s.line_buf = split.after.clone()
+                        .Some(line)
+                    } catch {
+                        std.NotFound { .. } => .None
+                    }
+                    let .Some(line) = next_line else { break }
+                    emit_cli_stream_line(s.id.clone(), s.profile.clone(), line, mut s.emitted_delta, mut s.emitted_error, mut outbound)
+                }
+                kept.push(move s)
+            }
+            .WouldBlock => {
+                kept.push(move s)
+            }
+            .Eof | .Err(_) => {
+                if std.text.trim(s.line_buf).len() > 0 {
+                    emit_cli_stream_line(s.id.clone(), s.profile.clone(), s.line_buf.clone(), mut s.emitted_delta, mut s.emitted_error, mut outbound)
+                    s.line_buf = ""
+                }
+                if !s.emitted_delta && !s.emitted_error {
+                    s.emitted_error = true
+                    outbound.push(encode_stream_chunk(
+                        s.id,
+                        sse_error_chunk("${label_for_profile(s.profile)} exited without output. Check that it is signed in on this computer."),
+                    ))
+                }
+                if !s.emitted_error {
+                    outbound.push(encode_stream_chunk(s.id, "event: done\ndata: {}\n\n"))
+                }
+                outbound.push(encode_stream_end(s.id))
+                if s.sys_file.len() > 0 { std.sys.Fs.remove(s.sys_file) ?? () }
+                (move s.child).abort()
+            }
+        }
+    }
+    for s in move kept { streams.push(move s) }
+}
+
+priv fn emit_cli_stream_line(
+    id: str,
+    profile: str,
+    raw_line: str,
+    mut emitted_delta: bool,
+    mut emitted_error: bool,
+    mut outbound: Vec<str>,
+) {
+    if emitted_error { return }
+    let line = std.text.trim(raw_line)
+    if line.len() == 0 { return }
+    if profile == "agy" {
+        let obj = parsed(line) ?? return
+        let evt = text_at(obj, ["event"])
+        if evt == "step_update" {
+            if text_at(obj, ["step_update", "step_type"]) == "agent_response" {
+                let text = text_at(obj, ["step_update", "text_delta"])
+                if text.len() > 0 {
+                    emitted_delta = true
+                    outbound.push(encode_stream_chunk(id, sse_delta_chunk(text)))
+                }
+            }
+            return
+        }
+        if evt == "result" {
+            let status = text_at(obj, ["result", "status"])
+            let err_msg = text_at(obj, ["result", "error"])
+            if (status.len() > 0 && status != "SUCCESS") || err_msg.len() > 0 {
+                let msg = if err_msg.len() > 0 { err_msg } else { "Antigravity CLI failed (${status})." }
+                emitted_error = true
+                outbound.push(encode_stream_chunk(id, sse_error_chunk(msg)))
+                return
+            }
+            if !emitted_delta {
+                let resp = text_at(obj, ["result", "response"])
+                if resp.len() > 0 {
+                    emitted_delta = true
+                    outbound.push(encode_stream_chunk(id, sse_delta_chunk(resp)))
+                }
+            }
+            return
+        }
+        if text_at(obj, ["type"]) == "error" || yes_at(obj, "is_error") {
+            let msg = text_at(obj, ["message"])
+            if msg.len() == 0 { msg = text_at(obj, ["error"]) }
+            if msg.len() == 0 { msg = "Antigravity CLI returned an error." }
+            emitted_error = true
+            outbound.push(encode_stream_chunk(id, sse_error_chunk(msg)))
+        }
+        return
+    }
+    let obj = parsed(line) ?? return
+    if profile == "claude" {
+        let kind = text_at(obj, ["type"])
+        if kind == "stream_event" {
+            let ev_type = text_at(obj, ["event", "type"])
+            let delta_type = text_at(obj, ["event", "delta", "type"])
+            if ev_type == "content_block_delta" && delta_type == "text_delta" {
+                let text = text_at(obj, ["event", "delta", "text"])
+                if text.len() > 0 {
+                    emitted_delta = true
+                    outbound.push(encode_stream_chunk(id, sse_delta_chunk(text)))
+                }
+            }
+            return
+        }
+        if kind == "assistant" {
+            let parts: Vec<str> = []
+            for item in list_at(obj, ["message", "content"]) {
+                if text_at(item, ["type"]) == "text" {
+                    let t = text_at(item, ["text"])
+                    if t.len() > 0 { parts.push(t) }
+                }
+            }
+            let joined = std.text.join(parts, "")
+            let err_field = text_at(obj, ["error"])
+            let is_api_err = yes_at(obj, "isApiErrorMessage") || err_field.len() > 0 || (text_at(obj, ["message", "model"]) == "<synthetic>" && joined.starts_with("API Error:"))
+            if is_api_err {
+                let msg = if joined.len() > 0 { joined } else if err_field.len() > 0 { err_field } else { "Claude Code returned an API error." }
+                emitted_error = true
+                outbound.push(encode_stream_chunk(id, sse_error_chunk(msg)))
+                return
+            }
+            if !emitted_delta && joined.len() > 0 {
+                emitted_delta = true
+                outbound.push(encode_stream_chunk(id, sse_delta_chunk(joined)))
+            }
+            return
+        }
+        if kind == "result" {
+            let is_err = yes_at(obj, "is_error")
+            let res_text = text_at(obj, ["result"])
+            if is_err {
+                let msg = if res_text.len() > 0 { res_text } else { "Claude Code returned an error." }
+                emitted_error = true
+                outbound.push(encode_stream_chunk(id, sse_error_chunk(msg)))
+                return
+            }
+            if !emitted_delta && res_text.len() > 0 {
+                emitted_delta = true
+                outbound.push(encode_stream_chunk(id, sse_delta_chunk(res_text)))
+            }
+        }
+        return
+    }
+    if profile == "codex" {
+        let item_type = text_at(obj, ["item", "type"])
+        if item_type == "agent_message" || item_type == "message" {
+            let text = text_at(obj, ["item", "text"])
+            if text.len() > 0 {
+                emitted_delta = true
+                outbound.push(encode_stream_chunk(id, sse_delta_chunk(text)))
+            }
+            return
+        }
+        if text_at(obj, ["type"]) == "error" {
+            let msg = text_at(obj, ["message"])
+            if msg.len() > 0 {
+                emitted_error = true
+                outbound.push(encode_stream_chunk(id, sse_error_chunk(msg)))
+            }
+            return
+        }
+        if text_at(obj, ["type"]) == "turn.failed" {
+            let msg = text_at(obj, ["error", "message"])
+            if msg.len() == 0 { msg = "Codex turn failed." }
+            emitted_error = true
+            outbound.push(encode_stream_chunk(id, sse_error_chunk(msg)))
+        }
+    }
+}
+
+priv fn cancel_stream(mut streams: Vec<ActiveStream>, id: str) needs { std.sys.Fs, std.sys.Process } {
+    let kept: Vec<ActiveStream> = []
+    for s in move std.mem.take(mut streams) {
+        if s.id == id {
+            if s.sys_file.len() > 0 { std.sys.Fs.remove(s.sys_file) ?? () }
+            (move s.child).abort()
+        } else {
+            kept.push(move s)
+        }
+    }
+    for s in move kept { streams.push(move s) }
+}
+
+priv fn cleanup_streams(move streams: Vec<ActiveStream>) needs { std.sys.Fs, std.sys.Process } {
+    for s in move streams {
+        if s.sys_file.len() > 0 { std.sys.Fs.remove(s.sys_file) ?? () }
+        (move s.child).abort()
+    }
+}
+
+priv fn cleanup_logins(move logins: Vec<ActiveLogin>) needs { std.sys.Process } {
+    for l in move logins {
+        (move l.child).abort()
+    }
+}
+
+priv fn start_local_login(
+    home: str,
+    profile: str,
+    mut logins: Vec<ActiveLogin>,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let bin_name = binary_for_profile(profile)
+    let binary = resolve_cli_binary(home, bin_name)
+    if binary.len() == 0 {
+        return encode_login_result("failed", "", "${label_for_profile(profile)} (${bin_name}) is not installed on this laptop.")
+    }
+    if has_local_auth(home, profile) {
+        return encode_login_result("authenticated", "", "Already signed in on this computer.")
+    }
+
+    // Cancel any previous login session for this profile.
+    let kept: Vec<ActiveLogin> = []
+    for l in move std.mem.take(mut logins) {
+        if l.profile == profile {
+            (move l.child).abort()
+        } else {
+            kept.push(move l)
+        }
+    }
+    for l in move kept { logins.push(move l) }
+
+    // Use `script -q /dev/null` on macOS so interactive CLI login commands get a PTY and flush their URL immediately.
+    let cmd = if std.os.target() is .MacOs {
+        let c = std.sys.command("script")
+        std.sys.arg(mut c, "-q")
+        std.sys.arg(mut c, "/dev/null")
+        std.sys.arg(mut c, binary)
+        c
+    } else {
+        std.sys.command(binary)
+    }
+    if profile == "claude" {
+        std.sys.arg(mut cmd, "auth")
+        std.sys.arg(mut cmd, "login")
+    } else if profile == "agy" {
+        std.sys.arg(mut cmd, "login")
+        std.sys.arg(mut cmd, "--no-browser")
+    } else if profile == "codex" {
+        std.sys.arg(mut cmd, "login")
+        std.sys.arg(mut cmd, "--device-auth")
+    }
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+    }) ?? return encode_login_result("failed", "", "Failed to start ${binary} login.")
+
+    let session = ActiveLogin { profile: profile.clone(), child: move child, output: "" }
+    read_login_output(mut session, 2_500_000_000, true)
+    let cleaned = std.text.trim(session.output)
+    let url = extract_http_url(cleaned)
+    let status = if session.exited {
+        if has_local_auth(home, profile) { "authenticated" } else { "failed" }
+    } else {
+        "pending"
+    }
+    if !session.exited {
+        logins.push(move session)
+    } else {
+        (move session.child).abort()
+    }
+    encode_login_result(status, url, cleaned)
+}
+
+priv fn submit_local_login_input(
+    home: str,
+    profile: str,
+    text: str,
+    mut logins: Vec<ActiveLogin>,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let trimmed = std.text.trim(text)
+    // Loopback OAuth callback replay directly on the user's laptop.
+    if trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:") {
+        let replay = std.sys.command("curl")
+        for word in ["-q", "--silent", "--max-time", "10", trimmed.clone()] {
+            std.sys.arg(mut replay, word)
+        }
+        std.sys.timeout(mut replay, 12_000_000_000)
+        let _ = try { let _ = std.sys.Process.run(replay)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+    }
+
+    let result = ""
+    let kept: Vec<ActiveLogin> = []
+    for l in move std.mem.take(mut logins) {
+        if l.profile == profile {
+            if !trimmed.starts_with("http://127.0.0.1:") && !trimmed.starts_with("http://localhost:") {
+                let _ = l.child.write_all(std.bytes.of_str("${trimmed}\n")) ?? ()
+            }
+            read_login_output(mut l, 3_000_000_000, false)
+            let cleaned = std.text.trim(l.output)
+            let url = extract_http_url(cleaned)
+            let status = if l.exited || has_local_auth(home, profile) {
+                if has_local_auth(home, profile) { "authenticated" } else { "failed" }
+            } else {
+                "pending"
+            }
+            result = encode_login_result(status, url, cleaned)
+            if !l.exited { kept.push(move l) } else { (move l.child).abort() }
+        } else {
+            kept.push(move l)
+        }
+    }
+    for l in move kept { logins.push(move l) }
+    if result.len() > 0 { return result }
+    if has_local_auth(home, profile) {
+        return encode_login_result("authenticated", "", "")
+    }
+    encode_login_result("failed", "", "No active login prompt.")
+}
+
+priv fn poll_local_login(
+    home: str,
+    profile: str,
+    mut logins: Vec<ActiveLogin>,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let result = ""
+    let kept: Vec<ActiveLogin> = []
+    for l in move std.mem.take(mut logins) {
+        if l.profile == profile {
+            read_login_output(mut l, 250_000_000, false)
+            let cleaned = std.text.trim(l.output)
+            let url = extract_http_url(cleaned)
+            let status = if l.exited {
+                if has_local_auth(home, profile) { "authenticated" } else { "failed" }
+            } else {
+                "pending"
+            }
+            result = encode_login_result(status, url, cleaned)
+            if !l.exited { kept.push(move l) } else { (move l.child).abort() }
+        } else {
+            kept.push(move l)
+        }
+    }
+    for l in move kept { logins.push(move l) }
+    if result.len() > 0 { return result }
+    if has_local_auth(home, profile) {
+        return encode_login_result("authenticated", "", "")
+    }
+    encode_login_result("failed", "", "")
+}
+
+priv fn read_login_output(mut session: ActiveLogin, budget_ns: u64, stop_on_url: bool) needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let buf = std.bytes.Bytes.new()
+    while !session.exited && timer.elapsed_ns() < budget_ns {
+        buf.clear()
+        let res: ReadOutcome = try {
+            let n = session.child.read_stdout_within(mut buf, 120_000_000)?
+            if n == 0 { .Eof } else { .Bytes(n) }
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .WouldBlock } else { .Eof }
+        }
+        match res {
+            .Bytes(_) => {
+                session.output = "${session.output}${std.text.from_utf8_lossy(buf.view_of())}"
+                if stop_on_url && extract_http_url(session.output).len() > 0 { break }
+            }
+            .WouldBlock => ()
+            .Eof | .Err(_) => {
+                session.exited = true
+                break
+            }
+        }
+    }
+}
+
+priv fn clear_local_auth(home: str, profile: str) needs { std.sys.Process } {
+    if home.len() == 0 { return }
+    let paths: Vec<str> = match profile {
+        "claude" => ["${home}/.claude", "${home}/.claude.json"]
+        "codex" => ["${home}/.codex"]
+        "agy" => ["${home}/.gemini", "${home}/.config/antigravity"]
+        _ => []
+    }
+    for p in paths {
+        let cmd = std.sys.command("rm")
+        std.sys.arg(mut cmd, "-rf")
+        std.sys.arg(mut cmd, p)
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        let _ = try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+    }
+}
+
+priv fn extract_http_url(text: str) -> str {
+    for raw in text.split(" ") {
+        for piece in raw.split("\n") {
+            let word = std.text.trim(piece)
+            if word.starts_with("https://") || word.starts_with("http://") {
+                return trim_url_punct(word)
+            }
+        }
+    }
+    ""
+}
+
+priv fn trim_url_punct(url: str) -> str {
+    let out = url.clone()
+    while out.len() > 0 {
+        let last = out.byte(out.len() - 1)
+        if last == 41u8 || last == 44u8 || last == 46u8 || last == 34u8 || last == 39u8 || last == 62u8 || last == 13u8 {
+            out = out[..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn encode_login_result(status: str, url: str, output: str) -> str {
+    let url_part = if url.len() > 0 { ",\"url\":${std.json.encode(url)}" } else { "" }
+    "{\"status\":${std.json.encode(status)}${url_part},\"output\":${std.json.encode(output)}}"
+}
+
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        let hi = (b.to_u64() >> 4) & 0xfu64
+        let lo = b.to_u64() & 0xfu64
+        out.push_byte(hex.byte(hi))
+        out.push_byte(hex.byte(lo))
+    }
+    (move out).into_str_lossy()
+}

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+# Redirect AI agents away from direct GitHub pushes/PRs back to Ket + Cloudflare Artifacts
+bun script/ket-push-guard.ts "$1" "$2"
+# Enforce rebase-only history, conventional commits, and Proof: trailers across the pushed range
+bun script/git-hygiene-check.ts range origin/main HEAD
+# Check if bun version matches package.json
+bun -e '
+import { semver } from "bun";
+const pkg = await Bun.file("package.json").json();
+const expectedBunVersion = pkg.packageManager?.split("@")[1];
+if (!expectedBunVersion) {
+  throw new Error("packageManager field not found in root package.json");
+}
+const expectedBunVersionRange = `^${expectedBunVersion}`;
+if (!semver.satisfies(process.versions.bun, expectedBunVersionRange)) {
+  throw new Error(`This script requires bun@${expectedBunVersionRange}, but you are using bun@${process.versions.bun}`);
+}
+if (process.versions.bun !== expectedBunVersion) {
+  console.warn(`Warning: Bun version ${process.versions.bun} differs from expected ${expectedBunVersion}`);
+}
+'
+# CI fails on warn-level anti-slop rules in changed TS files, which `oxlint` in `bun run check` lets through
+bun run lint:changed --committed
+bun run check

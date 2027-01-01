@@ -1,0 +1,51 @@
+/// What the chat of the project and the private chats have in common.
+namespace desktop
+
+/// How wide the parts of a chat get that don't go from edge to edge.
+pub const COLUMN: f32 = 592.0
+
+/// Between the edge of a pane and its messages, so that they start below the icon in the bar.
+pub const TALK_SIDE: f32 = 16.0
+
+pub fn App.readable(s: App, width: f32) -> f32 { width - 2.0 * TALK_SIDE }
+
+/// Holds what is to be pressed in a chat: a question, a wish, or a list of tasks. Its rows end near their words, however wide the
+/// chat is.
+@inline
+pub fn choices(mut v: ui.View<Msg>, key: str, width: f32, body: |mut ui.View<Msg>| -> ()) { v.col(key, ui.Box { w: .Fixed(std.f32.min(width, COLUMN)) }) { v => body(mut v) } }
+
+/// Messages from one edge of a pane to the other.
+@inline
+pub fn conversation(mut v: ui.View<Msg>, s: App, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col("messages", ui.Box { pad: insets(TALK_SIDE, 16.0, TALK_SIDE, 16.0) }) { v =>
+        v.col("column", ui.Box { w: .Fixed(s.readable(width)), gap: s.tuned(.Between) }) { v => body(mut v) }
+    }
+}
+
+pub fn sent_key(ix: u64) -> str { "sent ${ix}" }
+
+pub fn reply_key(turn: u64) -> str { "reply ${turn}" }
+
+pub fn your_message(mut v: ui.View<Msg>, s: App, key: str, text: str, width: f32) {
+    let look = s.look.own
+    let tools: Vec<seven.Tool> = if text.len() > 0 { [seven.Tool { icon: .Copy, label: i18n.t(s.locale, .CommonCopy) }] } else { [] }
+    seven.with_toolbar(mut v, look, key, tools, { _ => .Copy(text.clone()) }) { v =>
+        seven.message(mut v, look, look.page, "m", seven.Author { name: s.me(), face: s.face(s.me()) }, "") { v =>
+            seven.selectable_prose(mut v, look, look.page, "text", [seven.plain(text.clone())], .Message, look.page.ink, width) { move act => .Code(move act) }
+        }
+    }
+}
+
+/// What the person sent in the open room, as far as it is near what is seen.
+pub fn sent(mut v: ui.View<Msg>, s: App, width: f32) {
+    let room = s.room()
+    let between = s.tuned(.Between)
+    let newest = s.newest_reply()
+    if s.main.reel.above > 0.0 { gap(mut v, "earlier", s.main.reel.above - between) }
+    for i in s.main.reel.first..std.num.min(s.main.reel.end, s.sent.len()) {
+        if s.sent[i].place != room { continue }
+        your_message(mut v, s, sent_key(i), s.sent[i].text, width)
+        if s.sent[i].reply is .Some(reply) { bot_answer(mut v, s, reply, newest == .Some(i), width) }
+    }
+    if s.main.reel.below > 0.0 { gap(mut v, "later", s.main.reel.below - between) }
+}

@@ -1,0 +1,199 @@
+namespace voice.client.dave_native
+
+// ============================================================================
+// Audited libsodium Native Implementation of voice.dave.Crypto
+// ============================================================================
+
+/// Native `DaveCrypto` service backed by audited `libsodium` FFI primitives:
+/// SHA-256, RFC 5869 HKDF-SHA256, X25519 Curve25519 DH, Ed25519 signatures,
+/// and IETF ChaCha20-Poly1305 AEAD.
+pub layer NativeDaveCrypto(): voice.dave.Crypto needs { voice.client.ffi.VoiceNativeFfi } {
+    fn sha256(data: [u8]) -> [u8; 32] {
+        voice.client.ffi.sha256(data)
+    }
+
+    fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] {
+        voice.client.ffi.hkdf_sha256_extract(salt, ikm)
+    }
+
+    fn hkdf_expand(prk: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { voice.dave.DaveError } {
+        try {
+            voice.client.ffi.hkdf_sha256_expand(prk, info, out_len)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.KeyDerivationFailed
+        }
+    }
+
+    fn x25519_base(secret: [u8]) -> [u8; 32] fails { voice.dave.DaveError } {
+        try {
+            voice.client.ffi.x25519_base(secret)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.DhFailed
+        }
+    }
+
+    fn x25519_dh(secret: [u8], peer_public: [u8]) -> [u8; 32] fails { voice.dave.DaveError } {
+        try {
+            voice.client.ffi.x25519_dh(secret, peer_public)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.DhFailed
+        }
+    }
+
+    fn ed25519_keypair_from_seed(seed: [u8]) -> voice.dave.Ed25519Keypair fails { voice.dave.DaveError } {
+        try {
+            voice.client.ffi.ed25519_keypair_from_seed(seed)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.KeyDerivationFailed
+        }
+    }
+
+    fn ed25519_sign(secret_key: [u8], message: [u8]) -> [u8; 64] fails { voice.dave.DaveError } {
+        try {
+            voice.client.ffi.ed25519_sign(secret_key, message)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.InvalidSignature
+        }
+    }
+
+    fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) -> bool {
+        voice.client.ffi.ed25519_verify(public_key, message, signature)
+    }
+
+    fn aead_encrypt(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plaintext: [u8],
+    ) -> voice.dave.Sealed fails { voice.dave.DaveError } {
+        let sealed = try {
+            voice.client.ffi.aead_encrypt_ietf(key, nonce, aad, plaintext)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            voice.client.ffi.FfiError.InvalidNonceLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidNonceLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.DecryptFailed
+        }
+        voice.dave.Sealed {
+            ciphertext: move sealed.ciphertext,
+            auth_tag: sealed.auth_tag,
+        }
+    }
+
+    fn aead_decrypt(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        ciphertext: [u8],
+        auth_tag: [u8],
+    ) -> Vec<u8> fails { voice.dave.DaveError } {
+        try {
+            voice.client.ffi.aead_decrypt_ietf(key, nonce, aad, ciphertext, auth_tag)?
+        } catch {
+            voice.client.ffi.FfiError.InvalidKeyLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidKeyLen { got, expected }
+            }
+            voice.client.ffi.FfiError.InvalidNonceLen { got, expected } => {
+                fail voice.dave.DaveError.InvalidNonceLen { got, expected }
+            }
+            _ => fail voice.dave.DaveError.DecryptFailed
+        }
+    }
+}
+
+// ============================================================================
+// Socket & Output Helpers for DAVE MLS Loopback Verification
+// ============================================================================
+
+priv fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+priv fn close_socket_logged(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } {
+    try {
+        std.sys.Net.close(move fd)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("warn: socket close failed: $path")
+        }
+    }
+}
+
+priv fn bind_loopback_udp() -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    errdefer {
+        close_socket_logged(move fd)
+    }
+    let loopback = std.sys.Ipv4Addr { addr: 0x7F000001u32 }
+    std.sys.Net.bind(fd, std.sys.SocketAddr.V4 { ip: loopback, port: 0u16 })?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    (move fd, std.sys.SocketAddr.V4 { ip: loopback, port })
+}
+
+priv fn try_recv_datagram(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    buf.clear()
+    try {
+        let info = std.sys.Net.recv_from(fd, mut buf, 2048u64)?
+        info.len > 0u64
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false,
+        err => fail err,
+    }
+}
+
+priv fn generate_tone_frame(start_sample: u64, freq_hz: f64, amplitude: f64) -> Vec<i16> {
+    let n = voice.client.FRAME_SAMPLES.to_u64()
+    let out: Vec<i16> = Vec.with_capacity<i16>(n)
+    let sr = voice.client.SAMPLE_RATE.to_f64()
+    for i in 0..n {
+        let t = (start_sample + i).to_f64() / sr
+        let v = std.f64.sin(std.f64.TAU * freq_hz * t) * amplitude
+        let clamped = std.f64.clamp(std.f64.round(v), -32768.0f64, 32767.0f64)
+        out.push(clamped.to_i64().to_i16())
+    }
+    out
+}
+
+priv fn compute_shannon_entropy(histogram: [u64; 256], total_bytes: u64) -> f64 {
+    if total_bytes == 0u64 {
+        return 0.0f64
+    }
+    let denom = total_bytes.to_f64()
+    let ent: f64 = 0.0f64
+    for i in 0..256u64 {
+        let c = histogram[i]
+        if c > 0u64 {
+            let p = c.to_f64() / denom
+            ent = ent - p * (std.f64.log10(p) / std.f64.log10(2.0f64))
+        }
+    }
+    ent
+}
+
+priv struct DelayedUdp {
+    deliver_at_ms: u64
+    datagram: Vec<u8>
+}

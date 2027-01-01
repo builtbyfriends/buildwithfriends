@@ -1,0 +1,676 @@
+/// The issues of a space: what the person does with them, on their page, in a project's tab and on the page of one issue.
+namespace desktop
+
+pub const ISSUES_PLACE: str = "Issues"
+/// The page of one issue. Its id follows.
+priv const ISSUE_PAGE: str = "issue/"
+/// In place of an id, for the issue that isn't made yet.
+pub const DRAFT: str = "draft"
+
+/// How long after the last letter a title or a description is saved.
+priv const SAVE_AFTER: i64 = 600
+/// How many cards a column draws at first, and how many more when the person gets near its end.
+pub const CARDS_AT_ONCE: u64 = 40
+
+pub enum IssueMenu {
+    None
+    /// What to filter by, or with a property its values.
+    Filter(Option<IssueProp>)
+    /// How the filter at this place compares.
+    Op(u64)
+    Display
+    Group
+    Order
+    /// Changes this property of `targets`.
+    Set(IssueProp)
+    /// Takes a label away from them.
+    Unlabel
+    /// Everything that can be done with `targets`.
+    About
+    /// What can be done with a column.
+    Lane(str)
+}
+
+/// Where a menu hangs.
+@derive(Eq)
+pub enum MenuFrom {
+    Tool(str)
+    Chip(u64)
+    /// A part of a row or a card. Without an id it is the one that the keyboard is on.
+    Row { id: str, part: str }
+    Head(str)
+    /// The panel or the pills of an open issue, or of the one that is being made.
+    Prop(IssueProp)
+    Bulk(str)
+    Point { x: f32, y: f32 }
+    /// Where the last one was.
+    Same
+}
+
+@derive(Copy, Eq)
+pub enum Composer { Closed, Small, Full }
+
+/// Where the cards go that are held.
+@derive(Eq)
+pub struct DropSpot {
+    lane: str
+    /// The place among the other cards of the column. The board says nothing about it for a hidden column or a computed order.
+    at: Option<u64> = .None
+    line: ui.Rect = ui.Rect.zero()
+}
+
+pub struct IssueDrag {
+    id: str
+    from: str
+    ids: Vec<str>
+    x: f32
+    y: f32
+    /// Where on the card it is held.
+    grip_x: f32
+    grip_y: f32
+    moving: bool = false
+    dropped: bool = false
+    spot: Option<DropSpot> = .None
+}
+
+/// Someone else wrote in the same text while the person did.
+pub struct IssueClash { mine: IssueChange, title: bool }
+
+/// The page of the issue that is open.
+pub struct IssueDoc {
+    id: str = ""
+    title: ui.TextField = ui.TextField {}
+    body: ui.TextField = ui.TextField {}
+    /// The description is a field, and not what it looks like.
+    writes: bool = false
+    /// The keyboard has got to it.
+    holds: bool = false
+    title_new: bool = false
+    body_new: bool = false
+    /// What the issue said when the person began to write, so that nobody else's words are written over.
+    title_was: str = ""
+    body_was: str = ""
+    /// When they are saved, or 0.
+    due: i64 = 0
+    comment: ui.TextField = ui.TextField {}
+    /// The comment that is being written has to come in sight.
+    shows: bool = false
+    /// The name of a sub-issue that is being made.
+    sub: Option<ui.TextField> = .None
+    /// A comment that the person changes.
+    edits: str = ""
+    edited: ui.TextField = ui.TextField {}
+    clash: Option<IssueClash> = .None
+}
+
+/// What the button in a notice does.
+pub enum IssueOffer { None, Undo, Again(Vec<IssueChange>) }
+
+/// The search above the issues: closed, being typed in, or done, so that its words stay and the keyboard is with the issues.
+@derive(Copy)
+pub enum Finding { Off, Typing, Kept }
+
+pub struct IssuesPage {
+    /// The comments that aren't sent yet: the issue and the text.
+    unsaid: Vec<(str, str)> = []
+    views: Vec<IssuesViewState> = []
+    /// What the open view shows, and how many canceled issues it leaves out.
+    lanes: Vec<IssueLane> = []
+    /// What the lanes were laid out for. `.None` before the first time.
+    laid: Option<str> = .None
+    left_out: u64 = 0
+    /// The view that an open issue came from.
+    from: str = ""
+    find: ui.TextField = ui.TextField {}
+    finding: Finding = .Off
+    menu: IssueMenu = .None
+    menu_from: MenuFrom = .Same
+    near: ui.Rect = ui.Rect.zero()
+    query: ui.TextField = ui.TextField {}
+    at: u64 = 0
+    at_moved: bool = false
+    targets: Vec<str> = []
+    /// How far the list is scrolled and how high it is, and how far the board is to the right.
+    top: f32 = 0.0
+    tall: f32 = 800.0
+    across: f32 = 0.0
+    /// Where the list or the board is in the window.
+    area: ui.Rect = ui.Rect.zero()
+    /// Columns that show more cards than at first.
+    more: Vec<(str, u64)> = []
+    /// Brings the issue that the keyboard is on into sight.
+    seek: bool = false
+    /// The issue whose "+2" the pointer is on, and where that is.
+    more_labels: Option<(str, ui.Rect)> = .None
+    /// Where the pointer was when a key moved to another issue. It doesn't take the place back until it moves.
+    pointer_x: f32 = 0.0
+    pointer_y: f32 = 0.0
+    keyed: bool = false
+    drag: Option<IssueDrag> = .None
+    doc: IssueDoc = IssueDoc {}
+    /// The panel with the properties next to an issue.
+    inspector: bool = true
+    composer: Composer = .Closed
+    draft: Issue = Issue { id: "", title: "" }
+    draft_title: ui.TextField = ui.TextField {}
+    draft_body: ui.TextField = ui.TextField {}
+    /// Asks whether to keep what is written.
+    leaving: bool = false
+    /// The composer stays open for the next one.
+    many: bool = false
+    offer: IssueOffer = .None
+    /// Asks before these are deleted for good.
+    deleting: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum IssueText { Title, Body, Comment, Edited, DraftTitle, DraftBody }
+
+pub enum IssuesAct {
+    Layout
+    Board(bool)
+    Menu(IssueMenu, MenuFrom)
+    Shut
+    Query(ui.FieldChange)
+    At(u64)
+    Pick(u64)
+    Find(bool)
+    /// The words are right: the keyboard goes from the field to the first issue that has them.
+    Found
+    Search(ui.FieldChange)
+    Group(IssueProp)
+    Order(IssueOrder)
+    Flip(IssueSwitch)
+    Reset
+    Retry
+    Filter(IssueProp, str)
+    SetOp(u64, FilterOp)
+    Unfilter(u64)
+    UnfilterLast
+    ClearFilters
+    Set(IssueProp, str)
+    Unlabel(str)
+    NewLabel(str)
+    /// Opens a menu for these issues.
+    About(str, IssueMenu, MenuFrom)
+    Point { id: str, lane: str, x: f32, y: f32 }
+    Step(i64, bool)
+    Side(i64)
+    Check(str)
+    CheckTo(str)
+    CheckHere(bool)
+    CheckAll
+    CheckLane(str)
+    Uncheck
+    Open(str)
+    OpenHere
+    OpenThread(str)
+    /// The next issue of the view, on the page of one.
+    Turn(i64)
+    Close
+    Fold(str)
+    Hide(str)
+    Unhide(str)
+    Across(f32)
+    Drag(ui.DragEvent, str, str)
+    /// Puts the cards back where they were.
+    LetGo
+    Nudge(i64)
+    Shift(i64)
+    Cancel
+    Archive
+    Delete
+    DeleteNow(bool)
+    CopyKey(str)
+    CopyBranch(str)
+    Undo
+    Offer
+    Write(IssueText, seven.LinesEdit)
+    WriteBody(bool)
+    Tick(u64)
+    Mine(bool)
+    Sub(bool)
+    SubName(ui.FieldChange)
+    MakeSub
+    Say
+    EditComment(str)
+    SaveComment
+    DropComment(str)
+    Inspector
+    /// Starts an issue, in this group.
+    New(str)
+    /// Starts one under this issue.
+    NewSub(str)
+    Expand
+    Leave
+    /// Goes on writing.
+    Stay
+    KeepDraft
+    Discard
+    Many
+    Make(bool)
+    Nothing
+}
+
+// -- Where the person is ----------------------------------------------------------------------
+
+pub fn issue_place(id: str) -> str { "${ISSUE_PAGE}${id}" }
+
+pub fn is_issue_place(place: str) -> bool { place.starts_with(ISSUE_PAGE) && place.len() > ISSUE_PAGE.len() }
+
+pub fn App.has_issues(s: App) -> bool { s.has_changes() }
+
+/// The issue whose page is open.
+pub fn App.open_issue(s: App) -> str { if is_issue_place(s.place) { s.place[ISSUE_PAGE.len()..].clone() } else { "" } }
+
+pub fn App.issues_tab(s: App) -> bool { is_project_place(s.place) && s.has_panes() && s.panes.shows("issues") }
+
+/// A list or a board is on the page.
+pub fn App.sees_issues(s: App) -> bool { s.has_issues() && !(s.board.composer is .Full) && (s.place == ISSUES_PLACE || s.issues_tab()) }
+
+/// The project whose issues the page is about, or nothing for all.
+pub fn App.issue_scope(s: App) -> str {
+    if s.place == ISSUES_PLACE { return "" }
+    if is_issue_place(s.place) { return s.board.from.clone() }
+    if is_project_place(s.place) && s.active_project() is .Some(p) { p.id } else { "" }
+}
+
+pub fn App.issue_view(s: App) -> IssuesViewState {
+    let scope = s.issue_scope()
+    if s.board.views.find_index({ x => x.scope == scope }) is .Some(at) { s.board.views[at].clone() } else { IssuesViewState { scope } }
+}
+
+/// Where the open view is kept.
+fn App.view_at(mut s: App) -> u64 {
+    let scope = s.issue_scope()
+    if s.board.views.find_index({ x => x.scope == scope }) is .Some(at) { return at }
+    s.board.views.push(IssuesViewState { scope })
+    s.board.views.len() - 1
+}
+
+/// Computes what the open view shows. Call it after everything that can change that.
+pub fn App.lay_issues(mut s: App) {
+    if !s.has_issues() || !(s.sees_issues() || is_issue_place(s.place)) { return }
+    let view = s.issue_view()
+    let me = s.multiplayer.view.user_id.clone()
+    let people: Vec<str> = if me.len() > 0 { [me.clone()] } else { [] }
+    for x in s.multiplayer.view.people { if x.userID != me { people.push(x.userID.clone()) } }
+    let (lanes, left) = s.issues.lanes(view, std.text.lower(std.text.trim(s.board.find.value)), people, [x.id.clone() for x in s.server_projects])
+    s.board.lanes = lanes
+    s.board.laid = .Some(s.issue_scope())
+    s.board.left_out = left
+}
+
+/// The ids that show, from the top, with their group.
+pub fn App.issues_in_order(s: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for lane in s.board.lanes {
+        if lane.hidden || lane.folded { continue }
+        for at in lane.rows { if at < s.issues.all.len() { out.push((s.issues.all[at].id.clone(), lane.key.clone())) } }
+    }
+    out
+}
+
+/// What a key or a button of the bar changes: the picked issues, or the one that the keyboard is on.
+pub fn App.issue_targets(s: App) -> Vec<str> {
+    if !(s.board.composer is .Closed) { return [DRAFT] }
+    let open = s.open_issue()
+    if open.len() > 0 { return [open] }
+    let view = s.issue_view()
+    let picked = [x.clone() for x in view.picked if s.issues.find(x) is .Some(_)]
+    if picked.len() > 0 { return picked }
+    if s.issues.find(view.here) is .Some(_) { [view.here.clone()] } else { [] }
+}
+
+/// The issue itself, or the one that is being made.
+pub fn App.issue_of(s: App, id: str) -> Option<Issue> { if id == DRAFT { .Some(s.board.draft.clone()) } else { s.issues.issue(id) } }
+
+/// Who wrote this. A bot is named by its model, or by its work where the servers didn't say which model it had.
+pub fn App.comment_author(s: App, x: IssueComment) -> seven.Author {
+    if x.by_agent {
+        if x.author_name.len() == 0 && x.author_id == "coordinator" { return seven.Author { name: "Coordinator", face: s.look.service_bot("Coordinator"), bot: true } }
+        return seven.Author { bot: true, ..s.model_author(x.author_name, "") }
+    }
+    let name = if x.author_name.len() > 0 { x.author_name.clone() } else { s.person_name(x.author_id) }
+    let face = s.face(name)
+    seven.Author { name, face }
+}
+
+pub fn App.person_name(s: App, id: str) -> str {
+    let people = s.multiplayer.view.people
+    if id == s.multiplayer.view.user_id { return s.me() }
+    if people.find_index({ x => x.userID == id }) is .Some(at) { people[at].name.clone() } else { i18n.t(s.locale, .IssuesPersonSomeone) }
+}
+
+pub fn App.project_of(s: App, id: str) -> Option<(ProjectInfo, seven.Hue)> {
+    let hues: [seven.Hue; 6] = [.Green, .Blue, .Magenta, .Orange, .Cyan, .Yellow]
+    let at = s.server_projects.find_index({ x => x.id == id })?
+    .Some((s.server_projects[at].clone(), hues[at % 6]))
+}
+
+/// Something of the issues lies over the page.
+pub fn App.issues_cover(s: App) -> bool { !(s.board.menu is .None) || s.board.composer is .Small || s.board.leaving || s.board.deleting.len() > 0 || s.board.drag is .Some(drag) && drag.moving }
+
+/// An issue waits for this person.
+pub fn App.issues_need_me(s: App) -> bool {
+    let me = s.multiplayer.view.user_id
+    me.len() > 0 && s.issues.all.any({ x => x.status is .NeedsYou && x.assignee_id == me && x.archived_at == 0 })
+}
+
+// -- What comes from the server ---------------------------------------------------------------
+
+pub fn App.hear_issues(mut s: App, incoming: SharedView) {
+    let me = incoming.user_id.clone()
+    let any = false
+    if incoming.issues is .Some(news) && news.tenant == s.active_space_id {
+        if s.issues.tenant != news.tenant { s.issues = IssuesStore { tenant: news.tenant.clone() } }
+        s.issues.hear(news, me, s.now)
+        any = true
+    }
+    if incoming.issue_detail is .Some(news) && news.tenant == s.active_space_id {
+        s.issues.hear_detail(news)
+        any = true
+    }
+    if incoming.issue_stats.len() > 0 { s.issues.stats = incoming.issue_stats.clone() }
+    s.issues.trouble = incoming.issues_trouble.clone()
+    if any { s.issues_changed() }
+}
+
+/// After the store is another: what shows, and what an open page writes.
+fn App.issues_changed(mut s: App) {
+    if s.issues.loaded && s.workspace.loaded_project_id.len() > 0 {
+        let project = s.workspace.loaded_project_id.clone()
+        s.workspace.issues = [x.clone() for x in s.issues.all if x.project_id == project && x.archived_at == 0]
+    }
+    s.lay_issues()
+    s.read_issue()
+}
+
+/// Takes what the open issue says into the fields that the person isn't writing in.
+fn App.read_issue(mut s: App) {
+    let id = s.open_issue()
+    if id.len() == 0 { return }
+    let .Some(issue) = s.issues.issue(id) else { return }
+    if s.board.doc.id != id {
+        s.board.doc = IssueDoc { id: id.clone() }
+        seven.set_lines(mut s.board.doc.title, issue.title)
+        seven.set_lines(mut s.board.doc.body, issue.description)
+        return
+    }
+    if !s.board.doc.title_new && seven.lines_text(s.board.doc.title) != issue.title { seven.set_lines(mut s.board.doc.title, issue.title) }
+    if !s.board.doc.body_new && seven.lines_text(s.board.doc.body) != issue.description { seven.set_lines(mut s.board.doc.body, issue.description) }
+}
+
+/// The space is closed. What the person chose to look at stays, and so does what they began to write.
+/// Its project, labels and assignee are of that space, so they stay only when none was open yet, which is when the app starts.
+pub fn App.leave_issues(mut s: App) {
+    let draft = s.kept_draft()
+    if s.issues.loaded && draft is .Some(x) { draft = .Some(Issue { id: "", title: x.title.clone(), description: x.description.clone(), status: x.status, priority: x.priority }) }
+    s.issues = IssuesStore {}
+    let views = [IssuesViewState { picked: [], here: "", anchor: "", ..x.clone() } for x in s.board.views]
+    s.board = IssuesPage { views, inspector: s.board.inspector, many: s.board.many }
+    s.restore_draft(move draft)
+    s.past.retain({ x => !is_issue_place(x) })
+}
+
+/// The window's loop calls this on every turn. True when something looks different now.
+pub fn App.follow_issues(mut s: App) -> bool {
+    if s.board.doc.due > 0 && s.now >= s.board.doc.due { s.save_issue() }
+    let fresh = s.issues.touched.len()
+    if fresh > 0 { s.issues.touched.retain({ x => x.1 > s.now }) }
+    if !s.has_issues() { return false }
+    let open = s.open_issue()
+    if s.issues.detail_of != open && !open.starts_with(UNSENT) {
+        s.issues.detail_of = open.clone()
+        s.issues.comments = []
+        s.issues.detail_loaded = false
+        s.command("issue_open", open)
+    }
+    s.send_issues()
+    s.issues.touched.len() != fresh
+}
+
+/// Sends what is first in the queue, when nothing is on its way.
+fn App.send_issues(mut s: App) {
+    if s.issues.asked > 0 || s.issues.queue.len() == 0 { return }
+    let tokens = s.tokens()
+    if tokens.access_token.len() == 0 { return }
+    s.gateway_turn += 1
+    s.issues.asked = s.gateway_turn
+    s.gateway_asks.push(.ChangeIssues { turn: s.gateway_turn, tokens, tenant_id: s.active_space_id.clone(), op: s.issues.queue[0].clone() })
+}
+
+pub fn App.issue_answered(mut s: App, answer: IssueAnswer, tokens: Tokens) {
+    match s.issues.answered(answer) {
+        .None => ()
+        .Made { old, new } => s.rename_issue(old, new)
+        .LabelMade { old, new } => {
+            for i in 0..s.board.views.len() {
+                s.board.views[i].filters = [IssueFilter { values: [renamed(y, old, new) for y in x.values], ..x.clone() } for x in s.board.views[i].filters]
+            }
+            s.board.draft.label_ids = [renamed(x, old, new) for x in s.board.draft.label_ids]
+        }
+        .Taken { key, lost } => {
+            let open = s.open_issue()
+            let words = lost.find_index({ x => x.id == open && (x.title is .Some(_) || x.description is .Some(_)) })
+            if words is .Some(at) {
+                // Someone changed something else, such as the status, so both changes can stand.
+                if !s.others_wrote(lost[at]) { let _ = s.issues.change([lost[at].clone()], s.now, true) } else { s.ask_whose(lost[at].clone()) }
+            } else {
+                s.say_later(i18n.fmt(s.locale, .IssuesNoticeConflict, [("target", if key.len() > 0 { key } else { i18n.t(s.locale, .IssuesThisIssue) })]))
+                if lost.len() > 0 { s.board.offer = .Again(lost) }
+            }
+        }
+        .Failed(error) => {
+            if error.status == 401 && tokens.access_token == s.multiplayer.tokens.access_token || error.status == 403 { s.command("refresh", "") }
+            s.command("issues_refresh", "")
+            s.say_later(if error.fault is .Offline { i18n.t(s.locale, .IssuesNoticeOffline) } else if error.status == 403 { i18n.t(s.locale, .IssuesNoticeForbidden) } else { gateway_words(error, s.locale) })
+        }
+    }
+    s.issues_changed()
+    s.send_issues()
+}
+
+/// An issue that was just made has its real id now.
+priv fn App.rename_issue(mut s: App, old: str, new: str) {
+    s.board.views = [IssuesViewState { picked: [renamed(y, old, new) for y in x.picked], here: renamed(x.here, old, new), anchor: renamed(x.anchor, old, new), ..x.clone() } for x in s.board.views]
+    s.board.targets = [renamed(x, old, new) for x in s.board.targets]
+    s.board.doc.id = renamed(s.board.doc.id, old, new)
+    s.board.draft.parent_id = renamed(s.board.draft.parent_id, old, new)
+    let (was, now) = (issue_place(old), issue_place(new))
+    s.place = renamed(s.place, was, now)
+    s.past = [renamed(x, was, now) for x in s.past]
+}
+
+// -- What the person changes ------------------------------------------------------------------
+
+/// Changes issues at once, and sends that. It can be taken back.
+pub fn App.change_issues(mut s: App, changes: Vec<IssueChange>) {
+    if s.issues.change(changes, s.now) == 0 { return }
+    s.issues_changed()
+    s.send_issues()
+}
+
+pub fn App.create_issue(mut s: App, move issue: Issue) -> str {
+    let prefix = if s.project_of(issue.project_id) is .Some((project, _)) { project.slug } else { "" }
+    let id = s.issues.create(move issue, prefix, s.now)
+    s.issues_changed()
+    s.send_issues()
+    id
+}
+
+/// Saves the title and the description that the person wrote.
+pub fn App.save_issue(mut s: App) {
+    let doc = s.board.doc.clone()
+    s.board.doc.due = 0
+    if doc.id.len() == 0 || !(doc.title_new || doc.body_new) { return }
+    let change = IssueChange { id: doc.id.clone() }
+    let title = std.text.trim(std.text.replace(seven.lines_text(doc.title), "\n", " "))
+    // An issue always has a title.
+    if doc.title_new && title.len() > 0 { change.title = .Some(title) }
+    if doc.body_new { change.description = .Some(seven.lines_text(doc.body)) }
+    s.board.doc.title_new = false
+    s.board.doc.body_new = false
+    if s.others_wrote(change) { return s.ask_whose(change) }
+    let _ = s.issues.change([change], s.now, true)
+    // The fields keep what is being written, and only what shows elsewhere is read again.
+    s.lay_issues()
+    s.send_issues()
+}
+
+/// True when the text that this change replaces isn't the one that the person began with.
+priv fn App.others_wrote(s: App, change: IssueChange) -> bool {
+    let .Some(issue) = s.issues.issue(change.id) else { return false }
+    if change.title is .Some(mine) && issue.title != s.board.doc.title_was && issue.title != mine { return true }
+    change.description is .Some(mine) && issue.description != s.board.doc.body_was && issue.description != mine
+}
+
+/// Shows what the other person wrote, and keeps the person's own words until they choose.
+priv fn App.ask_whose(mut s: App, move mine: IssueChange) {
+    let title = mine.title is .Some(_)
+    s.board.doc.clash = .Some(IssueClash { mine: move mine, title })
+    s.board.doc.title_new = false
+    s.board.doc.body_new = false
+    s.board.doc.due = 0
+    s.read_issue()
+}
+
+fn App.set_issues(mut s: App, targets: Vec<str>, prop: IssueProp, value: str) {
+    if targets.len() == 1 && targets[0] == DRAFT {
+        if prop is .Labels {
+            let own = s.board.draft.label_ids.clone()
+            s.board.draft.label_ids = if has(own, value) { [x.clone() for x in own if x != value] } else { s.issues.with_label(own, value) }
+        } else { s.board.draft.take_value(prop, value) }
+        return
+    }
+    let all_have = targets.all({ x => s.issues.issue(x) is .Some(issue) && has(issue.label_ids, value) })
+    let changes: Vec<IssueChange> = []
+    for id in targets {
+        let .Some(issue) = s.issues.issue(id) else { continue }
+        let next = issue.clone()
+        if prop is .Labels { next.label_ids = if all_have { [x.clone() for x in issue.label_ids if x != value] } else if has(issue.label_ids, value) { issue.label_ids.clone() } else { s.issues.with_label(issue.label_ids, value) } } else { next.take_value(prop, value) }
+        changes.push(property_change(next, prop))
+    }
+    s.change_shown(changes, targets)
+}
+
+priv fn property_change(issue: Issue, prop: IssueProp) -> IssueChange {
+    let change = IssueChange { id: issue.id.clone() }
+    match prop {
+        .Status => change.status = .Some(issue.status)
+        .Priority => change.priority = .Some(issue.priority)
+        .Assignee => change.assignee_id = .Some(issue.assignee_id.clone())
+        .Labels => change.label_ids = .Some(issue.label_ids.clone())
+        .Project => change.project_id = .Some(issue.project_id.clone())
+        .Nothing => ()
+    }
+    change
+}
+
+/// Changes issues, and says so when the view doesn't show them any more or when it was more than one.
+fn App.change_shown(mut s: App, changes: Vec<IssueChange>, ids: Vec<str>) {
+    let before = s.issues.rev
+    s.change_issues(changes)
+    if s.issues.rev == before { return }
+    let gone = if s.sees_issues() { [x.clone() for x in ids if !s.in_view(x)] } else { [] }
+    if gone.len() > 0 {
+        s.offer_undo(if gone.len() == 1 { i18n.fmt(s.locale, .IssuesNoticeHiddenOne, [("issue", s.issue_name(gone[0]))]) } else { i18n.plural(s.locale, .IssuesNoticeHiddenMany, gone.len()) })
+        let at = s.view_at()
+        s.board.views[at].picked.retain({ x => !has(gone, x) })
+    } else if ids.len() > 1 { s.offer_undo(i18n.plural(s.locale, .IssuesNoticeChanged, ids.len())) }
+}
+
+fn App.in_view(s: App, id: str) -> bool {
+    let .Some(at) = s.issues.find(id) else { return false }
+    s.board.lanes.any({ x => !x.hidden && x.rows.any({ y => y == at }) })
+}
+
+/// Its key, or its title until the server gives it one.
+fn App.issue_name(s: App, id: str) -> str { if s.issues.issue(id) is .Some(x) { if x.key.len() > 0 { x.key } else { "“${x.title}”" } } else { i18n.t(s.locale, .IssuesIt) } }
+
+fn App.offer_undo(mut s: App, move text: str) {
+    s.say_later(move text)
+    s.board.offer = .Undo
+}
+
+priv fn issue_status_name(loc: i18n.Locale, status: IssueStatus) -> str {
+    match status {
+        .Queued => i18n.t(loc, .IssuesStatusQueued)
+        .Working => i18n.t(loc, .IssuesStatusWorking)
+        .NeedsYou => i18n.t(loc, .IssuesStatusNeedsYou)
+        .Blocked => i18n.t(loc, .IssuesStatusBlocked)
+        .Done => i18n.t(loc, .IssuesStatusDone)
+        .Canceled => i18n.t(loc, .IssuesStatusCanceled)
+    }
+}
+
+pub fn App.lane_name(s: App, prop: IssueProp, key: str) -> str {
+    let loc = s.locale
+    match prop {
+        .Status => if issue_status(key) is .Some(x) { issue_status_name(loc, x) } else { key.clone() }
+        .Priority => match key {
+            "1" => i18n.t(loc, .IssuesPriorityUrgent)
+            "2" => i18n.t(loc, .IssuesPriorityHigh)
+            "3" => i18n.t(loc, .IssuesPriorityMedium)
+            "4" => i18n.t(loc, .IssuesPriorityLow)
+            _ => i18n.t(loc, .IssuesPriorityNone)
+        }
+        .Assignee => if key == NO_ONE || key.len() == 0 { i18n.t(loc, .IssuesLaneNoAssignee) } else { s.person_name(key) }
+        .Project => if s.project_of(key) is .Some((x, _)) { x.name } else { i18n.t(loc, .IssuesLaneNoProject) }
+        .Labels => if key.starts_with("g:") { if s.issues.group(key[2..]) is .Some(x) { x.name } else { i18n.t(loc, .IssuesPropLabels) } } else if s.issues.label(key) is .Some(x) { x.name } else { i18n.t(loc, .IssuesLaneNoLabel) }
+        .Nothing => i18n.t(loc, .IssuesLaneAll)
+    }
+}
+
+/// Moves issues to a group, and with `at` to that place among the others there.
+fn App.move_issues(mut s: App, ids: Vec<str>, from: str, lane: str, at: Option<u64>) {
+    let view = s.issue_view()
+    let .Some(to) = s.board.lanes.find_index({ x => x.key == lane }) else { return s.move_out(ids, view.group, lane) }
+    let moved = [x.clone() for x in ids if s.issues.find(x) is .Some(_)]
+    let keys: Vec<str> = []
+    if at is .Some(place) && view.order is .Manual {
+        let others = [s.issues.all[x].sort_order.clone() for x in s.board.lanes[to].rows if !has(moved, s.issues.all[x].id)]
+        let place = std.num.min(place, others.len())
+        let above: Option<str> = if place > 0 { .Some(others[place - 1].clone()) } else { .None }
+        let below: Option<str> = .None
+        // Two that were made at the same moment can have the same place, and nothing fits between them.
+        for x in others[place..] { if above is .None || above is .Some(a) && a.cmp(x) is .Less { below = .Some(x.clone()); break } }
+        keys = keys_between(above, below, moved.len())
+    }
+    let changes: Vec<IssueChange> = []
+    for i in 0..moved.len() {
+        let .Some(issue) = s.issues.issue(moved[i]) else { continue }
+        let change = IssueChange { id: moved[i].clone() }
+        if lane != from || !has(issue.values(view.group), lane) { change = s.lane_change(issue, view.group, from, lane) }
+        if i < keys.len() { change.sort_order = .Some(keys[i].clone()) }
+        changes.push(change)
+    }
+    let hidden = s.board.lanes[to].hidden
+    let before = s.issues.rev
+    s.change_issues(changes)
+    if s.issues.rev == before { return }
+    let own = s.view_at()
+    s.board.views[own].lane = lane.clone()
+    let gone = moved.any({ x => !s.in_view(x) })
+    let what = if moved.len() == 1 { s.issue_name(moved[0]) } else { i18n.plural(s.locale, .IssuesCount, moved.len()) }
+    if hidden || gone { s.offer_undo(i18n.fmt(s.locale, .IssuesNoticeMovedHidden, [("what", what), ("lane", s.lane_name(view.group, lane))])) } else if moved.len() > 1 && lane != from { s.offer_undo(i18n.fmt(s.locale, .IssuesNoticeMoved, [("what", what), ("lane", s.lane_name(view.group, lane))])) }
+}
+
+/// To a group that isn't on the board at all, such as Canceled.
+priv fn App.move_out(mut s: App, ids: Vec<str>, prop: IssueProp, lane: str) {
+    let changes: Vec<IssueChange> = []
+    for id in ids { if s.issues.issue(id) is .Some(issue) { changes.push(s.lane_change(issue, prop, "", lane)) } }
+    s.change_issues(changes)
+    let what = if ids.len() == 1 { s.issue_name(ids[0]) } else { i18n.plural(s.locale, .IssuesCount, ids.len()) }
+    s.offer_undo(i18n.fmt(s.locale, .IssuesNoticeMovedHidden, [("what", what), ("lane", s.lane_name(prop, lane))]))
+}
+
+priv fn App.lane_change(s: App, issue: Issue, prop: IssueProp, from: str, to: str) -> IssueChange {
+    let next = issue.clone()
+    if prop is .Labels {
+        // It leaves the label of the column that it came from, and keeps its others.
+        let kept = [x.clone() for x in issue.label_ids if x != from]
+        next.label_ids = if to == NO_ONE { [] } else { s.issues.with_label(kept, to) }
+    } else { next.take_value(prop, to) }
+    property_change(next, prop)
+}

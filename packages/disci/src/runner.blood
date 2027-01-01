@@ -1,0 +1,1130 @@
+/// Job & step execution engine, shared by both `disci worker` and local-first `disci run`.
+namespace disci
+
+pub struct RunJobOptions {
+    pub hub_url: str
+    pub token: str
+    pub worker_id: str = ""
+    pub host: HostIdentity
+    pub work_root: str
+    pub local_dir: str
+    pub repo: str
+    pub sha: str
+    pub branch: str
+    pub bundle_id: str
+    pub print_local: bool
+    pub secrets: Vec<KeyVal>
+    pub needs_outputs: Vec<KeyVal>
+    pub dep_failed: bool = false
+}
+
+pub struct JobResult {
+    pub status: str
+    pub exit_code: i64
+    pub outputs: Vec<KeyVal>
+    pub log_text: str
+}
+
+priv const MAX_STEP_OUTPUT_BYTES: u64 = 4_194_304
+priv const MAX_LOG_BUF_BYTES: u64 = 2_097_152
+priv const MAX_LOG_CHUNK_BYTES: u64 = 1_048_576
+priv const MAX_TAR_ENTRIES: u64 = 50_000
+priv const MAX_TAR_UNCOMPRESSED_BYTES: u64 = 536_870_912
+priv const MAX_TAR_META_BYTES: u64 = 1_048_576
+
+priv struct ShellExec {
+    host_os: str
+    shell: str
+    script: str
+    cwd: str
+    meta_dir: str
+    env_vars: Vec<KeyVal>
+    internal_env: Vec<KeyVal>
+}
+
+pub fn execute_job(job: JobRecord, options: RunJobOptions) -> JobResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let log_buf = ""
+    let masks = build_initial_masks(options)
+    let workspace = prepare_workspace(job, options, mut log_buf, mut masks) catch {
+        Wrong { why } => {
+            emit_log(options, job, "workspace error: $why\n", mut log_buf, mut masks)
+            return JobResult { status: "failure", exit_code: 1, outputs: [], log_text: log_buf }
+        }
+    }
+
+    let env_list: Vec<KeyVal> = []
+    for kv in job.env {
+        if is_valid_env_key(kv.key) {
+            kv_set(mut env_list, kv.key, kv.value)
+        }
+    }
+    let github_ref = if options.branch.is_empty() { "" } else { "refs/heads/${options.branch}" }
+    let runner_os = runner_os_title(options.host.os)
+    let runner_arch = runner_arch_title(options.host.arch)
+
+    // Evaluate job-level `if:` before doing any work.
+    if !job.cond.is_empty() {
+        let jctx = ExprContext {
+            env: env_list.clone()
+            matrix: job.matrix.clone()
+            secrets: options.secrets.clone()
+            needs_outputs: options.needs_outputs.clone()
+            steps_outputs: []
+            github_sha: options.sha.clone()
+            github_ref: github_ref.clone()
+            github_repo: options.repo.clone()
+            github_actor: options.host.hostname.clone()
+            runner_os: runner_os.clone()
+            runner_arch: runner_arch.clone()
+            job_failed: options.dep_failed
+        }
+        if !eval_condition(job.cond, jctx) {
+            emit_log(options, job, "job skipped by condition: ${job.cond}\n", mut log_buf, mut masks)
+            return JobResult { status: "skipped", exit_code: 0, outputs: [], log_text: log_buf }
+        }
+    }
+
+    kv_set(mut env_list, "CI", "true")
+    kv_set(mut env_list, "DISCI", "true")
+    kv_set(mut env_list, "DISCI_RUN_ID", job.run_id)
+    kv_set(mut env_list, "DISCI_JOB_ID", job.id)
+    kv_set(mut env_list, "GITHUB_SHA", options.sha)
+    kv_set(mut env_list, "GITHUB_REF", github_ref)
+    kv_set(mut env_list, "GITHUB_REPOSITORY", options.repo)
+    kv_set(mut env_list, "KET_SHA", options.sha)
+    kv_set(mut env_list, "KET_REF", github_ref)
+    kv_set(mut env_list, "KET_REPOSITORY", options.repo)
+    kv_set(mut env_list, "KET_ACTOR", options.host.hostname)
+    kv_set(mut env_list, "RUNNER_OS", runner_os)
+    kv_set(mut env_list, "RUNNER_ARCH", runner_arch)
+    kv_set(mut env_list, "RUNNER_NAME", options.host.hostname)
+
+    let job_failed = false
+    let final_code: i64 = 0
+    let outputs: Vec<KeyVal> = []
+    let steps_outputs: Vec<KeyVal> = []
+
+    let meta_dir = std.path.join(workspace, ".disci-meta")
+    create_private_dir(meta_dir)
+    let env_file = std.path.join(meta_dir, "github_env")
+    let out_file = std.path.join(meta_dir, "github_output")
+
+    for step in job.steps {
+        let filtered_step_env: Vec<KeyVal> = []
+        for kv in step.env {
+            if is_valid_env_key(kv.key) {
+                kv_set(mut filtered_step_env, kv.key, kv.value)
+            }
+        }
+        let ctx = ExprContext {
+            env: kv_merge(env_list, filtered_step_env)
+            matrix: job.matrix.clone()
+            secrets: options.secrets.clone()
+            needs_outputs: options.needs_outputs.clone()
+            steps_outputs: steps_outputs.clone()
+            github_sha: options.sha.clone()
+            github_ref: github_ref.clone()
+            github_repo: options.repo.clone()
+            github_actor: options.host.hostname.clone()
+            runner_os: runner_os.clone()
+            runner_arch: runner_arch.clone()
+            job_failed
+        }
+        if !eval_condition(step.cond, ctx) {
+            continue
+        }
+
+        let step_name = eval_template(step.name, ctx)
+        emit_log(options, job, "==> $step_name\n", mut log_buf, mut masks)
+
+        if !step.uses.is_empty() {
+            let ok = run_uses_shim(step, ctx, job, options, workspace, mut log_buf, mut masks)
+            if !ok {
+                job_failed = true
+                final_code = 1
+            }
+            continue
+        }
+
+        if step.run.is_empty() {
+            continue
+        }
+
+        let _ = write_private_file(env_file, []) ?? ()
+        let _ = write_private_file(out_file, []) ?? ()
+
+        let script = eval_template(step.run, ctx)
+        let shell = if !step.shell.is_empty() {
+            eval_template(step.shell, ctx)
+        } else if !job.shell.is_empty() {
+            eval_template(job.shell, ctx)
+        } else if options.host.os == "windows" {
+            default_windows_shell()
+        } else {
+            "bash"
+        }
+
+        let raw_wd = if !step.working_directory.is_empty() {
+            eval_template(step.working_directory, ctx)
+        } else if !job.working_directory.is_empty() {
+            eval_template(job.working_directory, ctx)
+        } else {
+            ""
+        }
+        let step_wd = if raw_wd.is_empty() {
+            workspace.clone()
+        } else {
+            resolve_dir_checked(workspace, raw_wd) catch {
+                Wrong { why } => {
+                    emit_log(options, job, "working-directory error: $why\n", mut log_buf, mut masks)
+                    job_failed = true
+                    final_code = 1
+                    continue
+                }
+            }
+        }
+
+        let step_env = kv_merge(env_list, filtered_step_env)
+        for i in 0..step_env.len() {
+            step_env[i].value = eval_template(step_env[i].value, ctx)
+        }
+        let internal_env: Vec<KeyVal> = [
+            KeyVal { key: "GITHUB_ENV", value: env_file.clone() }
+            KeyVal { key: "GITHUB_OUTPUT", value: out_file.clone() }
+            KeyVal { key: "KET_ENV", value: env_file.clone() }
+            KeyVal { key: "KET_OUTPUT", value: out_file.clone() }
+        ]
+
+        let (code, output_text) = run_shell_script(ShellExec {
+            host_os: options.host.os.clone()
+            shell
+            script
+            cwd: step_wd
+            meta_dir: meta_dir.clone()
+            env_vars: step_env
+            internal_env
+        })
+        if !output_text.is_empty() {
+            emit_log(options, job, output_text, mut log_buf, mut masks)
+        }
+
+        if read_optional_file(env_file) is .Some(ev) {
+            parse_key_val_lines(ev, mut env_list)
+        }
+        if read_optional_file(out_file) is .Some(ov) {
+            let parsed_out: Vec<KeyVal> = []
+            parse_key_val_lines(ov, mut parsed_out)
+            for kv in parsed_out {
+                kv_set(mut outputs, kv.key, kv.value)
+                if !step.id.is_empty() {
+                    kv_set(mut outputs, "${step.id}.${kv.key}", kv.value)
+                    kv_set(mut steps_outputs, "${step.id}.outputs.${kv.key}", kv.value)
+                }
+            }
+        }
+
+        if code != 0 {
+            emit_log(options, job, "step failed with exit code $code\n", mut log_buf, mut masks)
+            job_failed = true
+            final_code = code
+        }
+    }
+
+    // Evaluate declared job-level `outputs:` mappings.
+    if !job.outputs_def.is_empty() {
+        let fctx = ExprContext {
+            env: env_list.clone()
+            matrix: job.matrix.clone()
+            secrets: options.secrets.clone()
+            needs_outputs: options.needs_outputs.clone()
+            steps_outputs: steps_outputs.clone()
+            github_sha: options.sha.clone()
+            github_ref: github_ref.clone()
+            github_repo: options.repo.clone()
+            github_actor: options.host.hostname.clone()
+            runner_os: runner_os.clone()
+            runner_arch: runner_arch.clone()
+            job_failed
+        }
+        for def in job.outputs_def {
+            kv_set(mut outputs, def.key, eval_template(def.value, fctx))
+        }
+    }
+
+    // Mask any secret values before returning/storing job outputs.
+    for i in 0..outputs.len() {
+        outputs[i].value = mask_secrets(outputs[i].value, masks)
+    }
+
+    let status = if job_failed { "failure" } else { "success" }
+    JobResult { status, exit_code: final_code, outputs, log_text: log_buf }
+}
+
+priv fn default_windows_shell() -> str needs { std.sys.Process } {
+    let probe = std.sys.command("pwsh")
+    std.sys.arg(mut probe, "-Version")
+    if run_cmd_ok(probe) { "pwsh" } else { "powershell" }
+}
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let content = std.sys.Fs.read_text(path)?
+        if content.is_empty() { .None } else { .Some(content) }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn prepare_workspace(job: JobRecord, options: RunJobOptions, mut log_buf: str, mut masks: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Wrong } {
+    if !options.local_dir.is_empty() {
+        return options.local_dir.clone()
+    }
+    let safe_id = sanitize_path_part(job.id)
+    let ws = std.path.join(std.path.join(options.work_root, "runs"), safe_id)
+    std.sys.Fs.make_dir_all(ws) ?? fail Wrong { why: "Cannot create workspace $ws" }
+
+    if !options.bundle_id.is_empty() && !options.hub_url.is_empty() {
+        if !is_safe_segment(options.bundle_id) {
+            fail Wrong { why: "Invalid bundle_id '${options.bundle_id}'" }
+        }
+        let tar_path = std.path.join(options.work_root, "${options.bundle_id}.tar.gz")
+        defer { let _ = std.sys.Fs.remove(tar_path) ?? () }
+        let url = "${options.hub_url}/api/bundles/${options.bundle_id}"
+        let code = http_download_file(url, options.token, tar_path, 300)?
+        if code != 200 {
+            fail Wrong { why: "Failed downloading bundle ${options.bundle_id} (HTTP $code)" }
+        }
+        verify_tar_safe(tar_path)?
+        extract_tar_safe(tar_path, ws)?
+        emit_log(options, job, "extracted source bundle ${options.bundle_id}\n", mut log_buf, mut masks)
+        return ws
+    }
+
+    if !options.repo.is_empty() {
+        validate_git_repo_url(options.repo)?
+        if !options.sha.is_empty() && !is_valid_git_sha(options.sha) {
+            fail Wrong { why: "Invalid git sha '${options.sha}'" }
+        }
+        if !options.branch.is_empty() && !is_valid_git_ref(options.branch) {
+            fail Wrong { why: "Invalid git branch '${options.branch}'" }
+        }
+        let mirror_key = repo_mirror_key(options.repo)
+        let mirror_dir = std.path.join(std.path.join(options.work_root, "mirrors"), mirror_key)
+        std.sys.Fs.make_dir_all(std.path.join(options.work_root, "mirrors")) ?? ()
+        if !(std.sys.Fs.exists(mirror_dir) ?? false) {
+            let clone = std.sys.command("git")
+            for a in ["clone", "--mirror", "--", options.repo.clone(), mirror_dir.clone()] { std.sys.arg(mut clone, a) }
+            let _ = std.sys.Process.run(clone) catch { _ => fail Wrong { why: "git clone --mirror failed for ${options.repo}" } }
+        } else {
+            let fetch = std.sys.command("git")
+            for a in ["-C", mirror_dir.clone(), "fetch", "--all", "--prune"] { std.sys.arg(mut fetch, a) }
+            if !run_cmd_ok(fetch) {
+                emit_log(options, job, "warning: git fetch on warm mirror failed, using cached refs\n", mut log_buf, mut masks)
+            }
+        }
+        let co = std.sys.command("git")
+        for a in ["clone", "--", mirror_dir.clone(), ws.clone()] { std.sys.arg(mut co, a) }
+        let _ = std.sys.Process.run(co) catch { _ => fail Wrong { why: "git clone from warm mirror failed" } }
+        let target_ref = if !options.sha.is_empty() { options.sha.clone() } else if !options.branch.is_empty() { options.branch.clone() } else { "HEAD" }
+        if target_ref != "HEAD" {
+            let chk = std.sys.command("git")
+            for a in ["-C", ws.clone(), "checkout", "--detach", target_ref.clone()] { std.sys.arg(mut chk, a) }
+            if !run_cmd_ok(chk) {
+                fail Wrong { why: "git checkout $target_ref failed" }
+            }
+        }
+    }
+    ws
+}
+
+pub fn validate_git_repo_url(repo: str) fails { Wrong } {
+    if repo.is_empty() || repo.starts_with("-") {
+        fail Wrong { why: "Invalid git repository URL" }
+    }
+    let allowed = repo.starts_with("https://") || repo.starts_with("ssh://") || repo.starts_with("git@")
+    if !allowed {
+        fail Wrong { why: "Disallowed git repository scheme (only https://, ssh://, git@ permitted)" }
+    }
+    for i in 0..repo.len() {
+        let b = repo.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            fail Wrong { why: "Invalid whitespace or control character in git repository URL" }
+        }
+    }
+}
+
+pub fn is_valid_git_sha(sha: str) -> bool {
+    if sha.len() < 7 || sha.len() > 64 { return false }
+    for i in 0..sha.len() {
+        let b = sha.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+pub fn is_valid_git_ref(r: str) -> bool {
+    if r.is_empty() || r.starts_with("-") || std.text.contains(r, "..") { return false }
+    for i in 0..r.len() {
+        let b = r.byte(i)
+        if b <= 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+pub fn repo_mirror_key(repo: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(repo)))
+}
+
+priv fn create_private_dir(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Exists {
+                let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+            }
+        }
+    }
+}
+
+priv struct TarVerifier {
+    buf: Vec<u8>
+    skip_bytes: u64
+    collect_kind: u8
+    collect_len: u64
+    collect_pad: u64
+    meta_buf: Vec<u8>
+    pending_long_name: str
+    pending_pax_path: str
+    pending_pax_size: Option<u64>
+    entry_count: u64
+    total_bytes: u64
+    zero_blocks: u64
+}
+
+pub fn verify_tar_safe(tar_path: str) needs { std.sys.Fs } fails { Wrong } {
+    let fd = std.sys.Fs.open(tar_path, .Read) catch {
+        std.sys.IoError { .. } => fail Wrong { why: "Failed opening tar archive $tar_path" }
+    }
+    defer { let _ = std.sys.Fs.close(move fd) ?? () }
+
+    let dec = std.compress.gzip.Decoder.new()
+    let v = TarVerifier {
+        buf: []
+        skip_bytes: 0
+        collect_kind: 0
+        collect_len: 0
+        collect_pad: 0
+        meta_buf: []
+        pending_long_name: ""
+        pending_pax_path: ""
+        pending_pax_size: .None
+        entry_count: 0
+        total_bytes: 0
+        zero_blocks: 0
+    }
+    let in_buf = std.bytes.Bytes.with_capacity(65_536)
+    let out_buf: Vec<u8> = []
+
+    while true {
+        in_buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut in_buf) catch {
+            std.sys.IoError { .. } => fail Wrong { why: "Failed reading tar archive" }
+        }
+        if n == 0 { break }
+        let slice = in_buf.view_of()
+        let offset: u64 = 0
+        while offset < slice.len() {
+            out_buf.clear()
+            let (taken, _) = dec.push_bounded(slice[offset..], 65_536, mut out_buf) catch {
+                e => fail Wrong { why: "Invalid gzip stream in tar archive: $e" }
+            }
+            offset += taken
+            if !out_buf.is_empty() {
+                tar_feed(mut v, out_buf.view_of())?
+            }
+            if taken == 0 && out_buf.is_empty() {
+                fail Wrong { why: "Gzip decoder stalled while verifying tar archive" }
+            }
+        }
+        // Drain any buffered decompressed output before reading the next chunk.
+        while true {
+            out_buf.clear()
+            let (_, produced) = dec.push_bounded([], 65_536, mut out_buf) catch {
+                e => fail Wrong { why: "Invalid gzip stream in tar archive: $e" }
+            }
+            if produced == 0 { break }
+            tar_feed(mut v, out_buf.view_of())?
+        }
+    }
+
+    while !dec.is_finished() {
+        out_buf.clear()
+        let produced = dec.finish_bounded(65_536, mut out_buf) catch {
+            e => fail Wrong { why: "Truncated or corrupt gzip stream in tar archive: $e" }
+        }
+        if produced > 0 {
+            tar_feed(mut v, out_buf.view_of())?
+        } else if !dec.is_finished() {
+            fail Wrong { why: "Incomplete gzip stream in tar archive" }
+        }
+    }
+
+    if !v.buf.is_empty() || v.skip_bytes != 0 || v.collect_kind != 0 {
+        fail Wrong { why: "Truncated tar archive" }
+    }
+}
+
+priv fn tar_feed(mut v: TarVerifier, chunk: [u8]) fails { Wrong } {
+    if chunk.len() > MAX_TAR_UNCOMPRESSED_BYTES || v.total_bytes > MAX_TAR_UNCOMPRESSED_BYTES - chunk.len() {
+        fail Wrong { why: "Tar archive exceeds maximum uncompressed size (512 MiB)" }
+    }
+    v.total_bytes += chunk.len()
+    let pos: u64 = 0
+    while pos < chunk.len() {
+        if v.skip_bytes > 0 {
+            let rem = chunk.len() - pos
+            let take = if rem < v.skip_bytes { rem } else { v.skip_bytes }
+            v.skip_bytes -= take
+            pos += take
+            continue
+        }
+        if v.collect_kind != 0 {
+            let need = v.collect_len - v.meta_buf.len()
+            let rem = chunk.len() - pos
+            let take = if rem < need { rem } else { need }
+            for i in 0..take {
+                v.meta_buf.push(chunk[pos + i])
+            }
+            pos += take
+            if v.meta_buf.len() == v.collect_len {
+                tar_finish_meta(mut v)?
+                v.skip_bytes = v.collect_pad
+                v.collect_kind = 0
+                v.collect_len = 0
+                v.collect_pad = 0
+                v.meta_buf.clear()
+            }
+            continue
+        }
+        let need = 512 - v.buf.len()
+        let rem = chunk.len() - pos
+        let take = if rem < need { rem } else { need }
+        for i in 0..take {
+            v.buf.push(chunk[pos + i])
+        }
+        pos += take
+        if v.buf.len() == 512 {
+            tar_process_header(mut v)?
+            v.buf.clear()
+        }
+    }
+}
+
+priv fn tar_finish_meta(mut v: TarVerifier) fails { Wrong } {
+    if v.collect_kind == 'L' {
+        let name = tar_cstr(v.meta_buf.view_of(), 0, v.meta_buf.len())?
+        v.pending_long_name = name
+        return
+    }
+    // PAX extended header ('x' or 'g'): "<len> <key>=<value>\n"
+    let data = v.meta_buf.view_of()
+    let i: u64 = 0
+    while i < data.len() {
+        let sp = i
+        while sp < data.len() && data[sp] != ' ' { sp += 1 }
+        if sp >= data.len() {
+            fail Wrong { why: "Malformed PAX header record" }
+        }
+        let len_str = std.text.from_utf8_slice(data[i..sp]) catch { _ => fail Wrong { why: "Invalid PAX length" } }
+        let rec_len = std.num.parse_u64(len_str) catch { _ => fail Wrong { why: "Invalid PAX record length" } }
+        if rec_len == 0 || rec_len > data.len() - i {
+            fail Wrong { why: "PAX record length out of bounds" }
+        }
+        let rec_end = i + rec_len
+        if data[rec_end - 1] != '\n' {
+            fail Wrong { why: "PAX record missing newline" }
+        }
+        let kv_slice = data[(sp + 1)..(rec_end - 1)]
+        let eq: u64 = 0
+        while eq < kv_slice.len() && kv_slice[eq] != '=' { eq += 1 }
+        if eq < kv_slice.len() {
+            let key = std.text.from_utf8_slice(kv_slice[0..eq]) catch { _ => fail Wrong { why: "Non-UTF8 PAX key" } }
+            if key == "linkpath" {
+                fail Wrong { why: "PAX linkpath entry rejected in tar archive" }
+            }
+            if key == "path" && v.collect_kind == 'x' {
+                let val = std.text.from_utf8_slice(kv_slice[(eq + 1)..]) catch { _ => fail Wrong { why: "Non-UTF8 PAX path" } }
+                v.pending_pax_path = val
+            }
+            if key == "size" && v.collect_kind == 'x' {
+                let val = std.text.from_utf8_slice(kv_slice[(eq + 1)..]) catch { _ => fail Wrong { why: "Non-UTF8 PAX size" } }
+                let sz = std.num.parse_u64(val) catch { _ => fail Wrong { why: "Invalid PAX size" } }
+                v.pending_pax_size = .Some(sz)
+            }
+        }
+        i = rec_end
+    }
+}
+
+priv fn tar_process_header(mut v: TarVerifier) fails { Wrong } {
+    let hdr = v.buf.view_of()
+    let all_zero = for i in 0..512 {
+        if hdr[i] != 0 { break false }
+    } else {
+        true
+    }
+    if all_zero {
+        v.zero_blocks += 1
+        return
+    }
+    if v.zero_blocks >= 2 {
+        fail Wrong { why: "Unexpected tar header after end-of-archive markers" }
+    }
+    v.zero_blocks = 0
+
+    tar_verify_checksum(hdr)?
+    let name = tar_cstr(hdr, 0, 100)?
+    let linkname = tar_cstr(hdr, 157, 257)?
+    let prefix = tar_cstr(hdr, 345, 500)?
+    let hdr_size = tar_parse_size(hdr, 124, 136)?
+    let size = v.pending_pax_size ?? hdr_size
+    if size > MAX_TAR_UNCOMPRESSED_BYTES {
+        fail Wrong { why: "Tar entry exceeds maximum allowed size" }
+    }
+    let padded = ((size + 511) / 512) * 512
+    let pad = padded - size
+    let typeflag = hdr[156]
+
+    if typeflag == 'x' || typeflag == 'g' || typeflag == 'L' {
+        if size > MAX_TAR_META_BYTES {
+            fail Wrong { why: "Tar extended metadata header too large" }
+        }
+        v.collect_kind = typeflag
+        v.collect_len = size
+        v.collect_pad = pad
+        v.meta_buf.clear()
+        return
+    }
+    if typeflag == '1' {
+        fail Wrong { why: "Hardlink entry rejected in tar archive" }
+    }
+    if typeflag == '2' {
+        fail Wrong { why: "Symlink entry rejected in tar archive" }
+    }
+    if typeflag == '3' || typeflag == '4' || typeflag == '6' {
+        fail Wrong { why: "Special device/FIFO entry rejected in tar archive" }
+    }
+    if typeflag == 'K' {
+        fail Wrong { why: "GNU LongLink entry rejected in tar archive" }
+    }
+    if typeflag != '0' && typeflag != 0 && typeflag != '5' {
+        fail Wrong { why: "Unsupported tar entry type rejected" }
+    }
+
+    v.entry_count += 1
+    if v.entry_count > MAX_TAR_ENTRIES {
+        fail Wrong { why: "Tar archive exceeds maximum entry count (50000)" }
+    }
+    if !linkname.is_empty() {
+        fail Wrong { why: "Unexpected link target in tar entry" }
+    }
+
+    let full_path = if !v.pending_pax_path.is_empty() {
+        v.pending_pax_path.clone()
+    } else if !v.pending_long_name.is_empty() {
+        v.pending_long_name.clone()
+    } else if !prefix.is_empty() {
+        "$prefix/$name"
+    } else {
+        name
+    }
+    v.pending_pax_path = ""
+    v.pending_long_name = ""
+    v.pending_pax_size = .None
+
+    if !is_safe_tar_entry(full_path) {
+        fail Wrong { why: "Unsafe tar entry path rejected: $full_path" }
+    }
+    v.skip_bytes = padded
+}
+
+priv fn tar_cstr(hdr: [u8], start: u64, end: u64) -> str fails { Wrong } {
+    let stop = start
+    while stop < end && hdr[stop] != 0 { stop += 1 }
+    std.text.from_utf8_slice(hdr[start..stop]) catch { _ => fail Wrong { why: "Non-UTF8 path in tar header" } }
+}
+
+priv fn tar_parse_octal(hdr: [u8], start: u64, end: u64) -> u64 fails { Wrong } {
+    let val: u64 = 0
+    let seen = false
+    for i in start..end {
+        let b = hdr[i]
+        if b == 0 || b == ' ' {
+            if seen { break }
+            continue
+        }
+        if b < '0' || b > '7' {
+            fail Wrong { why: "Invalid octal field in tar header" }
+        }
+        seen = true
+        val = val * 8 + (b - '0').to_u64()
+    }
+    val
+}
+
+priv fn tar_parse_size(hdr: [u8], start: u64, end: u64) -> u64 fails { Wrong } {
+    if (hdr[start] & 0x80) != 0 {
+        // GNU base-256 positive integer encoding.
+        let val: u64 = (hdr[start] & 0x7f).to_u64()
+        for i in (start + 1)..end {
+            if val > (std.u64.MAX / 256) {
+                fail Wrong { why: "Tar entry size overflow" }
+            }
+            val = val * 256 + hdr[i].to_u64()
+        }
+        return val
+    }
+    tar_parse_octal(hdr, start, end)?
+}
+
+priv fn tar_verify_checksum(hdr: [u8]) fails { Wrong } {
+    let expected = tar_parse_octal(hdr, 148, 156)?
+    let unsigned_sum: u64 = 0
+    let signed_sum: i64 = 0
+    for i in 0..512 {
+        let b = if i >= 148 && i < 156 { 32 } else { hdr[i] }
+        unsigned_sum += b.to_u64()
+        let sb: i64 = if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }
+        signed_sum += sb
+    }
+    if unsigned_sum != expected && (signed_sum < 0 || signed_sum.to_u64() != expected) {
+        fail Wrong { why: "Corrupt tar header checksum" }
+    }
+}
+
+pub fn is_safe_tar_entry(entry: str) -> bool {
+    if entry.is_empty() || entry.starts_with("/") || entry.starts_with("\\") { return false }
+    if std.text.contains(entry, "\\") || contains_nul(entry) { return false }
+    if entry.len() >= 2 && entry.byte(1) == ':' { return false }
+    for seg in std.text.split(entry, "/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+priv fn extract_tar_safe(tar_path: str, dest: str) needs { std.sys.Process } fails { Wrong } {
+    let cmd = std.sys.command("tar")
+    for a in ["-xzf", tar_path.clone(), "-C", dest.clone(), "--no-same-owner", "--no-same-permissions"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd) catch { _ => fail Wrong { why: "Failed extracting tar archive" } }
+}
+
+priv fn run_cmd_ok(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn run_uses_shim(step: StepDef, ctx: ExprContext, job: JobRecord, options: RunJobOptions, workspace: str, mut log_buf: str, mut masks: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let uses = std.text.ascii_lower_str(step.uses)
+    if uses.starts_with("actions/checkout") {
+        emit_log(options, job, "checkout ready at $workspace\n", mut log_buf, mut masks)
+        return true
+    }
+    if uses.starts_with("actions/upload-artifact") {
+        if options.hub_url.is_empty() {
+            emit_log(options, job, "skipping upload-artifact (no hub configured)\n", mut log_buf, mut masks)
+            return true
+        }
+        let name = eval_template(kv_get(step.with_args, "name") ?? "artifact", ctx)
+        let raw_path = eval_template(kv_get(step.with_args, "path") ?? ".", ctx)
+        let _ = resolve_dir_checked(workspace, raw_path) catch {
+            Wrong { why } => {
+                emit_log(options, job, "upload-artifact invalid path: $why\n", mut log_buf, mut masks)
+                return false
+            }
+        }
+        let archive = std.path.join(workspace, ".disci-meta/${sanitize_path_part(name)}.tar.gz")
+        defer { let _ = std.sys.Fs.remove(archive) ?? () }
+        let tar = std.sys.command("tar")
+        std.sys.arg(mut tar, "-czf")
+        std.sys.arg(mut tar, archive)
+        std.sys.arg(mut tar, "-C")
+        std.sys.arg(mut tar, workspace)
+        std.sys.arg(mut tar, "--")
+        std.sys.arg(mut tar, raw_path)
+        if !run_cmd_ok(tar) {
+            emit_log(options, job, "upload-artifact failed packing '$raw_path'\n", mut log_buf, mut masks)
+            return false
+        }
+        let archive_safe = try {
+            verify_tar_safe(archive)?
+            true
+        } catch {
+            Wrong { why } => {
+                emit_log(options, job, "upload-artifact rejected unsafe archive content: $why\n", mut log_buf, mut masks)
+                false
+            }
+        }
+        if !archive_safe { return false }
+        let url = "${options.hub_url}/api/artifacts/${job.run_id}/${sanitize_path_part(name)}?job_id=${job.id}"
+        let ans = http_upload_file(url, options.token, archive, 300) catch {
+            Wrong { why } => {
+                emit_log(options, job, "upload-artifact failed: $why\n", mut log_buf, mut masks)
+                return false
+            }
+        }
+        if ans.status >= 200 && ans.status < 300 {
+            emit_log(options, job, "uploaded artifact '$name'\n", mut log_buf, mut masks)
+            return true
+        }
+        emit_log(options, job, "upload-artifact HTTP ${ans.status}: ${ans.body}\n", mut log_buf, mut masks)
+        return false
+    }
+    if uses.starts_with("actions/download-artifact") {
+        if options.hub_url.is_empty() {
+            emit_log(options, job, "skipping download-artifact (no hub configured)\n", mut log_buf, mut masks)
+            return true
+        }
+        let name = eval_template(kv_get(step.with_args, "name") ?? "artifact", ctx)
+        let dest_rel = eval_template(kv_get(step.with_args, "path") ?? ".", ctx)
+        let dest = resolve_dir_checked(workspace, dest_rel) catch {
+            Wrong { why } => {
+                emit_log(options, job, "download-artifact invalid path: $why\n", mut log_buf, mut masks)
+                return false
+            }
+        }
+        let _ = std.sys.Fs.make_dir_all(dest) ?? ()
+        let dl_file = std.path.join(workspace, ".disci-meta/dl-${sanitize_path_part(name)}.tar.gz")
+        defer { let _ = std.sys.Fs.remove(dl_file) ?? () }
+        let url = "${options.hub_url}/api/artifacts/${job.run_id}/${sanitize_path_part(name)}"
+        let code = http_download_file(url, options.token, dl_file, 300) catch {
+            Wrong { why } => {
+                emit_log(options, job, "download-artifact failed: $why\n", mut log_buf, mut masks)
+                return false
+            }
+        }
+        if code != 200 {
+            emit_log(options, job, "download-artifact '$name' failed (HTTP $code)\n", mut log_buf, mut masks)
+            return false
+        }
+        let safe_ok = try {
+            verify_tar_safe(dl_file)?
+            extract_tar_safe(dl_file, dest)?
+            true
+        } catch {
+            Wrong { why } => {
+                emit_log(options, job, "download-artifact '$name' rejected: $why\n", mut log_buf, mut masks)
+                false
+            }
+        }
+        if !safe_ok { return false }
+        emit_log(options, job, "downloaded artifact '$name' to $dest\n", mut log_buf, mut masks)
+        return true
+    }
+    emit_log(options, job, "note: unsupported action '${step.uses}' (no-op shim)\n", mut log_buf, mut masks)
+    true
+}
+
+priv fn build_child_env(env_vars: Vec<KeyVal>, internal_env: Vec<KeyVal>) -> Vec<str> needs { std.sys.Env } {
+    let merged: Vec<KeyVal> = []
+    for (k, v) in std.sys.Env.vars() {
+        let up = std.text.ascii_upper_str(k)
+        if up == "DISCI_TOKEN" || up == "DISCI_WORKER_TOKEN" || up == "DISCI_WEBHOOK_SECRET" || up == "KET_HUB_TOKEN" {
+            continue
+        }
+        kv_set(mut merged, k, v)
+    }
+    for kv in env_vars {
+        if is_valid_env_key(kv.key) && !contains_nul(kv.value) {
+            kv_set(mut merged, kv.key, kv.value)
+        }
+    }
+    for kv in internal_env {
+        if !contains_nul(kv.key) && !contains_nul(kv.value) {
+            kv_set(mut merged, kv.key, kv.value)
+        }
+    }
+    let out: Vec<str> = []
+    for kv in merged {
+        out.push("${kv.key}=${kv.value}")
+    }
+    out
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn run_shell_script(exec: ShellExec) -> (i64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let sh = std.text.ascii_lower_str(std.text.trim(exec.shell))
+    let suffix = rand_hex(8) catch { Wrong { .. } => return (1, "CSPRNG failed creating step script\n") }
+    let ext = if sh == "pwsh" || sh == "powershell" { "ps1" } else if sh == "cmd" { "cmd" } else { "sh" }
+    let script_path = std.path.join(exec.meta_dir, "step-$suffix.$ext")
+    let body = if sh == "cmd" {
+        "@echo off\r\n${exec.script}\r\n"
+    } else if sh == "bash" && exec.host_os != "windows" {
+        "set -euo pipefail\n${exec.script}\n"
+    } else {
+        "${exec.script}\n"
+    }
+    write_private_file(script_path, std.bytes.of_str(body)) catch {
+        Wrong { why } => return (1, "failed writing step script: $why\n")
+    }
+    defer { let _ = std.sys.Fs.remove(script_path) ?? () }
+
+    let cmd = if sh == "pwsh" || sh == "powershell" {
+        let c = std.sys.command(if sh == "pwsh" { "pwsh" } else { "powershell" })
+        for a in ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", script_path.clone()] { std.sys.arg(mut c, a) }
+        c
+    } else if sh == "cmd" {
+        let c = std.sys.command("cmd")
+        for a in ["/D", "/E:ON", "/V:OFF", "/S", "/C", script_path.clone()] { std.sys.arg(mut c, a) }
+        c
+    } else if sh == "sh" {
+        let c = std.sys.command("sh")
+        for a in ["-e", script_path.clone()] { std.sys.arg(mut c, a) }
+        c
+    } else {
+        let c = std.sys.command("bash")
+        std.sys.arg(mut c, script_path)
+        c
+    }
+
+    cmd.env = .Some(build_child_env(exec.env_vars, exec.internal_env))
+
+    if !exec.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, exec.cwd)
+    }
+
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Capture
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) catch { std.sys.IoError { .. } => return (127, "failed to launch shell '${exec.shell}'\n") }
+
+    let done = (move child).close() catch { std.sys.IoError { .. } => return (1, "process execution error\n") }
+    let combined = done.stdout.clone()
+    let err_txt = done.stderr.clone()
+    if !err_txt.is_empty() {
+        if !combined.is_empty() && !combined.ends_with("\n") { combined.push("\n") }
+        combined.push(err_txt)
+    }
+    if combined.len() > MAX_STEP_OUTPUT_BYTES {
+        let cut = combined.floor_char_boundary(MAX_STEP_OUTPUT_BYTES)
+        combined = "${combined[..cut]}\n...[step output truncated]\n"
+    }
+    let code: i64 = match done.status {
+        .Code { code: c } => c.to_i64()
+        .Signal { number } => 128 + number.to_i64()
+        .Unknown => 1
+    }
+    (code, combined)
+}
+
+priv fn add_mask_value(mut masks: Vec<str>, raw: str) {
+    if raw.is_empty() { return }
+    masks.push(raw.clone())
+    if std.text.contains(raw, "\n") {
+        for line in raw.lines() {
+            let clean = strip_cr(line)
+            if !clean.is_empty() { masks.push(clean) }
+        }
+    }
+}
+
+priv fn build_initial_masks(options: RunJobOptions) -> Vec<str> {
+    let masks: Vec<str> = []
+    if !options.token.is_empty() {
+        add_mask_value(mut masks, options.token)
+    }
+    for sec in options.secrets {
+        add_mask_value(mut masks, sec.value)
+    }
+    masks
+}
+
+pub fn mask_secrets(raw: str, masks: Vec<str>) -> str {
+    let text = raw.clone()
+    for m in masks {
+        if !m.is_empty() {
+            text = text.replace(m, "***")
+        }
+    }
+    text
+}
+
+priv fn emit_log(options: RunJobOptions, job: JobRecord, raw_text: str, mut log_buf: str, mut masks: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    for line in raw_text.lines() {
+        let trimmed = strip_cr(line)
+        if trimmed.starts_with("::add-mask::") {
+            let val = trimmed[12..].clone()
+            add_mask_value(mut masks, val)
+        }
+    }
+    let text = mask_secrets(raw_text, masks)
+    if log_buf.len() < MAX_LOG_BUF_BYTES {
+        let remaining = MAX_LOG_BUF_BYTES - log_buf.len()
+        if text.len() <= remaining {
+            log_buf.push(text)
+        } else {
+            let cut = text.floor_char_boundary(remaining)
+            log_buf.push(text[..cut])
+            log_buf.push("\n...[log buffer truncated]\n")
+        }
+    }
+    if options.print_local {
+        for line in text.lines() {
+            std.sys.Stdio.write_out("[${options.host.hostname}/${job.name}] $line\n") ?? ()
+        }
+    }
+    if !options.hub_url.is_empty() && !job.id.is_empty() {
+        let chunk = if text.len() > MAX_LOG_CHUNK_BYTES {
+            let cut = text.floor_char_boundary(MAX_LOG_CHUNK_BYTES)
+            "${text[..cut]}\n...[log chunk truncated]\n"
+        } else {
+            text.clone()
+        }
+        let url = "${options.hub_url}/api/jobs/${job.id}/logs"
+        let payload = std.json.encode(AppendLogReq { worker_id: options.worker_id.clone(), worker_name: options.host.hostname.clone(), text: chunk })
+        let _ = try {
+            http_json(HttpJsonRequest { method: "POST", url, token: options.token.clone(), body: payload, max_time_secs: 10 })?
+        } catch {
+            Wrong { why } => {
+                std.sys.Stdio.eprintln("disci: log upload failed: $why")
+                HttpAnswer { status: 0, body: "" }
+            }
+        }
+    }
+}
+
+pub fn resolve_dir_checked(base: str, sub: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    let norm_base = std.path.normalize(base)
+    let canon_base = std.sys.Fs.resolve(norm_base) catch {
+        std.sys.IoError { .. } => fail Wrong { why: "Cannot canonicalize workspace base: $base" }
+    }
+    if sub.is_empty() || sub == "." { return canon_base }
+    if sub.starts_with("/") || sub.starts_with("\\") || (sub.len() >= 2 && sub.byte(1) == ':') {
+        fail Wrong { why: "Absolute path not allowed outside workspace: $sub" }
+    }
+    if contains_nul(sub) {
+        fail Wrong { why: "NUL byte in path" }
+    }
+    for seg in std.text.split(sub.replace("\\", "/"), "/") {
+        if seg == ".." {
+            fail Wrong { why: "Parent directory traversal not allowed: $sub" }
+        }
+    }
+    let joined = std.path.normalize(std.path.join(canon_base, sub))
+    let canon_target = std.sys.Fs.resolve(joined) catch {
+        std.sys.IoError { .. } => fail Wrong { why: "Cannot canonicalize path: $sub" }
+    }
+    if canon_target != canon_base && !canon_target.starts_with("$canon_base/") && !canon_target.starts_with("$canon_base\\") {
+        fail Wrong { why: "Path escapes workspace root via symlink or traversal: $sub" }
+    }
+    canon_target
+}
+
+priv fn resolve_dir(base: str, sub: str) -> str needs { std.sys.Fs } {
+    resolve_dir_checked(base, sub) catch { Wrong { .. } => std.path.normalize(base) }
+}
+
+pub fn is_valid_env_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    let b0 = key.byte(0)
+    let first_ok = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_'
+    if !first_ok { return false }
+    for i in 1..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    let up = std.text.ascii_upper_str(key)
+    if up == "LD_PRELOAD" || up == "LD_LIBRARY_PATH" || up == "LD_AUDIT" || up == "LD_DEBUG" { return false }
+    if up == "DYLD_INSERT_LIBRARIES" || up == "DYLD_LIBRARY_PATH" || up == "DYLD_FRAMEWORK_PATH" || up == "DYLD_FALLBACK_LIBRARY_PATH" { return false }
+    if up == "BASH_ENV" || up == "ENV" || up == "CDPATH" || up == "SHELLOPTS" || up == "BASHOPTS" || up == "PROMPT_COMMAND" || up == "IFS" { return false }
+    if up == "GITHUB_ENV" || up == "GITHUB_OUTPUT" || up == "GITHUB_PATH" || up == "GITHUB_STATE" { return false }
+    if up == "KET_ENV" || up == "KET_OUTPUT" { return false }
+    true
+}
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") { s[..(s.len() - 1)].clone() } else { s.clone() }
+}
+
+priv fn parse_key_val_lines(text: str, mut target: Vec<KeyVal>) {
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = strip_cr(lines[i])
+        let trimmed = std.text.trim(line)
+        if trimmed.is_empty() {
+            i += 1
+            continue
+        }
+        // Support GitHub Actions multiline `KEY<<DELIMITER` syntax.
+        if (try std.text.split_once(line, "<<")) is .Ok(hp) {
+            if !std.text.contains(hp.before, "=") {
+                let key = std.text.trim(hp.before)
+                let delim = std.text.trim(hp.after)
+                i += 1
+                let val_lines: Vec<str> = []
+                while i < lines.len() {
+                    let cur = strip_cr(lines[i])
+                    if cur == delim {
+                        i += 1
+                        break
+                    }
+                    val_lines.push(cur)
+                    i += 1
+                }
+                if !delim.is_empty() && is_valid_env_key(key) {
+                    kv_set(mut target, key, std.text.join(val_lines, "\n"))
+                }
+                continue
+            }
+        }
+        if (try std.text.split_once(trimmed, "=")) is .Ok(p) {
+            let key = std.text.trim(p.before)
+            if is_valid_env_key(key) {
+                kv_set(mut target, key, p.after)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn sanitize_path_part(raw: str) -> str {
+    let out = ""
+    let prev_dot = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_dot = b == '.'
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || (is_dot && !out.is_empty() && !prev_dot)
+        if ok {
+            out.push(raw[i..(i + 1)])
+            prev_dot = is_dot
+        } else {
+            out.push("_")
+            prev_dot = false
+        }
+    }
+    while std.text.contains(out, "..") {
+        out = out.replace("..", "_")
+    }
+    if out.is_empty() || out == "." || out == ".." { "item" } else { out }
+}

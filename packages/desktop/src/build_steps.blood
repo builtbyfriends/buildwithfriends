@@ -1,0 +1,175 @@
+/// What a bot did for its answers in a build channel: the steps between its sentences, and the files that came of them.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum StepKind { Read, Changed, Looked, Ran, Web, Helped, Used }
+
+/// Something that a bot did with a tool.
+@derive(Eq)
+pub struct StepRow {
+    /// The message of the bot that it belongs to.
+    message: str
+    kind: StepKind
+    /// The file, what was looked for, or the command.
+    name: str = ""
+    /// The bot's own words for a command, such as "Run the tests".
+    said: str = ""
+    failed: bool = false
+}
+
+priv const MOST_NAME: u64 = 60
+
+priv fn short(text: str) -> str {
+    let line = std.text.trim(text).split("\n")[0].clone()
+    if line.len() <= MOST_NAME { return line }
+    let end = MOST_NAME
+    while !line.is_char_boundary(end) { end -= 1 }
+    "${line[..end]}…"
+}
+
+priv fn input_of(part: std.json.Value, name: str) -> str { text_at(part, ["state", "input", name.clone()]) }
+
+/// What a part of a message says that the bot did. Some tools are for the talk itself, and nobody has to read about them.
+priv fn step_of(message: str, part: std.json.Value) -> Option<StepRow> {
+    if text_at(part, ["type"]) != "tool" { return .None }
+    let tool = text_at(part, ["name"])
+    if has(["question", "todo", "todowrite", "todoread", "wait", "bwf_thread_start"], tool) { return .None }
+    let path = if input_of(part, "path").len() > 0 { input_of(part, "path") } else { input_of(part, "filePath") }
+    let file = if path.len() > 0 { file_basename(path) } else { "" }
+    let failed = text_at(part, ["state", "status"]) == "error"
+    let row = StepRow { message: message.clone(), kind: .Used, failed }
+    .Some(match tool {
+        "read" => StepRow { kind: .Read, name: file, ..row }
+        "edit" | "write" | "patch" | "multiedit" => StepRow { kind: .Changed, name: file, ..row }
+        "grep" | "glob" | "list" => StepRow { kind: .Looked, name: short(input_of(part, "pattern")), ..row }
+        "shell" | "bash" => StepRow { kind: .Ran, name: short(input_of(part, "command")), said: short(input_of(part, "description")), ..row }
+        "webfetch" | "websearch" => StepRow { kind: .Web, name: short(if input_of(part, "url").len() > 0 { input_of(part, "url") } else { input_of(part, "query") }), ..row }
+        "subagent" | "task" => StepRow { kind: .Helped, name: short(input_of(part, "description")), ..row }
+        _ => StepRow { name: std.text.replace(tool, "_", " "), ..row }
+    })
+}
+
+/// What the bot did with this message, one after the other.
+pub fn bot_steps_in(message: std.json.Value) -> Vec<StepRow> {
+    let id = text_at(message, ["id"])
+    let all: Vec<StepRow> = []
+    for part in list_at(message, ["content"]) { if step_of(id, part) is .Some(step) { all.push(step) } }
+    all
+}
+
+/// What the bot does right now, by the newest message of the talk.
+pub fn step_now(message: std.json.Value) -> Option<StepRow> {
+    let parts = list_at(message, ["content"])
+    if parts.len() == 0 { return .None }
+    let last = parts[parts.len() - 1]
+    if has(["completed", "error"], text_at(last, ["state", "status"])) { return .None }
+    step_of(text_at(message, ["id"]), last)
+}
+
+pub fn StepRow.words_now(step: StepRow, loc: i18n.Locale) -> str {
+    let name = [("name", step.name.clone())]
+    match step.kind {
+        .Read => i18n.fmt(loc, .BuildStepsReading, name)
+        .Changed => i18n.fmt(loc, .BuildStepsChanging, name)
+        .Looked => i18n.fmt(loc, .BuildStepsLooking, name)
+        .Ran => if step.said.len() > 0 { step.said.clone() } else { i18n.fmt(loc, .BuildStepsRunning, name) }
+        .Web => i18n.t(loc, .BuildStepsSearchedWeb)
+        .Helped => i18n.t(loc, .BuildStepsHelping)
+        .Used => i18n.fmt(loc, .BuildStepsUsing, name)
+    }
+}
+
+/// What was looked for reads as words, unlike a pattern such as "#[0-9a-f]{6}".
+priv fn is_words(text: str) -> bool { std.bytes.of_str(text).all({ b => b != 42u8 && b != 91u8 && b != 92u8 && b != 123u8 && b != 124u8 && b != 40u8 && b != 94u8 && b != 36u8 }) }
+
+/// One of a kind has its name, and more of them are counted.
+priv fn kind_words(loc: i18n.Locale, kind: StepKind, count: u64, name: str) -> str {
+    if count == 1 && name.len() > 0 && !(kind is .Ran | .Helped) && (!(kind is .Looked) || is_words(name)) {
+        let one = [("name", name.clone())]
+        return match kind {
+            .Read => i18n.fmt(loc, .BuildStepsReadName, one)
+            .Changed => i18n.fmt(loc, .BuildStepsChangedName, one)
+            .Looked => i18n.fmt(loc, .BuildStepsLookedName, one)
+            .Web => i18n.fmt(loc, .BuildStepsWebName, one)
+            .Ran | .Helped | .Used => i18n.fmt(loc, .BuildStepsUsedName, one)
+        }
+    }
+    match kind {
+        .Read => i18n.plural(loc, .BuildStepsRead, count)
+        .Changed => i18n.plural(loc, .BuildStepsChanged, count)
+        .Looked => i18n.plural(loc, .BuildStepsLooked, count)
+        .Ran => i18n.plural(loc, .BuildStepsRan, count)
+        .Web => i18n.plural(loc, .BuildStepsWeb, count)
+        .Helped => i18n.plural(loc, .BuildStepsHelped, count)
+        .Used => i18n.plural(loc, .BuildStepsUsed, count)
+    }
+}
+
+priv fn upper_first(text: str) -> str { if text.len() > 0 && text.is_char_boundary(1) { "${text[..1].upper()}${text[1..]}" } else { text.clone() } }
+
+/// All steps in one sentence, such as "Read 4 files, changed 2 files and ran 1 command". A file that was read twice counts once,
+/// and one that was read to change it only as changed.
+priv fn steps_words(loc: i18n.Locale, steps: [StepRow]) -> str {
+    let kinds: Vec<(StepKind, Vec<str>, u64)> = []
+    for step in steps {
+        if step.kind is .Read && steps.any({ x => x.kind is .Changed && x.name == step.name }) { continue }
+        let at = kinds.find_index({ x => x.0 == step.kind }) ?? {
+            kinds.push((step.kind, [], 0))
+            kinds.len() - 1
+        }
+        if step.kind is .Read | .Changed && step.name.len() > 0 && has(kinds[at].1, step.name) { continue }
+        kinds[at].1.push(step.name.clone())
+        kinds[at].2 += 1
+    }
+    let parts = [kind_words(loc, x.0, x.2, x.1[0]) for x in kinds]
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let both = [("first", out.clone()), ("second", parts[i].clone())]
+        out = if i + 1 == parts.len() { i18n.fmt(loc, .BuildStepsLast, both) } else { i18n.fmt(loc, .BuildStepsComma, both) }
+    }
+    upper_first(out)
+}
+
+priv fn bot_step_line(loc: i18n.Locale, step: StepRow) -> seven.Step {
+    let icon: seven.Icon = match step.kind { .Read => .File, .Changed => .Edit, .Looked => .Search, .Ran => .Terminal, .Web => .Globe, .Helped => .Bot, .Used => .Wrench }
+    let text = if step.kind is .Ran {
+        if step.said.len() > 0 { step.said.clone() } else { i18n.fmt(loc, .BuildStepsRanName, [("name", step.name.clone())]) }
+    } else if step.kind is .Helped && step.name.len() > 0 { step.name.clone() } else { kind_words(loc, step.kind, 1, step.name) }
+    seven.Step { icon, text: upper_first(text), failed: step.failed }
+}
+
+/// The steps below what the bot said before them.
+pub fn steps_of_row(mut v: ui.View<Msg>, s: App, row: SharedRow) {
+    if row.steps.len() == 0 { return }
+    let key = "steps/${row.id}"
+    let open = !s.is_open(key)
+    seven.step_fold(mut v, s.look.own, s.look.own.page, "steps", steps_words(s.locale, row.steps), [bot_step_line(s.locale, x) for x in row.steps], open, .Fold(key))
+}
+
+/// The bot still works on the answer that this message is a part of.
+pub fn Talk.runs_at(t: Talk, at: u64) -> bool {
+    let rows = t.view.rows
+    if !rows[at].answer || !(t.view.bot is .Thinking | .AskedAgain) || t.view.question is .Some(_) { return false }
+    for i in at..rows.len() { if !rows[i].answer && !rows[i].queued { return false } }
+    true
+}
+
+/// The answers whose changes stand below this message, which is then the last one before someone else writes.
+pub fn App.changes_at(s: App, t: Talk, at: u64) -> Vec<str> {
+    let rows = t.view.rows
+    let .Some(state) = s.build.state else { return [] }
+    if !rows[at].answer || at + 1 < rows.len() && rows[at + 1].answer || t.runs_at(at) { return [] }
+    let first = at
+    while first > 0 && rows[first - 1].answer { first -= 1 }
+    [x.id.clone() for x in state.turns if rows[first..at + 1].any({ row => row.has_message(x.id) })]
+}
+
+/// How long the bot has worked on the last thing that someone asked, as "0:34".
+pub fn App.time_worked(s: App, t: Talk) -> str {
+    let asked = 0u64
+    for row in t.view.rows { if !row.answer && !row.queued && !row.event { asked = row.created_at } }
+    if asked == 0 || s.now.to_u64() < asked { return "" }
+    let seconds = (s.now.to_u64() - asked) / 1000
+    let rest = seconds % 60
+    i18n.fmt(s.locale, .BuildStepsWorking, [("time", "${seconds / 60}:${if rest < 10 { "0" } else { "" }}${rest}")])
+}

@@ -1,0 +1,123 @@
+/// A table in an answer. Its columns share the width the way a browser does it.
+namespace seven
+
+/// Around the text of a cell, at each side, and above and below it.
+priv const CELL_SIDE: f32 = 16.0
+priv const CELL_END: f32 = 10.0
+
+/// Where the text lies in a column.
+@derive(Copy, Eq, Show)
+pub enum Side { Start, Middle, End }
+
+pub struct Column {
+    title: Vec<Span>
+    side: Side = .Start
+    /// Its digits are equally wide, so that they line up below each other.
+    figures: bool = false
+}
+
+/// A column of words.
+pub fn column(move title: str) -> Column { Column { title: [strong(title)] } }
+
+/// The first cell of a row names it, so it stands out. A row may have fewer cells than there are columns.
+/// `open` gets the address of a link. A link that it has no message for is only words.
+pub fn table<Msg>(mut v: ui.View<Msg>, look: Look, key: str, columns: [Column], rows: [Vec<Vec<Span>>], width: f32, open: |str| -> Option<Msg>) {
+    let on = look.card
+    let (least, most) = (table_widths(mut v, look, columns, rows, 1.0), table_widths(mut v, look, columns, rows, 100_000.0))
+    let wide = share_width(least, most, width)
+    let titles: Vec<Vec<Span>> = [x.title.clone() for x in columns]
+    v.col(key, ui.Box { style: v.style(ui.Style { clip_children: true, ..raised(look, PANEL_RADIUS) }), w: .Fixed(width) }) { v =>
+        let fill = v.style(ui.Style { bg: .Some(on.hover) })
+        v.row("head", ui.Box { style: fill, h: .Fixed(table_row_height(mut v, look, columns, titles, wide)) }) { v => table_cells(mut v, look, columns, titles, wide, true) { url => open(url) } }
+        for i in 0..rows.len() {
+            v.col_at("row", i, ui.Box {}) { v =>
+                v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.line) }), h: .Fixed(1.0) })
+                v.row("cells", ui.Box { h: .Fixed(table_row_height(mut v, look, columns, rows[i], wide)) }) { v => table_cells(mut v, look, columns, rows[i], wide, false) { url => open(url) } }
+            }
+        }
+    }
+}
+
+priv fn Column.kind(column: Column, look: Look) -> Type {
+    if look.readable && !look.phone { return if column.figures { .ReadingCellFigures } else { .ReadingCell } }
+    if column.figures { .BodyFigures } else { .Body }
+}
+
+priv fn table_cells<Msg>(mut v: ui.View<Msg>, look: Look, columns: [Column], cells: [Vec<Span>], wide: [f32], head: bool, open: |str| -> Option<Msg>) {
+    let on = look.card
+    for i in 0..columns.len() {
+        v.stack_ix(i, ui.Box { w: .Fixed(wide[i]), h: .Fill }) { v =>
+            if i > 0 { v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.line) }), w: .Fixed(1.0), h: .Fill }) }
+            if i < cells.len() {
+                let ink = if head || i == 0 { on.ink } else { on.second }
+                v.row("in", ui.Box { h: .Fill, align: .Center, pad: sides(CELL_SIDE, CELL_SIDE) }) { v =>
+                    write_lines(mut v, look, on, "text", cells[i], columns[i].kind(look), ink, cell_room(wide[i]), columns[i].side) { _, url => open(url) }
+                }
+            }
+        }
+    }
+}
+
+/// Never less than a letter, however many columns there are.
+priv fn cell_room(wide: f32) -> f32 { std.f32.max(wide - 2.0 * CELL_SIDE, 12.0) }
+
+priv fn table_row_height<Msg>(mut v: ui.View<Msg>, look: Look, columns: [Column], cells: [Vec<Span>], wide: [f32]) -> f32 {
+    let most = Column { title: [] }.kind(look).line()
+    for i in 0..std.num.min<u64>(cells.len(), columns.len()) {
+        let (kind, room) = (columns[i].kind(look), cell_room(wide[i]))
+        most = std.f32.max(most, height_of_lines(cells[i], break_lines(mut v, cells[i], kind, room), kind, room))
+    }
+    most + 2.0 * CELL_END
+}
+
+/// How wide each column is when its lines may be `line` long.
+priv fn table_widths<Msg>(mut v: ui.View<Msg>, look: Look, columns: [Column], rows: [Vec<Vec<Span>>], line: f32) -> Vec<f32> {
+    let wide: Vec<f32> = []
+    for i in 0..columns.len() {
+        let kind = columns[i].kind(look)
+        let most = widest_line(mut v, columns[i].title, kind, line)
+        for row in rows { if i < row.len() { most = std.f32.max(most, widest_line(mut v, row[i], kind, line)) } }
+        wide.push(std.f32.ceil(most) + 2.0 * CELL_SIDE)
+    }
+    wide
+}
+
+priv fn widest_line<Msg>(mut v: ui.View<Msg>, spans: [Span], kind: Type, width: f32) -> f32 {
+    let most: f32 = 0.0
+    for line in break_lines(mut v, spans, kind, width, .Whole) { most = std.f32.max(most, line_end(line)) }
+    most
+}
+
+/// Every column gets its longest word. What is left goes to the ones that want more, and then to all of them.
+/// When even the longest words don't fit, the widest columns give way first, and their words break.
+fn share_width(least: [f32], most: [f32], width: f32) -> Vec<f32> {
+    let (low, high): (f32, f32) = (0.0, 0.0)
+    for i in 0..least.len() {
+        low += least[i]
+        high += most[i]
+    }
+    let cap = if low > width { width_cap(least, width) } else { 0.0 }
+    let wide: Vec<f32> = []
+    for i in 0..least.len() {
+        wide.push(if high <= width {
+            most[i] * width / high
+        } else if low < width {
+            least[i] + (most[i] - least[i]) * (width - low) / (high - low)
+        } else if low > width { std.f32.min(least[i], cap) } else { least[i] })
+    }
+    wide
+}
+
+/// How wide a column may be so that all of them together are `width`.
+priv fn width_cap(least: [f32], width: f32) -> f32 {
+    let (rest, left) = (width, least.len())
+    let order: Vec<f32> = [x for x in least]
+    order.sort()
+    for x in order {
+        // This one and all the wider ones share what is left.
+        if x * left.to_f32() >= rest { return rest / left.to_f32() }
+        rest -= x
+        left -= 1
+    }
+    width
+}

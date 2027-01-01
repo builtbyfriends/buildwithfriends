@@ -1,0 +1,329 @@
+/// A talk with a bot that is open: its messages as they were read, and the answer that is written now.
+namespace desktop
+
+/// What the person sees of a talk. A channel is one too, without a session.
+@derive(Eq)
+pub struct SharedTalk {
+    /// Where a thread is that is open next to the chat of its project. The talk of the page itself is at `SharedView.place`.
+    place: str = ""
+    session: str = ""
+    title: str = ""
+    rows: Vec<SharedRow> = []
+    /// There are messages before the first one.
+    more: bool = false
+    partial: str = ""
+    partial_model: str = ""
+    partial_provider: str = ""
+    streaming: bool = false
+    /// The model that answers next, when someone picked one here. Everyone in the talk shares it.
+    model: str = ""
+    provider: str = ""
+    /// How long it thinks, as the model names that. Empty is the model's own.
+    effort: str = ""
+    /// The model that worked here last, also when no answer came.
+    last_model: str = ""
+    last_provider: str = ""
+    /// When it ended, or tries again, in milliseconds since 1970.
+    last_at: u64 = 0
+    /// The bot has used a tool here, so there can be something to look at in the preview.
+    worked: bool = false
+    /// Its messages say what the bot did for them, and `doing` is what it does now.
+    with_steps: bool = false
+    doing: Option<StepRow> = .None
+    /// How often the service said that the files or the app of the channel changed.
+    changes: u64 = 0
+    bot: BotState = .Quiet
+    /// The bot waits for this.
+    question: Option<PromptQuestion> = .None
+    writable: bool = false
+}
+
+/// How the app follows a session: the messages that were read, and the stream that brings what comes next.
+struct Following {
+    stream: u64 = 0
+    bound: bool = false
+    stream_due: u64 = 0
+    part: str = ""
+    /// An answer that had begun before the session opened: its message, what a read said of it, and what was written since.
+    joined: str = ""
+    said: str = ""
+    since_part: str = ""
+    since: str = ""
+    /// The run that wrote it has ended.
+    over: bool = false
+    /// Which model the session has was read, and the stream says when that changes.
+    knows_model: bool = false
+    completed: str = ""
+    /// The messages that were read, the oldest first, and where the ones before them start.
+    talk: Vec<SharedRow> = []
+    next: str = ""
+    /// Last SSE `id:` received for offset-resumable reconnects.
+    last_event_id: str = ""
+}
+
+/// How many messages come at once.
+const PAGE: u64 = 100
+
+/// How soon a talk is read again after something happened in it. What comes together is read once.
+priv const SOON: u64 = 150
+
+priv fn Following.forget_joined(mut f: Following) {
+    f.joined = ""
+    f.said = ""
+    f.since_part = ""
+    f.since = ""
+}
+
+fn Following.stop(mut f: Following, mut talk: SharedTalk) {
+    f.forget_joined()
+    f.stream = 0
+    f.stream_due = 0
+    f.part = ""
+    f.over = false
+    talk.partial = ""
+    talk.partial_model = ""
+    talk.partial_provider = ""
+    talk.streaming = false
+}
+
+/// Another talk opens in its place. The stream is told later, by `follow`.
+fn Following.clear(mut f: Following, mut talk: SharedTalk) {
+    f = Following { bound: f.bound }
+    talk = SharedTalk {}
+}
+
+/// Keeps the stream open while there is something to follow.
+fn Following.follow(mut f: Following, mut talk: SharedTalk, owner: Owner, tenant: str, online: bool, now: u64, mut lease: u64, stream: std.sync.Channel<Wire>) {
+    if !online || owner.rotated || talk.session.len() == 0 {
+        if f.stream > 0 { f.stop(mut talk) }
+        if f.bound && stream.try_send(.Stop) is .Ok(_) { f.bound = false }
+        return
+    }
+    if f.stream > 0 || now < f.stream_due { return }
+    lease += 1
+    if stream.try_send(.Bind(Listen { lease, origin: owner.origin.clone(), path: "/t/${tenant}/api/event", access: owner.ticket.access.clone(), session: talk.session.clone(), last_event_id: f.last_event_id.clone() })) is .Ok(_) {
+        f.stream = lease
+        f.bound = true
+    }
+}
+
+/// What a read said, and then what was written since. The end of the one can be the start of the other.
+priv fn went_on(said: str, since: str) -> str {
+    let both = std.num.min(said.len(), since.len())
+    let old = std.bytes.of_str(said)
+    let new = std.bytes.of_str(since)
+    while both > 0 && std.bytes.cmp(old[old.len() - both..], new[..both]) != std.Ordering.Equal { both -= 1 }
+    "${said}${std.text.from_utf8_lossy(new[both..])}"
+}
+
+/// Takes in what happened in the session. Gives back when the talk has to be read again, if that is sooner than planned.
+fn Following.hear(mut f: Following, mut talk: SharedTalk, frame: Frame, now: u64) -> Option<u64> {
+    if frame.last_event_id.len() > 0 { f.last_event_id = frame.last_event_id.clone() }
+    if frame.state == "offline" {
+        f.stop(mut talk)
+        f.bound = false
+        f.stream_due = now + 3000
+        return .Some(0)
+    }
+    if frame.state == "open" {
+        talk.streaming = true
+        f.knows_model = false
+        return .Some(0)
+    }
+    if frame.state == ELSEWHERE { return .None }
+    if frame.state == "build.changed" {
+        talk.changes += 1
+        return .None
+    }
+    if frame.state == "session.step.started" {
+        let event = parsed(frame.text)?
+        let data = event.get_view("data")?
+        let model_id = text_at(data, ["model", "id"])
+        let provider_id = text_at(data, ["model", "providerID"])
+        if model_id.len() > 0 { talk.partial_model = model_id }
+        if provider_id.len() > 0 { talk.partial_provider = provider_id }
+        // It is asked again and again, and each time is a step.
+        if talk.bot is .Quiet | .Stopped | .AskedAgain { talk.bot = .Thinking }
+        return .None
+    }
+    if frame.state == "session.model.selected" {
+        let event = parsed(frame.text)?
+        talk.take_model(event.get_view("data")?)
+        return .None
+    }
+    if frame.state == "session.retry.scheduled" {
+        let event = parsed(frame.text)?
+        talk.bot = waits_for_model(event.get_view("data")?)
+        return .None
+    }
+    if frame.state == "session.execution.started" { talk.bot = .Thinking }
+    if frame.state.starts_with("session.text.") {
+        let event = parsed(frame.text)?
+        let data = event.get_view("data")?
+        let message = text_at(data, ["assistantMessageID"])
+        if message == f.completed { return .None }
+        let part = "${message}/${number_at(data, "ordinal")}"
+        talk.bot = .Thinking
+        if frame.state == "session.text.started" {
+            f.forget_joined()
+            f.part = part.clone()
+            f.over = false
+            talk.partial = ""
+            return .None
+        }
+        if frame.state == "session.text.delta" {
+            if f.part == part {
+                let delta = text_at(data, ["delta"])
+                if talk.partial.len() + delta.len() <= 262144 { talk.partial = "${talk.partial}${delta}" }
+            } else if f.part.len() == 0 {
+                if f.since_part != part {
+                    f.since_part = part.clone()
+                    f.since = ""
+                }
+                f.since = "${f.since}${text_at(data, ["delta"])}"
+                if f.joined == message { talk.partial = went_on(f.said, f.since) }
+            }
+            return .None
+        }
+    }
+    // The live text stays until a read brings the finished message.
+    if frame.state == "session.execution.succeeded" || frame.state == "session.execution.failed" || frame.state == "session.execution.interrupted" { f.over = true }
+    .Some(now + SOON)
+}
+
+/// Takes the model of what the service says about a session.
+fn SharedTalk.take_model(mut talk: SharedTalk, said: std.json.Value) {
+    talk.model = text_at(said, ["model", "id"])
+    talk.provider = text_at(said, ["model", "providerID"])
+    talk.effort = text_at(said, ["model", "variant"])
+}
+
+/// Where the page before this one starts, or nothing when it is the first.
+priv fn page_before(page: std.json.Value) -> str { if list_at(page, ["data"]).len() == PAGE { text_at(page, ["cursor", "next"]) } else { "" } }
+
+/// What the bot of the talk waits for. Several questions come one after the other.
+priv fn open_question_in(mut owner: Owner, tenant: str, session: str) -> Option<PromptQuestion> needs { SyncHost } fails { SyncFailure } {
+    let answer = owner.request("/t/${tenant}/api/session/${escaped(session)}/form")?
+    let forms = parsed(answer.body) ?? fail SyncFailure { status: 502 }
+    for form in list_at(forms, ["data"]) {
+        if question_of(form) is .Some(.QuestionAsked { request, fields, .. }) { return .Some(PromptQuestion { request: request.clone(), fields: fields.clone() }) }
+    }
+    .None
+}
+
+/// Hydrates `talk` directly from a previously committed SQLite session snapshot without a network round trip.
+fn Following.hydrate_cached(mut f: Following, mut talk: SharedTalk, owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if talk.session.len() == 0 { return false }
+    let path = "/api/session/${escaped(talk.session)}/message?limit=${PAGE}&order=desc"
+    let .Some(page) = owner.cached_snapshot(mut db, tenant, resource, path)? else { return false }
+    let newest: Vec<SharedRow> = []
+    f.completed = session_rows(mut newest, page, .En, talk.with_steps)
+    f.talk = move newest
+    f.next = page_before(page)
+    talk.more = f.next.len() > 0
+    talk.bot = bot_after(page, talk.bot)
+    talk.worked = talk.worked || f.next.len() > 0 || has_worked(page)
+    talk.rows = [row.clone() for row in f.talk]
+    true
+}
+
+/// Reads the newest messages of `talk.session`, and with `earlier` also those before the first one.
+fn Following.read(mut f: Following, mut talk: SharedTalk, mut owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str, earlier: bool) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    let session = escaped(talk.session)
+    let messages = "/api/session/${session}/message?limit=${PAGE}"
+    if !f.knows_model || !talk.streaming {
+        let known = parsed(owner.request("/t/${tenant}/api/session/${session}")?.body) ?? fail SyncFailure { status: 502 }
+        talk.take_model(known.get_view("data") ?? fail SyncFailure { status: 502 })
+        f.knows_model = true
+    }
+    if earlier && f.next.len() > 0 {
+        let page = owner.snapshot(mut db, tenant, resource, "${messages}&cursor=${escaped(f.next)}")?
+        let before: Vec<SharedRow> = []
+        let _ = session_rows(mut before, page, .En, talk.with_steps)
+        for row in f.talk { before.push(row.clone()) }
+        f.talk = move before
+        f.next = page_before(page)
+    }
+    let page = owner.snapshot(mut db, tenant, resource, "${messages}&order=desc")?
+    let newest: Vec<SharedRow> = []
+    // A message read can finish before the corresponding end frame
+    // reaches the event channel. Retire its live text in the same view.
+    f.completed = session_rows(mut newest, page, .En, talk.with_steps)
+    // The page goes on where the ones before it end, unless more than a page came in between.
+    let joins: Option<u64> = if newest.len() > 0 { f.talk.find_index({ x => x.id == newest[0].id || x.steps.any({ step => step.message == newest[0].id }) }) } else { .None }
+    if joins is .Some(at) {
+        let first = f.talk[at].clone()
+        if first.id != newest[0].id {
+            // The page starts among the steps of an answer that began before it.
+            first.steps.truncate(first.steps.find_index({ step => step.message == newest[0].id }) ?? 0)
+            for step in newest[0].steps { first.steps.push(step.clone()) }
+            newest[0] = move first
+        }
+        f.talk.truncate(at)
+    } else {
+        f.talk = []
+        f.next = page_before(page)
+    }
+    for row in move newest { f.talk.push(move row) }
+    let rows = [row.clone() for row in f.talk]
+    talk.more = f.next.len() > 0
+    talk.bot = bot_after(page, talk.bot)
+    talk.worked = talk.worked || f.next.len() > 0 || has_worked(page)
+    let listed = list_at(page, ["data"])
+    if listed.find_index({ m => text_at(m, ["type"]) == "assistant" }) is .Some(at) {
+        let last = listed[at]
+        talk.last_model = text_at(last, ["model", "id"])
+        talk.last_provider = text_at(last, ["model", "providerID"])
+        talk.last_at = u64_at(last, ["retry", "at"]) ?? u64_at(last, ["time", "completed"]) ?? u64_at(last, ["time", "created"]) ?? 0
+    }
+    talk.doing = if talk.with_steps && talk.bot is .Thinking && listed.len() > 0 { step_now(listed[0]) } else { .None }
+    talk.question = if talk.bot is .Thinking | .AskedAgain { open_question_in(mut owner, tenant, talk.session)? } else { .None }
+    if f.over || f.completed.len() > 0 && (f.part.starts_with("${f.completed}/") || f.joined == f.completed) {
+        f.forget_joined()
+        f.over = false
+        f.part = ""
+        talk.partial = ""
+        talk.partial_model = ""
+        talk.partial_provider = ""
+    }
+    if f.part.len() == 0 && begun_answer(page) is .Some((id, words)) {
+        f.joined = id.clone()
+        f.said = words.clone()
+        talk.partial = went_on(words, if f.since_part.starts_with("${id}/") { f.since } else { "" })
+    }
+    // OpenCode acknowledges a prompt before it is delivered to the
+    // model. Keep its inbox in memory, outside confirmed history.
+    let answer = owner.request("/t/${tenant}/api/session/${session}/inbox")?
+    let inbox = parsed(answer.body) ?? fail SyncFailure { status: 502 }
+    if !array_at(inbox, "data") { fail SyncFailure { status: 502 } }
+    let ran = false
+    for item in list_at(inbox, ["data"]) {
+        let id = text_at(item, ["id"])
+        if is_spelled_out(item, mut ran) { continue }
+        let runs = text_at(item, ["payload", "metadata", COMMAND_MARK]).len() > 0
+        if text_at(item, ["sessionID"]) != talk.session || text_at(item, ["type"]) != "user" && !runs ||
+            listed.any({ m => text_at(m, ["id"]) == id }) { continue }
+        let author_id = text_at(item, ["payload", "metadata", "bwfAuthor", "userID"])
+        let name = text_at(item, ["payload", "metadata", "bwfAuthor", "name"])
+        let words = text_at(item, ["payload", "text"])
+        if author_id.len() == 0 {
+            let opened = open_envelope(words)
+            name = opened.name.clone()
+            author_id = opened.author_id.clone()
+            words = opened.text.clone()
+        }
+        if name.len() == 0 { name = i18n.t(.En, .FollowingRoleMember) }
+        let delivery = text_at(item, ["delivery"])
+        rows.push(SharedRow {
+            receipt: id.clone()
+            id
+            author_id
+            name
+            text: words
+            queued: true
+            delivery: if delivery.len() > 0 { delivery } else { "steer" }
+            editable: false
+        })
+    }
+    talk.rows = move rows
+}

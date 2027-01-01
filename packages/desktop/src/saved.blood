@@ -1,0 +1,226 @@
+/// What is still there after the window closes: a file in the person's state folder.
+/// A field that an older file doesn't have gets its default here, so adding one breaks nothing.
+namespace desktop
+
+/// What the person began to write in a place, and didn't send.
+@derive(std.Json, Eq)
+pub struct Draft { place: str, text: str }
+
+/// Where the person was in a space, with what they were writing there.
+@derive(std.Json, Eq)
+pub struct Here { space: str, place: str, drafts: Vec<Draft> = [] }
+
+@derive(std.Json, Eq)
+pub struct Saved {
+    place: str = ""
+    past: Vec<str> = []
+    setting: str = "Appearance"
+    drafts: Vec<Draft> = []
+    sent: Vec<Sent> = []
+    folded: Vec<str> = []
+    sidebar_hidden: bool = false
+    theme: Theme = .System
+    locale: Option<i18n.Locale> = .None
+    code_theme: seven.CodeTheme = .Seven
+    readable: bool = false
+    show_cursors: bool = true
+    folded_code: bool = false
+    checks_worker: bool = false
+    split_code: bool = false
+    accent: f32 = 300.0
+    tuned: Vec<Tuned> = []
+    presets: Vec<Preset> = []
+    chats: Vec<Chat> = []
+    forgets: Vec<str> = []
+    sessions: Vec<BotSession> = []
+    account: Option<Profile> = .None
+    others: Vec<Kept> = []
+    layouts: Vec<Layout> = []
+    /// How the person looks at issues, for each project and for all.
+    issue_views: Vec<IssuesViewState> = []
+    issue_draft: Option<Issue> = .None
+    issue_panel: bool = true
+    slow_unsaid: bool = false
+    /// The tools for developers, and the bar of development builds.
+    dev_bar_hidden: bool = false
+    dev_docks: seven.DocksKept = seven.DocksKept {}
+    model: Option<ModelItem> = .None
+    recent_models: Vec<str> = []
+    hidden_models: Vec<str> = []
+    guides: Vec<OwnGuide> = []
+    reviewed: Vec<str> = []
+    inbox_seen: Vec<str> = []
+    inbox_view: InboxView = .List
+    spotlights_seen: Vec<str> = []
+    mentions_quiet: bool = false
+    notifications: Notifications = Notifications {}
+    voice_settings: VoiceSettings = VoiceSettings {}
+    /// What is in a space belongs to the space, and only this much of it stays here. Logging out clears it.
+    here: Option<Here> = .None
+}
+
+priv fn Saved.personal(mut saved: Saved) {
+    if shared_place(saved.place) { saved.place = "" }
+    saved.drafts.retain({ x => !shared_place(x.place) })
+    saved.past.retain({ p => !shared_place(p) })
+    saved.sent.retain({ item => !shared_place(item.place) })
+    saved.sessions.retain({ item => !shared_place(item.place) })
+}
+
+priv fn App.here(s: App) -> Option<Here> {
+    if s.active_space_id.len() == 0 { return s.returning.clone() }
+    let drafts = s.kept_drafts(s.place)
+    drafts.retain({ x => shared_place(x.place) })
+    .Some(Here { space: s.active_space_id.clone(), place: if s.shared_room() { s.place.clone() } else { "" }, drafts })
+}
+
+pub fn App.saved(s: App) -> Saved {
+    let saved = Saved {
+        place: s.place.clone()
+        past: s.past.clone()
+        setting: s.setting.clone()
+        drafts: s.kept_drafts(s.place)
+        sent: s.sent.clone()
+        folded: s.folded.clone()
+        sidebar_hidden: s.sidebar_hidden && !s.sidebar_tucked
+        theme: s.theme
+        locale: s.locale_saved
+        code_theme: s.code_theme
+        readable: s.readable
+        show_cursors: s.show_cursors
+        folded_code: s.folded_code
+        checks_worker: s.checks_worker
+        split_code: s.look.own.hands.split
+        accent: s.accent
+        tuned: s.tuning.values.clone()
+        presets: s.tuning.presets.clone()
+        chats: s.chats.clone()
+        forgets: s.forgets.clone()
+        sessions: s.sessions.clone()
+        account: s.account.clone()
+        others: s.others.clone()
+        layouts: s.kept_layouts()
+        // What is picked lasts as long as the window.
+        issue_views: [IssuesViewState { picked: [], here: "", anchor: "", ..x.clone() } for x in s.board.views]
+        issue_draft: s.kept_draft()
+        issue_panel: s.board.inspector
+        slow_unsaid: s.alarm.quiet
+        dev_bar_hidden: !s.tools.bar_open
+        dev_docks: s.tools.docks.kept()
+        model: s.model.clone()
+        recent_models: s.recent_models.clone()
+        hidden_models: s.hidden_models.clone()
+        guides: s.guides.own.clone()
+        reviewed: s.guides.reviewed.clone()
+        inbox_seen: s.inbox.seen.clone()
+        inbox_view: s.inbox.view
+        spotlights_seen: s.spotlights.seen.clone()
+        mentions_quiet: s.mentions_quiet
+        notifications: s.notifications
+        voice_settings: s.voice_settings.clone()
+        here: s.here()
+    }
+    saved.personal()
+    saved
+}
+
+pub fn App.restore(mut s: App, move from: Saved) {
+    from.personal()
+    s.place = if is_place(from.place) { from.place.clone() } else { "" }
+    s.past = from.past.clone()
+    s.past.retain({ x => is_place(x) })
+    // The first page, when an older version had this one.
+    s.setting = if is_setting(from.setting) { from.setting.clone() } else { "Appearance" }
+    s.drafts = from.drafts.clone()
+    s.take_draft()
+    s.sent = from.sent.clone()
+    s.folded = from.folded.clone()
+    s.sidebar_hidden = from.sidebar_hidden
+    s.theme = from.theme
+    s.locale_saved = from.locale
+    s.locale = from.locale ?? s.system_locale
+    s.code_theme = from.code_theme
+    s.readable = from.readable
+    s.show_cursors = from.show_cursors
+    s.folded_code = from.folded_code
+    s.checks_worker = from.checks_worker
+    s.look.own.hands.split = from.split_code
+    s.accent = from.accent
+    s.alarm.quiet = from.slow_unsaid
+    s.tools.bar_open = !from.dev_bar_hidden
+    s.tools.docks = seven.Docks.restore(from.dev_docks, dev_keys(true))
+    s.tuning.values = from.tuned.clone()
+    s.tuning.presets = from.presets.clone()
+    s.chats = from.chats.clone()
+    s.forgets = from.forgets.clone()
+    s.sessions = from.sessions.clone()
+    s.model = from.model.clone()
+    s.recent_models = from.recent_models.clone()
+    s.hidden_models = from.hidden_models.clone()
+    s.guides = Guides { own: from.guides.clone(), reviewed: from.reviewed.clone() }
+    s.inbox = Inbox { seen: from.inbox_seen.clone(), view: from.inbox_view, zone: s.inbox.zone, zone_due: s.inbox.zone_due }
+    s.spotlights = Spotlights { seen: from.spotlights_seen.clone() }
+    s.mentions_quiet = from.mentions_quiet
+    s.notifications = from.notifications
+    s.voice_settings = from.voice_settings.clone()
+    s.voice_ptt = VoicePtt {}
+    s.returning = from.here.clone()
+    s.models = []
+    s.models_of = ""
+    s.account = from.account.clone()
+    s.others = from.others.clone()
+    s.spaces = []
+    s.active_space_id = ""
+    s.server_projects = []
+    s.channels = []
+    s.panes_of = ""
+    s.thread_open = ""
+    s.side = Talk {}
+    s.layouts = from.layouts.clone()
+    s.issues = IssuesStore {}
+    s.board = IssuesPage { views: from.issue_views.clone(), inspector: from.issue_panel }
+    s.restore_draft(from.issue_draft.clone())
+    s.gateway_asks = []
+    s.inviting = .Closed
+    s.stop_naming()
+    s.workspace = ProjectWorkspace {}
+    s.voice = .Idle
+    s.gate = if s.account is .None { .Some(.Start) } else { .None }
+    s.newcomer = s.returning_newcomer()
+    s.restore_replies()
+    s.main.to_end = true
+    s.recolor()
+}
+
+/// The folder is made when it isn't there yet.
+pub fn saved_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } { saved_path_in(std.sys.state_dir()?) }
+
+/// The app was called seven-years at first. What it kept under that name is copied once, and the old file stays.
+pub fn saved_path_in(state: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = "${state}/buildwithfriends"
+    let path = "${folder}/state.json"
+    let _ = std.sys.Fs.make_dir_all(folder) ?? ()
+    let kept = std.sys.Fs.read_text(path) ?? ""
+    let old = std.sys.Fs.read_text("${state}/seven-years/state.json") ?? ""
+    if kept.len() == 0 && old.len() > 0 { write_saved(path, old) }
+    .Some(path)
+}
+
+/// Without a file, or with one that can't be read, the app starts as it is the first time.
+pub fn load_saved(path: str) -> Saved needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let saved = std.json.decode<Saved>(text) ?? return Saved {}
+    saved.personal()
+    for i in 0..saved.others.len() {
+        let state = std.json.decode<Saved>(saved.others[i].state) ?? continue
+        state.personal()
+        saved.others[i].state = std.json.encode(state)
+    }
+    let cleaned = std.json.encode(saved)
+    if text != cleaned { write_saved(path, cleaned) }
+    saved
+}
+
+pub fn write_saved(path: str, text: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of()) ?? ()
+}

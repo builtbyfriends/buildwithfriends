@@ -1,0 +1,274 @@
+/// Puts together what Git and ket-server know about the changes of each repo.
+namespace ket_hub
+
+/// A change that isn't there now is unlikely to turn up.
+priv const MISSING_FOR_MS: u64 = 600_000
+priv const FAILED_FOR_MS: u64 = 5_000
+/// How many changes to ask for before the pages see what there is.
+priv const ASK_AT_ONCE: u64 = 40
+priv const MOST_CHECK_LOG: u64 = 20_000
+priv const MOST_CACHED: u64 = 1000
+
+priv struct Asked {
+    detail: Option<Detail>
+    again_at: u64
+}
+
+/// What one repo looked like the last time.
+priv struct Known {
+    online: bool
+    problem: str
+    open: Vec<str>
+    ask_at: u64
+    refs: str
+    past: Vec<Past>
+    contexts: Vec<str>
+    bundles: Map<str, Asked>
+    sizes: Map<str, Size>
+    times: Map<str, u64>
+}
+
+pub struct ChangeReader {
+    pub config: Config
+    known: Map<str, Known>
+}
+
+pub fn ChangeReader.new(config: Config) -> ChangeReader { ChangeReader { config: config.clone(), known: Map.new() } }
+
+priv fn Known.new() -> Known { Known { online: false, problem: "", open: [], ask_at: 0, refs: "", past: [], contexts: [], bundles: Map.new(), sizes: Map.new(), times: Map.new() } }
+
+/// Says whether there is more to ask right away.
+pub fn ChangeReader.read(mut r: ChangeReader, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let repos: Vec<ket_hub.wire.Repo> = []
+    let changes: Vec<ket_hub.wire.Change> = []
+    let more = false
+    let agents = landed_by(r.config.data)
+    for repo in r.config.repos.clone() {
+        let known = r.known.remove(repo.name) ?? Known.new()
+        let git = r.config.git(repo)
+        let trunk = trunk_of(repo)
+        let head = if trunk.is_empty() { "" } else { git.word(["rev-parse", "--verify", "refs/heads/$trunk"]) }
+        if known.ask(r.config, git, repo, trunk) { more = true }
+        for change in known.changes(git, repo, agents) { changes.push(change.clone()) }
+        repos.push(ket_hub.wire.Repo {
+            name: repo.name.clone()
+            full_name: repo.shared_name()
+            description: repo.description.clone()
+            trunk
+            problem: if head.is_empty() { "Its repository can't be read." } else { known.problem.clone() }
+            head
+            online: known.online
+        })
+        r.known.insert(repo.name.clone(), known)
+    }
+    changes.sort_by({ one, other => other.landed_at.cmp(one.landed_at) })
+    board.with_mutex(|mut b| {
+        if b.repos != repos {
+            b.repos = repos
+            b.touch()
+        }
+        if b.changes != changes {
+            b.changes = changes
+            b.touch_changes()
+        }
+    })
+    more
+}
+
+priv struct LandedBy {
+    repo: str
+    bundle: str
+    agent: str
+}
+
+/// Which agent's key landed what. A hub that never took a landing doesn't have this table.
+priv fn landed_by(data: str) -> Vec<LandedBy> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = rows_in(data, "SELECT repo, bundle_id, agent FROM landings ORDER BY rowid DESC LIMIT 5000", []) ?? return []
+    [LandedBy { repo: text_in(row, 0), bundle: text_in(row, 1), agent: text_in(row, 2) } for row in rows]
+}
+
+/// Asks ket-server and Git for what may have changed.
+priv fn Known.ask(mut k: Known, config: Config, git: Git, repo: RepoFile, trunk: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    if trunk.is_empty() { return false }
+    let refs = refs_of(git)
+    if refs != k.refs || k.past.is_empty() {
+        k.past = past_of(git, trunk, now, mut k.sizes)
+        k.contexts = [row[row.len() - tail..].clone() for (row, tail) in contexts_in(refs)]
+        k.refs = refs
+    }
+    if config.shared is .None { return false }
+    if now >= k.ask_at {
+        let every = if config.shared is .Some(server) { server.every * 1000 } else { 60_000 }
+        let name = repo.shared_name()
+        let all: Heard<Vec<SharedRepo>> = ask_shared(config, "/repos")
+        let open: Heard<Vec<Bundle>> = ask_shared(config, "/quarantine")
+        k.online = false
+        k.problem = ""
+        if all is .Said(list) {
+            for one in list {
+                if one.repo != name { continue }
+                k.online = open is .Said(_)
+                if one.last_sync_error is .Some(error) && !error.is_empty() { k.problem = "Its ket-server says: ${without_token(error)}" }
+            }
+        }
+        if open is .Said(list) { k.open = [one.id.clone() for one in list if one.repo == name] }
+        k.ask_at = now + if k.online { every } else { FAILED_FOR_MS }
+    }
+    if !k.online { return false }
+    let wanted = k.open.clone()
+    for one in k.past { if !one.bundle.is_empty() { wanted.push(one.bundle.clone()) } }
+    for id in k.contexts { wanted.push(id.clone()) }
+    k.prune(wanted)
+    let every = if config.shared is .Some(server) { server.every * 1000 } else { 60_000 }
+    let many: u64 = 0
+    for id in wanted {
+        if k.bundles.get_view_str(id) is .Some(asked) && now < asked.again_at { continue }
+        if many == ASK_AT_ONCE { return true }
+        many += 1
+        let heard: Heard<Detail> = ask_shared(config, "/bundles/${ket_hub.wire.percent_encode(id)}")
+        let old: Option<Detail> = if k.bundles.get_view_str(id) is .Some(asked) { asked.detail.clone() } else { .None }
+        k.bundles.insert(id.clone(), match heard {
+            .Said(detail) => {
+                let settled = if state_of(detail.bundle) is .Some(state) { is_settled(state) } else { false }
+                // Anyone can write a trailer in a commit message, so it may name a change of another repo.
+                if detail.bundle.repo != repo.shared_name() { Asked { detail: .None, again_at: now + MISSING_FOR_MS } } else { Asked { detail: .Some(detail), again_at: if settled { std.u64.MAX } else { now + every } } }
+            }
+            .Nothing => Asked { detail: .None, again_at: now + MISSING_FOR_MS }
+            .Failed => Asked { detail: old, again_at: now + FAILED_FOR_MS }
+        })
+    }
+    false
+}
+
+priv fn Known.prune(mut k: Known, wanted: Vec<str>) {
+    if k.bundles.len() > MOST_CACHED {
+        let keep: Map<str, Asked> = Map.new()
+        for id in wanted {
+            if keep.len() >= MOST_CACHED { break }
+            if k.bundles.remove(id) is .Some(v) { keep.insert(id.clone(), v) }
+        }
+        k.bundles = keep
+    }
+    if k.sizes.len() > MOST_CACHED { k.sizes.clear() }
+    if k.times.len() > MOST_CACHED { k.times.clear() }
+}
+
+/// The rows of `refs` that are conversations, and how long the id at the end is.
+priv fn contexts_in(refs: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for row in std.text.split(refs, "\n") {
+        let words = std.text.split(row, " refs/context/")
+        if words.len() == 2 { out.push((row.clone(), words[1].len())) }
+    }
+    out
+}
+
+/// Git repeats the address that it used, which can have a token in it.
+priv fn without_token(text: str) -> str {
+    let words = [if std.text.contains(word, "://") && std.text.contains(word, "@") { "(an address)" } else { word.clone() } for word in std.text.split(text, " ")]
+    std.text.join(words, " ")
+}
+
+priv fn change_id(repo: str, past: Past) -> str {
+    if !past.is_open { return "git_${repo}_${past.sha[..12]}" }
+    let name = ""
+    for i in 0..past.branch.len() {
+        let b = past.branch.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' { name.push_byte(b) } else if b < 128 || b >= 192 { name.push("-") }
+    }
+    "branch_${repo}_$name"
+}
+
+priv fn Known.changes(mut k: Known, git: Git, repo: RepoFile, agents: Vec<LandedBy>) -> Vec<ket_hub.wire.Change> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<ket_hub.wire.Change> = []
+    let ids = k.bundles.keys()
+    for id in ids {
+        let .Some(asked) = k.bundles.get_view_str(id) else { continue }
+        let .Some(detail) = asked.detail.clone() else { continue }
+        let state = state_of(detail.bundle) ?? continue
+        out.push(k.bundle_change(git, repo, agents, detail, state))
+    }
+    let bundles = out.len()
+    for past in k.past {
+        // ket-server already said that it took the change out.
+        if bundles > 0 && past.title.starts_with("revert(quarantine):") { continue }
+        let at = out.find_index({ one => one.id == past.bundle || one.commit == past.sha })
+        if at is .Some(i) && i < bundles {
+            if out[i].commits.is_empty() {
+                out[i].branch = past.branch.clone()
+                out[i].commits = past.steps.clone()
+            }
+            continue
+        }
+        out.push(ket_hub.wire.Change {
+            id: change_id(repo.name, past)
+            repo: repo.name.clone()
+            title: if !past.title.is_empty() { past.title.clone() } else if !past.branch.is_empty() { past.branch.clone() } else { "No description" }
+            body: past.body.clone()
+            state: if past.is_open { .Branch } else { .Merged }
+            agent: past.by.clone()
+            author: past.by.clone()
+            commit: past.sha.clone()
+            branch: past.branch.clone()
+            landed_at: past.at
+            added: past.size.added
+            removed: past.size.removed
+            files: past.size.files
+            commits: past.steps.clone()
+        })
+    }
+    out
+}
+
+priv fn Known.bundle_change(mut k: Known, git: Git, repo: RepoFile, agents: Vec<LandedBy>, detail: Detail, state: ket_hub.wire.ChangeState) -> ket_hub.wire.Change needs { std.sys.Process, std.sys.Clock } {
+    let b = detail.bundle
+    let lines = std.text.split(b.context.intent, "\n")
+    let title = std.text.trim(lines[0])
+    lines.drop_front(1)
+    let size = k.sizes.get_cloned_str(b.commit_sha) ?? size_of(if is_sha(b.commit_sha) { git.text(["show", "--format=", "--no-color", "--no-ext-diff", "--numstat", b.commit_sha.clone()]) ?? "" } else { "" })
+    k.sizes.insert(b.commit_sha.clone(), size)
+    // When its first commit landed. The one that Ket names is the last one.
+    let at: u64 = 0
+    for past in k.past { if past.bundle == b.id && (at == 0 || past.at < at) { at = past.at } }
+    if at == 0 {
+        at = k.times.get_cloned_str(b.id) ?? {
+            let seconds = if is_sha(b.commit_sha) { std.text.parse_u64(git.word(["show", "-s", "--format=%ct", b.commit_sha.clone()])) ?? 0 } else { 0 }
+            if seconds > 0 { seconds * 1000 } else { now_ms() }
+        }
+    }
+    k.times.insert(b.id.clone(), at)
+    let failed: u64 = 0
+    for one in detail.receipts { if one.exit_code != 0 { failed += 1 } }
+    let agent = b.context.agent.clone()
+    for one in agents { if one.repo == repo.name && one.bundle == b.id { agent = one.agent.clone() } }
+    ket_hub.wire.Change {
+        id: b.id.clone()
+        repo: repo.name.clone()
+        domain: b.domain.clone()
+        title: if title.is_empty() { "No description" } else { title }
+        body: std.text.trim(std.text.join(lines, "\n"))
+        state
+        agent
+        author: b.context.author.clone()
+        commit: b.commit_sha.clone()
+        irreversible: b.irreversible
+        attempts: b.fix_attempts
+        max_attempts: b.max_fix_attempts
+        landed_at: at
+        added: size.added
+        removed: size.removed
+        files: size.files
+        failed_checks: failed
+        checks: [ket_hub.wire.Check {
+            name: one.check_name.clone()
+            command: one.command.clone()
+            central: std.text.contains(std.text.lower(one.trust_tier), "central")
+            exit_code: one.exit_code
+            duration_ms: one.duration_ms
+            runner: one.runner_id.clone()
+            log: ket_hub.wire.clip(one.log_tail, MOST_CHECK_LOG)
+        } for one in detail.receipts]
+        transcript: b.context.transcript_preview.clone()
+    }
+}

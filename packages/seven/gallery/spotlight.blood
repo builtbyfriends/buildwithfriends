@@ -1,0 +1,80 @@
+/// The spotlight in each of its shapes, and next to a button and in a dialog.
+namespace seven.gallery
+
+pub struct Spot { pictures: Vec<ui.ImageId> = [], at: u64 = 0, playing: bool = true, dialog: bool = false, open: bool = false, about: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// A soft gradient up to the corners, in the place of a real picture.
+fn sample_pictures(mut window: ui.Window) -> Vec<ui.ImageId> needs { ui.WindowHost } {
+    let all: Vec<ui.ImageId> = []
+    for from in [(0x5cu64, 0x7au64, 0xf5u64), (0xe0u64, 0x7au64, 0x5cu64), (0x3cu64, 0xa8u64, 0x8cu64)] {
+        let pixels: Vec<u8> = []
+        for y in 0u64..40 {
+            for x in 0u64..64 {
+                let fade = x + y
+                pixels.push((from.0 * (208 - fade) / 208).to_u8())
+                pixels.push((from.1 * (208 - fade) / 208).to_u8())
+                pixels.push((from.2 * (208 - fade) / 208).to_u8())
+                pixels.push(255u8)
+            }
+        }
+        all.push(window.upload_image(pixels.view_of(), 64, 40))
+    }
+    all
+}
+
+/// The button that it can open next to.
+fn spot_button() -> ui.Id { ui.key("all").child("window").child("at").child("panel").child("page").child("in").child("open").child("by") }
+
+fn Spot.act(mut s: Spot, act: seven.SpotlightAct) {
+    match act {
+        .Go(at) => s.at = at
+        .Play(on) => s.playing = on
+        .More => ()
+        .Finish | .Close => { s.dialog = false; s.open = false; s.at = 0 }
+    }
+}
+
+priv fn build_steps() -> Vec<seven.SpotlightStep> {
+    [
+        seven.SpotlightStep { title: "Ask for it here", text: "Say what you want to build. While the model works, you can already add what comes next." }
+        seven.SpotlightStep { title: "Open the app next to the chat", text: "Everyone in the channel sees the same app, and it changes as the code does." }
+        seven.SpotlightStep { title: "See who asked for what", text: "Code groups the changes by the message that asked for them." }
+    ]
+}
+
+priv fn tour(s: App) -> seven.Spotlight {
+    seven.Spotlight { name: "Build something together", steps: build_steps(), at: s.spot.at, media: .Some(seven.SpotlightMedia { image: s.spot.pictures[s.spot.at % s.spot.pictures.len()], playing: .Some(s.spot.playing) }), last: "Start building", more: "All changes" }
+}
+
+priv fn one(s: App) -> seven.Spotlight {
+    seven.Spotlight { name: "Issues", steps: [seven.SpotlightStep { title: "Keep track of bugs and ideas", text: "Issues are shared with everyone here. Press C to write one from anywhere." }], media: .Some(seven.SpotlightMedia { image: s.spot.pictures[1] }), fresh: true, last: "Open Issues", later: true }
+}
+
+fn spotlights(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    v.row("open", ui.Box { gap: 8.0 }) { v =>
+        seven.button(mut v, look, look.page, "by", "Next to this button", seven.Button {}, .Some(.SpotOpen))
+        seven.button(mut v, look, look.page, "in", "In a dialog", seven.Button {}, .Some(.SpotIn))
+    }
+    v.row("below", ui.Box { gap: 24.0, align: .Start }) { v =>
+        seven.spotlight(mut v, look, "steps", tour(s), .Below, .Card) { act => .Spot(act) }
+        seven.spotlight(mut v, look, "one", one(s), .Below, .Card) { act => .Spot(act) }
+        v.col("small", ui.Box { w: .Hug, gap: 24.0 }) { v =>
+            seven.spotlight_hover(mut v, look, "hover", seven.SpotlightStep { title: "Undo", text: "Takes back what this message changed." }, .Some(s.spot.pictures[2]))
+        }
+    }
+    v.row("beside", ui.Box { gap: 24.0, align: .Start }) { v =>
+        seven.spotlight(mut v, look, "list", tour(s), .Beside, .Card) { act => .Spot(act) }
+    }
+    v.row("bare", ui.Box { gap: 24.0, align: .Start }) { v =>
+        let words = tour(s)
+        words.has_media = false
+        seven.spotlight(mut v, look, "words", words, .Below, .Card) { act => .Spot(act) }
+    }
+}
+
+fn spotlight_over(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    if s.spot.open { seven.spotlight_popover(mut v, look, "spot", tour(s), .Below, s.spot.about, look.round(seven.CONTROL_RADIUS), ui.Size { w: v.vp().w, h: v.vp().h }) { act => .Spot(act) } }
+    if s.spot.dialog { seven.spotlight_dialog(mut v, look, "spot in", tour(s), .Beside) { act => .Spot(act) } }
+}

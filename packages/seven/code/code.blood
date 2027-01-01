@@ -1,0 +1,159 @@
+/// Code that is ready to draw: its lines, their colors, what can be hidden, and what a change did to it.
+namespace seven
+
+/// Make it once and keep it, because reading its words takes time.
+pub struct Code {
+    /// All of it, for the clipboard.
+    text: str
+    rows: Vec<CodeRow>
+    layout: Layout
+    /// What can be hidden so that only types and signatures stay.
+    folds: Vec<Fold>
+}
+
+pub enum CodeRow {
+    Line(CodeLine)
+    /// This many lines that are the same on both sides of a change.
+    Unchanged(u64)
+    /// The lines below it are of this file.
+    File(str)
+    /// What the caller draws, below the line that it is about.
+    Note
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edit { Same, Added, Removed }
+
+pub struct CodeLine {
+    edit: Edit = .Same
+    /// The number before a change, and after it. Code that never changed has only the second one. Without one it is 0.
+    old: u64 = 0
+    new: u64 = 0
+    /// Spaces stay as they are. A tab has no width in `ui`, so turn it into spaces first.
+    text: str
+    /// The words that differ from the line it takes the place of, as bytes of `text`.
+    changed: Vec<(u64, u64)> = []
+    /// The number of that line on the other side of the change, or 0.
+    mate: u64 = 0
+    /// Its colors. Without any, all of it has one.
+    bits: Vec<Bit> = []
+    /// What strings and comments take.
+    quoted: Vec<(u64, u64)> = []
+    /// Where the comment at the end starts.
+    note: Option<u64> = .None
+}
+
+/// Bytes of a line in one color.
+@derive(Copy)
+struct Bit { from: u64, to: u64, shade: Shade }
+
+@derive(Copy, Eq)
+enum Shade { Plain, Quiet, Comment, Keyword, Text, Number, Type, Function }
+
+/// `language` is a name such as "rust", or empty. Without one that is known, and for a command, all of it has one color.
+/// A diff has the colors of the language it is about, and is drawn as one.
+pub fn Code.new(language: str, move text: str) -> Code {
+    let known = known_language(language)
+    let which = syntax.lang_from_name(known)
+    if which is .Diff && read_diff(text) is .Some(rows) { return Code { layout: layout_of(rows), text, rows, folds: [] } }
+    // `ui` gives a tab no width.
+    let source = trim_lines([line.clone() for line in std.text.replace(text, "\t", "    ").lines()])
+    let lexer = syntax.start(known)
+    let found: Vec<syntax.Span> = []
+    let lines = [read_line(mut lexer, line, mut found) for line in source]
+    let folds = find_folds(which, source, [line.quoted.clone() for line in lines])
+    Code { text, rows: [.Line(line) for line in move lines], layout: Layout.of(which, source), folds }
+}
+
+/// The same code, where the clipboard gets this text instead. It is for a part of something longer.
+pub fn Code.copies(move code: Code, move text: str) -> Code {
+    code.text = move text
+    code
+}
+
+/// The code of a file, whose first line has this number.
+pub fn Code.numbered(move code: Code, first: u64) -> Code {
+    let next = first
+    for i in 0..code.rows.len() { if code.rows[i] is .Line(line) {
+        code.rows[i] = .Line(CodeLine { new: next, ..line.clone() })
+        next += 1
+    } }
+    code
+}
+
+/// Makes room for a note below the line with this number, or at the end, after other notes there. Gives the row that it got.
+pub fn take_note(mut rows: Vec<CodeRow>, line: u64) -> u64 {
+    let at = rows.len()
+    for i in 0..rows.len() { if rows[i] is .Line(x) && !(x.edit is .Removed) && x.new == line {
+        at = i + 1
+        while at < rows.len() && rows[at] is .Note { at += 1 }
+        break
+    } }
+    rows.insert(at, .Note) ?? ()
+    at
+}
+
+/// Lines of a change that are ready to draw, such as those of one function in a file.
+pub fn Code.changed(move rows: Vec<CodeRow>) -> Code { Code { text: "", layout: layout_of(rows), rows, folds: [] } }
+
+/// How many lines were added and how many removed.
+pub fn Code.size(code: Code) -> (u64, u64) {
+    let (added, removed) = (0u64, 0u64)
+    for row in code.rows { if row is .Line(line) { match line.edit { .Added => added += 1, .Removed => removed += 1, .Same => () } } }
+    (added, removed)
+}
+
+/// The next line, with its colors. `found` is only room to work in, so that many lines share it.
+fn read_line(mut lexer: syntax.Lexer, text: str, mut found: Vec<syntax.Span>) -> CodeLine {
+    let line = CodeLine { text: text.clone() }
+    if lexer.language is .Plain { return line }
+    found.clear()
+    syntax.lex_line(mut lexer, text, mut found)
+    for span in found {
+        if span.tone is .StringLit | .Comment { line.quoted.push((span.start, span.end)) }
+        if span.tone is .Comment { line.note = .Some(std.num.min(line.note.unwrap_or(span.start), span.start)) } else if !(span.tone is .Space) { line.note = .None }
+        // The words of a command have no colors.
+        if lexer.language is .Shell { continue }
+        let n = line.bits.len()
+        // A space has no color, so it doesn't part two words that have the same.
+        let shade = if span.tone is .Space && n > 0 { line.bits[n - 1].shade } else { shade_of(span.tone) }
+        if n > 0 && line.bits[n - 1].shade == shade { line.bits[n - 1].to = span.end } else { line.bits.push(Bit { from: span.start, to: span.end, shade }) }
+    }
+    line
+}
+
+/// The colors of a text that is still being written, as bytes of all of it. `cut` parts its lines.
+fn bits_of(language: str, text: str, cut: str) -> Vec<Bit> {
+    let lexer = syntax.start(known_language(language))
+    let found: Vec<syntax.Span> = []
+    let bits: Vec<Bit> = []
+    let from = 0u64
+    for line in text.split(cut) {
+        for bit in read_line(mut lexer, line, mut found).bits { bits.push(Bit { from: from + bit.from, to: from + bit.to, shade: bit.shade }) }
+        from += line.len() + cut.len()
+    }
+    bits
+}
+
+priv fn shade_of(tone: syntax.Tone) -> Shade {
+    match tone {
+        .Keyword => .Keyword
+        .StringLit => .Text
+        .Number | .Constant => .Number
+        .Comment => .Comment
+        .Type => .Type
+        .Function => .Function
+        .Operator | .Punctuation | .Info => .Quiet
+        .Plain | .Space | .Property | .Parameter | .Variable | .Addition | .Deletion => .Plain
+    }
+}
+
+/// Languages that `syntax` has no reader of their own for, but whose words, strings and comments look like those of C.
+priv const LIKE_C: [str; 13] = ["go", "golang", "java", "cs", "csharp", "c#", "php", "dart", "scala", "zig", "groovy", "proto", "solidity"]
+
+/// The name that `syntax` knows a language by.
+fn known_language(name: str) -> str {
+    let small = std.text.lower(std.text.trim(name))
+    for one in LIKE_C { if one == small { return "generic" } }
+    small
+}

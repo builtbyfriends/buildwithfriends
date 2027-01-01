@@ -1,0 +1,462 @@
+/// Shared room subscriptions, incoming view publishing, message rendering, and chat actions.
+namespace desktop
+
+pub fn App.subscribe(mut s: App) {
+    if s.in_local_build() {
+        s.main.reel = Reel {}
+        s.main.to_end = true
+        s.leave_thread()
+        s.sync_local_build_view()
+        if s.active_channel() is .Some(ch) { s.open_layout(ch.id) }
+        return
+    }
+    let target = s.subscription()
+    if target == s.multiplayer.view.place { return }
+    if target.starts_with("shared/") {
+        let tenant = target.split("/")[1].clone()
+        if s.active_space_id != tenant {
+            s.clear_space()
+            s.active_space_id = tenant
+            s.multiplayer.view.present = []
+            s.multiplayer.view.voice = []
+            s.multiplayer.view.voice_hands = []
+            s.multiplayer.view.voice_thoughts = []
+            s.past.retain({ p => !is_channel_place(p) && !is_project_place(p) })
+        }
+    }
+    s.workspace.decision_busy_id = ""
+    s.workspace.refresh = ""
+    if is_project_place(s.place) {
+        let pid = s.place.split("/")[1].clone()
+        s.multiplayer.project_start = s.gateway_turn + 1
+        s.workspace.reset_for_project(pid.clone())
+        s.open_layout(pid)
+    }
+    s.multiplayer.view.selection += 1
+    s.multiplayer.view.removed = false
+    let title = if s.active_channel() is .Some(ch) { ch.name.clone() } else if s.active_project() is .Some(p) { p.name.clone() } else { "" }
+    s.main.reel = Reel {}
+    s.main.question = .None
+    s.main.answering = ""
+    s.main.picking = .None
+    s.main.view = SharedTalk { title, writable: s.multiplayer.view.link is .Live }
+    s.main.to_end = true
+    s.read_messages()
+    s.multiplayer.view.project = .None
+    s.multiplayer.view.position = ""
+    s.multiplayer.changes = []
+    s.multiplayer.view.place = target.clone()
+    let space = s.multiplayer.view.spaces.find_index({ x => x.kind == "space" && (target == x.place || target.starts_with("${x.place}/")) })
+    if space is .Some(i) {
+        let prefix = "${s.multiplayer.view.spaces[i].place}/"
+        s.multiplayer.view.rooms.retain({ x => x.place.starts_with(prefix) })
+    } else { s.multiplayer.view.rooms = [] }
+    s.multiplayer.view.status = ""
+    s.multiplayer.hydrate_local = true
+    s.command("select", "")
+    s.leave_thread()
+    if is_project_place(s.place) { s.show_thread() } else if s.in_build() && s.active_channel() is .Some(ch) { s.open_layout(ch.id) }
+}
+
+/// Opens a place in a space that this person just came to.
+pub fn App.enter_space(mut s: App, id: str, place: str) {
+    if id == s.active_space_id {
+        if place.len() > 0 { s.go(place.clone()) }
+        return
+    }
+    s.clear_space()
+    s.active_space_id = id.clone()
+    let _ = s.move_to(place.clone())
+    s.past.retain({ x => !shared_place(x) })
+    s.subscribe()
+}
+
+/// Opens the space and the place where the person was when the app closed, with what they were writing. False when that space is gone.
+pub fn App.come_back(mut s: App) -> bool {
+    let was = std.mem.replace(mut s.returning, .None) ?? return false
+    if !s.spaces.any({ x => x.id == was.space }) { return false }
+    s.clear_space()
+    s.active_space_id = was.space.clone()
+    s.remote_dirty = true
+    for x in was.drafts { s.drafts.push(x.clone()) }
+    if s.place.len() == 0 && was.place.len() > 0 { let _ = s.move_to(was.place.clone()) }
+    s.subscribe()
+    s.main.to_end = true
+    s.main.to_field = s.has_composer()
+    true
+}
+
+pub fn App.publish(mut s: App, move incoming: SharedView) {
+    if incoming.turn != s.multiplayer.turn || s.account is .None { return }
+    s.hear_sync(incoming.debug)
+    let here = s.subscription()
+    // Credentials expire for the whole login, even if the user has navigated
+    // away from the request that discovered it.
+    if incoming.expired {
+        let left = Left { email: s.email(), space: s.active_space_id.clone(), place: s.place.clone(), drafts: s.kept_drafts(s.place) }
+        s.disconnect()
+        s.sign_in_again()
+        s.newcomer.left = .Some(move left)
+        return
+    }
+    // What the person looks at says it itself.
+    if incoming.mention.len() > 0 && incoming.mention != here {
+        s.say_later(incoming.notice.clone())
+        s.inbox.alert = incoming.mention.clone()
+        s.inbox.alert_at = s.now
+    }
+    if incoming.wanted.len() > 0 && s.searching && incoming.wanted == std.text.lower(std.text.trim(s.query)) {
+        s.found_messages = incoming.found.clone()
+        s.found_remote = incoming.found_remote.clone()
+    }
+    if incoming.attention is .Some(items) { s.hear_inbox(items) }
+    if incoming.tokens.access_token.len() > 0 && incoming.tokens != s.multiplayer.tokens {
+        s.multiplayer.tokens = incoming.tokens.clone()
+        s.remote_dirty = true
+    }
+    if incoming.locked { return s.sign_in_again() }
+    if incoming.homeless { s.found_space() }
+    if incoming.handled == s.multiplayer.joining { s.multiplayer.joining = "" }
+    s.multiplayer.outbox.retain({ item => !has(incoming.delivered, item.id) })
+    s.hear_issues(incoming)
+    if incoming.place != here || incoming.selection != s.multiplayer.view.selection { return }
+    if incoming.rejected_change || !incoming.talk.writable {
+        s.rollback_changes()
+    } else {
+        s.multiplayer.changes.retain({ change =>
+            let i = incoming.talk.rows.find_index({ row => row.id == change.id }) ?? return false
+            let row = incoming.talk.rows[i]
+            match change.action {
+                .Edit(text) => row.text != text
+                .Delete => true
+                .React { emoji, added } => row.reactions.any({ r => r.emoji == emoji && has(r.userIDs, incoming.user_id) }) != added
+            }
+        })
+    }
+    if incoming.handled == EARLIER { s.main.reel.asked = false }
+    if incoming.handled == EARLIER_ASIDE { s.side.reel.asked = false }
+    if incoming.handled == s.workspace.refresh { s.workspace.refresh = "" }
+    if s.multiplayer.view.user_id.len() == 0 && incoming.user_id.len() > 0 { s.refresh_daemon() }
+    s.multiplayer.outbox.retain({ item =>
+        if !incoming.spaces.any({ space => space.kind == "space" && item.place.starts_with("${space.place}/") }) { return false }
+        if incoming.removed && item.place == here { return false }
+        if item.place.starts_with("shared/${s.active_space_id}/") && incoming.rooms.len() > 0 &&
+            !incoming.rooms.any({ room => item.place == room.place && item.session == room.session || item.place.starts_with("${room.place}/") }) { return false }
+        let rows = if item.place == incoming.thread.place { incoming.thread.rows } else { incoming.talk.rows }
+        item.place != here && item.place != incoming.thread.place || !rows.any({ row => row.receipt == item.id })
+    })
+    for item in mut s.multiplayer.outbox {
+        if has(incoming.rejected, item.id) { item.failed = true }
+    }
+    s.spaces = []
+    for item in incoming.spaces {
+        if item.kind == "space" {
+            s.spaces.push(Space { id: item.place[7..].clone(), name: item.name.clone(), role: item.role.clone(), slug: item.slug.clone(), plan: item.plan.clone() })
+        }
+    }
+    if here.len() == 0 && s.spaces.len() > 0 {
+        s.take_view(move incoming)
+        if !s.in_local_build() && s.come_back() { return }
+        s.active_space_id = s.spaces[0].id.clone()
+        s.remote_dirty = true
+        if !s.in_local_build() { s.subscribe() }
+        return
+    }
+    s.channels = incoming.channels.clone()
+    if s.multiplayer.voice_preview is .Some(preview) && (has(incoming.roster_updates, preview.channel) || !incoming.voice.any({ room => room.channel == preview.channel && room.epoch == preview.epoch })) {
+        s.multiplayer.voice_preview = .None
+    }
+    if has(incoming.roster_updates, s.multiplayer.leaving) || !incoming.voice.any({ room => room.channel == s.multiplayer.leaving }) { s.multiplayer.leaving = "" }
+    if s.voice_channel_id().len() > 0 && !s.channels.any({ c => c.id == s.voice_channel_id() && c.kind is .Voice }) {
+        s.voice = .Idle
+    }
+    s.server_projects = incoming.projects.clone()
+    if s.place.len() == 0 && (s.server_projects.len() > 0 || s.channels.len() > 0) {
+        let next = s.default_room()
+        s.take_view(move incoming)
+        s.go(move next)
+        s.past.retain({ x => x.len() > 0 })
+        return
+    }
+    if incoming.project is .Some(project) && is_project_place(s.place) && project_place(project.id) == s.place && s.workspace.refresh.len() == 0 {
+        s.workspace.loading = false
+        if !s.issues.loaded { s.workspace.issues = project.issues.clone() }
+        s.workspace.threads = project.threads.clone()
+        if s.side.is_thread() && !project.threads.any({ x => x.session_id == s.thread_open }) { s.close_thread() }
+        s.workspace.decisions = project.decisions.clone()
+        s.workspace.summary = project.summary.clone()
+        s.hear_documents(project.documents.clone())
+        if s.workspace.memory != project.memory {
+            s.workspace.memory = project.memory.clone()
+            if !s.workspace.memory_dirty { s.workspace.read_memory_again() }
+        }
+    }
+    if incoming.changes is .Some(list) {
+        s.hear_changes(list.clone())
+    } else if incoming.change_trouble.len() > 0 && s.changes.list is .None {
+        s.changes.trouble = incoming.change_trouble.clone()
+    }
+    if incoming.change_detail is .Some(detail) && detail.info.id == s.changes.open {
+        s.hear_change(detail.clone())
+    } else if incoming.change_detail_trouble.len() > 0 && s.changes.detail is .None {
+        s.changes.detail_trouble = incoming.change_detail_trouble.clone()
+    }
+    if incoming.runs is .Some(list) { s.hear_runs(list) }
+    if incoming.runs_trouble.len() > 0 { s.changes.runs.trouble = incoming.runs_trouble.clone() }
+    if incoming.run is .Some(detail) { s.hear_run(detail) } else if incoming.run_trouble.len() > 0 { s.changes.runs.detail_trouble = incoming.run_trouble.clone() }
+    if incoming.run_log is .Some(news) { s.hear_run_log(news) }
+    if incoming.providers.len() > 0 && s.providers.len() == 0 {
+        s.providers = incoming.providers.clone()
+        if s.account is .Some(a) { s.account = .Some(Profile { model: incoming.providers.any({ x => x.accounts.len() > 0 }), ..a.clone() }) }
+    }
+    if incoming.models.len() > 0 && s.models.len() == 0 {
+        s.hear_models(incoming.models.clone(), incoming.default_model.clone())
+    }
+    if incoming.mention.len() == 0 && incoming.notice.len() > 0 { s.say_later(incoming.notice.clone()) }
+    if here.len() > 0 && incoming.removed && !s.in_local_build() {
+        if s.shared_room() { s.main.draft.set("") }
+        s.take_view(move incoming)
+        let status = s.multiplayer.view.status.clone()
+        s.clear_space()
+        s.active_space_id = if s.spaces.len() > 0 { s.spaces[0].id.clone() } else { "" }
+        if s.shared_room() { s.go("") }
+        s.subscribe()
+        if s.multiplayer.view.spaces.len() == 0 { s.multiplayer.view.status = move status }
+        s.past.retain({ x => !shared_place(x) })
+        return
+    }
+    let settled = incoming.link is .Lost || incoming.status == "Catching up…"
+    if s.main.view.rows.len() == 0 && (settled || incoming.talk.writable) { s.main.to_end = true }
+    if s.side.view.rows.len() == 0 && (settled || incoming.thread.writable) { s.side.to_end = true }
+    let news = incoming.thread.place == s.side.place && s.side.is_thread() && incoming.thread != s.side.view
+    let handled = incoming.handled.clone()
+    s.take_view(move incoming)
+    s.hear_talk(handled)
+    if s.side.is_thread() { s.in_thread({ s => s.hear_talk(handled) }) }
+    if news { s.side.reel.grew = true }
+}
+
+/// Keeps what came in. The talks in it go to where they are drawn from.
+priv fn App.take_view(mut s: App, move incoming: SharedView) {
+    if !s.in_local_build() {
+        s.main.view = std.mem.replace(mut incoming.talk, SharedTalk {})
+    }
+    let thread = std.mem.replace(mut incoming.thread, SharedTalk {})
+    if s.side.is_thread() && thread.place == s.side.place { s.side.view = move thread }
+    s.multiplayer.view = move incoming
+}
+
+/// Takes in what is new in a talk. `handled` is what the service did last.
+priv fn App.hear_talk(mut s: App, handled: str) {
+    if handled == s.main.answering { s.main.answering = "" }
+    if s.main.picking is .Some(p) && handled == p.id() { s.main.picking = .None }
+    s.hear_question(s.main.view.question.clone())
+    s.learn_from(s.main.view)
+    s.read_messages()
+}
+
+/// Another question starts at its first step. The same one keeps what was said.
+priv fn App.hear_question(mut s: App, asked: Option<PromptQuestion>) {
+    let known = if s.main.question is .Some(q) { q.request.clone() } else { "" }
+    let new = if asked is .Some(q) { q.request.clone() } else { "" }
+    if known == new { return }
+    s.main.question = asked.clone()
+    s.main.question_draft.set("")
+}
+
+/// Stops the bot for everyone in the talk. The person sees it at once.
+pub fn App.stop_shared(mut s: App) {
+    if s.in_local_build() {
+        s.stop_local_build()
+        return
+    }
+    s.command("bot/stop", "")
+    s.main.view.bot = .Stopped
+    s.main.view.question = .None
+    s.main.question = .None
+}
+
+/// The person answers the question of a shared bot, or skips it. After a key there is a row to focus.
+pub fn App.answer_shared(mut s: App, move act: seven.QuickAct) -> Option<ui.Id> {
+    let q = s.main.question.clone()?
+    if s.main.answering == q.request { return .None }
+    match s.take_answer(mut q, move act) {
+        .Focus(row) => return .Some(row)
+        .Kept => ()
+        .Skipped => {
+            s.main.answering = q.request.clone()
+            s.command("bot/skip", "", q.request)
+        }
+        .Answered { answer, .. } => {
+            s.main.answering = q.request.clone()
+            s.command("bot/answer", answer, q.request)
+        }
+    }
+    s.main.question = .Some(move q)
+    .None
+}
+
+fn App.read_messages(mut s: App) {
+    let names: Vec<str> = []
+    for person in s.multiplayer.view.people { if person.name.len() > 0 { names.push(person.name.clone()) } }
+    s.main.read_rows(move names, s.inbox.zone, s.multiplayer.view.people)
+}
+
+/// Reads the messages that weren’t read yet, and says which of them stand together.
+/// Of `people` the names are the ones of now, also where a message still has another one.
+pub fn Talk.read_rows(mut t: Talk, move names: Vec<str>, zone: i64, people: [desktop.replica.Author] = []) {
+    let same = names == t.names
+    let known = std.mem.replace(mut t.read, [])
+    let from = 0u64
+    let current = t.view
+    for row in current.rows {
+        // Messages keep their order, so the search goes on where the last one was.
+        let at: Option<u64> = if from < known.len() && known[from].is_of(row) { .Some(from) } else { known.find_index({ x => x.is_of(row) }) }
+        if at is .Some(i) && (row.answer || same) {
+            t.read.push(known[i].clone())
+            from = i + 1
+        } else {
+            t.read.push(ReadMessage { text: row.text.clone(), answer: row.answer, blocks: if row.answer { seven.read_markdown(row.text) } else { seven.read_message(row.called_now(people), names) } })
+        }
+    }
+    if current.partial != t.partial.text || current.partial.len() == 0 { t.partial = ReadMessage { text: current.partial.clone(), answer: true, blocks: seven.read_markdown(current.partial, true) } }
+    t.names = move names
+    let heads: Vec<u64> = []
+    for i in 0..t.view.rows.len() {
+        let goes_on = i > 0 && t.view.rows[i].goes_on(t.view.rows[i - 1], zone)
+        heads.push(if goes_on { heads[i - 1] } else { i })
+    }
+    t.heads = move heads
+}
+
+/// Its text with the names that the people in it have now.
+priv fn SharedRow.called_now(row: SharedRow, people: [desktop.replica.Author]) -> str {
+    let text = row.text.clone()
+    for who in row.mentions {
+        if people.find_index({ x => x.userID == who.userID }) is .Some(at) && people[at].name.len() > 0 && people[at].name != who.name { text = std.text.replace(text, "@${who.name}", "@${people[at].name}") }
+    }
+    text
+}
+
+test "a message names people as they are called now" {
+    let row = SharedRow { text: "@Em at work look at this, @Marcus too", mentions: [desktop.replica.Author { userID: "a", name: "Em at work" }, desktop.replica.Author { userID: "b", name: "Marcus" }] }
+    assert row.called_now([desktop.replica.Author { userID: "a", name: "Emily" }, desktop.replica.Author { userID: "b", name: "Marcus" }]) == "@Emily look at this, @Marcus too"
+    assert row.called_now([]) == row.text
+}
+
+/// Whether it stands below the message before it, without the name again.
+priv fn SharedRow.goes_on(row: SharedRow, before: SharedRow, zone: i64) -> bool {
+    if row.event || before.event || row.id.len() == 0 || before.id.len() == 0 || row.author_id != before.author_id {
+        return false
+    }
+    // A person keeps their messages together when they change their name. A bot has no id, or many.
+    if row.name != before.name && (row.answer || row.author_id.len() == 0) { return false }
+    if row.answer != before.answer || row.queued != before.queued || row.delivery != before.delivery || row.model_id != before.model_id { return false }
+    row.created_at < before.created_at + TOGETHER && !starts_day(before.created_at.to_i64(), row.created_at.to_i64(), zone)
+}
+
+/// Markdown of a message. A diagram in it opens over the window.
+pub fn answer_blocks(mut v: ui.View<Msg>, look: seven.Look, key: str, blocks: [seven.Block], width: f32, cards: f32 = 100_000.0) {
+    message_blocks(mut v, look, look.page, key, blocks, width, cards)
+}
+
+/// The same on a ground of its own, such as a quieter one for a message that is still being sent.
+pub fn message_blocks(mut v: ui.View<Msg>, look: seven.Look, on: seven.Ground, key: str, blocks: [seven.Block], width: f32, cards: f32 = 100_000.0) {
+    seven.markdown(mut v, look, on, key, blocks, width, cards, { url => if is_web_page(url) || url.starts_with("bwf://") { .Some(.OpenUrl(url.clone())) } else { .None } }, { move act => .Code(move act) }) { source => .Some(.OpenDiagram(source.clone())) }
+}
+
+pub fn shared_rows(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let current = s.multiplayer.view
+    for space in current.spaces {
+        if space.kind == "invite" {
+            let action = "accept/${space.place}"
+            let label = if s.multiplayer.joining == action { i18n.fmt(s.locale, .GatewayJoiningSpace, [("name", space.name[5..].clone())]) } else { space.name.clone() }
+            seven.sidebar_row(mut v, look, space.place, label, seven.SidebarRow { icon: .Board }, .Shared(action))
+        }
+    }
+    if current.spaces.len() == 0 { seven.paragraph(mut v, "status", current.status, .Meta, look.sidebar.second) }
+}
+
+pub fn App.channel_unread(s: App, channel_id: str) -> (u64, bool) {
+    if s.multiplayer.view.unreads.find_index({ u => u.channel == channel_id }) is .Some(i) {
+        let u = s.multiplayer.view.unreads[i]
+        return (u.count, u.mention)
+    }
+    (0, false)
+}
+
+pub fn App.rollback_changes(mut s: App) {
+    for change in s.multiplayer.changes {
+        if change.action is .Edit(text) && s.editing_message is .None {
+            let draft = ui.TextField {}
+            seven.set_lines(mut draft, text)
+            s.editing_message = .Some(EditingMessage { message_id: change.id.clone(), draft })
+        }
+    }
+    s.multiplayer.changes = []
+}
+
+priv fn App.change_message(mut s: App, id: str, move action: MessageAction) {
+    if !s.main.view.writable || s.multiplayer.changes.any({ c => c.id == id }) { return }
+    match action {
+        .Edit(body) => s.command("edit", body, id)
+        .Delete => s.command("delete_msg", "", id)
+        .React { emoji, .. } => s.command("react", emoji, id)
+    }
+    s.multiplayer.changes.push(MessageChange { id: id.clone(), action: move action, expires: s.now + 12_000 })
+}
+
+pub fn App.delete_message(mut s: App, id: str) {
+    if s.editing_message is .Some(ed) && ed.message_id == id { s.editing_message = .None }
+    if s.reaction_picker == id { s.reaction_picker = "" }
+    s.change_message(id, .Delete)
+}
+
+pub fn App.chat_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ChatAct) {
+    match move act {
+        .StartEdit { message_id, body } => {
+            let draft = ui.TextField {}
+            seven.set_lines(mut draft, body)
+            let target = s.edit_message_field(message_id)
+            s.opened = .Message(s.message_editor(message_id))
+            s.editing_message = .Some(EditingMessage { message_id, draft })
+            s.reaction_picker = ""
+            cmds.focus(target)
+        }
+        .TypeEdit(change) => {
+            if std.mem.replace(mut s.editing_message, .None) is .Some(ed) {
+                if change is .Paste { s.pasting = true }
+                if change is .Place { id, .. } { cmds.focus(id) }
+                let updated = ed
+                let copied = seven.edit_lines(mut updated.draft, move change)
+                if copied.len() > 0 { s.copied = move copied }
+                // It gets higher with what is written.
+                s.opened = .Message(s.message_editor(updated.message_id))
+                s.editing_message = .Some(move updated)
+            }
+        }
+        .SaveEdit => {
+            if s.editing_message is .Some(ed) {
+                let body = std.text.trim(seven.lines_text(ed.draft))
+                if body.len() > 0 && s.main.view.writable {
+                    let id = ed.message_id.clone()
+                    s.editing_message = .None
+                    if s.main.view.rows.any({ r => r.id == id && r.text != body }) { s.change_message(id, .Edit(body)) }
+                }
+            }
+        }
+        .CancelEdit => { s.editing_message = .None }
+        .DeleteMessage(message_id) => s.ask_about(mut cmds, .Message(message_id))
+        .TogglePicker(message_id) => {
+            s.opened = .Message(s.message_place(message_id))
+            s.reaction_picker = if s.reaction_picker == message_id { "" } else { message_id }
+        }
+        .ToggleReaction { message_id, emoji } => {
+            s.reaction_picker = ""
+            let i = s.main.view.rows.find_index({ r => r.id == message_id }) ?? return
+            let mine = s.main.view.rows[i].reactions.any({ r => r.emoji == emoji && has(r.userIDs, s.multiplayer.view.user_id) })
+            s.change_message(message_id, .React { emoji, added: !mine })
+        }
+    }
+}

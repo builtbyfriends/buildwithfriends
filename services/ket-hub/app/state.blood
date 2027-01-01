@@ -1,0 +1,241 @@
+/// What the pages know.
+namespace ket_hub.app
+
+/// A part of the page that opens and closes. The numbers say which one of its kind it is.
+@derive(Copy, Eq, Show)
+pub struct Fold {
+    pub kind: FoldKind
+    pub a: u64
+    pub b: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FoldKind { Flow, Job, Step, Block, Earlier, Skipped, Paths, Matched, Watches, Check, File, AllLines, Commits, Said }
+
+@derive(Copy, Eq)
+pub enum Entry { Asking, In, Out }
+
+/// The in-flight network requests, one slot per resource.
+pub struct InFlight {
+    pub state: Option<web.RequestId> = .None
+    pub run: Option<web.RequestId> = .None
+    pub log: Option<web.RequestId> = .None
+    pub changes: Option<web.RequestId> = .None
+    pub change: Option<web.RequestId> = .None
+    pub tree: Option<web.RequestId> = .None
+    pub file: Option<web.RequestId> = .None
+    pub agents: Option<web.RequestId> = .None
+    pub new_agent: Option<web.RequestId> = .None
+    pub revoke: Option<web.RequestId> = .None
+    pub start: Option<web.RequestId> = .None
+    pub sign_in: Option<web.RequestId> = .None
+}
+
+/// The log of the open workflow, as far as it is here.
+pub struct OpenLog {
+    pub run: str
+    pub file: str
+    pub text: str
+    pub next: u64
+    pub done: bool
+    /// Its beginning isn't here, because it is very long.
+    pub cut: bool
+    pub read: ket_hub.wire.Log
+}
+
+/// The dialog that starts a workflow.
+pub struct StartForm {
+    pub repo: str
+    pub workflow: str
+    pub sha: str
+    /// The run to repeat, or empty.
+    pub from: str
+    /// Asked for the real one, and not yet sure.
+    pub sure: bool
+    /// The question just came up, so a double click can't answer it.
+    pub fresh: bool
+    pub sending: bool
+    pub problem: str
+}
+
+pub struct State {
+    pub reqs: InFlight
+    pub place: Place
+    pub entry: Entry
+    pub sign_problem: str
+    pub now: u64
+    pub hidden: bool
+    /// How many times in a row the hub didn't answer.
+    pub misses: u64
+    pub notice: str
+
+    pub version: u64
+    pub runs_version: u64
+    pub person: str
+    pub sign_out: str
+    pub repos: Vec<ket_hub.wire.Repo>
+    pub runs: Vec<ket_hub.wire.Run>
+    pub live: Vec<ket_hub.wire.Live>
+    pub locks: Vec<ket_hub.wire.Lock>
+    pub runners: Vec<ket_hub.wire.Runner>
+    pub starts: Vec<ket_hub.wire.Start>
+    pub loaded: bool
+    pub only_flow: str
+    pub only_status: str
+    pub shown: u64
+
+    pub run: Option<ket_hub.wire.Run>
+    /// The workflow that the person opened, or empty to follow the run.
+    pub picked: str
+    pub log: Option<OpenLog>
+    /// What isn't as it is by default.
+    pub turned: Vec<Fold>
+    /// Goes up on every state change so memoized subtrees redraw only when needed.
+    pub rev: u64
+    pub problem: str
+
+    pub start: Option<StartForm>
+    pub awaited: u64
+
+    pub changes: Vec<ket_hub.wire.Change>
+    pub changes_wanted: u64
+    pub changes_version: u64
+    pub search: str
+    pub change: Option<ket_hub.wire.Change>
+    pub patch: Vec<PatchFile>
+
+    pub tree: Option<ket_hub.wire.Tree>
+    pub folders: Vec<str>
+    pub file: Option<ket_hub.wire.File>
+
+    pub agents: Option<Vec<ket_hub.wire.Agent>>
+    pub agent_name: str
+    pub new_key: Option<ket_hub.wire.NewKey>
+    pub revoking: str
+    pub agent_problem: str
+}
+
+impl web.Wire for State {
+    fn schema() -> u64 { 0x7665_696e_6875_6204u64 }
+    fn put(s: Self, mut out: web.WireOut) {
+        out.str(s.place.address())
+    }
+    fn take(mut inp: web.WireIn) -> Self fails { web.WireError } {
+        let addr = inp.str()?
+        let s = State.open()
+        s.place = Place.read(addr)
+        s
+    }
+}
+
+pub fn State.open() -> State {
+    State {
+        reqs: InFlight {}
+        place: Place.of(.Runs, "")
+        entry: .Asking
+        sign_problem: ""
+        now: 0
+        hidden: false
+        misses: 0
+        notice: ""
+        version: 0
+        runs_version: 0
+        person: ""
+        sign_out: ""
+        repos: []
+        runs: []
+        live: []
+        locks: []
+        runners: []
+        starts: []
+        loaded: false
+        only_flow: ""
+        only_status: ""
+        shown: FIRST_RUNS
+        run: .None
+        picked: ""
+        log: .None
+        turned: []
+        rev: 1
+        problem: ""
+        start: .None
+        awaited: 0
+        changes: []
+        changes_wanted: 0
+        changes_version: 0
+        search: ""
+        change: .None
+        patch: []
+        tree: .None
+        folders: []
+        file: .None
+        agents: .None
+        agent_name: ""
+        new_key: .None
+        revoking: ""
+        agent_problem: ""
+    }
+}
+
+pub fn State.is_turned(s: State, fold: Fold) -> bool { s.turned.contains(fold) }
+
+/// Whether it shows, when it is open or closed by default.
+pub fn State.shows(s: State, fold: Fold, by_default: bool) -> bool { by_default != s.is_turned(fold) }
+
+pub fn State.turn(mut s: State, fold: Fold) {
+    if s.is_turned(fold) { s.turned.retain({ one => one != fold }) } else { s.turned.push(fold) }
+}
+
+/// The first repo with a workflow and a commit to run it at.
+pub fn State.startable(s: State) -> Option<u64> { s.runners.find_index({ one => one.can_start && one.workflows.len() > 0 && one.recent.len() > 0 }) }
+
+pub fn State.is_busy(s: State) -> bool { s.runs.find_index({ run => run.status == .Running }) is .Some(_) || s.locks.find_index({ lock => lock.alive }) is .Some(_) }
+
+/// Whether the hub hasn't read a repo yet.
+pub fn State.is_reading(s: State) -> bool { s.repos.is_empty() || s.repos.find_index({ one => one.head.is_empty() && one.problem.is_empty() }) is .Some(_) }
+
+/// Stands for no workflow at all, when the person closed the one that was open.
+pub const CLOSED: str = "-"
+
+/// The workflow whose log shows: the one that was picked, or else the one to look at first.
+pub fn State.chosen(s: State) -> str {
+    let .Some(run) = s.run else { return "" }
+    if s.picked == CLOSED { return "" }
+    if run.flows.find_index({ flow => flow.file == s.picked }) is .Some(_) { return s.picked.clone() }
+    for want in [ket_hub.wire.Status.Running, ket_hub.wire.Status.Failure, ket_hub.wire.Status.Stopped] {
+        for flow in run.flows { if flow.status == want { return flow.file.clone() } }
+    }
+    for flow in run.flows { if flow.has_log { return flow.file.clone() } }
+    ""
+}
+
+/// The runs that fit what the person filters by, as places in `runs`.
+pub fn State.history(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.runs.len() {
+        let run = s.runs[i]
+        if run.status == .Running { continue }
+        if !s.only_status.is_empty() && run.status.label() != s.only_status { continue }
+        if !s.only_flow.is_empty() && !(run.flows.find_index({ flow => flow.name == s.only_flow && flow.status != .Skipped }) is .Some(_)) { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// The names of all workflows in the runs, in order.
+pub fn State.flow_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for run in s.runs { for flow in run.flows { if !out.contains(flow.name) { out.push(flow.name.clone()) } } }
+    out.sort()
+    out
+}
+
+/// Where a change is in `changes`, by the commit that brought it.
+pub fn State.change_of(s: State, sha: str) -> Option<u64> {
+    s.changes.find_index({ change => change.commit == sha })
+}
+
+pub fn State.trunk(s: State, repo: str) -> str {
+    for one in s.repos { if one.name == repo { return one.trunk.clone() } }
+    "trunk"
+}

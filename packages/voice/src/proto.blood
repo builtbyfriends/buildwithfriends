@@ -1,0 +1,488 @@
+namespace voice.proto
+
+// ============================================================================
+// Wire Protocol Version & Error Types
+// ============================================================================
+
+pub const SIGNAL_PROTOCOL_VERSION: u8 = 1u8
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112A442u32
+pub const RTP_VERSION: u8 = 2u8
+pub const RTCP_PT_RTPFB: u8 = 205u8
+pub const RTCP_FMT_NACK: u8 = 1u8
+pub const RTCP_FMT_TWCC: u8 = 15u8
+pub const SRTP_AUTH_TAG_LEN: u64 = 16u64
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 1200u64
+pub const RTP_EXT_ONE_BYTE_PROFILE: u16 = 0xBEDEu16
+pub const RTP_EXT_ID_AUDIO_LEVEL: u8 = 1u8
+pub const RTP_EXT_ID_TURN_META: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum ProtoError {
+    Truncated { need: u64, have: u64 }
+    InvalidVersion { got: u8, expected: u8 }
+    InvalidMagic { got: u32 }
+    InvalidPacketType { got: u8 }
+    InvalidFormat { got: u8 }
+    InvalidLength { detail: u64 }
+    TrailingBytes { extra: u64 }
+    MalformedJson
+    BufferTooLarge { len: u64, max: u64 }
+}
+
+// ============================================================================
+// Signaling Control Plane (@derive opcodes & versioned frames)
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SignalOpcode {
+    Identify
+    Ready
+    Heartbeat
+    HeartbeatAck
+    Speaking
+    SfuMigrate
+    AiJoin
+    AiInterrupt
+    DaveKeyPackage
+    DaveWelcome
+    DaveCommit
+    DaveEpochReady
+    AiSpeculativeBargeIn
+    AiInnerThought
+    AiRaiseHand
+    PushToAddress
+    FloorStateUpdate
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdentifyPayload {
+    pub token: str
+    pub tenant_id: str
+    pub channel_id: str
+    pub participant_id: str
+    pub resume_token: str = ""
+    pub supports_dave: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReadyPayload {
+    pub ssrc: u32
+    pub ice_ufrag: str
+    pub ice_pwd: str
+    pub sfu_endpoint: str
+    pub resume_token: str
+    pub heartbeat_interval_ms: u32
+    pub dave_epoch: u32
+    pub roster_epoch: u64 = 1u64
+    pub turn_url: str = ""
+    /// Optional room media key (base64url) for legacy/call clients.
+    pub media_key: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HeartbeatPayload {
+    pub nonce: u64
+    pub sent_at_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HeartbeatAckPayload {
+    pub nonce: u64
+    pub echoed_at_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpeakingPayload {
+    pub ssrc: u32
+    pub speaking: bool
+    pub audio_level_db: u8
+    pub is_ai: bool = false
+    /// Who it is about. The gateway fills it in, so nobody can speak for someone else.
+    pub participant_id: str = ""
+    pub muted: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SfuMigratePayload {
+    pub migration_id: u64
+    pub new_sfu_endpoint: str
+    pub ice_ufrag: str
+    pub ice_pwd: str
+    pub resume_token: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiJoinPayload {
+    pub ai_id: str
+    pub ai_ssrc: u32
+    pub model: str
+    pub dave_member_verified: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiInterruptPayload {
+    pub ai_ssrc: u32
+    pub interrupted_by_ssrc: u32
+    pub timestamp_ms: u64
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaveKeyPackagePayload {
+    pub participant_id: str
+    pub protocol_version: u16
+    pub key_package_hex: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaveWelcomePayload {
+    pub epoch: u32
+    pub transition_id: u16
+    pub welcome_hex: str
+    pub transition_timeout_ms: u32 = 5000u32
+    pub roster_epoch: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaveCommitPayload {
+    pub epoch: u32
+    pub transition_id: u16
+    pub commit_hex: str
+    pub roster_hash_hex: str
+    pub transition_timeout_ms: u32 = 5000u32
+    pub roster_epoch: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DaveEpochReadyPayload {
+    pub epoch: u32
+    pub transition_id: u16
+    pub ssrc: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BargeInPhase {
+    PauseDuck
+    Confirm
+    Resume
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpeculativeBargeInPayload {
+    pub ai_ssrc: u32
+    pub speaker_ssrc: u32
+    pub turn_epoch: u64
+    pub turn_id: u64
+    pub phase: BargeInPhase
+    pub vad_prob_permille: u16
+    pub turn_prob_permille: u16
+    pub timestamp_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiInnerThoughtPayload {
+    pub ai_id: str
+    pub ai_ssrc: u32
+    pub turn_epoch: u64
+    pub turn_id: u64
+    pub thought_text: str
+    pub confidence_permille: u16
+    pub addressed_ssrc: u32
+    pub timestamp_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiRaiseHandPayload {
+    pub ai_id: str
+    pub ai_ssrc: u32
+    pub turn_epoch: u64
+    pub topic: str
+    pub confidence_permille: u16
+    pub raised: bool
+    pub timestamp_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PushToAddressPayload {
+    pub speaker_ssrc: u32
+    pub participant_id: str
+    pub ai_ssrc: u32
+    pub active: bool
+    pub timestamp_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FloorState {
+    Idle
+    HumanSpeaking
+    AiListening
+    AiThinking
+    AiSpeaking
+    SpeculativeDuck
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FloorStateUpdatePayload {
+    pub tenant_id: str
+    pub channel_id: str
+    pub epoch: u64
+    pub holder_ssrc: u32
+    pub holder_id: str
+    pub state: FloorState
+    pub ai_raised_hand: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SignalPayload {
+    Identify(IdentifyPayload)
+    Ready(ReadyPayload)
+    Heartbeat(HeartbeatPayload)
+    HeartbeatAck(HeartbeatAckPayload)
+    Speaking(SpeakingPayload)
+    SfuMigrate(SfuMigratePayload)
+    AiJoin(AiJoinPayload)
+    AiInterrupt(AiInterruptPayload)
+    DaveKeyPackage(DaveKeyPackagePayload)
+    DaveWelcome(DaveWelcomePayload)
+    DaveCommit(DaveCommitPayload)
+    DaveEpochReady(DaveEpochReadyPayload)
+    AiSpeculativeBargeIn(SpeculativeBargeInPayload)
+    AiInnerThought(AiInnerThoughtPayload)
+    AiRaiseHand(AiRaiseHandPayload)
+    PushToAddress(PushToAddressPayload)
+    FloorStateUpdate(FloorStateUpdatePayload)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignalFrame {
+    pub version: u8 = SIGNAL_PROTOCOL_VERSION
+    pub seq: u64
+    pub op: SignalOpcode
+    pub payload: SignalPayload
+}
+
+pub fn payload_opcode(p: SignalPayload) -> SignalOpcode {
+    match p {
+        .Identify(_) => .Identify,
+        .Ready(_) => .Ready,
+        .Heartbeat(_) => .Heartbeat,
+        .HeartbeatAck(_) => .HeartbeatAck,
+        .Speaking(_) => .Speaking,
+        .SfuMigrate(_) => .SfuMigrate,
+        .AiJoin(_) => .AiJoin,
+        .AiInterrupt(_) => .AiInterrupt,
+        .DaveKeyPackage(_) => .DaveKeyPackage,
+        .DaveWelcome(_) => .DaveWelcome,
+        .DaveCommit(_) => .DaveCommit,
+        .DaveEpochReady(_) => .DaveEpochReady,
+        .AiSpeculativeBargeIn(_) => .AiSpeculativeBargeIn,
+        .AiInnerThought(_) => .AiInnerThought,
+        .AiRaiseHand(_) => .AiRaiseHand,
+        .PushToAddress(_) => .PushToAddress,
+        .FloorStateUpdate(_) => .FloorStateUpdate,
+    }
+}
+
+pub fn new_signal_frame(seq: u64, move payload: SignalPayload) -> SignalFrame {
+    let op = payload_opcode(payload)
+    SignalFrame {
+        version: SIGNAL_PROTOCOL_VERSION,
+        seq,
+        op,
+        payload,
+    }
+}
+
+pub fn encode_signal_frame(frame: SignalFrame) -> str {
+    std.json.encode<SignalFrame>(frame)
+}
+
+pub fn decode_signal_frame(raw: str) -> SignalFrame fails { ProtoError } {
+    let frame = try {
+        std.json.decode<SignalFrame>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail ProtoError.MalformedJson
+    }
+    if frame.version != SIGNAL_PROTOCOL_VERSION {
+        fail ProtoError.InvalidVersion {
+            got: frame.version,
+            expected: SIGNAL_PROTOCOL_VERSION,
+        }
+    }
+    if frame.op != payload_opcode(frame.payload) {
+        fail ProtoError.InvalidFormat { got: 1u8 }
+    }
+    frame
+}
+
+// ============================================================================
+// STUN Binding Codec (RFC 5389)
+// ============================================================================
+
+pub const STUN_TYPE_BINDING_REQUEST: u16 = 0x0001u16
+pub const STUN_TYPE_BINDING_SUCCESS: u16 = 0x0101u16
+pub const STUN_TYPE_BINDING_ERROR: u16 = 0x0111u16
+
+pub const STUN_ATTR_USERNAME: u16 = 0x0006u16
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020u16
+
+@derive(Copy, Eq, Show)
+pub enum StunKind {
+    BindingRequest
+    BindingSuccess
+    BindingError
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ipv4Addr {
+    pub a: u8
+    pub b: u8
+    pub c: u8
+    pub d: u8
+    pub port: u16
+}
+
+@derive(Eq, Show)
+pub struct StunMessage {
+    pub kind: StunKind
+    pub tx_id: [u8; 12]
+    pub username: Option<str>
+    pub xor_mapped: Option<Ipv4Addr>
+}
+
+pub fn encode_stun(msg: StunMessage) -> Vec<u8> {
+    let attrs = std.bytes.Bytes.with_capacity(64)
+    if msg.username is .Some(u) {
+        let ubytes = std.bytes.of_str(u)
+        let ulen = ubytes.len()
+        attrs.push_u16_be(STUN_ATTR_USERNAME)
+        attrs.push_u16_be(ulen.to_u16())
+        attrs.push_bytes(ubytes)
+        let pad = (4u64 - (ulen % 4u64)) % 4u64
+        for _ in 0..pad {
+            attrs.push_byte(0u8)
+        }
+    }
+    if msg.xor_mapped is .Some(addr) {
+        attrs.push_u16_be(STUN_ATTR_XOR_MAPPED_ADDRESS)
+        attrs.push_u16_be(8u16)
+        attrs.push_byte(0u8)
+        attrs.push_byte(0x01u8) // IPv4 family
+        let xport = addr.port ^ ((STUN_MAGIC_COOKIE >> 16u32).to_u16())
+        attrs.push_u16_be(xport)
+        let ip_u32 =
+            (addr.a.to_u32() << 24u32) |
+            (addr.b.to_u32() << 16u32) |
+            (addr.c.to_u32() << 8u32) |
+            addr.d.to_u32()
+        attrs.push_u32_be(ip_u32 ^ STUN_MAGIC_COOKIE)
+    }
+
+    let msg_type = match msg.kind {
+        .BindingRequest => STUN_TYPE_BINDING_REQUEST,
+        .BindingSuccess => STUN_TYPE_BINDING_SUCCESS,
+        .BindingError => STUN_TYPE_BINDING_ERROR,
+    }
+
+    let out = std.bytes.Bytes.with_capacity(20u64 + attrs.len())
+    out.push_u16_be(msg_type)
+    out.push_u16_be(attrs.len().to_u16())
+    out.push_u32_be(STUN_MAGIC_COOKIE)
+    out.push_bytes(msg.tx_id)
+    out.push_bytes(attrs)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_stun(buf: [u8]) -> StunMessage fails { ProtoError } {
+    if buf.len() < 20u64 {
+        fail ProtoError.Truncated { need: 20u64, have: buf.len() }
+    }
+    let r = std.bytes.Reader.new(buf)
+    let msg_type = r.u16_be() ?? 0u16
+    let msg_len = (r.u16_be() ?? 0u16).to_u64()
+    let magic = r.u32_be() ?? 0u32
+    if magic != STUN_MAGIC_COOKIE {
+        fail ProtoError.InvalidMagic { got: magic }
+    }
+    if (msg_len % 4u64) != 0u64 {
+        fail ProtoError.InvalidLength { detail: msg_len }
+    }
+    if 20u64 + msg_len > buf.len() {
+        fail ProtoError.Truncated { need: 20u64 + msg_len, have: buf.len() }
+    }
+    let kind = if msg_type == STUN_TYPE_BINDING_REQUEST {
+        StunKind.BindingRequest
+    } else if msg_type == STUN_TYPE_BINDING_SUCCESS {
+        StunKind.BindingSuccess
+    } else if msg_type == STUN_TYPE_BINDING_ERROR {
+        StunKind.BindingError
+    } else {
+        fail ProtoError.InvalidPacketType { got: (msg_type & 0xFFu16).to_u8() }
+    }
+
+    let tx_id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        tx_id[i] = r.u8() ?? 0u8
+    }
+
+    let end_pos = 20u64 + msg_len
+    let username: Option<str> = .None
+    let xor_mapped: Option<Ipv4Addr> = .None
+
+    while r.pos() < end_pos {
+        if end_pos - r.pos() < 4u64 {
+            fail ProtoError.Truncated { need: r.pos() + 4u64, have: end_pos }
+        }
+        let attr_type = r.u16_be() ?? 0u16
+        let attr_len = (r.u16_be() ?? 0u16).to_u64()
+        let padded_len = attr_len + ((4u64 - (attr_len % 4u64)) % 4u64)
+        if end_pos - r.pos() < padded_len {
+            fail ProtoError.Truncated { need: r.pos() + padded_len, have: end_pos }
+        }
+        let .Some(val_slice) = r.take(attr_len) else {
+            fail ProtoError.Truncated { need: r.pos() + attr_len, have: end_pos }
+        }
+
+        if attr_type == STUN_ATTR_USERNAME {
+            let s = try {
+                std.bytes.to_str(val_slice)?
+            } catch {
+                std.Malformed { .. } => fail ProtoError.InvalidFormat { got: 2u8 }
+            }
+            username = .Some(move s)
+        } else if attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS {
+            if attr_len < 8u64 {
+                fail ProtoError.InvalidLength { detail: attr_len }
+            }
+            let ar = std.bytes.Reader.new(val_slice)
+            let _zero = ar.u8() ?? 0u8
+            let family = ar.u8() ?? 0u8
+            if family != 0x01u8 {
+                fail ProtoError.InvalidFormat { got: family }
+            }
+            let xport = ar.u16_be() ?? 0u16
+            let xip = ar.u32_be() ?? 0u32
+            let port = xport ^ ((STUN_MAGIC_COOKIE >> 16u32).to_u16())
+            let ip = xip ^ STUN_MAGIC_COOKIE
+            xor_mapped = .Some(Ipv4Addr {
+                a: ((ip >> 24u32) & 0xFFu32).to_u8(),
+                b: ((ip >> 16u32) & 0xFFu32).to_u8(),
+                c: ((ip >> 8u32) & 0xFFu32).to_u8(),
+                d: (ip & 0xFFu32).to_u8(),
+                port,
+            })
+        }
+
+        let pad = padded_len - attr_len
+        if pad > 0u64 {
+            let _ = r.skip(pad)
+        }
+    }
+
+    StunMessage {
+        kind,
+        tx_id,
+        username,
+        xor_mapped,
+    }
+}

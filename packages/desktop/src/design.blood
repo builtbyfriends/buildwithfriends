@@ -1,0 +1,124 @@
+/// The Design tab: the numbers behind the look of the app, and its components one by one.
+namespace desktop
+
+/// How wide a slider is at least and at most, and what is between two of them.
+priv const KNOB_LEAST: f32 = 220.0
+priv const KNOB_MOST: f32 = 280.0
+priv const KNOB_APART: f32 = 28.0
+
+pub fn design_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let on = s.look.own.page
+    v.col("design", ui.Box { h: .Fill }) { v =>
+        design_bar(mut v, s, is_narrow(room))
+        across(mut v, "bar-line", on.line)
+        match s.tools.design {
+            .Numbers => numbers(mut v, s, room.w - 2.0 * TOOL_PAD)
+            .Components => components(mut v, s, ui.Size { w: room.w, h: room.h - 41.0 })
+        }
+    }
+}
+
+priv fn design_bar(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let numbers = s.tools.design is .Numbers
+    v.row("bar", bar(40.0, 6.0, sides(TOOL_PAD, 8.0))) { v =>
+        seven.segmented(mut v, look, on, "view", [seven.Segment { label: i18n.t(loc, .TuningViewNumbers) }, seven.Segment { label: i18n.t(loc, .TuningViewComponents) }], if numbers { 0 } else { 1 }) { i => .Dev(.View(if i == 0 { .Numbers } else { .Components })) }
+        v.row("find", ui.Box { gap: 6.0, align: .Center, pad: sides(10.0, 0.0) }) { v =>
+            seven.icon(mut v, "icon", .Search, on.third)
+            if numbers { bar_field(mut v, look, "field", i18n.t(loc, .CommonSearch), s.tuning.search, .None) { move change => .Tune(.Search(move change)) } } else { bar_field(mut v, look, "field", i18n.t(loc, .CommonSearch), s.stories.filter, .None) { move change => .Story(.Filter(move change)) } }
+        }
+        if numbers && !narrow { changed(mut v, s, false) }
+    }
+    if numbers && narrow && (s.tuning.values.len() > 0 || s.tuning.past.len() > 0) {
+        across(mut v, "changed-line", on.line)
+        v.row("changed", bar(40.0, 6.0, sides(TOOL_PAD, 8.0))) { v => changed(mut v, s, true) }
+    }
+}
+
+/// How many numbers differ from the code, and what can be done with them.
+priv fn changed(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let count = s.tuning.values.len()
+    if count > 0 { seven.words(mut v, "count", i18n.fmt(loc, .TuningStatusChanged, [("count", "${count}")]), .Body, on.second) }
+    if narrow { push(mut v, "push") }
+    if s.tuning.past.len() > 0 { seven.button(mut v, look, on, "undo", i18n.t(loc, .MenuNoticeUndo), seven.Button { size: .Small }, .Some(.Tune(.Undo))) }
+    if count == 0 { return }
+    seven.button(mut v, look, on, "reset", i18n.t(loc, .TuningActionReset), seven.Button { size: .Small }, .Some(.Tune(.ResetAll)))
+    seven.button(mut v, look, on, "save", i18n.t(loc, .TuningActionSavePreset), seven.Button { size: .Small }, .Some(.Tune(.SavePreset)))
+    seven.button(mut v, look, on, "copy", i18n.t(loc, .CommonCopy), seven.Button { size: .Small }, .Some(.Tune(.Copy)))
+}
+
+priv fn numbers(mut v: ui.View<Msg>, s: App, room: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let query = std.text.lower(std.text.trim(s.tuning.search.value))
+    let all = knobs()
+    all.retain({ k => !(k.group is .Audio) && (std.text.contains(std.text.lower(k.id.label(loc)), query) || std.text.contains(std.text.lower(k.group.label(loc)), query) || std.text.contains(std.text.lower(k.name), query)) })
+    if all.len() == 0 { return tool_empty(mut v, look, i18n.t(loc, .TuningEmpty)) }
+    let across = std.num.max(((room + KNOB_APART) / (KNOB_LEAST + KNOB_APART)).to_u64(), 1)
+    let wide = std.f32.floor((room - (across - 1).to_f32() * KNOB_APART) / across.to_f32())
+    if across > 1 { wide = std.f32.min(wide, KNOB_MOST) }
+    v.scroll("numbers", ui.Box { h: .Fill }) { v =>
+        v.col("groups", ui.Box { gap: 14.0, pad: ui.Insets.all(TOOL_PAD) }) { v =>
+            if s.tuning.presets.len() > 0 && query.len() == 0 { presets(mut v, s) }
+            for group in KNOB_GROUPS {
+                let list = [k.clone() for k in all if k.group == group]
+                if list.len() == 0 { continue }
+                v.col(group.name(), ui.Box { gap: 8.0 }) { v =>
+                    seven.words(mut v, "name", group.label(loc), .BodyStrong, on.ink)
+                    for from in 0..(list.len() + across - 1) / across {
+                        v.row_ix(from, ui.Box { gap: KNOB_APART }) { v => for k in list[from * across..std.num.min((from + 1) * across, list.len())] { knob_part(mut v, s, k, wide) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The sets of numbers that were kept, to go back to one.
+priv fn presets(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let on = look.page
+    v.row("presets", ui.Box { h: .Fixed(24.0), gap: 6.0, align: .Center }) { v =>
+        for i in 0..s.tuning.presets.len() {
+            let x = s.tuning.presets[i]
+            let here = x.values == s.tuning.values
+            v.row_ix(i, ui.Box { w: .Hug, gap: 2.0, align: .Center }) { v =>
+                seven.button(mut v, look, on, "use", x.name, seven.Button { size: .Small, kind: if here { .Solid } else { .Raised } }, .Some(.Tune(.UsePreset(i))))
+                if here { seven.icon_button(mut v, look, on, "drop", i18n.fmt(s.locale, .TuningActionDeletePreset, [("name", x.name.clone())]), .Trash, .Some(.Tune(.DropPreset(i))), .Ghost, .Small) }
+            }
+        }
+    }
+}
+
+priv fn knob_part(mut v: ui.View<Msg>, s: App, k: Knob, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let label = k.id.label(loc)
+    let value = s.tuned(k.id)
+    let was = normal(k.id, s.is_dark())
+    let changed = s.is_tuned(k.id)
+    v.col(k.name, ui.Box { w: .Fixed(wide), gap: 2.0 }) { v =>
+        v.row("line", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { v =>
+            seven.cut_words(mut v, "name", label, .Body, if changed { on.ink } else { on.second })
+            // With one step there are two values.
+            if k.step >= k.most - k.least {
+                seven.switch(mut v, look, on, "on", label, value > k.least, .Some(.Tune(.Set { id: k.id, value: if value > k.least { k.least } else { k.most } })))
+                return
+            }
+            if changed {
+                let text = i18n.fmt(loc, .TuningKnobWas, [("value", k.text(was))])
+                seven.press(mut v, look, "reset", i18n.fmt(loc, .TuningActionResetKnob, [("name", label.clone())]), seven.Press { hover: on.hover, pressed: on.pressed, radius: 4.0, ring: on.ink, out: 3.0 }, .Hug, .Fixed(20.0), ui.Box { align: .Center }, .Some(.Tune(.Reset(k.id)))) { v, over => seven.words(mut v, "text", text, .Figures, if over { on.ink } else { on.third }) }
+            }
+            seven.words(mut v, "value", k.text(value), .Figures, on.ink)
+        }
+        if k.step >= k.most - k.least { return }
+        seven.slider(mut v, look, on, "slider", seven.Slider { label, value, least: k.least, most: k.most, step: k.step, mark: if changed { .Some(was) } else { .None } }, wide) { x => .Tune(.Set { id: k.id, value: x }) }
+    }
+}

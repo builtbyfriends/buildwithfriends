@@ -1,0 +1,788 @@
+/// In-app macOS updater: polls `downloads.buildwithfriends.dev/mac/latest.json` (stable) or
+/// subscribes to instant Hibernating WebSocket pushes (`mac/dev.json`) on `dev` with APFS-clone
+/// overlay downloads and zero-interaction auto-restart.
+namespace desktop
+
+pub const DEFAULT_UPDATE_URL: str = "https://downloads.buildwithfriends.dev/mac/latest.json"
+pub const DEV_UPDATE_URL: str = "https://downloads.buildwithfriends.dev/mac/dev.json"
+pub const DEV_RELEASE_WATCH_URL: str = "wss://bwf-ket-gate.buildwithfriends.workers.dev/releases/watch"
+priv const UPDATE_INITIAL_DELAY_MS: i64 = 10_000
+priv const UPDATE_CHECK_INTERVAL_NS: u64 = 14_400_000_000_000
+priv const DEV_UPDATE_CHECK_INTERVAL_NS: u64 = 300_000_000_000
+priv const UPDATE_POLL_MS: i64 = 250
+
+@derive(Copy, Eq)
+pub enum UpdateChannel {
+    Stable
+    Dev
+}
+
+@derive(Copy, Eq)
+pub enum UpdateAct {
+    Check
+    Install
+    Dismiss
+}
+
+pub enum UpdateState {
+    Idle
+    Checking
+    Available { version: str, url: str, sha256: str }
+    Downloading { version: str }
+    Ready { version: str, staged_app: str, target_app: str }
+    Installing { version: str }
+    Failed { message: str }
+}
+
+pub enum UpdateAsk {
+    Check { manual: bool }
+    Install { version: str, staged_app: str, target_app: str }
+}
+
+pub struct UpdateTelemetry {
+    channel: str = "stable"
+    outcome: str = "applied"
+    from_build: str = ""
+    to_build: str = ""
+    to_sha: str = ""
+    auto_apply: bool = false
+    overlay: bool = false
+    changed_files: u64 = 0
+    downloaded_bytes: u64 = 0
+    clone_ms: u64 = 0
+    download_ms: u64 = 0
+    codesign_ms: u64 = 0
+    total_ms: u64 = 0
+    error_reason: str = ""
+}
+
+pub enum UpdateNews {
+    UpToDate { current: str, manual: bool }
+    Available { version: str, url: str, sha256: str }
+    Downloading { version: str }
+    Ready { version: str, staged_app: str, target_app: str }
+    Telemetry(UpdateTelemetry)
+    Restarting
+    Failed { message: str, manual: bool }
+}
+
+pub struct UpdaterConfig {
+    channel: UpdateChannel = .Stable
+    feed_url: str
+    release_watch_url: str = ""
+    current_version: str
+    current_build: str = ""
+    current_sha: str = ""
+    target_app: str
+    updates_dir: str
+    auto_check: bool
+    auto_apply: bool = false
+    skip_codesign: bool
+    relaunch: bool
+    locale: i18n.Locale = .En
+}
+
+pub struct DevBuildRef {
+    build: str
+    sha: str
+}
+
+priv struct OverlayFile {
+    path: str
+    sha256: str
+    url: str
+    mode: str
+}
+
+/// Resolves the enclosing `.app` bundle path when running from a packaged macOS app (or `BWF_UPDATE_APP_PATH`).
+pub fn app_bundle_path(self_path: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BWF_UPDATE_APP_PATH") is .Some(override_path) && override_path.len() > 0 {
+        return override_path
+    }
+    let marker = ".app/Contents/MacOS/"
+    let found: Option<u64> = try std.text.find(self_path, marker)
+    if found is .Some(at) {
+        return self_path[0..at + 4].clone()
+    }
+    ""
+}
+
+/// Reads the running app's semantic version from `BWF_APP_VERSION` or `Contents/Info.plist`.
+pub fn current_app_version(self_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BWF_APP_VERSION") is .Some(override_ver) && override_ver.len() > 0 {
+        return std.text.trim(override_ver)
+    }
+    let parsed = read_bundle_plist_key(self_path, "CFBundleShortVersionString")
+    if parsed.len() > 0 { return parsed }
+    "0.0.0-dev"
+}
+
+/// Reads the running app's build number from `BWF_BUILD_NUMBER` or `Contents/Info.plist` (`CFBundleVersion`).
+pub fn current_app_build(self_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BWF_BUILD_NUMBER") is .Some(override_build) && override_build.len() > 0 {
+        return std.text.trim(override_build)
+    }
+    read_bundle_plist_key(self_path, "CFBundleVersion")
+}
+
+/// Reads the running app's commit SHA from `BWF_COMMIT_SHA` or `Contents/Info.plist` (`BWFCommitSha`).
+pub fn current_app_sha(self_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BWF_COMMIT_SHA") is .Some(override_sha) && override_sha.len() > 0 {
+        return std.text.trim(override_sha)
+    }
+    read_bundle_plist_key(self_path, "BWFCommitSha")
+}
+
+/// Reads the running app's update channel from `BWF_UPDATE_CHANNEL` or `Contents/Info.plist` (`BWFUpdateChannel`).
+pub fn current_update_channel(self_path: str) -> UpdateChannel needs { std.sys.Env, std.sys.Fs } {
+    let raw = if std.sys.Env.var("BWF_UPDATE_CHANNEL") is .Some(override_ch) && override_ch.len() > 0 {
+        std.text.lower(std.text.trim(override_ch))
+    } else {
+        std.text.lower(read_bundle_plist_key(self_path, "BWFUpdateChannel"))
+    }
+    if raw == "dev" { .Dev } else { .Stable }
+}
+
+priv fn read_bundle_plist_key(self_path: str, key_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let bundle = app_bundle_path(self_path)
+    if bundle.len() == 0 { return "" }
+    let plist = std.sys.Fs.read_text("${bundle}/Contents/Info.plist") ?? ""
+    if plist.len() == 0 { return "" }
+    plist_string(plist, key_name)
+}
+
+priv fn plist_string(plist: str, key_name: str) -> str {
+    let key = "<key>${key_name}</key>"
+    let start_key = std.text.find(plist, key) ?? return ""
+    let after_key = plist[start_key + key.len()..]
+    let open = std.text.find(after_key, "<string>") ?? return ""
+    let after_open = after_key[open + 8..]
+    let close = std.text.find(after_open, "</string>") ?? return ""
+    std.text.trim(after_open[0..close])
+}
+
+pub fn make_updater_config(self_path: str, updates_dir: str, locale: i18n.Locale = .En) -> UpdaterConfig needs { std.sys.Env, std.sys.Fs } {
+    let channel = current_update_channel(self_path)
+    let custom_url = std.sys.Env.var("BWF_UPDATE_URL") ?? ""
+    let feed_url = if custom_url.len() > 0 {
+        custom_url.clone()
+    } else if channel == .Dev {
+        DEV_UPDATE_URL.clone()
+    } else {
+        DEFAULT_UPDATE_URL.clone()
+    }
+    let target_app = app_bundle_path(self_path)
+    let current_version = current_app_version(self_path)
+    let current_build = current_app_build(self_path)
+    let current_sha = current_app_sha(self_path)
+    let disabled = (std.sys.Env.var("BWF_UPDATES_DISABLED") ?? "") == "1"
+    let auto_check = !disabled && std.os.target() is .MacOs && (target_app.len() > 0 || custom_url.len() > 0)
+    let auto_apply_env = std.sys.Env.var("BWF_UPDATE_AUTO_APPLY") ?? ""
+    let auto_apply = if auto_apply_env == "0" {
+        false
+    } else if auto_apply_env == "1" {
+        true
+    } else {
+        channel == .Dev
+    }
+    let custom_watch = std.sys.Env.var("BWF_RELEASE_WATCH_URL") ?? ""
+    let release_watch_url = if custom_watch.len() > 0 {
+        custom_watch
+    } else if channel == .Dev {
+        DEV_RELEASE_WATCH_URL.clone()
+    } else {
+        ""
+    }
+    UpdaterConfig {
+        channel
+        feed_url
+        release_watch_url
+        current_version
+        current_build
+        current_sha
+        target_app
+        updates_dir: updates_dir.clone()
+        auto_check
+        auto_apply
+        skip_codesign: (std.sys.Env.var("BWF_UPDATE_SKIP_CODESIGN") ?? "") == "1"
+        relaunch: (std.sys.Env.var("BWF_UPDATE_NO_RELAUNCH") ?? "") != "1"
+        locale
+    }
+}
+
+/// True when `remote` is strictly newer than `current` (comparing numeric `major.minor.patch`).
+pub fn is_newer_version(remote: str, current: str) -> bool {
+    let (rm, rn, rp) = parse_semver(remote)
+    let (cm, cn, cp) = parse_semver(current)
+    if rm != cm { return rm > cm }
+    if rn != cn { return rn > cn }
+    rp > cp
+}
+
+/// True when a `dev`-channel build is newer than the running build (by monotonic build number or commit SHA).
+pub fn is_newer_dev_build(remote: DevBuildRef, current: DevBuildRef) -> bool {
+    let rb = std.text.parse_u64(std.text.trim(remote.build)) ?? 0u64
+    let cb = std.text.parse_u64(std.text.trim(current.build)) ?? 0u64
+    if rb > 0 && cb > 0 {
+        if rb > cb { return true }
+        if rb < cb { return false }
+    } else if rb > 0 && cb == 0 {
+        return true
+    }
+    let rs = std.text.trim(remote.sha)
+    let cs = std.text.trim(current.sha)
+    rs.len() > 0 && rs != cs
+}
+
+priv fn parse_semver(raw: str) -> (u64, u64, u64) {
+    let trimmed = std.text.trim(raw)
+    let no_v = if trimmed.starts_with("v") || trimmed.starts_with("V") { trimmed[1..].clone() } else { trimmed }
+    let dash: Option<u64> = try std.text.find(no_v, "-")
+    let core = match dash {
+        .Some(at) => no_v[0..at].clone()
+        .None => no_v
+    }
+    let parts = std.text.split(core, ".")
+    let major = if parts.len() > 0 { std.text.parse_u64(parts[0]) ?? 0u64 } else { 0u64 }
+    let minor = if parts.len() > 1 { std.text.parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
+    let patch = if parts.len() > 2 { std.text.parse_u64(parts[2]) ?? 0u64 } else { 0u64 }
+    (major, minor, patch)
+}
+
+/// Background updater worker: checks on startup + periodically (4h on stable, 5s ETag on dev),
+/// downloads and verifies updates, and applies atomic `.app` swaps (immediately when `auto_apply` is set).
+pub fn updater_worker(config: UpdaterConfig, asks: std.sync.Channel<UpdateAsk>, out: std.sync.Channel<UpdateNews>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let last_check_ns = 0u64
+    let initial_done = !config.auto_check
+    let started_ns = std.perf.now_ns()
+    let initial_delay_ns = if config.channel == .Dev || config.feed_url != DEFAULT_UPDATE_URL {
+        0u64
+    } else {
+        UPDATE_INITIAL_DELAY_MS.to_u64() * 1_000_000
+    }
+    let check_interval_ns = if config.channel == .Dev { DEV_UPDATE_CHECK_INTERVAL_NS } else { UPDATE_CHECK_INTERVAL_NS }
+    let etag_path = if config.updates_dir.len() > 0 { "${config.updates_dir}/feed.etag" } else { "" }
+    let failed_tag = ""
+
+    loop {
+        while asks.try_recv() is .Ok(ask) {
+            match ask {
+                .Check { manual } => {
+                    last_check_ns = std.perf.now_ns()
+                    initial_done = true
+                    failed_tag = run_update_check(config, manual, etag_path, "", out)
+                }
+                .Install { version, staged_app, target_app } => {
+                    if apply_mac_update(config, staged_app, target_app) {
+                        let _ = out.send(.Restarting)
+                    } else {
+                        let _ = out.send(.Failed { message: i18n.fmt(config.locale, .UpdaterErrorInstall, [("version", version.clone())]), manual: true })
+                    }
+                }
+            }
+        }
+
+        let now_ns = std.perf.now_ns()
+        if !initial_done && now_ns >= started_ns + initial_delay_ns {
+            initial_done = true
+            last_check_ns = now_ns
+            failed_tag = run_update_check(config, false, etag_path, move failed_tag, out)
+        } else if config.auto_check && last_check_ns > 0 && now_ns >= last_check_ns + check_interval_ns {
+            last_check_ns = now_ns
+            failed_tag = run_update_check(config, false, etag_path, move failed_tag, out)
+        }
+
+        if (try std.tasks.sleep(std.time.millis(UPDATE_POLL_MS))) is .Err(_) { break }
+    }
+}
+
+priv fn run_update_check(
+    cfg: UpdaterConfig,
+    manual: bool,
+    etag_path: str,
+    move last_failed_tag: str,
+    out: std.sync.Channel<UpdateNews>,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let manifest_raw = if !manual && cfg.channel == .Dev && etag_path.len() > 0 {
+        fetch_text_etag(cfg.feed_url, etag_path)
+    } else {
+        fetch_text(cfg.feed_url)
+    }
+    if manifest_raw == "__NOT_MODIFIED__" {
+        return last_failed_tag
+    }
+    if manifest_raw.len() == 0 {
+        if manual { let _ = out.send(.Failed { message: i18n.t(cfg.locale, .UpdaterErrorUnreachable), manual: true }) }
+        return last_failed_tag
+    }
+    let doc = std.json.decode<std.json.Value>(manifest_raw) ?? {
+        if manual { let _ = out.send(.Failed { message: i18n.t(cfg.locale, .UpdaterErrorInvalidManifest), manual: true }) }
+        return last_failed_tag
+    }
+    let version = text_at(doc, ["version"])
+    let build_number = text_at(doc, ["build_number"])
+    let sha = text_at(doc, ["sha"])
+    let url = text_at(doc, ["targets", "darwin-aarch64", "url"])
+    let sha256 = text_at(doc, ["targets", "darwin-aarch64", "sha256"])
+    let overlay_files = parse_overlay_files(doc)
+
+    if version.len() == 0 {
+        if manual { let _ = out.send(.Failed { message: i18n.t(cfg.locale, .UpdaterErrorMissingMacos), manual: true }) }
+        return last_failed_tag
+    }
+
+    let newer = if cfg.channel == .Dev {
+        is_newer_dev_build(
+            DevBuildRef { build: build_number.clone(), sha: sha.clone() },
+            DevBuildRef { build: cfg.current_build.clone(), sha: cfg.current_sha.clone() },
+        )
+    } else {
+        is_newer_version(version, cfg.current_version)
+    }
+    if !newer {
+        let _ = out.send(.UpToDate { current: cfg.current_version.clone(), manual })
+        return last_failed_tag
+    }
+
+    let tag = if sha.len() > 0 { sha.clone() } else if build_number.len() > 0 { build_number.clone() } else { version.clone() }
+    if !manual && last_failed_tag.len() > 0 && tag == last_failed_tag {
+        return last_failed_tag
+    }
+
+    if cfg.target_app.len() == 0 || cfg.updates_dir.len() == 0 {
+        if url.len() > 0 {
+            let _ = out.send(.Available { version, url, sha256 })
+        }
+        return last_failed_tag
+    }
+
+    let _ = out.send(.Downloading { version: version.clone() })
+    let t_start = std.perf.now_ns()
+    let channel_name = if cfg.channel == .Dev { "dev" } else { "stable" }
+    let use_overlay = overlay_files.len() > 0
+    let metrics = UpdateTelemetry {
+        channel: channel_name
+        from_build: cfg.current_build.clone()
+        to_build: build_number.clone()
+        to_sha: sha.clone()
+        auto_apply: cfg.auto_apply
+        overlay: use_overlay
+    }
+    let staged: Result<str, str> = if use_overlay {
+        stage_mac_overlay(cfg, version, overlay_files, mut metrics)
+    } else if url.len() > 0 && sha256.len() > 0 {
+        stage_mac_update(cfg, version, url, sha256, mut metrics)
+    } else {
+        Result.Err(i18n.t(cfg.locale, .UpdaterErrorMissingMacos))
+    }
+    metrics.total_ms = elapsed_ms_since(t_start)
+
+    match staged {
+        .Ok(staged_app) => {
+            if cfg.auto_apply {
+                if apply_mac_update(cfg, staged_app, cfg.target_app) {
+                    metrics.outcome = "applied"
+                    let _ = out.send(.Telemetry(move metrics))
+                    let _ = out.send(.Restarting)
+                } else {
+                    let msg = i18n.fmt(cfg.locale, .UpdaterErrorInstall, [("version", version.clone())])
+                    metrics.outcome = "failed"
+                    metrics.error_reason = msg.clone()
+                    let _ = out.send(.Telemetry(move metrics))
+                    let _ = out.send(.Failed { message: msg, manual })
+                    return tag
+                }
+            } else {
+                metrics.outcome = "ready"
+                let _ = out.send(.Telemetry(move metrics))
+                let _ = out.send(.Ready { version, staged_app, target_app: cfg.target_app.clone() })
+            }
+            ""
+        }
+        .Err(message) => {
+            metrics.outcome = "failed"
+            metrics.error_reason = message.clone()
+            let _ = out.send(.Telemetry(move metrics))
+            let _ = out.send(.Failed { message, manual })
+            tag
+        }
+    }
+}
+
+priv fn parse_overlay_files(doc: std.json.Value) -> Vec<OverlayFile> {
+    let out: Vec<OverlayFile> = []
+    for item in list_at(doc, ["files"]) {
+        let path = text_at(item, ["path"])
+        let sha256 = text_at(item, ["sha256"])
+        let url = text_at(item, ["url"])
+        let mode = text_at(item, ["mode"])
+        if path.len() > 0 && sha256.len() > 0 && url.len() > 0 {
+            out.push(OverlayFile { path, sha256, url, mode })
+        }
+    }
+    out
+}
+
+priv fn fetch_text(url: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    for word in ["-fsSL", "--max-time", "15", "-H", "Cache-Control: no-cache", url.clone()] { std.sys.arg(mut cmd, word) }
+    let res = std.sys.Process.run(cmd) ?? return ""
+    if res.status != (.Code { code: 0u8 }) { return "" }
+    res.stdout
+}
+
+/// Fetches a manifest using HTTP ETag conditional GET (`304 Not Modified` returns `"__NOT_MODIFIED__"`).
+priv fn fetch_text_etag(url: str, etag_path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let parent = parent_dir(etag_path)
+    if parent.len() > 0 { let _ = std.sys.Fs.make_dir_all(parent) ?? () }
+    let body_path = "${etag_path}.body"
+    let cmd = std.sys.command("/usr/bin/curl")
+    for word in [
+        "-sSL",
+        "--max-time", "10",
+        "-H", "Cache-Control: no-cache",
+        "--etag-compare", etag_path.clone(),
+        "--etag-save", etag_path.clone(),
+        "-o", body_path.clone(),
+        "-w", "%{http_code}",
+        url.clone(),
+    ] { std.sys.arg(mut cmd, word) }
+    let res = std.sys.Process.run(cmd) ?? return ""
+    if res.status != (.Code { code: 0u8 }) { return "" }
+    let code = std.text.trim(res.stdout)
+    if code == "304" { return "__NOT_MODIFIED__" }
+    if code != "200" { return "" }
+    std.sys.Fs.read_text(body_path) ?? ""
+}
+
+priv fn elapsed_ms_since(start_ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= start_ns { (now - start_ns) / 1_000_000 } else { 0u64 }
+}
+
+/// Fast APFS-clone overlay staging: clones the running `.app` in milliseconds (`cp -cR`) and
+/// downloads only files whose SHA-256 differs from the manifest.
+priv fn stage_mac_overlay(cfg: UpdaterConfig, version: str, files: Vec<OverlayFile>, mut metrics: UpdateTelemetry) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let stage_root = "${cfg.updates_dir}/${sanitize_version(version)}"
+    let staged_app = "${stage_root}/staged.app"
+
+    let rm_cmd = std.sys.command("/bin/rm")
+    for word in ["-rf", stage_root.clone()] { std.sys.arg(mut rm_cmd, word) }
+    let _ = std.sys.Process.run(rm_cmd) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCleanStaging))
+    let _ = std.sys.Fs.make_dir_all(stage_root) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCreateStaging))
+
+    let t_clone = std.perf.now_ns()
+    let clone_cmd = std.sys.command("/bin/cp")
+    for word in ["-cR", cfg.target_app.clone(), staged_app.clone()] { std.sys.arg(mut clone_cmd, word) }
+    let clone_res = std.sys.Process.run(clone_cmd) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
+    if clone_res.status != (.Code { code: 0u8 }) {
+        let ditto_cmd = std.sys.command("/usr/bin/ditto")
+        for word in [cfg.target_app.clone(), staged_app.clone()] { std.sys.arg(mut ditto_cmd, word) }
+        let ditto_res = std.sys.Process.run(ditto_cmd) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
+        if ditto_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractFailed)) }
+    }
+    metrics.clone_ms = elapsed_ms_since(t_clone)
+
+    let t_dl = std.perf.now_ns()
+    for entry in files {
+        if !is_safe_rel_path(entry.path) {
+            return .Err(i18n.t(cfg.locale, .UpdaterErrorInvalidManifest))
+        }
+        let dest = "${staged_app}/${entry.path}"
+        let expected = std.text.lower(std.text.trim(entry.sha256))
+        if file_sha256(dest) == expected {
+            continue
+        }
+        metrics.changed_files += 1
+        let dest_dir = parent_dir(dest)
+        if dest_dir.len() > 0 {
+            let _ = std.sys.Fs.make_dir_all(dest_dir) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCreateStaging))
+        }
+        let tmp_raw = "${stage_root}/dl.tmp"
+        let dl = std.sys.command("/usr/bin/curl")
+        for word in ["-fsSL", "--max-time", "120", "-o", tmp_raw.clone(), entry.url.clone()] { std.sys.arg(mut dl, word) }
+        let dl_res = std.sys.Process.run(dl) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCurlFailed))
+        if dl_res.status != (.Code { code: 0u8 }) {
+            return .Err(i18n.fmt(cfg.locale, .UpdaterErrorDownloadFailed, [("version", version.clone())]))
+        }
+        if (try std.sys.Fs.lstat(tmp_raw)) is .Ok(st) {
+            metrics.downloaded_bytes += st.len
+        }
+        if std.text.ends_with(entry.url, ".gz") {
+            let gunzip = std.sys.command("/bin/sh")
+            for word in ["-c", "/usr/bin/gzip -dc \"$$1\" > \"$$2\"", "_", tmp_raw.clone(), dest.clone()] {
+                std.sys.arg(mut gunzip, word)
+            }
+            let gz_res = std.sys.Process.run(gunzip) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
+            if gz_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractFailed)) }
+            let _ = std.sys.Fs.remove(tmp_raw) ?? ()
+        } else {
+            let mv_cmd = std.sys.command("/bin/mv")
+            for word in ["-f", tmp_raw.clone(), dest.clone()] { std.sys.arg(mut mv_cmd, word) }
+            let mv_res = std.sys.Process.run(mv_cmd) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
+            if mv_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractFailed)) }
+        }
+        if file_sha256(dest) != expected {
+            return .Err(i18n.t(cfg.locale, .UpdaterErrorChecksumMismatch))
+        }
+        if entry.mode == "755" {
+            let ch = std.sys.command("/bin/chmod")
+            for word in ["755", dest.clone()] { std.sys.arg(mut ch, word) }
+            let _ = std.sys.Process.run(ch) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
+        }
+    }
+    metrics.download_ms = elapsed_ms_since(t_dl)
+
+    if !cfg.skip_codesign {
+        let t_sign = std.perf.now_ns()
+        let verify = std.sys.command("/usr/bin/codesign")
+        for word in ["--verify", "--deep", "--strict", staged_app.clone()] { std.sys.arg(mut verify, word) }
+        let verify_res = std.sys.Process.run(verify) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCodesignRun))
+        if verify_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorCodesignFailed)) }
+        metrics.codesign_ms = elapsed_ms_since(t_sign)
+    }
+
+    .Ok(staged_app)
+}
+
+priv fn is_safe_rel_path(path: str) -> bool {
+    if path.len() == 0 || path.starts_with("/") { return false }
+    let parts = std.text.split(path, "/")
+    for p in parts {
+        if p == ".." || p == "." { return false }
+    }
+    true
+}
+
+priv fn parent_dir(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    if parts.len() <= 1 { return "" }
+    let _ = parts.pop() ?? ""
+    std.text.join(parts, "/")
+}
+
+priv fn file_sha256(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let shasum = std.sys.command("/usr/bin/shasum")
+    for word in ["-a", "256", path.clone()] { std.sys.arg(mut shasum, word) }
+    let sha_res = std.sys.Process.run(shasum) ?? return ""
+    if sha_res.status != (.Code { code: 0u8 }) { return "" }
+    let parts = std.text.split(std.text.trim(sha_res.stdout), " ")
+    if parts.len() > 0 { std.text.lower(parts[0]) } else { "" }
+}
+
+priv fn stage_mac_update(cfg: UpdaterConfig, version: str, url: str, expected_sha256: str, mut metrics: UpdateTelemetry) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let stage_root = "${cfg.updates_dir}/${sanitize_version(version)}"
+    let zip_path = "${stage_root}/update.zip"
+    let extract_dir = "${stage_root}/extracted"
+
+    // Clean any previous partial attempt for this version.
+    let rm_cmd = std.sys.command("/bin/rm")
+    for word in ["-rf", stage_root] { std.sys.arg(mut rm_cmd, word) }
+    let _ = std.sys.Process.run(rm_cmd) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCleanStaging))
+    let _ = std.sys.Fs.make_dir_all(extract_dir) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCreateStaging))
+
+    let t_dl = std.perf.now_ns()
+    let dl = std.sys.command("/usr/bin/curl")
+    for word in ["-fsSL", "--max-time", "180", "-o", zip_path.clone(), url.clone()] { std.sys.arg(mut dl, word) }
+    let dl_res = std.sys.Process.run(dl) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCurlFailed))
+    if dl_res.status != (.Code { code: 0u8 }) { return .Err(i18n.fmt(cfg.locale, .UpdaterErrorDownloadFailed, [("version", version.clone())])) }
+    if (try std.sys.Fs.lstat(zip_path)) is .Ok(st) {
+        metrics.downloaded_bytes = st.len
+    }
+    metrics.download_ms = elapsed_ms_since(t_dl)
+
+    let actual_sha = file_sha256(zip_path)
+    if actual_sha.len() == 0 { return .Err(i18n.t(cfg.locale, .UpdaterErrorChecksumFailed)) }
+    if actual_sha != std.text.lower(std.text.trim(expected_sha256)) {
+        return .Err(i18n.t(cfg.locale, .UpdaterErrorChecksumMismatch))
+    }
+
+    let unzip = std.sys.command("/usr/bin/ditto")
+    for word in ["-x", "-k", zip_path.clone(), extract_dir.clone()] { std.sys.arg(mut unzip, word) }
+    let unzip_res = std.sys.Process.run(unzip) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
+    if unzip_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractFailed)) }
+
+    let staged_app = find_app_bundle(extract_dir)
+    if staged_app.len() == 0 { return .Err(i18n.t(cfg.locale, .UpdaterErrorNoAppBundle)) }
+
+    if !cfg.skip_codesign {
+        let t_sign = std.perf.now_ns()
+        let verify = std.sys.command("/usr/bin/codesign")
+        for word in ["--verify", "--deep", "--strict", staged_app.clone()] { std.sys.arg(mut verify, word) }
+        let verify_res = std.sys.Process.run(verify) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorCodesignRun))
+        if verify_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorCodesignFailed)) }
+        metrics.codesign_ms = elapsed_ms_since(t_sign)
+    }
+
+    .Ok(staged_app)
+}
+
+priv fn find_app_bundle(dir: str) -> str needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if std.text.ends_with(entry.name, ".app") { return "${dir}/${entry.name}" }
+    }
+    ""
+}
+
+priv fn sanitize_version(raw: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 45 || b == 95
+        out.push(if ok { b } else { 95u8 })
+    }
+    std.text.from_utf8(out) ?? "next"
+}
+
+priv fn apply_mac_update(cfg: UpdaterConfig, staged_app: str, target_app: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if cfg.updates_dir.len() == 0 || staged_app.len() == 0 || target_app.len() == 0 { return false }
+    let _ = std.sys.Fs.make_dir_all(cfg.updates_dir) ?? return false
+    let script_path = "${cfg.updates_dir}/apply-update.sh"
+    let script = "#!/bin/sh\nset -e\nPARENT_PID=\"$$1\"\nSTAGED=\"$$2\"\nTARGET=\"$$3\"\nRELAUNCH=\"$$4\"\nBACKUP=\"$$TARGET.old.$$$$\"\ni=0\nwhile [ \"$$i\" -lt 300 ]; do\n  if ! kill -0 \"$$PARENT_PID\" 2>/dev/null; then break; fi\n  sleep 0.05\n  i=$$((i + 1))\ndone\nHAD_OLD=0\nif [ -e \"$$TARGET\" ]; then\n  rm -rf \"$$BACKUP\"\n  mv \"$$TARGET\" \"$$BACKUP\"\n  HAD_OLD=1\nfi\nif ! mv \"$$STAGED\" \"$$TARGET\"; then\n  if [ \"$$HAD_OLD\" -eq 1 ]; then mv \"$$BACKUP\" \"$$TARGET\" || true; fi\n  exit 1\nfi\nif [ \"$$HAD_OLD\" -eq 1 ]; then rm -rf \"$$BACKUP\" || true; fi\nif [ \"$$RELAUNCH\" = \"1\" ]; then\n  /usr/bin/open -n \"$$TARGET\"\nfi\n"
+    let _ = std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of()) ?? return false
+
+    let relaunch_flag = if cfg.relaunch { "1" } else { "0" }
+    let launcher = std.sys.command("/bin/sh")
+    for word in [
+        "-c",
+        "nohup /bin/sh \"$$1\" \"$$PPID\" \"$$2\" \"$$3\" \"$$4\" >/dev/null 2>&1 </dev/null &",
+        "_",
+        script_path,
+        staged_app.clone(),
+        target_app.clone(),
+        relaunch_flag,
+    ] {
+        std.sys.arg(mut launcher, word)
+    }
+    let res = std.sys.Process.run(launcher) ?? return false
+    res.status == (.Code { code: 0u8 })
+}
+
+/// Subscribes to `KetGateDO /releases/watch` (Hibernating WebSocket) and triggers an immediate
+/// update check whenever a `release.published` event arrives for the `dev` channel.
+pub fn release_watch_worker(
+    ws_url: str,
+    ca_file: str,
+    asks: std.sync.Channel<UpdateAsk>,
+) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, MacStreams } {
+    if ws_url.len() == 0 { return }
+    let backoff_ns: u64 = 1_000_000_000
+    while !std.tasks.scope_cancelled() {
+        let attempt = std.time.Timer.start()
+        run_release_watch_session(ws_url, ca_file, asks)
+        if std.tasks.scope_cancelled() { return }
+        if attempt.elapsed_ns() >= 10_000_000_000 {
+            backoff_ns = 1_000_000_000
+        }
+        let wait_ns = backoff_ns
+        backoff_ns = if backoff_ns >= 15_000_000_000 { 30_000_000_000 } else { backoff_ns * 2 }
+        let timer = std.time.Timer.start()
+        while !std.tasks.scope_cancelled() && timer.elapsed_ns() < wait_ns {
+            std.time.sleep(std.time.millis(100))
+        }
+    }
+}
+
+priv fn run_release_watch_session(
+    ws_url: str,
+    ca_file: str,
+    asks: std.sync.Channel<UpdateAsk>,
+) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, MacStreams } {
+    let secure = ws_url.starts_with("wss://")
+    let local_ws = ws_url.starts_with("ws://")
+    if !secure && !local_ws { return }
+    let rest = if secure { ws_url[6..] } else { ws_url[5..] }
+    let (authority, ws_path) = try {
+        let parts = std.text.split_once(rest, "/")?
+        (parts.before.clone(), "/${parts.after}")
+    } catch {
+        std.NotFound { .. } => (rest.clone(), "/releases/watch")
+    }
+    let host_parts = authority.split(":")
+    if host_parts.len() == 0 || host_parts.len() > 2 || host_parts[0].len() == 0 { return }
+    let host = host_parts[0].clone()
+    let port: u16 = if host_parts.len() == 2 {
+        (std.text.parse_u64(host_parts[1]) ?? return).to_u16()
+    } else if secure {
+        443u16
+    } else {
+        80u16
+    }
+
+    let raw = std.sys.Random.bytes(16) ?? return
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16 { nonce[i] = raw[i] }
+    let ws = http.WsClient.connect(authority, ws_path, nonce, [], .None, http.WsClientConfig {}) ?? return
+
+    let transport = match dial_tunnel_transport(host, port, secure, ca_file) {
+        .Ok(t) => move t
+        .Err(_) => return
+    }
+    defer close_tunnel_transport(move transport)
+
+    let clock = std.time.Timer.start()
+    let received: u64 = 0
+    let last_ping: u64 = 0
+    let buf = std.bytes.Bytes.new()
+
+    while !std.tasks.scope_cancelled() {
+        let now = clock.elapsed_ns()
+        if now - received >= 90_000_000_000 || (ws.phase() is .Handshaking && now >= 12_000_000_000) {
+            return
+        }
+
+        if ws.phase() is .Open && now - last_ping >= 30_000_000_000 {
+            let m = release_ws_mask()
+            ws.send_text("ping", m) ?? return
+            last_ping = now
+        }
+
+        while ws.has_pending_reply() {
+            let m = release_ws_mask()
+            if !ws.encode_next_reply(m) { return }
+        }
+
+        if ws.has_tx() {
+            let size = ws.tx_view().len()
+            if !write_tunnel_transport(mut transport, ws.tx_view()) { return }
+            ws.consume_tx(size)
+        }
+
+        buf.clear()
+        match read_tunnel_transport(mut transport, mut buf, 100_000_000) {
+            .WouldBlock => {
+                std.time.sleep(std.time.millis(40))
+                continue
+            }
+            .Eof => return
+            .Err(_) => return
+            .Bytes(_) => ()
+        }
+
+        let events: Vec<http.WsEvent> = []
+        ws.receive(buf.view_of(), mut events) ?? return
+        received = clock.elapsed_ns()
+
+        for ev in events {
+            match ev {
+                .Opened { .. } => ()
+                .Message(.Text(body)) => {
+                    if body == "pong" { continue }
+                    if parsed(body) is .Some(v) {
+                        if text_at(v, ["type"]) == "release.published" && text_at(v, ["channel"]) == "dev" {
+                            let _ = asks.send(.Check { manual: false })
+                        }
+                    }
+                }
+                .Closed(_) => return
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn release_ws_mask() -> [u8; 4] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(4) ?? return [0x5au8, 0x3cu8, 0x91u8, 0x27u8]
+    [raw[0], raw[1], raw[2], raw[3]]
+}

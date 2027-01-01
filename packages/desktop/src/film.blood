@@ -1,0 +1,116 @@
+/// The silent loops in a spotlight and in the changelog. A film is a file of JPEG pictures with how long each stays, because `ui` plays no video.
+/// `.agents/skills/spotlight/media.ts` writes them. Only one plays at a time, and only two of its pictures are in memory.
+namespace desktop
+
+pub struct FilmAsk { path: str, at: u64 }
+
+pub struct FilmPicture {
+    path: str
+    /// How many pictures the film has. Zero says that there is no such film.
+    count: u64 = 0
+    at: u64 = 0
+    /// How long it stays, in nanoseconds.
+    stays: u64 = 0
+    pixels: Vec<u8> = []
+    width: u64 = 0
+    height: u64 = 0
+}
+
+@derive(Copy)
+priv struct FilmNext { image: ui.ImageId, at: u64, stays: u64 }
+
+pub struct Film {
+    path: str = ""
+    count: u64 = 0
+    shown: Option<ui.ImageId> = .None
+    until: u64 = 0
+    next: Option<FilmNext> = .None
+    /// The person stopped it.
+    still: bool = false
+    missing: bool = false
+    asks: Vec<FilmAsk> = []
+    gone: Vec<ui.ImageId> = []
+}
+
+/// Eight bytes of a name, the number of pictures, then for each how many milliseconds it stays and how many bytes it has.
+priv const FILM_HEAD: u64 = 12
+priv const FILM_MOST: u64 = 16_000_000
+/// A picture that comes at most this late is shorter for it, so that the film keeps its speed.
+priv const FILM_LATE: u64 = 1_000_000_000
+
+priv fn film_number(bytes: [u8], at: u64) -> u64 {
+    if at + 4 > bytes.len() { return 0 }
+    bytes[at].to_u64() | bytes[at + 1].to_u64() << 8 | bytes[at + 2].to_u64() << 16 | bytes[at + 3].to_u64() << 24
+}
+
+priv fn film_picture(bytes: [u8], ask: FilmAsk) -> Option<FilmPicture> {
+    let count = film_number(bytes, 8)
+    if ask.at >= count || FILM_HEAD + count * 8 > bytes.len() { return .None }
+    let from = FILM_HEAD + count * 8
+    for i in 0..ask.at { from += film_number(bytes, FILM_HEAD + i * 8 + 4) }
+    let size = film_number(bytes, FILM_HEAD + ask.at * 8 + 4)
+    if from + size > bytes.len() { return .None }
+    let picture = image.decode(bytes[from..from + size], image.Caps {}) ?? return .None
+    .Some(FilmPicture { path: ask.path.clone(), count, at: ask.at, stays: film_number(bytes, FILM_HEAD + ask.at * 8) * 1_000_000, width: picture.w.to_u64(), height: picture.h.to_u64(), pixels: picture.pixels })
+}
+
+/// What a film starts with.
+pub fn first_picture(path: str) -> Option<FilmPicture> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, FILM_MOST) ?? return .None
+    film_picture(bytes.view_of(), FilmAsk { path: path.clone(), at: 0 })
+}
+
+/// The picture that shows now, once the film at `path` plays.
+pub fn Film.picture(f: Film, path: str) -> Option<ui.ImageId> { if f.path == path && f.until > 0 { f.shown } else { .None } }
+
+/// Decodes one picture at a time, away from the window's loop.
+pub fn film_worker(asks: std.sync.Channel<FilmAsk>, pictures: std.sync.Channel<FilmPicture>) needs { std.sys.Fs } {
+    let path = ""
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let ask = asks.recv() ?? return
+        if ask.path != path {
+            path = ask.path.clone()
+            bytes = std.sys.Fs.read_regular_bounded(path, FILM_MOST) ?? std.bytes.Bytes.new()
+        }
+        let _ = pictures.send(film_picture(bytes.view_of(), ask) ?? FilmPicture { path: ask.path.clone() })
+    }
+}
+
+/// Goes on with the film at `path`, or stops when that is empty. True when another picture shows.
+pub fn Film.play(mut f: Film, path: str, now: u64) -> bool {
+    if path != f.path {
+        f.drop_next()
+        // The old picture stays until the new one is there, so that nothing flashes.
+        if path.len() == 0 { if std.mem.replace(mut f.shown, .None) is .Some(old) { f.gone.push(old) } } else { f.asks.push(FilmAsk { path: path.clone(), at: 0 }) }
+        f.path = path.clone()
+        f.count = 0
+        f.missing = false
+        f.until = 0
+        return true
+    }
+    if f.until > 0 && (f.still || now < f.until) { return false }
+    let .Some(next) = std.mem.replace(mut f.next, .None) else { return false }
+    if f.shown is .Some(old) { f.gone.push(old) }
+    f.shown = .Some(next.image)
+    f.until = (if f.until > 0 && now < f.until + FILM_LATE { f.until } else { now }) + next.stays
+    if f.count > 1 { f.asks.push(FilmAsk { path: f.path.clone(), at: (next.at + 1) % f.count }) }
+    true
+}
+
+pub fn Film.plays(f: Film) -> bool { f.count > 1 && !f.still }
+
+/// Whether the picture that a worker made is still wanted.
+pub fn Film.wants(mut f: Film, picture: FilmPicture) -> bool {
+    if picture.path != f.path { return false }
+    f.missing = picture.count == 0
+    !f.missing
+}
+
+pub fn Film.take(mut f: Film, picture: FilmPicture, image: ui.ImageId) {
+    f.drop_next()
+    f.count = picture.count
+    f.next = .Some(FilmNext { image, at: picture.at, stays: picture.stays })
+}
+
+priv fn Film.drop_next(mut f: Film) { if std.mem.replace(mut f.next, .None) is .Some(old) { f.gone.push(old.image) } }

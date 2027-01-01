@@ -1,0 +1,687 @@
+/// Opt-in integration check. Only loopback can issue credentials. The isolated
+/// Cloudflare check reads short-lived signed test tickets from a private file.
+namespace desktop.sync_checks
+
+priv const CHAT: str = "shared/ten_local/chn_local"
+
+priv fn exchange(origin: str, user: str, ticket: Option<desktop.Ticket>, text: str, sender: bool, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let signed = ticket.clone()
+    if signed is .None {
+        let knocks = std.sync.Channel.new<desktop.Knock>(1)
+        let news = std.sync.Channel.new<desktop.Heard>(1)
+        scope {
+            let auth = fork { desktop.doorman(origin, knocks, news) }
+            let email = "${user}@bwf.example"
+            let _ = knocks.send(.Send { turn: 1, email: email.clone() })
+            if news.recv_timeout(15_000_000_000) is .Ok(.Door { news: .Sent, .. }) {
+                let code = desktop.authorized(desktop.HttpCall { url: "${origin}/mailbox?email=${desktop.escaped(email)}" })
+                if code.status == 200 && code.body.len() == 6 {
+                    let _ = knocks.send(.Try { turn: 2, code: code.body.clone(), name: user.clone() })
+                    if news.recv_timeout(15_000_000_000) is .Ok(.Door { news: .Session { ticket: t, .. }, .. }) {
+                        signed = .Some(t.clone())
+                    }
+                }
+            }
+            auth.cancel()
+        }
+        (move knocks).release()
+        (move news).release()
+    }
+    let t = signed ?? return false
+    if !select_chat(user, t, commands) { return false }
+    if sender {
+        if !observe(updates, "", false) { return false }
+        let _ = commands.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: text.clone() })
+    }
+    observe(updates, text, sender)
+}
+
+priv fn credential(origin: str, user: str) -> Option<desktop.Ticket> needs { std.sys.Process } {
+    let response = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=authorization_code&code=${user}" })
+    desktop.ticket_in(response.body)
+}
+
+priv fn sign_in(origin: str, user: str, commands: std.sync.Channel<desktop.SyncRequest>) -> bool needs { std.sys.Process } {
+    let ticket = credential(origin, user) ?? return false
+    select_chat(user, ticket, commands)
+}
+
+priv fn select_chat(user: str, ticket: desktop.Ticket, commands: std.sync.Channel<desktop.SyncRequest>) -> bool {
+    let _ = commands.send(desktop.SyncRequest { turn: 1, action: "login", value: "${user}@bwf.example", ticket: .Some(ticket.clone()) })
+    let _ = commands.send(desktop.SyncRequest { turn: 1, action: "select", place: CHAT })
+    true
+}
+
+priv fn observe(updates: std.sync.Channel<desktop.SharedView>, text: str, sent: bool, place: str = CHAT) -> bool needs { std.sys.Stdio } {
+    for _ in 0..256 {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        std.sys.Stdio.eprintln("${view.talk.title}: ${view.status}, ${view.talk.rows.len()} rows")
+        if view.place != place || !view.talk.writable { continue }
+        if text == "" || (view.talk.rows.any({ r => r.text == text }) && (!sent || view.sent == text)) { return true }
+    }
+    false
+}
+
+priv fn burst(origin: str, user: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !sign_in(origin, user, commands) || !observe(updates, "", false) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("ready\n")) ?? return false
+    let buf = std.bytes.Bytes.new()
+    if (std.sys.Stdio.read_in(mut buf) ?? 0) == 0 { return false }
+    let sent = 0u64
+    loop {
+        if sent < 20 {
+            let _ = commands.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: "${user} ${sent}" })
+        }
+        loop {
+            let .Ok(view) = updates.recv_timeout(15_000_000_000) else { return false }
+            if view.failed { return false }
+            if view.sent == "${user} ${sent}" {
+                sent += 1
+                if sent < 20 { break }
+            }
+            if sent == 20 && view.position.ends_with(":240") { return true }
+        }
+    }
+}
+
+priv const RETRY: str = "Hello @ben, confirmation lost"
+
+/// Alice observes the first commit. The sender drops the connection without
+/// consuming its echo, then retries on another connection with the original ID.
+priv fn retry(origin: str, ticket: desktop.Ticket, updates: std.sync.Channel<desktop.SharedView>, wire: std.sync.Channel<desktop.Wire>, events: std.sync.Channel<desktop.Frame>) -> bool needs { std.sys.Stdio } {
+    for lease in [1u64, 2u64] {
+        let _ = wire.send(.Bind(desktop.Listen { origin: origin.clone(), path: "/t/ten_local/social/ws", access: ticket.access.clone(), lease }))
+        loop {
+            let .Ok(frame) = events.recv_timeout(10_000_000_000) else { return false }
+            if frame.lease == lease && frame.state == "open" { break }
+        }
+        for body in [RETRY.clone(), "Changed intent"] {
+            let text = "{\"type\":\"chat.send\",\"channelID\":\"chn_local\",\"body\":${std.json.encode(body)},\"clientMessageID\":\"retry-check\"}"
+            let _ = wire.send(.Write { lease, text })
+            if lease == 1 {
+                if !observe(updates, RETRY, false) { return false }
+                let _ = wire.send(.Stop)
+                break
+            }
+            loop {
+                let .Ok(frame) = events.recv_timeout(10_000_000_000) else { return false }
+                if frame.lease != lease { continue }
+                let json = desktop.parsed(frame.text) ?? continue
+                let rows = desktop.list_at(json, ["events"])
+                if body == RETRY && rows.any({ e => desktop.text_at(e, ["message", "body"]) == RETRY &&
+                    desktop.text_at(e, ["message", "clientMessageID"]) == "retry-check" && e.get_view("position") is .None }) { break }
+                if body != RETRY && rows.any({ e => desktop.text_at(e, ["type"]) == "chat.error" &&
+                    desktop.text_at(e, ["clientMessageID"]) == "retry-check" }) { break }
+            }
+        }
+    }
+    true
+}
+
+priv fn reopened(updates: std.sync.Channel<desktop.SharedView>, revoked: bool) -> bool {
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.place != CHAT { continue }
+        if revoked { return view.removed && view.talk.rows.len() == 0 && !view.talk.writable && !view.spaces.any({ x => x.place == "shared/ten_local" }) }
+        return view.status == "Catching up…" && !view.talk.writable && view.talk.rows.any({ r => r.text.starts_with("Hello @ben, café") }) &&
+            !view.talk.rows.any({ r => r.text == RETRY })
+    }
+}
+
+priv fn interrupt(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let _ = db.exec("UPDATE chat_cursors SET position='not committed'")?
+    if db.query("SELECT channel FROM chat_cursors WHERE position='not committed'")?.len() != 1 { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("uncommitted\n")) ?? return false
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf) ?? return false
+    false
+}
+
+priv fn model(origin: str, a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    if !observe(first, "", false) || !observe(second, "", false) { return false }
+    let response = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
+    let ticket = desktop.ticket_in(response.body) ?? return false
+    let created = desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants/ten_local/projects", token: ticket.access.clone(), body: "{\"name\":\"Coordinator\",\"slug\":\"coordinator\"}" })
+    if created.status != 200 { return false }
+    let id = desktop.text_at(desktop.parsed(created.body) ?? return false, ["id"])
+    let place = "shared/ten_local/${id}"
+    let _ = a.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+    let _ = b.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+    if !streaming(first, place, "open") || !streaming(second, place, "open") { return false }
+    let _ = a.send(desktop.SyncRequest { turn: 1, action: "send", place: place.clone(), value: "Stream data" })
+    if !streaming(first, place, "partial") || !streaming(second, place, "partial") { return false }
+    if !disconnect(second, place) { std.sys.Stdio.eprintln("Partial reply survived disconnect"); return false }
+    let released = desktop.authorized(desktop.HttpCall { url: "${origin}/finish", body: "{}" })
+    if released.status != 204 { std.sys.Stdio.eprintln("Provider release: ${released.status}"); return false }
+    if !streaming(first, place, "complete") { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+    if !streaming(second, place, "complete") { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+    true
+}
+
+priv fn streaming(updates: std.sync.Channel<desktop.SharedView>, place: str, stage: str) -> bool needs { std.sys.Stdio } {
+    loop {
+        let .Ok(view) = updates.recv_timeout(12_000_000_000) else { return false }
+        std.sys.Stdio.eprintln("Coordinator ${stage}: ${view.status}, streaming=${view.talk.streaming}, ${view.talk.partial.len()} live bytes, ${view.talk.rows.len()} rows")
+        if view.place != place || !view.talk.streaming || !view.talk.writable { continue }
+        if stage == "open" || stage == "partial" && view.talk.partial == "Café ☕" { return true }
+        if view.talk.rows.any({ row => row.text == "Café ☕ ready" }) { return stage == "complete" && view.talk.partial.len() == 0 }
+    }
+}
+
+priv fn resources(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, peer: std.sync.Channel<desktop.SyncRequest>, remote: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let response = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
+    let ticket = desktop.ticket_in(response.body) ?? return false
+    let thread = ""
+    let prompt = ""
+    for kind in ["channels", "projects"] {
+        let slug = "check-${std.time.wall_ns()}"
+        let data = if kind == "channels" { "{\"kind\":\"build\",\"name\":\"Build\",\"slug\":\"${slug}\"}" } else { "{\"name\":\"Coordinator\",\"slug\":\"${slug}\"}" }
+        let created = desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants/ten_local/${kind}", token: ticket.access.clone(), body: data })
+        if created.status != 200 { return false }
+        let item = desktop.parsed(created.body) ?? return false
+        let id = desktop.text_at(item, ["id"])
+        let place = "shared/ten_local/${id}"
+        // Wait for the owner inventory event, without a manual refresh.
+        loop {
+            let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+            if view.rooms.any({ r => r.place == place }) { break }
+        }
+        let _ = commands.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+        if !observe(updates, "", false, place) { return false }
+        if kind == "channels" {
+            loop {
+                let .Ok(view) = remote.recv_timeout(10_000_000_000) else { return false }
+                if view.rooms.any({ r => r.place == place }) { break }
+            }
+            let _ = peer.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+            loop {
+                let .Ok(view) = remote.recv_timeout(10_000_000_000) else { return false }
+                if view.place == place && view.talk.writable && view.talk.streaming { break }
+            }
+            let live = "Streaming ${slug}"
+            let _ = commands.send(desktop.SyncRequest { turn: 1, action: "send", place: place.clone(), value: live.clone() })
+            if !observe(updates, live, false, place) || !observe(remote, live, false, place) { return false }
+            std.sys.Stdio.eprintln("Build prompt observed on the live session stream")
+            if !disconnect(remote, place) { return false }
+        }
+        let _ = commands.send(desktop.SyncRequest { turn: 1, action: "send", place: place.clone(), value: slug.clone() })
+        if !observe(updates, slug, false, place) { return false }
+        if kind == "channels" {
+            std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+            if !observe(remote, slug, false, place) { return false }
+            std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+            let _ = peer.send(desktop.SyncRequest { turn: 1, action: "select", place: CHAT })
+            if !observe(remote, "Hello @ben from the other space", false) { return false }
+            thread = desktop.text_at(item, ["openCodeSessionID"])
+            prompt = slug.clone()
+            continue
+        }
+        let path = "${origin}/t/ten_local/social/projects/${id}"
+        let issue = desktop.authorized(desktop.HttpCall { url: "${origin}/t/ten_local/social/issues", token: ticket.access.clone(), body: "{\"title\":\"Check board\",\"projectID\":\"${id}\"}" })
+        if issue.status != 201 { return false }
+        if desktop.authorized(desktop.HttpCall { url: "${path}/memory", token: ticket.access.clone(), body: "{\"path\":\"MEMORY.md\",\"content\":\"Shared context\",\"expectedVersion\":0}", method: "PUT" }).status != 200 { return false }
+        let session = desktop.text_at(item, ["coordinatorSessionID"])
+        if desktop.authorized(desktop.HttpCall { url: "${origin}/agent-update", body: "{\"projectID\":\"${id}\",\"sessionID\":\"${session}\",\"thread\":\"${thread}\"}" }).status != 204 { return false }
+        loop {
+            let .Ok(view) = remote.recv_timeout(10_000_000_000) else { return false }
+            if view.rooms.any({ r => r.place == place }) { break }
+        }
+        let _ = peer.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+        let decision = ""
+        loop {
+            let .Ok(view) = remote.recv_timeout(10_000_000_000) else { return false }
+            let .Some(project) = view.project else { continue }
+            if view.place != place || !view.talk.streaming || project.memory.len() == 0 || project.issues.len() == 0 || project.decisions.len() == 0 { continue }
+            if project.memory[0].content != "Shared context" || !(project.issues[0].status is .Queued) { return false }
+            decision = project.decisions[0].id.clone()
+            break
+        }
+        if !disconnect(remote, place, "cut-project") { return false }
+        loop {
+            let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+            std.sys.Stdio.eprintln("Project: ${view.talk.rows.len()} rows, ${view.status}")
+            let .Some(project) = view.project else { continue }
+            if view.place != place || project.summary != "Running checks" || project.issues.len() == 0 || project.memory.len() == 0 ||
+                !project.threads.any({ t => t.title == "Review changes" && t.session_id == thread }) { continue }
+            if desktop.authorized(desktop.HttpCall { url: "${path}/decisions/${decision}/answer", token: ticket.access.clone(), body: "{\"optionID\":\"yes\"}" }).status != 200 { return false }
+            if desktop.authorized(desktop.HttpCall { url: "${origin}/t/ten_local/social/issues/${project.issues[0].id}", token: ticket.access.clone(), body: "{\"status\":\"done\",\"expectedVersion\":${project.issues[0].version}}", method: "PATCH" }).status != 200 { return false }
+            break
+        }
+        if desktop.authorized(desktop.HttpCall { url: "${path}/memory", token: ticket.access.clone(), body: "{\"path\":\"MEMORY.md\",\"content\":\"Updated context\",\"expectedVersion\":1}", method: "PUT" }).status != 200 { return false }
+        if !project_updated(updates, place) { return false }
+        std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+        if !project_updated(remote, place) { return false }
+        std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+        let ben = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=ben" })
+        let member = desktop.ticket_in(ben.body) ?? return false
+        if desktop.authorized(desktop.HttpCall { url: "${path}/decisions/${decision}/answer", token: member.access.clone(), body: "{\"optionID\":\"no\"}" }).status != 409 { return false }
+        let conflict = desktop.authorized(desktop.HttpCall { url: "${path}/memory", token: member.access.clone(), body: "{\"path\":\"MEMORY.md\",\"content\":\"Stale edit\",\"expectedVersion\":1}", method: "PUT" })
+        if conflict.status != 409 || desktop.text_at(desktop.parsed(conflict.body) ?? return false, ["current", "content"]) != "Updated context" { return false }
+        std.sys.Stdio.eprintln("Both peers recovered board, decision and memory; rejected stale edits")
+        std.sys.Stdio.write_out(std.bytes.of_str("projects\n")) ?? return false
+        let checked = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in(mut checked) ?? 0) == 0 { return false }
+        let _ = peer.send(desktop.SyncRequest { turn: 1, action: "select", place: CHAT })
+        if !observe(remote, "Hello @ben from the other space", false) { return false }
+        let _ = commands.send(desktop.SyncRequest { turn: 1, action: "aside", place: place.clone(), value: thread.clone() })
+        loop {
+            let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+            if view.thread.session != thread || !view.thread.writable || !view.thread.streaming { continue }
+            if view.place != place || view.talk.session != session || !view.thread.rows.any({ row => row.text == prompt }) { return false }
+            break
+        }
+        let archive = "${place}/ses_archive"
+        for action in ["aside", desktop.EARLIER] {
+            let request = if action == "aside" {
+                desktop.SyncRequest { turn: 1, action: "aside", place: place.clone(), value: "ses_archive" }
+            } else {
+                desktop.SyncRequest { turn: 1, action: desktop.EARLIER, place: archive.clone(), id: desktop.EARLIER_ASIDE }
+            }
+            let _ = commands.send(move request)
+            loop {
+                let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+                if view.thread.place != archive { continue }
+                if view.failed || view.removed || view.place != place || view.talk.session != session { return false }
+                if !view.thread.writable || !view.thread.streaming || action == desktop.EARLIER && view.thread.more { continue }
+                // The older page comes before the newest one.
+                let first = if action == "aside" { 5u64 } else { 0u64 }
+                if view.thread.more != (first > 0) || view.thread.rows.len() != 105 - first { return false }
+                for i in 0..view.thread.rows.len() { if view.thread.rows[i].text != "Archive ${i + first}" { return false } }
+                break
+            }
+        }
+        std.sys.Stdio.eprintln("Verified session cursor, earlier page and live resubscription")
+    }
+    true
+}
+
+priv fn project_updated(updates: std.sync.Channel<desktop.SharedView>, place: str) -> bool {
+    loop {
+        let .Ok(view) = updates.recv_timeout(12_000_000_000) else { return false }
+        let .Some(project) = view.project else { continue }
+        if view.place != place || !view.talk.writable || !view.talk.streaming || !project.memory.any({ m => m.content == "Updated context" }) ||
+            !project.issues.any({ x => x.status is .Done }) { continue }
+        return project.decisions.any({ d => d.question == "Ship?" && d.status is .Answered && d.selected_option_id == "yes" })
+    }
+}
+
+priv fn voice(origin: str, access: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, wire: std.sync.Channel<desktop.Wire>, events: std.sync.Channel<desktop.Frame>) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    let created = desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants/ten_local/channels", token: access.clone(), body: "{\"name\":\"Voice\",\"slug\":\"voice\",\"kind\":\"voice\"}" })
+    if created.status != 200 { return false }
+    let id = desktop.text_at(desktop.parsed(created.body) ?? return false, ["id"])
+    let place = "shared/ten_local/${id}"
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.rooms.any({ r => r.place == place && r.kind == "voice" }) { break }
+    }
+    let _ = commands.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+    let _ = wire.send(.Bind(desktop.Listen { origin: origin.clone(), path: "/t/ten_local/social/ws", access: access.clone(), lease: 1 }))
+    let .Ok(opened) = events.recv_timeout(10_000_000_000) else { return false }
+    if opened.state != "open" { return false }
+    for action in ["join", "leave", "done"] {
+        loop {
+            let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+            if view.place != place || view.talk.rows.len() != 1 { continue }
+            let row = view.talk.rows[0]
+            if action == "leave" && (row.name != "alice" || row.text != "In voice") { continue }
+            if action != "leave" && row.text != "Nobody is in voice." { continue }
+            std.sys.Stdio.eprintln("Roster: ${row.name} ${row.text}")
+            break
+        }
+        if action == "done" { break }
+        let text = if action == "join" { "{\"type\":\"voice.join\",\"channelID\":\"${id}\"}" } else { "{\"type\":\"voice.leave\"}" }
+        let _ = wire.send(.Write { lease: 1, text })
+    }
+    let _ = wire.send(.Stop)
+    true
+}
+
+priv fn remove_build(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let auth = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
+    let ticket = desktop.ticket_in(auth.body) ?? return false
+    let path = "${origin}/api/tenants/ten_local/channels"
+    let created = desktop.authorized(desktop.HttpCall { url: path.clone(), token: ticket.access.clone(), body: "{\"kind\":\"build\",\"name\":\"Temporary\",\"slug\":\"temporary\"}" })
+    if created.status != 200 { return false }
+    let id = desktop.text_at(desktop.parsed(created.body) ?? return false, ["id"])
+    let place = "shared/ten_local/${id}"
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.rooms.any({ r => r.place == place }) { break }
+    }
+    let _ = commands.send(desktop.SyncRequest { turn: 1, action: "select", place: place.clone() })
+    if !observe(updates, "", false, place) { return false }
+    let deleted = desktop.authorized(desktop.HttpCall { url: "${path}/${id}", token: ticket.access.clone(), method: "DELETE" })
+    if deleted.status < 200 || deleted.status >= 300 { return false }
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.removed && view.talk.rows.len() == 0 && !view.rooms.any({ r => r.place == place }) { return true }
+    }
+}
+
+priv fn invitation(origin: str, access: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    let created = desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants", token: access.clone(), body: "{\"name\":\"Original name\",\"slug\":\"other\"}" })
+    if created.status != 200 { return false }
+    let id = desktop.text_at(desktop.parsed(created.body) ?? return false, ["id"])
+    let path = "${origin}/api/tenants/${id}/invites"
+    for action in ["cancel", "accept"] {
+        let invite = desktop.authorized(desktop.HttpCall { url: path.clone(), token: access.clone(), body: "{\"email\":\"ben@bwf.example\",\"role\":\"member\"}" })
+        if invite.status != 200 { return false }
+        let key = desktop.text_at(desktop.parsed(invite.body) ?? return false, ["id"])
+        loop {
+            let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+            if view.spaces.any({ x => x.kind == "invite" && x.place == key }) { break }
+        }
+        if action == "cancel" {
+            let result = desktop.authorized(desktop.HttpCall { url: "${path}/${key}", token: access.clone(), method: "DELETE" })
+            if result.status < 200 || result.status >= 300 { return false }
+        } else { let _ = commands.send(desktop.SyncRequest { turn: 1, action: "accept/${key}" }) }
+        loop {
+            let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+            if view.spaces.any({ x => x.kind == "invite" }) { continue }
+            if action == "accept" && !view.spaces.any({ x => x.place == "shared/${id}" }) { continue }
+            std.sys.Stdio.eprintln("Invite ${action}: ${view.spaces.len()} spaces")
+            break
+        }
+    }
+    let _ = commands.send(desktop.SyncRequest { turn: 1, action: "select", place: "shared/${id}" })
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.place == "shared/${id}" && view.talk.title == "Original name" && view.talk.rows.any({ r => r.name == "ben" && r.text == "Online" }) { break }
+    }
+    if desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants/${id}", token: access.clone(), body: "{\"name\":\"Other\"}", method: "PATCH" }).status != 200 { return false }
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.place == "shared/${id}" && view.talk.title == "Other" && view.spaces.any({ x => x.place == view.place && x.name == "Other" }) {
+            std.sys.Stdio.eprintln("Space rename reached the sidebar and open page")
+            return true
+        }
+    }
+}
+
+priv fn disconnect(updates: std.sync.Channel<desktop.SharedView>, place: str, marker: str = "disconnect") -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${marker}\n")) ?? return false
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.place != place || view.talk.writable || !view.failed { continue }
+        if place == CHAT { return view.talk.rows.any({ r => r.text.starts_with("Hello @ben") || r.text == "Gap message 99" }) }
+        return view.talk.partial.len() == 0 && !view.talk.streaming && !view.talk.rows.any({ r => r.text == "Online" })
+    }
+}
+
+priv fn gap(a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio } {
+    if !disconnect(second, CHAT) { return false }
+    let _ = b.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: "Offline send must be refused" })
+    for i in 0..100 {
+        let text = "Gap message ${i}"
+        let _ = a.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: text.clone() })
+        let .Ok(view) = first.recv_timeout(10_000_000_000) else { return false }
+        if view.sent != text && !observe(first, text, true) { return false }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+    if !observe(second, "Gap message 99", false) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+    if !disconnect(second, CHAT) { return false }
+    let _ = b.send(desktop.SyncRequest { turn: 1, action: desktop.EARLIER, place: CHAT })
+    loop {
+        let .Ok(view) = second.recv_timeout(10_000_000_000) else { return false }
+        if view.talk.rows.any({ r => r.text.starts_with("Hello @ben") }) {
+            if view.talk.writable || !view.talk.rows.any({ r => r.text == "Gap message 99" }) { return false }
+            break
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+    if !observe(second, "Gap message 99", false) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+    if !disconnect(second, CHAT) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("race\n")) ?? return false
+    let buf = std.bytes.Bytes.new()
+    if (std.sys.Stdio.read_in(mut buf) ?? 0) == 0 { return false }
+    let text = "Sent during reconnect"
+    let _ = a.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: text.clone() })
+    if !observe(first, text, true) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("committed\n")) ?? return false
+    if !observe(second, text, false) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+    // Allow the normal worker's write through, but drop its entire inbound
+    // connection after the other account has published the confirmed row.
+    std.sys.Stdio.write_out(std.bytes.of_str("hold\n")) ?? return false
+    buf.clear()
+    if (std.sys.Stdio.read_in(mut buf) ?? 0) == 0 { return false }
+    let lost = "Worker lost echo"
+    let _ = b.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: lost.clone() })
+    if !observe(first, lost, false) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("drop-echo\n")) ?? return false
+    loop {
+        let .Ok(view) = second.recv_timeout(10_000_000_000) else { return false }
+        if view.sent.len() > 0 || view.talk.rows.any({ r => r.text == lost }) { return false }
+        if !view.talk.writable && view.failed { break }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+    loop {
+        let .Ok(view) = second.recv_timeout(10_000_000_000) else { return false }
+        if view.sent != lost { continue }
+        if !view.talk.rows.any({ r => r.text == lost }) || !view.position.ends_with(":104") { return false }
+        if !view.talk.writable && !observe(second, lost, false) { return false }
+        break
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+    true
+}
+
+priv fn background(origin: str, ca_file: str, a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { desktop.SyncHost, std.sys.Stdio } {
+    let auth = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
+    let ticket = desktop.ticket_in(auth.body) ?? return false
+    let wire = std.sync.Channel.new<desktop.Wire>(4)
+    let events = std.sync.Channel.new<desktop.Frame>(16)
+    let ok = false
+    scope {
+        let speaker = fork { desktop.listen(wire, events, ca_file.clone()) }
+        ok = voice(origin, ticket.access, b, second, wire, events)
+        speaker.cancel()
+    }
+    (move wire).release()
+    (move events).release()
+    if !ok || !invitation(origin, ticket.access, b, second) { return false }
+    let other = desktop.authorized(desktop.HttpCall { url: "${origin}/u/state", token: ticket.access.clone() })
+    let spaces = desktop.list_at(desktop.parsed(other.body) ?? return false, ["tenants"])
+    let other_at = spaces.find_index({ x => desktop.text_at(x, ["name"]) == "Other" }) ?? return false
+    if !disconnect(second, "shared/${desktop.text_at(spaces[other_at], ["id"])}") { return false }
+    let text = "Hello @ben from the other space"
+    let _ = a.send(desktop.SyncRequest { turn: 1, action: "send", place: CHAT, value: text.clone() })
+    if !observe(first, text, true) { return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false
+    loop {
+        let .Ok(view) = second.recv_timeout(25_000_000_000) else { return false }
+        if view.mention == CHAT && view.notice.contains("mentioned you") && view.talk.title == "Other" { break }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+    let _ = b.send(desktop.SyncRequest { turn: 1, action: "select", place: CHAT })
+    loop {
+        let .Ok(view) = second.recv_timeout(10_000_000_000) else { return false }
+        if view.place != CHAT { continue }
+        if view.status != "Catching up…" || view.talk.writable || !view.talk.rows.any({ r => r.text == "Gap message 99" }) ||
+            view.talk.rows.any({ r => r.text == text }) { return false }
+        break
+    }
+    std.sys.Stdio.eprintln("Published authorized history before the missing commit")
+    observe(second, text, false)
+}
+
+priv fn revoke(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, overflow: bool) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    let other = ""
+    for action in ["downgrade-ben", "remove-ben"] {
+        if overflow && action == "remove-ben" {
+            let _ = commands.send(desktop.SyncRequest { turn: 1, action: "select", place: other.clone() })
+            loop {
+                let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+                if view.place == other && view.talk.rows.any({ r => r.name == "ben" && r.text == "Online" }) { break }
+            }
+            if desktop.authorized(desktop.HttpCall { url: "${origin}/pause-hub", body: "{}" }).status != 204 { return false }
+            std.sys.Stdio.write_out(std.bytes.of_str("cut-hub\n")) ?? return false
+            loop {
+                let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+                if view.place == other && view.failed { break }
+            }
+        }
+        let response = desktop.authorized(desktop.HttpCall { url: "${origin}/${action}", body: "{}" })
+        if response.status >= 300 || response.status == 0 { return false }
+        if overflow && action == "remove-ben" { std.sys.Stdio.write_out(std.bytes.of_str("restore\n")) ?? return false }
+        loop {
+            let .Ok(view) = updates.recv_timeout(25_000_000_000) else { return false }
+            std.sys.Stdio.eprintln("${action}: ${view.status}, ${view.spaces.len()} spaces")
+            if action == "downgrade-ben" && view.place == CHAT && !view.talk.writable && view.talk.rows.len() > 0 &&
+                view.spaces.any({ x => x.place == "shared/ten_local" && x.role == "viewer" }) {
+                let i = view.spaces.find_index({ x => x.name == "Other" }) ?? return false
+                other = view.spaces[i].place.clone()
+                break
+            }
+            if action != "remove-ben" || view.talk.writable || view.spaces.len() != 1 || view.spaces[0].place != other { continue }
+            if !overflow { return view.talk.rows.len() == 0 && view.removed }
+            if view.place != other || view.removed || view.talk.rows.any({ r => r.text.contains("Hello @ben") }) { return false }
+            std.sys.Stdio.write_out(std.bytes.of_str("recovered\n")) ?? return false
+            if desktop.authorized(desktop.HttpCall { url: "${origin}/resume-hub", body: "{}" }).status != 204 { return false }
+            break
+        }
+    }
+    true
+}
+
+priv fn sign_out(user: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool {
+    let _ = commands.send(desktop.SyncRequest { turn: 2, action: "logout", value: "${user}@bwf.example" })
+    // An empty login against the test issuer cannot restore credentials. Its response
+    // proves the previous account finished closing before the worker is cancelled.
+    let _ = commands.send(desktop.SyncRequest { turn: 3, action: "login", value: "${user}@bwf.example" })
+    loop {
+        let .Ok(view) = updates.recv_timeout(10_000_000_000) else { return false }
+        if view.turn == 3 { return view.talk.rows.len() == 0 && view.spaces.len() == 0 && !view.talk.writable }
+    }
+}
+
+priv fn credential_check(key: str, action: str, value: str = "") -> Option<str> needs { std.sys.Process, desktop.WinVault, ui.desktop.CredentialHost } {
+    if std.os.target() is .MacOs { return desktop.mac_credential(key, action, value) }
+    desktop.keyring(key, action, value)
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "notify" {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let mentions = std.sync.Channel.new<desktop.Posted>(3)
+            let clicks = std.sync.Channel.new<desktop.Posted>(2)
+            let _ = mentions.send(desktop.Posted { id: "", turn: 7, place: "shared/ten_private/chn_tools" })
+            let _ = mentions.send(desktop.Posted { id: "", turn: 8, place: "shared/ten_other/chn_news" })
+            let _ = mentions.send(desktop.Posted { id: "", turn: 0, place: "" })
+            desktop.linux_mentions(mentions, clicks)
+            let clicked = clicks.try_recv() is .Ok(item) && item.turn == 7 && item.place == "shared/ten_private/chn_tools"
+            let once = clicks.try_recv() is .Err(_)
+            (move mentions).release()
+            (move clicks).release()
+            return if clicked && once { 0 } else { 1 }
+        }
+    }
+    if args.len() == 1 && args[0] == "native-credentials" {
+        provide { std.sys.Host, desktop.MacStreams, desktop.WinVault, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
+            let key = desktop.account_key("https://example.invalid", "disposable", "${std.time.wall_ns()}")
+            if credential_check(key, "store", "temporary ☕") is .None { return 1 }
+            let valid = credential_check(key, "lookup") == .Some("temporary ☕") &&
+                credential_check(key, "store", "rotated") is .Some(_) &&
+                credential_check(key, "lookup") == .Some("rotated")
+            if credential_check(key, "clear") is .None || !valid || credential_check(key, "lookup") is .Some(_) { return 1 }
+            return 0
+        }
+    }
+    if args.len() != 4 || !args[1].starts_with("/") { return 2 }
+    let staging = args[0].starts_with("https://bwf-sync-check-") && args[0].ends_with(".workers.dev")
+    if staging {
+        if args[0] != args[3] || !(args[2] == "start" || args[2] == "retry" || args[2] == "recover") { return 2 }
+        for ch in std.bytes.of_str(args[0][8..]).view_of() {
+            if !(ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 45 || ch == 46) { return 2 }
+        }
+    } else {
+        for i in [0u64, 3u64] {
+            if !args[i].starts_with("https://127.0.0.1:") || (std.text.parse_u64(args[i][18..]) ?? 0) == 0 { return 2 }
+        }
+    }
+    provide { std.sys.Host, desktop.MacStreams, desktop.WinVault, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+        let tickets: Vec<desktop.Ticket> = []
+        if staging {
+            let data = std.sys.Fs.read_text("${args[1]}/tickets.json") ?? return 2
+            tickets = std.json.decode<Vec<desktop.Ticket>>(data) ?? return 2
+            if tickets.len() != 2 || tickets[0].user != "usr_alice" || tickets[1].user != "usr_ben" { return 2 }
+        }
+        if args[2] == "interrupt" {
+            let key = desktop.account_key(args[3], args[3], "ben@bwf.example")
+            let _ = interrupt("${args[1]}/${key}.sqlite") ?? return 1
+            return 1
+        }
+        let keys = std.sync.Channel.new<desktop.Credential>(4)
+        let a = std.sync.Channel.new<desktop.SyncRequest>(16)
+        let b = std.sync.Channel.new<desktop.SyncRequest>(16)
+        let first = std.sync.Channel.new<desktop.SharedView>(8)
+        let second = std.sync.Channel.new<desktop.SharedView>(8)
+        let ca_file = desktop.own_authority_file()
+        let ok = false
+        scope {
+            let alice = fork { desktop.sync_work(args[0], args[0], args[1], a, first, keys, 8, ca_file.clone()) }
+            let ben = fork { desktop.sync_work(args[3], args[3], args[1], b, second, keys, if args[2] == "overflow" { 1u64 } else { 8u64 }, ca_file.clone()) }
+            let body = "Hello @ben, café ${std.time.wall_ns()}"
+            if args[2].starts_with("writer") {
+                ok = burst(args[0], args[2], a, first)
+            } else if args[2] == "model" {
+                ok = sign_in(args[0], "alice", a) && sign_in(args[3], "ben", b) && model(args[0], a, b, first, second)
+            } else if args[2] == "logout" {
+                ok = sign_in(args[0], "alice", a) && observe(first, "", false) && sign_out("alice", a, first) && sign_out("ben", b, second)
+            } else if args[2] == "revoked" {
+                ok = sign_in(args[3], "ben", b) && reopened(second, true)
+            } else if staging && args[2] == "recover" {
+                ok = select_chat("ben", tickets[1], b) && reopened(second, false) && observe(second, RETRY, false)
+            } else if args[2] == "retry" {
+                let wire = std.sync.Channel.new<desktop.Wire>(4)
+                let events = std.sync.Channel.new<desktop.Frame>(16)
+                scope {
+                    let sender = fork { desktop.listen(wire, events, ca_file.clone()) }
+                    let signed = if staging { select_chat("alice", tickets[0], a) } else { sign_in(args[0], "alice", a) }
+                    let ticket: Option<desktop.Ticket> = if staging { .Some(tickets[1].clone()) } else {
+                        desktop.ticket_in(desktop.authorized(desktop.HttpCall { url: "${args[0]}/token", body: "grant_type=refresh_token&refresh_token=ben" }).body)
+                    }
+                    if ticket is .Some(t) { ok = signed && observe(first, "", false) && retry(args[0], t, first, wire, events) }
+                    sender.cancel()
+                }
+                (move wire).release()
+                (move events).release()
+            } else if args[2] == "start" || args[2] == "email" {
+                let email = args[2] == "email"
+                let one: Option<desktop.Ticket> = if staging { .Some(tickets[0].clone()) } else if email { .None } else { credential(args[0], "alice") }
+                let two: Option<desktop.Ticket> = if staging { .Some(tickets[1].clone()) } else if email { .None } else { credential(args[3], "ben") }
+                if email || one is .Some(_) && two is .Some(_) {
+                    let received = std.sync.Channel.new<bool>(1)
+                    scope {
+                        let peer = fork {
+                            let _ = received.send(exchange(args[3], "ben", two, body, false, b, second))
+                        }
+                        ok = exchange(args[0], "alice", one, body, true, a, first) && (received.recv() ?? false)
+                        peer.cancel()
+                    }
+                    (move received).release()
+                }
+            } else if (args[2] == "full" || args[2] == "overflow") && sign_in(args[0], "alice", a) && sign_in(args[3], "ben", b) && observe(first, "", false) {
+                ok = reopened(second, false) && observe(second, RETRY, false) &&
+                    gap(a, b, first, second) && background(args[0], ca_file, a, b, first, second) && resources(args[0], a, first, b, second) &&
+                    revoke(args[0], b, second, args[2] == "overflow") && remove_build(args[0], a, first)
+            }
+            alice.cancel()
+            ben.cancel()
+        }
+        (move a).release()
+        (move b).release()
+        (move first).release()
+        (move second).release()
+        (move keys).release()
+        if ok { 0u8 } else { 1u8 }
+    }
+}

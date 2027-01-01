@@ -1,0 +1,354 @@
+/// The window: the sidebar next to a page of components, live.
+///
+/// `--page` starts on another page, and `--dark` in the dark. `--tab 3` presses Tab three times and `--at 100,40` puts the
+/// pointer there, where `--hold`, `--click` and `--drag` press, so that a picture made with `--headless-render` can show a state too.
+namespace seven.gallery
+
+pub enum Msg { Nothing, Page(u64), Dark, Fold, Web, Party, Hue(f32), Write(seven.LinesEdit), Asked(seven.AskedAct), Send, Ask(bool), Call(seven.CallAct), Models(bool), Model(u64), Go(ui.Id), From(u64), Find(seven.SearchAct), Code(ui.FieldChange), Copy(str), Hands(seven.CodeAct), Folds, Split, Enlarge(str), Look(seven.DiagramAct), Panes(seven.PanesAct), Spot(seven.SpotlightAct), SpotOpen, SpotIn, OpenTab(str), Inbox(InboxMsg) }
+
+/// What is typed in the fields.
+pub struct Fields { name: ui.TextField, email: ui.TextField, empty: ui.TextField, message: ui.TextField, ready: ui.TextField, project: ui.TextField, lines: ui.TextField, long: ui.TextField, code: ui.TextField }
+
+pub struct App {
+    look: seven.Look
+    page: u64
+    fields: Fields
+    cast: seven.examples.cast.Cast
+    open: bool = true
+    web: bool = true
+    party: bool = false
+    asks: bool = false
+    hearing: seven.Hearing = .On
+    transcript: bool = false
+    /// The menu with the models is open, over this composer.
+    picks: bool = false
+    composer: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    model: u64 = 1
+    answer: u64 = 1
+    /// What goes to the clipboard, and that a field waits for what is on it.
+    copied: str = ""
+    pasting: bool = false
+    from: u64 = 0
+    /// What is typed in the search window, and the line that Enter picks.
+    query: str = "deep link"
+    chosen: u64 = 0
+    panes: seven.Panes = first_panes()
+    panes_area: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 900.0, h: PANES_HEIGHT }
+    /// Two answers, side by side.
+    left: Vec<seven.Block>
+    right: Vec<seven.Block>
+    drawn: Vec<seven.Block>
+    formulas: Vec<seven.Block>
+    /// The diagram that is open over the window.
+    large: Option<seven.DiagramView> = .None
+    inbox: Inbox
+    codes: CodeSamples
+    spot: Spot = Spot {}
+}
+
+pub const MODELS: [seven.ModelRow; 3] = [seven.ModelRow { name: "Opus 5.5" }, seven.ModelRow { name: "Sonnet 5.5" }, seven.ModelRow { name: "Haiku 5.5", note: "Cloud" }]
+
+pub fn more_models(mut v: ui.View<Msg>, look: seven.Look) {
+    seven.menu_panel(mut v, look, "more") { v => seven.menu_item(mut v, look, "more", "More models", seven.MenuItem { more: true }, .Some(.Nothing)) }
+}
+
+pub const PAGES: [str; 22] = ["Controls", "Menus", "Chat", "Comments", "Threads", "Settings", "Dialogs", "Calls", "Bots", "Diff", "Asks", "Thread", "Channel", "Search", "Sign up", "Markdown", "Diagrams", "Panes", "Inbox", "Issues", "Code", "Spotlight"]
+
+/// How many of them are next to each other at the top.
+priv const PAGE_ROW: u64 = 8
+
+priv const WIDTH: f32 = 1200.0
+priv const HEIGHT: f32 = 900.0
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let look = s.look
+    v.stack("all", ui.Box.fill()) { v =>
+        seven.window_ground(mut v, look, "ground")
+        v.row("window", ui.Box { h: .Fill }) { v =>
+            side(mut v, s)
+            seven.page_panel(mut v, look, "at", true) { v => v.scroll("page", ui.Box { h: .Fill }) { v =>
+                v.col("in", ui.Box { gap: 24.0, pad: ui.Insets.all(24.0) }) { v =>
+                    v.row("top", ui.Box { gap: 8.0, align: .Start }) { v =>
+                        v.col("rows", ui.Box { gap: 4.0 }) { v =>
+                            for row in 0..3 {
+                                let from = row * PAGE_ROW
+                                let tabs: Vec<seven.Tab> = []
+                                for at in from..std.num.min<u64>(from + PAGE_ROW, PAGES.len()) { tabs.push(seven.Tab { label: PAGES[at].clone() }) }
+                                // A row without the open page has none picked.
+                                let open = if s.page >= from { s.page - from } else { PAGES.len() }
+                                seven.tabs(mut v, look, look.page, "pages ${row}", tabs, open) { i => .Page(from + i) }
+                            }
+                        }
+                        seven.icon_button(mut v, look, look.page, "dark", "Light or dark", .Moon, .Some(.Dark))
+                    }
+                    match s.page {
+                        0 => {
+                            buttons(mut v, look)
+                            small_parts(mut v, look, s.fields, s.cast.logos)
+                        }
+                        1 => floating(mut v, look, s.cast)
+                        2 => messages(mut v, s)
+                        3 => comments(mut v, s)
+                        4 => thread_list(mut v, s)
+                        5 => settings(mut v, s)
+                        6 => dialogs(mut v, s)
+                        7 => calls(mut v, s)
+                        8 => bots(mut v, s)
+                        9 => diffs(mut v, s)
+                        10 => questions(mut v, s)
+                        11 => one_thread(mut v, s)
+                        SEARCH => ()
+                        SIGN_UP => sign_up(mut v, s)
+                        PANES => resizable(mut v, s)
+                        INBOX => inbox_page(mut v, s)
+                        ISSUES => issues(mut v, s)
+                        CODE => codes(mut v, s)
+                        SPOTLIGHT => spotlights(mut v, s)
+                        MARKDOWN => answers(mut v, s)
+                        DIAGRAMS => drawings(mut v, s)
+                        _ => channel(mut v, s)
+                    }
+                }
+            } }
+        }
+        if s.picks && s.page == COMMENTS {
+            seven.float_above(mut v, "pick", s.composer.x + s.composer.w, s.composer.y - seven.GAP, .Models(false)) { v =>
+                seven.model_menu(mut v, look, "models", MODELS, .Some(s.model), { i => .Model(i) }, { id => .Go(id) }) { v => more_models(mut v, look) }
+            }
+        }
+        if s.page == SEARCH { seven.search_window(mut v, look, "search", s.query, hits(s), s.chosen, { move act => .Find(move act) }) }
+        if s.page == INBOX { inbox_over(mut v, s) }
+        if s.large is .Some(large) { seven.diagram_window(mut v, look, "large", large) { act => .Look(act) } }
+        if s.page == SPOTLIGHT { spotlight_over(mut v, s) }
+        if s.asks { seven.confirm(mut v, look, "ask", delete_chat(), .Ask(false), .Ask(false)) }
+    }
+}
+
+priv const COMMENTS: u64 = 3
+priv const SEARCH: u64 = 13
+priv const SIGN_UP: u64 = 14
+priv const MARKDOWN: u64 = 15
+priv const DIAGRAMS: u64 = 16
+priv const PANES: u64 = 17
+priv const INBOX: u64 = 18
+priv const ISSUES: u64 = 19
+priv const CODE: u64 = 20
+priv const SPOTLIGHT: u64 = 21
+
+priv fn composer_id() -> ui.Id { ui.key("all").child("window").child("at").child("panel").child("page").child("in").child("composers").child("live") }
+
+priv fn model_id() -> ui.Id { composer_id().child("body").child("in").child("at").child("buttons").child("end").child("model").child("press") }
+
+fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Nothing => ()
+        .Spot(act) => s.spot.act(act)
+        .SpotIn => s.spot.dialog = true
+        .SpotOpen => s.spot.open = true
+        .Page(at) => {
+            s.page = at
+            if at == SEARCH { cmds.focus(seven.search_field(ui.key("all").child("search"))) }
+        }
+        .Find(act) => match move act {
+            .Type(query) => {
+                s.query = move query
+                s.chosen = 0
+            }
+            .Move(by) => {
+                let n = hits(s).len().to_i64()
+                if n > 0 { s.chosen = ((s.chosen.to_i64() + by + n) % n).to_u64() }
+            }
+            .Pick(_) | .Close => s.page = 0
+        }
+        .Dark => {
+            let glass = s.look.glass
+            s.look = seven.Look { live: s.look.live, folds_code: s.look.folds_code, ..seven.Look.new(!s.look.dark, s.look.accent_hue) }
+            if glass { s.look.on_glass() }
+        }
+        .Fold => s.open = !s.open
+        .Folds => s.look.folds_code = !s.look.folds_code
+        .Split => s.codes.split = !s.codes.split
+        .Web => s.web = !s.web
+        .Party => s.party = !s.party
+        .Hue(hue) => s.look.accent_hue = hue
+        .Write(change) => { 
+            if change is .Paste { s.pasting = true }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let copied = seven.edit_lines(mut s.fields.message, move change)
+            if copied.len() > 0 { s.copied = move copied }
+        }
+        .Asked(act) => match move act {
+            .Pick { at, row } => {
+                s.answer = at
+                if row is .Some(id) { cmds.focus(id) }
+            }
+            .Write(change) => { let _ = s.fields.message.apply_change(change) }
+            .Send | .Later => ()
+        }
+        .Send => s.fields.message.set("")
+        .Ask(asks) => s.asks = asks
+        .Call(act) => match act {
+            .Mute => s.hearing = if s.hearing is .On { .Muted } else { .On }
+            .Deafen => s.hearing = if s.hearing is .Deafened { .On } else { .Deafened }
+            .Transcript => s.transcript = !s.transcript
+            .Open | .Leave | .Camera | .Share | .Address => ()
+        }
+        .Models(open) => {
+            s.picks = open
+            if !open { cmds.focus(model_id()) }
+        }
+        .Model(at) => {
+            s.model = at
+            s.picks = false
+            cmds.focus(model_id())
+        }
+        .Go(row) => cmds.focus(row)
+        .From(at) => s.from = at
+        .Panes(act) => if s.panes.take(move act) is .Some(id) { cmds.focus(id) }
+        .Inbox(done) => s.inbox.take(move done, mut cmds)
+        .OpenTab(key) => s.panes.open(key)
+        .Copy(text) => s.copied = move text
+        .Hands(act) => if s.look.hands.take(move act) is .Some(text) { s.copied = move text }
+        .Enlarge(source) => s.large = seven.DiagramView.new(source)
+        .Look(act) => {
+            let .Some(large) = std.mem.replace(mut s.large, .None) else { return cmds }
+            if !large.follow(act) { s.large = .Some(large) }
+        }
+        .Code(change) => seven.edit_code(mut s.fields.code, change)
+    }
+    cmds
+}
+
+/// The first step tells where things are, and the ring needs that.
+priv const PICTURE_STEPS: u64 = 3
+
+/// Thirty steps a second are enough for the bots and the spinners.
+priv const STEP: u64 = 33_000_000
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let args = std.os.args()
+    let dark = has(args, "--dark")
+    let wanted = after(args, "--page") ?? PAGES[0]
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let window = ui.Window.open(WIDTH, HEIGHT, "Seven Years", if dark { .Dark } else { .Light }, .Standard {})
+        if !window.is_open() { return 2 }
+        defer window.close()
+        seven.load_fonts(mut window, after(args, "--fonts") ?? "fonts")
+        if std.os.target() is .MacOs { let _ = window.reload_shaders(std.sys.Fs.read("shaders/ui.metal") ?? []) }
+        let fields = Fields { name: typed("Launch Pad"), email: typed("nora@"), empty: typed(""), message: typed(""), ready: typed("Can Scout take the CSV import next?"), project: typed("Streak coach"), lines: typed(""), long: typed(""), code: typed("4719") }
+        seven.set_lines(mut fields.lines, "Ship the streaks on Friday. Before that:\n- fix the deep link\n- pick an empty state for the board, and tell everyone in the general channel which one it is")
+        seven.set_lines(mut fields.long, "Ship the streaks on Friday.\nBefore that:\n- fix the deep link\n- pick an empty state for the board\n- write the text of the reminder\n- ask Maya to read it\n- import the old habits\n- check the summary email\n- tell everyone in the general channel\n- open the thread for the next week")
+        let state = App { look: seven.Look.new(dark, 300.0), page: PAGES.find_index({ name => name == wanted }) ?? 0, fields, cast: seven.examples.cast.Cast.new(mut window), left: seven.read_markdown(LEFT), right: seven.read_markdown(RIGHT), drawn: seven.read_markdown(DRAWN), formulas: seven.read_markdown(FORMULAS), inbox: Inbox.new(), codes: CodeSamples.new(), spot: Spot { pictures: sample_pictures(mut window) } }
+        let scene = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+        let picture = has(args, "--headless-render")
+        // Time stands still in a picture, so nothing may take time to arrive.
+        if picture { scene.prefer(.Instant) }
+        let _ = scene.step_host_with(state, mut window, draw)
+        for _ in 0..number(after(args, "--tab")) {
+            state.look.live.hear(.Key { key: .Tab })
+            scene.input_with(mut state, .Key { key: .Tab }, draw, on)
+        }
+        if has(args, "--folds") { state.look.folds_code = true }
+        if has(args, "--split") { state.codes.split = true }
+        if number(after(args, "--down")) > 0 {
+            scene.invalidate()
+            let _ = scene.step_host_with(state, mut window, draw)
+            scene.input_with(mut state, .Wheel { x: WIDTH / 2.0, y: HEIGHT / 2.0, dx: 0.0, dy: number(after(args, "--down")).to_f32() }, draw, on)
+        }
+        if after(args, "--at") is .Some(place) {
+            let (x, y) = point(place)
+            scene.input_with(mut state, .Move { x, y }, draw, on)
+            if has(args, "--hold") || has(args, "--click") { scene.input_with(mut state, .Down { x, y }, draw, on) }
+            if after(args, "--drag") is .Some(end) {
+                let (to_x, to_y) = point(end)
+                scene.input_with(mut state, .Down { x, y }, draw, on)
+                scene.input_with(mut state, .Move { x: to_x, y: to_y }, draw, on)
+                scene.input_with(mut state, .Up { x: to_x, y: to_y }, draw, on)
+            }
+            if has(args, "--click") { scene.input_with(mut state, .Up { x, y }, draw, on) }
+        }
+        if picture {
+            // `ui` plays a script of its own into a picture, so this goes around `poll_inputs_with`.
+            for _ in 0..PICTURE_STEPS {
+                state.look.live = seven.Live { seconds: 0.4, ..state.look.live }.next(scene)
+                state.composer = scene.rect_of(composer_id()) ?? state.composer
+                state.spot.about = scene.rect_of(spot_button()) ?? state.spot.about
+                state.panes_area = scene.rect_of(frame_id()) ?? state.panes_area
+                let _ = state.inbox.follow(scene)
+                scene.invalidate()
+                let kind = scene.step_host_with(state, mut window, draw)
+                let _ = window.present(mut scene, kind, false)
+            }
+            return 0
+        }
+        state.look.on_glass()
+        let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let clock = std.time.Timer.start()
+        let drawn = 0u64
+        loop {
+            if !window.poll_inputs_with(8, mut std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32), mut scene, mut state, ui.OutlineText {}, draw, on) { break }
+            state.look.live.hear_all(mut std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32))
+            if state.copied.len() > 0 { let _ = window.clipboard_write(std.mem.replace(mut state.copied, "")) }
+            let writing = seven.Writing.read(scene)
+            if writing.follow(mut state.fields.message) || writing.follow(mut state.inbox.reply) || writing.differs(state.look.writing) { scene.invalidate() }
+            state.look.writing = move writing
+            // After the caret was read, because this moves it.
+            if state.pasting {
+                state.pasting = false
+                if window.clipboard_read() is .Some(text) {
+                    let _ = seven.edit_lines(mut state.fields.message, .Put(text))
+                    scene.invalidate()
+                }
+            }
+            let now = clock.elapsed_ns()
+            let live = state.look.live.next(scene)
+            let moved = now - drawn >= STEP
+            state.composer = scene.rect_of(composer_id()) ?? state.composer
+            state.spot.about = scene.rect_of(spot_button()) ?? state.spot.about
+            if state.inbox.follow(scene) { scene.invalidate() }
+            let area = scene.rect_of(frame_id()) ?? state.panes_area
+            if area != state.panes_area {
+                state.panes_area = area
+                scene.invalidate()
+            }
+            if moved {
+                let seconds = (now - drawn).to_f64() / 1_000_000_000.0
+                state.inbox.advance(seconds)
+                live.seconds += seconds.to_f32()
+                if live.seconds >= seven.SPINNER_LOOP { live.seconds -= seven.SPINNER_LOOP }
+                drawn = now
+            }
+            if state.look.hands.follow(scene.focused(), live.pressed) { scene.invalidate() }
+            if moved || live.differs(state.look.live) {
+                state.look.live = live
+                scene.invalidate()
+            }
+            seven.window_glass(mut window, state.look, true)
+            let kind = scene.step_host_with(state, mut window, draw)
+            window.set_cursor(state.look.hands.cursor() ?? state.panes.cursor(scene, panes_id()))
+            let _ = window.present(mut scene, kind, scene.wants_frame())
+        }
+    }
+    0
+}
+
+priv fn typed(text: str) -> ui.TextField {
+    let field = ui.TextField {}
+    field.set(text)
+    field
+}
+
+priv fn has(args: Vec<str>, word: str) -> bool { args.find_index({ x => x == word }) is .Some(_) }
+
+priv fn after(args: Vec<str>, word: str) -> Option<str> {
+    let at = args.find_index({ x => x == word })?
+    if at + 1 < args.len() { .Some(args[at + 1].clone()) } else { .None }
+}
+
+priv fn number(text: Option<str>) -> u64 { std.text.parse_u64(text ?? "0") ?? 0 }
+
+priv fn point(text: str) -> (f32, f32) {
+    let at = text.find(",") ?? text.len()
+    let y = if at < text.len() { number(.Some(text[at + 1..text.len()].clone())) } else { 0 }
+    (number(.Some(text[0..at].clone())).to_f32(), y.to_f32())
+}

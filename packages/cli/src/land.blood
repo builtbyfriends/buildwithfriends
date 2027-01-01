@@ -1,0 +1,1004 @@
+/// `bwf land`: checks a branch, hands it to Ket, and says "landed" only once main has the commit.
+/// People read one line per check and a short answer. With `--json` there is one object and nothing else.
+namespace cli
+
+pub fn is_valid_conventional_commit(subject: str) -> bool {
+    let trimmed = subject.trim()
+    if trimmed.len() == 0 { return false }
+    let colon = try { std.text.split_once(trimmed, ":")? } catch { std.NotFound { .. } => return false }
+    if colon.after.trim().len() == 0 { return false }
+    if !colon.after.starts_with(" ") { return false }
+    let head = colon.before
+    let kind = if head.contains("(") {
+        if !head.ends_with(")") { return false }
+        let open = try { std.text.split_once(head, "(")? } catch { std.NotFound { .. } => return false }
+        let scope = slice_str(open.after, 0, open.after.len() - 1)
+        if scope.len() == 0 || scope.contains(",") || scope.contains(" ") || scope.contains("/") {
+            return false
+        }
+        open.before
+    } else {
+        head
+    }
+    kind == "feat"
+        || kind == "fix"
+        || kind == "docs"
+        || kind == "chore"
+        || kind == "refactor"
+        || kind == "test"
+        || kind == "revert"
+}
+
+priv const DEFAULT_KET_GATE_URL: str = "https://bwf-ket-gate.buildwithfriends.workers.dev"
+
+priv fn hex_encode(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex: [u8] = "0123456789abcdef"
+    for b in raw {
+        let hi = (b >> 4) & 0x0Fu8
+        let lo = b & 0x0Fu8
+        out.push_byte(hex[hi.to_u64()])
+        out.push_byte(hex[lo.to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv struct ReceiptInput {
+    check_name: str
+    command: str
+    tree_sha: str
+    base_sha: str
+    duration_ms: u64
+}
+
+priv fn make_receipt_json(input: ReceiptInput) -> str {
+    let id = "${input.check_name}-${slice_str(input.tree_sha, 0, 12)}"
+    let digest = hex_encode(std.crypto.sha256(std.bytes.of_str("${input.check_name}:${input.command}:${input.tree_sha}:0")))
+    json_obj([
+        ("id", json_str(id)),
+        ("checkName", json_str(input.check_name)),
+        ("command", json_str(input.command)),
+        ("treeSha", json_str(input.tree_sha)),
+        ("baseTestSuiteSha", json_str(input.base_sha)),
+        ("exitCode", "0"),
+        ("durationMs", "${input.duration_ms}"),
+        ("logDigest", json_str(digest)),
+        ("runnerId", json_str("bwf-cli")),
+        ("trustTier", json_str("self_reported")),
+        ("signature", json_str("sha256:${digest}")),
+    ])
+}
+
+pub fn needs_proof_for_paths(paths: [str]) -> bool {
+    for p in paths {
+        if p.starts_with("packages/desktop/") || p.starts_with("packages/seven/") || p.starts_with("services/") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_trusted_proof_url(url: str) -> bool {
+    let valid_prefix = if url.starts_with("https://proof.buildwithfriends.dev/") {
+        url.len() > 35
+    } else if url.starts_with("r2://bwf-proof/") {
+        url.len() > 15
+    } else {
+        false
+    }
+    if !valid_prefix { return false }
+    let bytes: [u8] = url
+    for b in bytes {
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn sanitize_label(raw: str) -> str {
+    raw.replace("\r", " ").replace("\n", " ").trim()
+}
+
+/// Parses structured `--json` output from `script/proof.ts` and returns validated `Proof: <label> | <url>` trailers.
+priv fn parse_proof_json_trailers(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = try { raw.find("{")? } catch { std.NotFound { .. } => return out }
+    let json_slice = slice_str(raw, start, raw.len())
+    let .Some(parsed) = json_parse(json_slice) else { return out }
+    let .Some(items_val) = parsed.get_view("items") else { return out }
+    match items_val {
+        .List { items } => {
+            for idx in 0..items.len() {
+                let item = items[idx]
+                let label = sanitize_label(json_text_at(item, ["label"]))
+                let url = json_text_at(item, ["url"]).trim()
+                if !label.is_empty() && is_trusted_proof_url(url) {
+                    out.push("Proof: ${label} | ${url}")
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn parse_proof_trailers_json(commit_body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(commit_body, "\n") {
+        let t = line.trim()
+        let key = try { std.text.split_once(t, ": ")? } catch { std.NotFound { .. } => continue }
+        // The pictures and the evidence of the changelog entry are proof too.
+        let shows = match key.before { "Proof" | "Before" | "Now" | "Tried" => true, _ => false }
+        if !shows { continue }
+        if (try std.text.split_once(key.after, "|")) is .Ok(pair) {
+            let label = pair.before.trim()
+            let url = pair.after.trim()
+            if label.len() > 0 && is_trusted_proof_url(url) {
+                out.push(json_obj([("label", json_str(label)), ("url", json_str(url))]))
+            }
+        }
+    }
+    out
+}
+
+/// Why this lands, from the changelog entry in a commit's message, or the subject when it has none.
+fn reason_of(message: str) -> str {
+    for line in message.lines() {
+        if !line.starts_with("Why: ") { continue }
+        let why = line.split("|")
+        let words = slice_str(why[0], 5, why[0].len()).trim()
+        return if why.len() > 1 { "${words} (${why[1].trim()})" } else { words }
+    }
+    for line in message.lines() { return line.trim() }
+    ""
+}
+
+/// The script that reads a changelog entry, with the rules that Ket checks as well.
+const ENTRY_SCRIPT: str = "script/change-entry.ts"
+
+/// An agent merged something, and somebody has to read that before it lands.
+const EXIT_READ_MERGE: u8 = 3
+
+/// How long it took since the last one, in milliseconds.
+fn ms_since(mut started: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let took = if now > started { (now - started) / 1_000_000 } else { 0 }
+    started = now
+    took
+}
+
+fn merged_by_agent(notes: str) -> str {
+    let out: Vec<str> = []
+    for line in notes.lines() {
+        let words = line.split("\t")
+        if words.len() == 3 && words[0] == "agent" { out.push("  ${words[2]} in ${words[1]}") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Which agent runs this. They say so in the environment of their commands.
+fn agent_name() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLAUDECODE") is .Some(_) { return "claude-code" }
+    if std.sys.Env.var_non_empty("OPENCODE") is .Some(_) { return "opencode" }
+    "bwf-cli"
+}
+
+/// Ket has the commit, but main doesn't. Landing again is safe.
+const EXIT_NOT_ON_MAIN: u8 = 4
+
+/// Each tick lets Ket try to move main once more.
+const TICKS: u64 = 5
+/// Each try takes a second or two, so more would mean that somebody else always gets in first.
+const TRIES: u64 = 10
+const LOG_LINES: u64 = 20
+
+/// One command of a check. `exit` is what `bwf land` answers when it fails, or 0 for the command's own answer.
+struct Run { argv: Vec<str>, dir: str, exit: u8 }
+
+/// What is known about this landing so far, and how to tell it.
+struct Landing {
+    locale: i18n.Locale
+    json: bool
+    root: str
+    log: str
+    started: u64
+    checks: Vec<str>
+    proofs: Vec<str>
+    sha: str
+    subject: str
+    url: str
+}
+
+struct Refusal {
+    exit: u8
+    /// One word for agents, such as `main_moved`.
+    reason: str
+    message: str
+    next: str
+    check: str
+    log: str
+}
+
+fn refusal(exit: u8, reason: str, message: str) -> Refusal {
+    Refusal { exit, reason: reason.clone(), message: message.clone(), next: "", check: "", log: "" }
+}
+
+/// Where main stands, seen from the commit that should be on it.
+@derive(Copy)
+enum MainState {
+    HasIt
+    /// Main is still where it was, so Ket can still move it.
+    Behind
+    /// Something else landed first. Main can't take this commit any more.
+    Moved
+    Unread
+}
+
+/// From the exit codes of `git merge-base --is-ancestor`, both ways. Any but 0 and 1 is an error of Git's.
+fn main_state(commit_in_main: u8, main_in_commit: u8) -> MainState {
+    if commit_in_main == 0 { return .HasIt }
+    if commit_in_main != 1 || main_in_commit > 1 { return .Unread }
+    if main_in_commit == 0 { .Behind } else { .Moved }
+}
+
+fn read_main(root: str, commit: str) -> (MainState, str) needs { std.sys.Process } {
+    match run_capture("git", ["fetch", "--quiet", "origin", "main"], root) {
+        .Some((0, _)) => ()
+        _ => return (.Unread, "")
+    }
+    let main = git_text(root, ["rev-parse", "FETCH_HEAD"]).trim()
+    let (inside, _) = run_capture("git", ["merge-base", "--is-ancestor", commit.clone(), main.clone()], root) ?? (128u8, "")
+    let (under, _) = run_capture("git", ["merge-base", "--is-ancestor", main.clone(), commit.clone()], root) ?? (128u8, "")
+    (main_state(inside, under), main)
+}
+
+/// Parses `GET /refs` JSON from Ket Gate and compares `refs/heads/main` against `commit`.
+fn main_state_from_refs(body: str, commit: str) -> (MainState, str) {
+    let .Some(parsed) = json_parse(body) else { return (.Unread, "") }
+    let .Some(refs_val) = parsed.get_view("refs") else { return (.Unread, "") }
+    match refs_val {
+        .List { items } => {
+            for idx in 0..items.len() {
+                let item = items[idx]
+                if json_text_at(item, ["ref_name"]) != "refs/heads/main" { continue }
+                let sha = json_text_at(item, ["sha"]).trim()
+                if sha.is_empty() { return (.Unread, "") }
+                if sha == commit { return (.HasIt, sha) }
+                return (.Behind, sha)
+            }
+            (.Unread, "")
+        }
+        _ => (.Unread, "")
+    }
+}
+
+/// Reads `refs/heads/main` without requiring GitHub: uses Artifacts remote when available, falls back to `origin`, then `GET ${ket_url}/refs`.
+fn read_main_ket(
+    root: str,
+    commit: str,
+    origin_is_github: bool,
+    artifacts_remote: str,
+    artifacts_env: Vec<(str, str)>,
+    ket_url: str,
+    auth_headers: Vec<(str, str)>,
+) -> (MainState, str) needs { std.sys.Env, std.sys.Process } {
+    if origin_is_github {
+        return read_main(root, commit)
+    }
+    if !artifacts_remote.is_empty() {
+        match run_capture_env(artifacts_env, "git", ["fetch", "--quiet", artifacts_remote.clone(), "refs/heads/main"], root) {
+            .Some((0, _)) => {
+                let main = git_text(root, ["rev-parse", "FETCH_HEAD"]).trim()
+                let (inside, _) = run_capture("git", ["merge-base", "--is-ancestor", commit.clone(), main.clone()], root) ?? (128u8, "")
+                let (under, _) = run_capture("git", ["merge-base", "--is-ancestor", main.clone(), commit.clone()], root) ?? (128u8, "")
+                return (main_state(inside, under), main)
+            }
+            _ => ()
+        }
+    }
+    let (origin_state, origin_main) = read_main(root, commit)
+    if !(origin_state is .Unread) {
+        return (origin_state, origin_main)
+    }
+    if http_request("GET", "${ket_url}/refs", auth_headers, "", "", 15) is .Some(ans) {
+        if ans.status >= 200 && ans.status < 300 {
+            let (ref_state, ref_sha) = main_state_from_refs(ans.body, commit)
+            if ref_state is .HasIt || ref_sha.is_empty() {
+                return (ref_state, ref_sha)
+            }
+            let (inside, _) = run_capture("git", ["merge-base", "--is-ancestor", commit.clone(), ref_sha.clone()], root) ?? (128u8, "")
+            let (under, _) = run_capture("git", ["merge-base", "--is-ancestor", ref_sha.clone(), commit.clone()], root) ?? (128u8, "")
+            let checked = main_state(inside, under)
+            if !(checked is .Unread) { return (checked, ref_sha) }
+            return (ref_state, ref_sha)
+        }
+    }
+    (.Unread, "")
+}
+
+/// 0.4s, 12s or 2m 5s.
+fn took_text(ms: u64) -> str {
+    let seconds = ms / 1000
+    if seconds >= 60 { return "${seconds / 60}m ${seconds % 60}s" }
+    if seconds >= 10 { return "${seconds}s" }
+    "${seconds}.${ms % 1000 / 100}s"
+}
+
+/// The page of a change on Ket Hub.
+fn commit_url(hub_url: str, sha: str) -> str {
+    let base = hub_url.trim()
+    if base.is_empty() || sha.is_empty() { return "" }
+    let clean = if base.ends_with("/") { slice_str(base, 0, base.len() - 1) } else { base }
+    "${clean}/changes/${sha}"
+}
+
+fn ket_hub_url() -> str needs { std.sys.Env } {
+    let custom = (std.sys.Env.var("KET_HUB_URL") ?? "").trim()
+    if !custom.is_empty() { return custom }
+    "https://ket.buildwithfriends.dev"
+}
+
+/// The last lines that say something.
+fn last_lines(text: str, most: u64) -> str {
+    let kept: Vec<str> = []
+    for line in text.lines() {
+        if !line.trim().is_empty() { kept.push(line.clone()) }
+    }
+    let from = if kept.len() > most { kept.len() - most } else { 0 }
+    let last: Vec<str> = []
+    for line in kept[from..kept.len()] { last.push(line.clone()) }
+    std.text.join(last, "\n")
+}
+
+/// The output of a landing's commands goes to a file, and is shown only when one of them fails.
+fn run_quiet(landing: Landing, argv: [str], dir: str) -> u8 needs { std.sys.Process } {
+    let all: Vec<str> = ["-c", "export NO_COLOR=1; exec \"$@\" >\"$0\" 2>&1", landing.log.clone()]
+    for a in argv { all.push(a.clone()) }
+    let (code, _) = run_capture("sh", all.view_of(), dir) ?? (1u8, "")
+    code
+}
+
+/// Same as `run_quiet`, passing extra environment variables through `std.sys.Command.env` instead of argv.
+fn run_quiet_env(landing: Landing, extra_env: Vec<(str, str)>, argv: [str], dir: str) -> u8 needs { std.sys.Env, std.sys.Process } {
+    let all: Vec<str> = ["-c", "export NO_COLOR=1; exec \"$@\" >\"$0\" 2>&1", landing.log.clone()]
+    for a in argv { all.push(a.clone()) }
+    let (code, _) = run_capture_env(extra_env, "sh", all.view_of(), dir) ?? (1u8, "")
+    code
+}
+
+priv struct TouchedFiles {
+    touched_paths: Vec<str>
+    existing_paths: Vec<str>
+    touched_cli: bool
+    touched_desktop: bool
+    touched_ket: bool
+    touched_voice: bool
+    touched_other_blood: bool
+    touched_i18n: bool
+    touched_ts: bool
+}
+
+priv fn collect_touched_files(root: str) -> TouchedFiles needs { std.sys.Fs, std.sys.Process } {
+    let raw_files = git_text(root, ["diff", "--name-only", "origin/main...HEAD"]).lines()
+    let touched_paths: Vec<str> = []
+    let existing_paths: Vec<str> = []
+    let touched_cli = false
+    let touched_desktop = false
+    let touched_ket = false
+    let touched_voice = false
+    let touched_other_blood = false
+    let touched_i18n = false
+    let touched_ts = false
+    for f in raw_files {
+        let p = f.trim()
+        if p.len() == 0 { continue }
+        touched_paths.push(p.clone())
+        let full = "${root}/${p}"
+        let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+        if exists { existing_paths.push(p.clone()) }
+        if p.starts_with("packages/cli/") { touched_cli = true }
+        if p.starts_with("packages/desktop/") || p.starts_with("packages/seven/") {
+            touched_desktop = true
+            touched_i18n = true
+        }
+        if p.starts_with("packages/i18n/") { touched_i18n = true }
+        if p.starts_with("packages/ket/") { touched_ket = true }
+        if p.starts_with("packages/voice/") { touched_voice = true }
+        if p.ends_with(".blood")
+            && !p.starts_with("packages/cli/")
+            && !p.starts_with("packages/desktop/")
+            && !p.starts_with("packages/seven/")
+            && !p.starts_with("packages/ket/")
+            && !p.starts_with("packages/voice/")
+        {
+            touched_other_blood = true
+        }
+        if p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".js") || p.starts_with("services/") || p.starts_with("script/") {
+            touched_ts = true
+        }
+    }
+    TouchedFiles {
+        touched_paths,
+        existing_paths,
+        touched_cli,
+        touched_desktop,
+        touched_ket,
+        touched_voice,
+        touched_other_blood,
+        touched_i18n,
+        touched_ts,
+    }
+}
+
+priv fn run_tier1_checks(
+    mut landing: Landing,
+    root: str,
+    touched: TouchedFiles,
+) -> Result<Vec<(str, str, u64)>, u8> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let passed_checks: Vec<(str, str, u64)> = []
+    let blood = resolve_blood_bin()
+    let own = own_path()
+    let desktop = "${root}/packages/desktop"
+    if !touched.existing_paths.is_empty() {
+        let fmt_argv: Vec<str> = ["bunx", "oxfmt", "--check", "--no-error-on-unmatched-pattern", "--"]
+        for ep in touched.existing_paths { fmt_argv.push(ep.clone()) }
+        match landing.check("format", [Run { argv: fmt_argv, dir: root.clone(), exit: EXIT_LINT }]) {
+            .Err(code) => return .Err(code)
+            .Ok(_) => ()
+        }
+    }
+    if touched.touched_i18n {
+        match landing.check("strings", [
+            Run { argv: ["bun", "run", "i18n:check"], dir: root.clone(), exit: EXIT_LINT }
+            Run { argv: ["bun", "script/scan-i18n-strings.ts", "--fail"], dir: root.clone(), exit: EXIT_LINT }
+        ]) {
+            .Err(code) => return .Err(code)
+            .Ok(_) => ()
+        }
+    }
+    if touched.touched_cli {
+        match landing.check("cli", [Run { argv: [own.clone(), "check", "cli"], dir: root.clone(), exit: 0 }]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("blood:cli", "blood check cli && blood test cli", ms))
+        }
+    }
+    if touched.touched_desktop {
+        match landing.check("desktop", [
+            Run { argv: [blood.clone(), "check", "."], dir: desktop.clone(), exit: EXIT_BLOOD }
+            Run { argv: [blood.clone(), "lint", "."], dir: desktop.clone(), exit: EXIT_BLOOD }
+            Run { argv: [blood.clone(), "build", "desktop.main", "-o", "app"], dir: desktop.clone(), exit: EXIT_BLOOD }
+            Run { argv: ["./app", "--check-storage"], dir: desktop, exit: EXIT_TEST }
+        ]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("blood:desktop", "cd packages/desktop && blood check . && blood lint . && blood build desktop.main -o app && ./app --check-storage", ms))
+        }
+        match landing.check("behavior", [Run { argv: [own.clone(), "check", "desktop"], dir: root.clone(), exit: 0 }]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("blood:desktop-checks", "bwf check desktop", ms))
+        }
+    }
+    if touched.touched_ket {
+        match landing.check("ket", [Run { argv: ["bash", "packages/ket/tools/check.sh"], dir: root.clone(), exit: EXIT_BLOOD }]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("blood:ket", "packages/ket/tools/check.sh", ms))
+        }
+    }
+    if touched.touched_voice {
+        match landing.check("voice", [Run { argv: ["bash", "packages/voice/tools/check.sh"], dir: root.clone(), exit: EXIT_BLOOD }]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("blood:voice", "packages/voice/tools/check.sh", ms))
+        }
+    }
+    if touched.touched_other_blood {
+        match landing.check("blood", [
+            Run { argv: [blood.clone(), "check"], dir: root.clone(), exit: EXIT_BLOOD }
+            Run { argv: [blood, "lint"], dir: root.clone(), exit: EXIT_BLOOD }
+        ]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("blood:workspace", "blood check && blood lint", ms))
+        }
+    }
+    if touched.touched_ts {
+        match landing.check("lint", [
+            Run { argv: [own.clone(), "check", "lint"], dir: root.clone(), exit: 0 }
+            Run { argv: ["bun", "script/lint-changed.ts", "--committed"], dir: root.clone(), exit: EXIT_LINT }
+            Run { argv: [own.clone(), "check", "effect"], dir: root.clone(), exit: 0 }
+            Run { argv: [own, "check", "codegen"], dir: root.clone(), exit: 0 }
+        ]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("ts:lint", "bun run lint && bun script/lint-changed.ts --committed", ms))
+        }
+        match landing.check("types", [Run { argv: ["bun", "run", "typecheck:tsc"], dir: root.clone(), exit: EXIT_TYPECHECK }]) {
+            .Err(code) => return .Err(code)
+            .Ok(ms) => passed_checks.push(("ts:typecheck", "bun run typecheck:tsc", ms))
+        }
+    }
+    .Ok(passed_checks)
+}
+
+fn Landing.refuse(it: Landing, why: Refusal) -> u8 needs { std.sys.Stdio } {
+    if it.json {
+        let fields: Vec<(str, str)> = [
+            ("ok", "false")
+            ("status", json_str("not_landed"))
+            ("code", "${why.exit}")
+            ("reason", json_str(why.reason))
+            ("error", json_str(why.message))
+        ]
+        if !why.next.is_empty() { fields.push(("next", json_str(why.next))) }
+        if !why.check.is_empty() { fields.push(("check", json_str(why.check))) }
+        if !why.log.is_empty() { fields.push(("log", json_str(why.log))) }
+        for (name, value) in it.about() { fields.push((name.clone(), value.clone())) }
+        write_stdout("${json_obj(fields.view_of())}\n")
+        return why.exit
+    }
+    let lines: Vec<str> = [i18n.fmt(it.locale, .CliLandNotLanded, [("reason", why.message.clone())])]
+    for line in why.log.lines() { lines.push("  | ${line}") }
+    if !why.next.is_empty() { lines.push(i18n.fmt(it.locale, .CliLandNext, [("next", why.next.clone())])) }
+    std.sys.Stdio.eprintln(std.text.join(lines, "\n"))
+    why.exit
+}
+
+/// The commit and its checks, as JSON.
+fn Landing.about(it: Landing) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    if !it.sha.is_empty() {
+        fields.push(("sha", json_str(it.sha)))
+        fields.push(("subject", json_str(it.subject)))
+    }
+    fields.push(("checks", "[${std.text.join(it.checks, ",")}]"))
+    fields
+}
+
+/// The answer when it worked.
+fn Landing.tell(it: Landing, status: str, said: str) needs { std.sys.Stdio } {
+    if it.json {
+        let fields: Vec<(str, str)> = [("ok", "true"), ("status", json_str(status))]
+        for (name, value) in it.about() { fields.push((name.clone(), value.clone())) }
+        if !it.url.is_empty() && status == "landed" { fields.push(("url", json_str(it.url))) }
+        fields.push(("proofs", "[${std.text.join(it.proofs, ",")}]"))
+        write_stdout("${json_obj(fields.view_of())}\n")
+        return
+    }
+    write_stdout("${said}\n  ${it.subject}\n")
+    if !it.url.is_empty() && status == "landed" { write_stdout("  ${it.url}\n") }
+}
+
+/// Runs one check and shows its name and time. Its own answer when it fails.
+fn Landing.check(mut it: Landing, name: str, runs: [Run]) -> Result<u64, u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let since = std.sys.Clock.now()
+    if !it.json { write_stdout("  ${name}") }
+    for run in runs {
+        let code = run_quiet(it, run.argv, run.dir)
+        if code == 0 { continue }
+        let ms = ms_since(mut since)
+        it.checks.push(json_obj([("name", json_str(name)), ("ok", "false"), ("ms", "${ms}")]))
+        if !it.json { write_stdout(" ✗ ${took_text(ms)}\n") }
+        return .Err(it.refuse(Refusal {
+            check: name.clone()
+            log: last_lines(read_or_empty(it.log), LOG_LINES)
+            next: i18n.fmt(it.locale, .CliLandNextCheck, [("command", std.text.join(run.argv, " ")), ("log", it.log.clone())])
+            ..refusal(if run.exit == 0 { code } else { run.exit }, "check_failed", i18n.fmt(it.locale, .CliLandErrorCheckFailed, [("check", name.clone())]))
+        }))
+    }
+    let ms = ms_since(mut since)
+    it.checks.push(json_obj([("name", json_str(name)), ("ok", "true"), ("ms", "${ms}")]))
+    if !it.json { write_stdout(" ✓ ${took_text(ms)}\n") }
+    .Ok(ms)
+}
+
+pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliLandHelp))
+        return 0
+    }
+    let root = repo_root ?? ""
+    let landing = Landing { locale, json: has_flag(args, "--json"), root: root.clone(), log: "", started: std.sys.Clock.now(), checks: [], proofs: [], sha: "", subject: "", url: "" }
+    if root.is_empty() { return landing.refuse(refusal(2, "no_checkout", i18n.fmt(locale, .CliRepoErrorCheckoutRequired, [("command", "land")]))) }
+    if has_flag(args, "--template") { return run_passthrough(locale, "bun", [ENTRY_SCRIPT, "template"], root) }
+    let intent = reason_of(git_text(root, ["log", "-1", "--pretty=%B"]))
+    let dry_run = has_flag(args, "--dry-run")
+    let ket_url = ket_gate_url(args)
+    let auth_headers = ket_gate_headers(ket_url)
+    if !dry_run && auth_headers.len() < 2 { return landing.refuse(refusal(1, "no_token", i18n.t(locale, .CliLandErrorNoToken))) }
+
+    // 1. A clean branch of its own
+    let (status_code, status) = run_capture("git", ["status", "--porcelain"], root) ?? (1u8, "")
+    if status_code != 0 { return landing.refuse(refusal(1, "git_failed", i18n.t(locale, .CliLandErrorGitStatusFailed))) }
+    if !status.trim().is_empty() { return landing.refuse(refusal(2, "dirty_tree", i18n.t(locale, .CliLandErrorDirtyTree))) }
+    if git_text(root, ["rev-parse", "--abbrev-ref", "HEAD"]).trim() == "main" { return landing.refuse(refusal(2, "on_main", i18n.t(locale, .CliLandErrorOnMain))) }
+    landing.log = "${merges_path(root).replace("/bwf-merges-", "/bwf-land-")}.log"
+
+    // 2. On top of main as it is now
+    if run_quiet(landing, ["git", "fetch", "origin", "main"], root) != 0 {
+        return landing.refuse(Refusal { log: last_lines(read_or_empty(landing.log), LOG_LINES), ..refusal(1, "git_failed", i18n.t(locale, .CliLandErrorGitFetchFailed)) })
+    }
+    let (behind, _) = run_capture("git", ["merge-base", "--is-ancestor", "origin/main", "HEAD"], root) ?? (128u8, "")
+    if behind > 1 { return landing.refuse(refusal(1, "git_failed", i18n.t(locale, .CliLandErrorAncestryCheckFailed))) }
+    if behind == 1 {
+        // A dry run leaves the branch alone.
+        if dry_run { return landing.refuse(refusal(2, "behind_main", i18n.t(locale, .CliLandErrorBehindMain))) }
+        match sync_with_main(SyncMainRequest { root: root.clone(), ket_url: ket_url.clone(), reason: intent.clone(), log: landing.log.clone() }) {
+            .Failed { files } => return landing.refuse(refusal(1, "conflict", i18n.fmt(locale, .CliSyncErrorConflict, [("files", files)])))
+            .Done { by_agent } => if by_agent {
+                return landing.refuse(Refusal { log: merged_by_agent(read_or_empty(merges_path(root))), ..refusal(EXIT_READ_MERGE, "read_agent_merge", i18n.t(locale, .CliLandReadAgentMerge)) })
+            }
+        }
+    }
+    let ahead: Option<u64> = try std.num.parse_u64(git_text(root, ["rev-list", "--count", "origin/main..HEAD"]).trim())
+    let ahead_count = ahead ?? 0u64
+    if ahead_count == 0 { return landing.refuse(refusal(2, "nothing_to_land", i18n.t(locale, .CliLandErrorNoCommitsAhead))) }
+    if !git_text(root, ["rev-list", "--merges", "origin/main..HEAD"]).trim().is_empty() {
+        return landing.refuse(refusal(2, "merge_commit", i18n.t(locale, .CliLandErrorMergeCommit)))
+    }
+
+    // 3. Conventional commits, every one of them
+    for raw_line in git_text(root, ["log", "--pretty=%s", "origin/main..HEAD"]).lines() {
+        let subject = raw_line.trim()
+        if subject.is_empty() || is_valid_conventional_commit(subject) { continue }
+        return landing.refuse(refusal(2, "invalid_commit", i18n.fmt(locale, .CliLandErrorInvalidCommit, [("subject", subject)])))
+    }
+
+    // 4. The changelog entry. It costs nothing to check, so it comes before what takes minutes.
+    let (entry_code, entry_said) = run_capture("bun", [ENTRY_SCRIPT, "check"], root) ?? (1u8, "")
+    if entry_code != 0 {
+        return landing.refuse(Refusal {
+            log: entry_said.trim()
+            next: i18n.t(locale, .CliLandNextEntry)
+            ..refusal(2, "bad_entry", i18n.t(locale, .CliLandErrorBadEntry))
+        })
+    }
+    intent = reason_of(entry_said)
+
+    landing.sha = git_text(root, ["rev-parse", "HEAD"]).trim()
+    landing.subject = git_text(root, ["log", "-1", "--pretty=%s"]).trim()
+
+    // 5. The checks for what was touched, before anything is uploaded or HEAD is amended
+    let touched = collect_touched_files(root)
+
+    let proof_files = flag_values(args, "--proof")
+    if !dry_run && needs_proof_for_paths(touched.touched_paths.view_of()) && proof_files.is_empty()
+        && parse_proof_trailers_json(git_text(root, ["log", "--pretty=%B", "origin/main..HEAD"])).is_empty()
+    {
+        return landing.refuse(refusal(2, "no_proof", i18n.t(locale, .CliLandErrorNoProof)))
+    }
+
+    let skip_checks = has_flag(args, "--skip-checks")
+    let passed_checks: Vec<(str, str, u64)> = if !skip_checks {
+        match run_tier1_checks(mut landing, root, touched) {
+            .Err(code) => return code
+            .Ok(ran) => ran
+        }
+    } else {
+        []
+    }
+    if !skip_checks {
+        let agent_manifest = "${root}/.cloudflare/agent/default/manifest.json"
+        let has_agent_copy = try { std.sys.Fs.exists(agent_manifest)? } catch { std.sys.IoError { .. } => false }
+        if has_agent_copy {
+            match landing.check("prove", [Run { argv: ["bun", "run", "agent", "prove", "affected", "--if-running"], dir: root.clone(), exit: 1 }]) {
+                .Err(code) => return code
+                .Ok(ms) => passed_checks.push(("agent:prove", "bun run agent prove affected --if-running", ms))
+            }
+        }
+    }
+
+    // 6. Upload the pictures and the proof, and put their links in HEAD, only after the checks pass
+    if !dry_run {
+        match landing.check("changelog", [Run { argv: ["bun", ENTRY_SCRIPT, "attach"], dir: root.clone(), exit: 0 }]) {
+            .Err(code) => return code
+            .Ok(_) => ()
+        }
+    }
+    if !proof_files.is_empty() {
+        let proof_argv: Vec<str> = ["bun", "script/proof.ts", "--json"]
+        proof_argv.push("--label")
+        proof_argv.push(sanitize_label(flag_value(args, "--label") ?? intent.clone()))
+        if dry_run { proof_argv.push("--dry-run") }
+        proof_argv.push("--")
+        for pf in proof_files { proof_argv.push(pf.clone()) }
+        match landing.check("proof", [Run { argv: proof_argv, dir: root.clone(), exit: 0 }]) {
+            .Err(code) => return code
+            .Ok(_) => ()
+        }
+        let body = git_text(root, ["log", "-1", "--pretty=%B"]).trim()
+        let to_add: Vec<str> = []
+        for trailer in parse_proof_json_trailers(read_or_empty(landing.log)) {
+            if !body.contains(trailer) { to_add.push(trailer.clone()) }
+        }
+        if !dry_run && !to_add.is_empty() {
+            if run_quiet(landing, ["git", "commit", "--amend", "-m", "${body}\n\n${std.text.join(to_add, "\n")}\n"], root) != 0 {
+                return landing.refuse(Refusal { log: last_lines(read_or_empty(landing.log), LOG_LINES), ..refusal(1, "git_failed", i18n.t(locale, .CliLandErrorAttachProof)) })
+            }
+        }
+    }
+
+    // 7. What Ket needs to know about the commit
+    let commit_sha = git_text(root, ["rev-parse", "HEAD"]).trim()
+    if commit_sha.is_empty() { return landing.refuse(refusal(1, "git_failed", i18n.t(locale, .CliLandErrorResolveHeadSha))) }
+    let tree_sha = git_text(root, ["rev-parse", "HEAD^{tree}"]).trim()
+    if tree_sha.is_empty() { return landing.refuse(refusal(1, "git_failed", i18n.t(locale, .CliLandErrorResolveTreeSha))) }
+    let origin_url = git_text(root, ["remote", "get-url", "origin"]).trim()
+    let hub_url = ket_hub_url()
+    landing.sha = commit_sha.clone()
+    landing.url = commit_url(hub_url, commit_sha)
+    landing.proofs = parse_proof_trailers_json(git_text(root, ["log", "--pretty=%B", "origin/main..HEAD"]))
+    let (_, entry) = run_capture("bun", [ENTRY_SCRIPT, "check"], root) ?? (1u8, "")
+    if dry_run {
+        remove_quietly(landing.log)
+        landing.tell("ready", i18n.t(locale, .CliLandReady))
+        return 0
+    }
+    let sent = std.sys.Clock.now()
+    let checked_tree = tree_sha.clone()
+    let chat_ref = ""
+    let bundle_agent = ""
+    let origin_is_github = origin_url.contains("github.com")
+    let domain = flag_value(args, "--domain")
+        ?? if touched.touched_desktop { "desktop" }
+        else if touched.touched_voice { "voice" }
+        else if touched.touched_ket { "ket" }
+        else if touched.touched_cli { "cli" }
+        else { "platform" }
+
+    // 8. Hand it to Ket. When another landing got in first, go on top of that one and hand it over again.
+    let state = MainState.Unread
+    let main = ""
+    let tries: u64 = 0
+    while tries < TRIES {
+        tries += 1
+        if tries > 1 {
+            match sync_with_main(SyncMainRequest { root: root.clone(), ket_url: ket_url.clone(), reason: intent.clone(), log: landing.log.clone() }) {
+                .Failed { files } => return landing.refuse(refusal(1, "conflict", i18n.fmt(locale, .CliSyncErrorConflict, [("files", files)])))
+                .Done { by_agent } => if by_agent {
+                    return landing.refuse(Refusal { log: merged_by_agent(read_or_empty(merges_path(root))), ..refusal(EXIT_READ_MERGE, "read_agent_merge", i18n.t(locale, .CliLandReadAgentMerge)) })
+                }
+            }
+            commit_sha = git_text(root, ["rev-parse", "HEAD"]).trim()
+            tree_sha = git_text(root, ["rev-parse", "HEAD^{tree}"]).trim()
+            landing.sha = commit_sha.clone()
+            landing.url = commit_url(hub_url, commit_sha)
+            if git_text(root, ["rev-list", "--count", "origin/main..HEAD"]).trim() == "0" {
+                return landing.refuse(refusal(2, "nothing_to_land", i18n.t(locale, .CliLandErrorNoCommitsAhead)))
+            }
+            if tree_sha != checked_tree && !skip_checks {
+                touched = collect_touched_files(root)
+                match run_tier1_checks(mut landing, root, touched) {
+                    .Err(code) => return code
+                    .Ok(ran) => {
+                        passed_checks = ran
+                        checked_tree = tree_sha.clone()
+                    }
+                }
+            }
+        }
+        let parent_sha = git_text(root, ["rev-parse", "HEAD^"]).trim()
+        let base = git_text(root, ["merge-base", "origin/main", "HEAD"]).trim()
+        let base_sha = if base.is_empty() { parent_sha.clone() } else { base }
+        let receipts: Vec<str> = []
+        for (chk_name, chk_cmd, took) in passed_checks {
+            receipts.push(make_receipt_json(ReceiptInput {
+                check_name: chk_name.clone()
+                command: chk_cmd.clone()
+                tree_sha: tree_sha.clone()
+                base_sha: base_sha.clone()
+                duration_ms: took
+            }))
+        }
+        let bundle_id = "bwf-${slice_str(commit_sha, 0, 12)}"
+        if chat_ref.is_empty() {
+            match send_conversation(args, ConversationContext {
+                root: root.clone()
+                intent: intent.clone()
+                base_sha: base_sha.clone()
+                commit_sha: commit_sha.clone()
+                bundle_id: bundle_id.clone()
+            }) {
+                .Ok(sent_to) => {
+                    chat_ref = sent_to.0
+                    bundle_agent = sent_to.1
+                }
+                .Err(answer) => return landing.refuse(gate_refusal(locale, answer))
+            }
+        }
+        let payload = json_obj([
+            ("id", json_str(bundle_id)),
+            ("commitSha", json_str(commit_sha)),
+            ("parentSha", json_str(parent_sha)),
+            ("treeSha", json_str(tree_sha)),
+            ("baseTestSuiteSha", json_str(base_sha)),
+            ("domain", json_str(domain)),
+            ("touchedPaths", json_str_array(touched.touched_paths.view_of())),
+            ("intent", json_str(intent)),
+            ("entry", json_str(entry.trim())),
+            ("author", json_str(git_text(root, ["log", "-1", "--pretty=%an <%ae>"]).trim())),
+            ("agent", json_str(bundle_agent)),
+            ("parts", parts_json(parts_between(root, base_sha, commit_sha).view_of())),
+            ("merges", merges_json(read_or_empty(merges_path(root)))),
+            ("proofs", "[${std.text.join(landing.proofs, ",")}]"),
+            ("receipts", "[${std.text.join(receipts, ",")}]"),
+            ("chatRef", json_str(chat_ref)),
+        ])
+
+        // Stage objects under `refs/ket/staged/<bundle_id>` before admission; never push directly to `refs/heads/main` before the gate admits the bundle.
+        let staged_ref = "refs/ket/staged/${bundle_id}"
+        let token_res = http_request("POST", "${ket_url}/repo/token", auth_headers, json_obj([("scope", json_str("write")), ("ttlSeconds", "600")]), "", 30)
+        let artifacts_remote = ""
+        let artifacts_env: Vec<(str, str)> = []
+        let staged_artifacts = false
+        if token_res is .Some(ans) && ans.status >= 200 && ans.status < 300 {
+            let remote = json_field(ans.body, "remote")
+            let token = json_field(ans.body, "token")
+            if remote.starts_with("https://") && !token.is_empty() {
+                artifacts_remote = remote.clone()
+                artifacts_env = [
+                    ("GIT_CONFIG_COUNT", "1"),
+                    ("GIT_CONFIG_KEY_0", "http.extraheader"),
+                    ("GIT_CONFIG_VALUE_0", "Authorization: Bearer ${token}"),
+                ]
+                staged_artifacts = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", remote, "HEAD:${staged_ref}"], root) == 0
+            }
+        }
+        let staged = origin_is_github && run_quiet_env(landing, [("KET_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", "HEAD:${staged_ref}"], root) == 0
+        if !staged && !staged_artifacts {
+            let (now, at) = read_main_ket(root, commit_sha, origin_is_github, artifacts_remote, artifacts_env, ket_url, auth_headers)
+            state = now
+            main = at
+            if state is .Moved && tries < TRIES { continue }
+            return landing.refuse(Refusal { log: last_lines(read_or_empty(landing.log), LOG_LINES), ..refusal(1, "push_failed", i18n.t(locale, .CliLandErrorPushFailed)) })
+        }
+
+        let landed = http_request("POST", "${ket_url}/bundles/land", auth_headers, payload, "", 60)
+        let accepted = landed is .Some(ans) && ans.status >= 200 && ans.status < 300
+        if !accepted {
+            if staged_artifacts && !artifacts_remote.is_empty() {
+                let _ = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", artifacts_remote.clone(), ":${staged_ref}"], root)
+            }
+            if staged {
+                let _ = run_quiet_env(landing, [("KET_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", ":${staged_ref}"], root)
+            }
+            return landing.refuse(gate_refusal(locale, landed))
+        }
+
+        // Only advance Artifacts `refs/heads/main` after admission has accepted the bundle.
+        if staged_artifacts && !artifacts_remote.is_empty() {
+            let _ = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", artifacts_remote.clone(), "HEAD:refs/heads/main"], root)
+            let _ = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", artifacts_remote.clone(), ":${staged_ref}"], root)
+        }
+
+        // Ket answers a tick with success even when the remote refused to move main, so only main itself says what happened.
+        let tick: u64 = 0
+        while tick < TICKS {
+            let _ = http_request("POST", "${ket_url}/train/tick", auth_headers, "{}", "", 60)
+            let (now, at) = read_main_ket(root, commit_sha, origin_is_github, artifacts_remote, artifacts_env, ket_url, auth_headers)
+            state = now
+            main = at
+            if state is .HasIt | .Moved { break }
+            tick += 1
+        }
+        // While main is behind, Ket may still move it, and needs the commit on GitHub for that.
+        if staged && state is .HasIt | .Moved {
+            let _ = run_quiet_env(landing, [("KET_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", ":${staged_ref}"], root)
+        }
+        if !(state is .Moved) { break }
+    }
+    let ms = ms_since(mut sent)
+    if !landing.json { write_stdout("  ket ${if state is .HasIt { "✓" } else { "✗" }} ${took_text(ms)}\n") }
+    match state {
+        .HasIt => ()
+        .Moved => {
+            let first = git_text(root, ["log", "-1", "--pretty=%h %s", main]).trim()
+            return landing.refuse(Refusal { next: i18n.t(locale, .CliLandNextMoved), ..refusal(EXIT_NOT_ON_MAIN, "main_moved", i18n.fmt(locale, .CliLandErrorMainMoved, [("commit", first)])) })
+        }
+        .Behind => return landing.refuse(Refusal { next: i18n.t(locale, .CliLandNextWaiting), ..refusal(EXIT_NOT_ON_MAIN, "not_on_main", i18n.t(locale, .CliLandErrorNotOnMain)) })
+        .Unread => return landing.refuse(Refusal { next: i18n.t(locale, .CliLandNextWaiting), ..refusal(EXIT_NOT_ON_MAIN, "main_unread", i18n.t(locale, .CliLandErrorMainUnread)) })
+    }
+    remove_quietly(merges_path(root))
+    remove_quietly(landing.log)
+    let sha = slice_str(commit_sha, 0, 9)
+    landing.tell("landed", i18n.plural(locale, .CliLandLanded, ahead_count, [("sha", sha), ("time", took_text(ms_since(mut landing.started)))]))
+    0
+}
+
+priv struct ConversationContext {
+    root: str
+    intent: str
+    base_sha: str
+    commit_sha: str
+    bundle_id: str
+}
+
+/// Sends the conversation behind the change. Where Ket keeps it, and the agent it was with, or Ket's refusal.
+fn send_conversation(args: [str], ctx: ConversationContext) -> Result<(str, str), Option<HttpAnswer>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bundle_agent = agent_name()
+    let ctx_argv: Vec<str> = [
+        "script/ket-context.ts",
+        "--root",
+        ctx.root.clone(),
+        "--base",
+        ctx.base_sha.clone(),
+        "--head",
+        ctx.commit_sha.clone(),
+        "--session-id",
+        ctx.bundle_id.clone(),
+        "--intent",
+        ctx.intent.clone(),
+    ]
+    if flag_value(args, "--transcript") is .Some(tp) {
+        ctx_argv.push("--transcript")
+        ctx_argv.push(tp)
+    }
+    let said: Option<(u8, str)> = if has_flag(args, "--no-chat") { .None } else { run_capture("bun", ctx_argv.view_of(), ctx.root) }
+    let ctx_payload = match said {
+        .Some((0, raw)) => {
+            let trimmed = raw.trim()
+            if trimmed.starts_with("{") {
+                if json_parse(trimmed) is .Some(parsed) {
+                    let detected_agent = json_text_at(parsed, ["agent"])
+                    if detected_agent.len() > 0 {
+                        bundle_agent = detected_agent
+                    }
+                }
+                trimmed
+            } else {
+                ""
+            }
+        }
+        _ => ""
+    }
+    if ctx_payload.len() == 0 {
+        let commit_ts = match run_capture("git", ["log", "-1", "--pretty=%aI"], ctx.root) {
+            .Some((0, s)) => s.trim()
+            _ => "1970-01-01T00:00:00Z"
+        }
+        let turn_json = json_obj([
+            ("id", json_str("t1")),
+            ("parentTurnId", "null"),
+            ("role", json_str("user")),
+            ("text", json_str(ctx.intent)),
+            ("ts", json_str(commit_ts)),
+        ])
+        ctx_payload = json_obj([
+            ("sessionId", json_str(ctx.bundle_id)),
+            ("agent", json_str("bwf-cli")),
+            ("intent", json_str(ctx.intent)),
+            ("turns", "[${turn_json}]"),
+            ("entityMap", "[]"),
+        ])
+    }
+    let gate_url = ket_gate_url(args)
+    let answer = http_request("POST", "${gate_url}/context", ket_gate_headers(gate_url), ctx_payload, "", 30)
+    let chat_ref = if answer is .Some(ans) && ans.status >= 200 && ans.status < 300 { json_field(ans.body, "chatRef") } else { "" }
+    if chat_ref.is_empty() { .Err(answer) } else { .Ok((chat_ref, bundle_agent)) }
+}
+
+fn json_field(body: str, name: str) -> str {
+    if json_parse(body) is .Some(parsed) { json_text_at(parsed, [name.clone()]) } else { "" }
+}
+
+/// Why Ket said no, in its own words when it gave some.
+fn gate_refusal(locale: i18n.Locale, answer: Option<HttpAnswer>) -> Refusal {
+    let ans = answer ?? return refusal(1, "ket_unreachable", i18n.t(locale, .CliLandErrorKetUnreachable))
+    let said = json_field(ans.body, "reason")
+    let error = json_field(ans.body, "error")
+    let why = if !said.is_empty() { said } else if !error.is_empty() { error } else { "HTTP ${ans.status}" }
+    Refusal { next: json_field(ans.body, "remediation"), ..refusal(1, "ket_refused", i18n.fmt(locale, .CliLandErrorKetRefused, [("reason", why)])) }
+}
+
+test "main_state_from_refs reads refs/heads/main without GitHub" {
+    let sha = "1111111111111111111111111111111111111111"
+    let other = "2222222222222222222222222222222222222222"
+    let has_body = "{\"refs\":[{\"ref_name\":\"refs/heads/shadow-main\",\"sha\":\"${other}\"},{\"ref_name\":\"refs/heads/main\",\"sha\":\"${sha}\"}]}"
+    let (s1, m1) = main_state_from_refs(has_body, sha)
+    assert s1 is .HasIt
+    std.test.assert_eq("matching main sha", m1, sha)
+
+    let behind_body = "{\"refs\":[{\"ref_name\":\"refs/heads/main\",\"sha\":\"${other}\"}]}"
+    let (s2, m2) = main_state_from_refs(behind_body, sha)
+    assert s2 is .Behind
+    std.test.assert_eq("other main sha", m2, other)
+
+    let (s3, m3) = main_state_from_refs("{\"refs\":[]}", sha)
+    assert s3 is .Unread
+    std.test.assert_eq("empty refs", m3, "")
+}

@@ -1,0 +1,700 @@
+/// Text with strong words, code and mentions in it. `ui` gives a text one font, so the lines are broken here.
+namespace seven
+
+@derive(Copy, Eq, Show)
+pub enum Mark { Plain, Strong, Code, Mention, Link, Formula }
+
+pub struct Span {
+    text: str
+    mark: Mark = .Plain
+    /// Only for a mention.
+    face: Option<Face> = .None
+    /// Entity icon for non-person mentions (ticket, channel, message, file, url).
+    icon: Option<Icon> = .None
+    /// Company or bundled domain logo for model/URL mentions.
+    logo: Option<Logo> = .None
+    /// Downloaded raster favicon image for URL pills.
+    favicon: Option<ui.ImageId> = .None
+    /// True when the favicon is dark-ink monochrome and needs a light plate in dark mode.
+    favicon_dark: bool = false
+    /// Optional subtle tint for entity pills.
+    hue: Option<Hue> = .None
+    /// A link in strong words.
+    heavy: bool = false
+    slanted: bool = false
+    struck: bool = false
+    /// Where a link or interactive entity pill leads, for the app that opens it.
+    url: str = ""
+    /// Only for a formula. Its text is the TeX.
+    formula: Option<Formula> = .None
+}
+
+pub fn plain(move text: str) -> Span { Span { text } }
+
+pub fn strong(move text: str) -> Span { Span { text, mark: .Strong } }
+
+pub fn code(move text: str) -> Span { Span { text, mark: .Code } }
+
+/// Someone, by name. It never breaks.
+pub fn mention(move text: str, face: Option<Face> = .None) -> Span { Span { text, mark: .Mention, face } }
+
+/// A rich inline entity or URL pill with icon, logo, or favicon.
+pub fn entity_pill(move text: str, move url: str = "", icon: Option<Icon> = .None, logo: Option<Logo> = .None, favicon: Option<ui.ImageId> = .None, favicon_dark: bool = false, hue: Option<Hue> = .None) -> Span {
+    Span { text, mark: .Mention, icon, logo, favicon, favicon_dark, hue, url }
+}
+
+/// Words that open something. Draw it with `linked_prose`.
+pub fn link_to(move text: str) -> Span { Span { text, mark: .Link } }
+
+/// Around code and mentions, on each side.
+priv const CODE_PAD: f32 = 4.0
+
+priv fn Span.has_visual(span: Span) -> bool { span.face is .Some(_) || span.logo is .Some(_) || span.favicon is .Some(_) || span.icon is .Some(_) }
+
+/// The room before and after the words of a span.
+priv fn Span.pads(span: Span) -> (f32, f32) {
+    match span.mark {
+        .Code => (CODE_PAD, CODE_PAD)
+        .Mention => (if span.has_visual() { 22.0 } else { CODE_PAD }, CODE_PAD)
+        .Plain | .Strong | .Link | .Formula => (0.0, 0.0)
+    }
+}
+
+/// Whether a word that is longer than the line breaks in the middle, or sticks out.
+@derive(Copy, Eq)
+enum Fit { Break, Whole }
+
+/// Some of the words of one span, on one line. `from` and `to` count bytes of its text, and `gap` is the space before it.
+/// `x` and `w` are close enough to break lines with. What is drawn follows what is before it.
+@derive(Copy)
+struct Piece { span: u64, from: u64, to: u64, gap: f32 = 0.0, x: f32 = 0.0, w: f32 }
+
+/// The font of a span, in text of `kind`.
+priv fn Span.font(span: Span, kind: Type) -> ui.Font {
+    let font = match span.mark {
+        .Code => return ui.Font { line_height: 16.0, trim_line_height: false, ..ui.Font.sized(0.9 * kind.font().size_pt, Type.Code.font().face) }
+        .Mention => match kind { .PhoneBody => Type.PhoneBodyStrong.font(), .Body => Type.BodyStrong.font(), _ => kind.stronger().font() }
+        .Strong => kind.stronger().font()
+        .Plain | .Link | .Formula => if span.heavy { kind.stronger().font() } else { kind.font() }
+    }
+    if span.slanted { slant(font) } else { font }
+}
+
+/// Text that breaks into lines at `width`. A line in a span breaks too, and a word breaks only when it is longer than a line.
+/// On a phone it is as large as `Look.kind` says.
+pub fn prose<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, spans: [Span], kind: Type, ink: ui.Color, width: f32) {
+    write_lines(mut v, look, on, key, spans, kind, ink, width) { _, _ => .None }
+}
+
+/// `prose` with links in it. `open` gets the place of the span that is pressed.
+pub fn linked_prose<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, spans: [Span], kind: Type, ink: ui.Color, width: f32, open: |u64| -> Msg) {
+    write_lines(mut v, look, on, key, spans, kind, ink, width) { at, _ => .Some(open(at)) }
+}
+
+/// `prose` whose text can be dragged to select and copied with Cmd/Ctrl+C via `CodeHands`.
+pub fn selectable_prose<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, spans: [Span], kind: Type, ink: ui.Color, width: f32, code: |move CodeAct| -> Msg) {
+    write_lines_selectable(mut v, look, on, key, spans, kind, ink, width, .Start, { _, _ => .None }, code)
+}
+
+/// True when the first strong directional character across `spans` is RTL (Hebrew/Arabic).
+priv fn is_rtl_paragraph(spans: [Span]) -> bool {
+    for span in spans {
+        if span.mark is .Code | .Formula { continue }
+        for c in span.text.chars() {
+            if (c >= '\u{0590}' && c <= '\u{08FF}') || (c >= '\u{FB1D}' && c <= '\u{FEFC}') { return true }
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '\u{00C0}' && c <= '\u{024F}') || (c >= '\u{0370}' && c <= '\u{052F}') { return false }
+        }
+    }
+    false
+}
+
+priv fn has_non_ascii(text: str) -> bool {
+    for b in std.bytes.of_str(text).view_of() { if b >= 128u8 { return true } }
+    false
+}
+
+/// `open` gets the place of a link and its address, and a link that it has no message for is only words. `side` is where a line lies that is shorter than `width`.
+fn write_lines<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, spans: [Span], kind: Type, ink: ui.Color, width: f32, side: Side = .Start, open: |u64, str| -> Option<Msg>) {
+    let shown = look.kind(kind)
+    let lines = break_lines(mut v, spans, shown, width)
+    let ltr = !is_rtl_paragraph(spans)
+    v.col(key, ui.Box { w: .Fixed(width) }) { v =>
+        draw_broken_lines(mut v, look, on, spans, lines, shown, ink, width, side, ltr, open)
+    }
+}
+
+@derive(Copy)
+priv struct ProseSeg { x0: f32, x1: f32, from: u64, to: u64, clickable: bool }
+
+priv struct ProseLineGeom { y0: f32, y1: f32, x_off: f32, segs: Vec<ProseSeg> }
+
+@derive(Copy)
+priv struct ProsePlace { line: u64, at: u64, until: f32 }
+
+/// `write_lines` with drag-to-select, double/triple-click, and Cmd/Ctrl+C wired through `look.hands`.
+fn write_lines_selectable<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, spans: [Span], kind: Type, ink: ui.Color, width: f32, side: Side, open: |u64, str| -> Option<Msg>, code: |move CodeAct| -> Msg) {
+    let shown = look.kind(kind)
+    let lines = break_lines(mut v, spans, shown, width)
+    let ltr = !is_rtl_paragraph(spans)
+    let hand = v.scope_id().child(key)
+    let mine: Option<ProsePick> = if look.hands.prose is .Some(pick) && pick.hand == hand { .Some(pick) } else { .None }
+    let full = ""
+    let span_starts: Vec<u64> = []
+    for span in spans {
+        span_starts.push(full.len())
+        full.push(span.text)
+    }
+    let geom: Vec<ProseLineGeom> = []
+    let y: f32 = 0.0
+    for i in 0..lines.len() {
+        let (over, under) = line_rest(spans, lines[i], shown, width)
+        let h = shown.line() + over + under
+        let end_x = line_end(lines[i])
+        let x_off: f32 = match side { .Start => 0.0, .Middle => std.f32.max(0.0, (width - end_x) / 2.0), .End => std.f32.max(0.0, width - end_x) }
+        let segs: Vec<ProseSeg> = []
+        for piece in lines[i] {
+            let span = spans[piece.span]
+            let clickable = (span.mark is .Link || (span.mark is .Code | .Mention && span.url.len() > 0)) && open(piece.span, span.url) is .Some(_)
+            let base = span_starts[piece.span]
+            segs.push(ProseSeg { x0: x_off + piece.x, x1: x_off + piece.x + piece.w, from: base + piece.from, to: base + piece.to, clickable })
+        }
+        geom.push(ProseLineGeom { y0: y, y1: y + h, x_off, segs })
+        y += h
+    }
+    // Only pre-measure exact character hit boundaries when this paragraph is hovered or selected.
+    let places: Vec<ProsePlace> = []
+    if full.len() > 0 && (mine is .Some(_) || look.hands.over == hand) {
+        for i in 0..lines.len() {
+            let x_off = geom[i].x_off
+            for piece in lines[i] {
+                let span = spans[piece.span]
+                let base = span_starts[piece.span]
+                let (lead, _) = span.pads()
+                let font = span.font(shown)
+                let start_x = x_off + piece.x
+                if span.mark is .Mention | .Formula {
+                    places.push(ProsePlace { line: i, at: base + piece.from, until: start_x + piece.w / 2.0 })
+                    continue
+                }
+                let at = piece.from
+                let prev_w: f32 = 0.0
+                while at < piece.to {
+                    let next = at + std.text.decode_char(span.text, at).len
+                    let next_w = v.measure_text(span.text[piece.from..next], font)
+                    places.push(ProsePlace { line: i, at: base + at, until: start_x + lead + (prev_w + next_w) / 2.0 })
+                    prev_w = next_w
+                    at = next
+                }
+            }
+            if lines[i].len() > 0 {
+                let last = lines[i][lines[i].len() - 1]
+                places.push(ProsePlace { line: i, at: span_starts[last.span] + last.to, until: std.f32.INFINITY })
+            }
+        }
+    }
+    // Compute selection highlight rectangles only for the single selected paragraph.
+    let highlights: Vec<ui.Rect> = []
+    if mine is .Some(pick) && full.len() > 0 {
+        let (sel_from, sel_to) = pick.ends(full)
+        if sel_from < sel_to {
+            for i in 0..lines.len() {
+                let line_g = geom[i]
+                let hi_a: f32 = std.f32.INFINITY
+                let hi_b: f32 = 0.0
+                for piece in lines[i] {
+                    let span = spans[piece.span]
+                    let base = span_starts[piece.span]
+                    let p_from = base + piece.from
+                    let p_to = base + piece.to
+                    if sel_to <= p_from || sel_from >= p_to { continue }
+                    let a = std.num.max(sel_from, p_from)
+                    let b = std.num.min(sel_to, p_to)
+                    let (lead, _) = span.pads()
+                    let font = span.font(shown)
+                    let start_x = line_g.x_off + piece.x
+                    let xa = if a == p_from || span.mark is .Mention | .Formula { start_x } else { start_x + lead + v.measure_text(span.text[piece.from..(a - base)], font) }
+                    let xb = if b == p_to || span.mark is .Mention | .Formula { start_x + piece.w } else { start_x + lead + v.measure_text(span.text[piece.from..(b - base)], font) }
+                    if xa < hi_a { hi_a = xa }
+                    if xb > hi_b { hi_b = xb }
+                }
+                if hi_b > hi_a {
+                    highlights.push(ui.Rect { x: hi_a, y: line_g.y0, w: hi_b - hi_a, h: line_g.y1 - line_g.y0 })
+                }
+            }
+        }
+    }
+    v.stack(key, ui.Box { w: .Fixed(width) }) { v =>
+        if highlights.len() > 0 {
+            let fill = look.picked()
+            v.stack("sel", ui.Box { h: .Fill }) { v =>
+                for rect in highlights {
+                    let _ = v.paint_rect(ui.PaintRect { at: rect, fill, radius: 2.0 })
+                }
+            }
+            v.decorative()
+        }
+        v.col("lines", ui.Box { w: .Fixed(width) }) { v =>
+            draw_broken_lines(mut v, look, on, spans, lines, shown, ink, width, side, ltr, open)
+        }
+    }
+    if full.len() == 0 || (look.live.keys && mine is .None) { return }
+    v.on_input { move e => prose_input(look, hand, mine, full, geom, places, move e, code) }
+}
+
+priv fn draw_broken_lines<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, spans: [Span], lines: [Vec<Piece>], shown: Type, ink: ui.Color, width: f32, side: Side, ltr: bool, open: |u64, str| -> Option<Msg>) {
+    for i in 0..lines.len() {
+        let (over, under) = line_rest(spans, lines[i], shown, width)
+        if lines[i].len() == 1 && side is .Start && over == 0.0 && under == 0.0 {
+            let piece = lines[i][0]
+            let span = spans[piece.span]
+            if span.mark is .Plain | .Strong && !span.struck && piece.gap == 0.0 && span.formula is .None {
+                let height = shown.line()
+                let font = span.font(shown)
+                v.text_box("${i}", span.text[piece.from..piece.to], .Hug, .Fixed(height), v.style(ui.Style { color: .Some(ink), font: ui.Font { line_height: height, ..font } }))
+                continue
+            }
+        }
+        let justify: ui.Justify = match side { .Start => .Start, .Middle => .Center, .End => .End }
+        v.row_ix(i, ui.Box { h: .Fixed(shown.line() + over + under), justify }) { v =>
+            for n in 0..lines[i].len() {
+                let piece = lines[i][n]
+                let span = spans[piece.span]
+                if span.formula is .Some(formula) {
+                    let size = formula.fit(shown.font().size_pt, width)
+                    v.row_at("piece", n, ui.Box { w: .Hug, pad: insets(piece.gap, over + shown.stand() - formula.up(size), 0.0, 0.0) }) { v => draw_formula(mut v, "formula", formula, size, ink) }
+                } else { write_piece(mut v, look, on, n, spans, piece, shown, ink, over, under, ltr, open(piece.span, span.url)) }
+            }
+        }
+    }
+}
+
+priv fn prose_line_at(geom: [ProseLineGeom], y: f32) -> u64 {
+    if geom.len() == 0 { return 0 }
+    if y < 0.0 { return 0 }
+    for i in 0..geom.len() {
+        if y < geom[i].y1 { return i }
+    }
+    geom.len() - 1
+}
+
+priv fn prose_over_clickable(geom: [ProseLineGeom], x: f32, y: f32) -> bool {
+    if geom.len() == 0 || y < 0.0 || y >= geom[geom.len() - 1].y1 { return false }
+    let li = prose_line_at(geom, y)
+    for seg in geom[li].segs {
+        if seg.clickable && x >= seg.x0 && x <= seg.x1 { return true }
+    }
+    false
+}
+
+priv fn prose_over_text(geom: [ProseLineGeom], x: f32, y: f32) -> bool {
+    if geom.len() == 0 || y < 0.0 || y >= geom[geom.len() - 1].y1 { return false }
+    let li = prose_line_at(geom, y)
+    let segs = geom[li].segs
+    segs.len() > 0 && x >= segs[0].x0 && x <= segs[segs.len() - 1].x1
+}
+
+priv fn prose_hit(full: str, geom: [ProseLineGeom], places: [ProsePlace], x: f32, y: f32) -> u64 {
+    if geom.len() == 0 || full.len() == 0 { return 0 }
+    let li = prose_line_at(geom, y)
+    if places.len() > 0 {
+        for p in places {
+            if p.line == li && x <= p.until { return p.at }
+        }
+    }
+    let segs = geom[li].segs
+    if segs.len() == 0 {
+        let j = li
+        while j > 0 {
+            j -= 1
+            if geom[j].segs.len() > 0 { return geom[j].segs[geom[j].segs.len() - 1].to }
+        }
+        return 0
+    }
+    for seg in segs {
+        if x <= seg.x0 { return seg.from }
+        if x <= seg.x1 {
+            let w = seg.x1 - seg.x0
+            if w <= 0.0 || seg.to <= seg.from { return seg.from }
+            let frac = std.f32.clamp((x - seg.x0) / w, 0.0, 1.0)
+            let est = seg.from + (frac * (seg.to - seg.from).to_f32()).to_u64()
+            return full.floor_char_boundary(std.num.min(est, seg.to))
+        }
+    }
+    segs[segs.len() - 1].to
+}
+
+priv fn prose_input<Msg>(look: Look, hand: ui.Id, mine: Option<ProsePick>, full: str, geom: [ProseLineGeom], places: [ProsePlace], move e: ui.InputEvent, code: |move CodeAct| -> Msg) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button: .Left, clicks } => {
+            if prose_over_clickable(geom, e.x, e.y) { return .Pass }
+            let at = prose_hit(full, geom, places, e.x, e.y)
+            let grain: CodeGrain = if clicks > 2 { .Line } else if clicks == 2 { .Word } else { .Letter }
+            if e.mods.shift && mine is .Some(pick) {
+                return .Send(code(CodeAct { block: hand, does: .ProsePick(ProsePick { to: at, held: true, ..pick }) }))
+            }
+            .Send(code(CodeAct { block: hand, does: .ProsePick(ProsePick { hand, grain, from: at, to: at }) }))
+        }
+        .Move => {
+            if mine is .Some(pick) && pick.held {
+                let at = prose_hit(full, geom, places, e.x, e.y)
+                return if at == pick.to { .Take } else { .Send(code(CodeAct { block: hand, does: .ProseReach(at) })) }
+            }
+            let on_text = !prose_over_clickable(geom, e.x, e.y) && prose_over_text(geom, e.x, e.y)
+            if on_text != (look.hands.over == hand) { .Send(code(CodeAct { block: hand, does: .Over(on_text) })) } else { .Pass }
+        }
+        .Leave => if look.hands.over == hand { .Send(code(CodeAct { block: hand, does: .Over(false) })) } else { .Pass }
+        .Up { .. } | .Cancel => if mine is .Some(_) { .Send(code(CodeAct { block: hand, does: .ProseRelease })) } else { .Pass }
+        .Key { key, .. } => {
+            let .Some(pick) = mine else { return .Pass }
+            if key is .Escape { return .Send(code(CodeAct { block: hand, does: .Drop })) }
+            if !(e.mods.cmd || e.mods.ctrl) { return .Pass }
+            match key {
+                // C
+                .Char { ch: 99 } => {
+                    let (a, b) = pick.ends(full)
+                    if b > a { .Send(code(CodeAct { block: hand, does: .Copy(full[a..b].clone()) })) } else { .Pass }
+                }
+                // A
+                .Char { ch: 97 } => .Send(code(CodeAct { block: hand, does: .ProsePick(ProsePick { hand, grain: .Letter, from: 0, to: full.len(), held: false }) }))
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+/// How much more room a line needs above and below it for the formulas in it.
+priv fn line_rest(spans: [Span], line: [Piece], kind: Type, width: f32) -> (f32, f32) {
+    let (over, under): (f32, f32) = (0.0, 0.0)
+    for piece in line {
+        let .Some(formula) = spans[piece.span].formula else { continue }
+        let size = formula.fit(kind.font().size_pt, width)
+        over = std.f32.max(over, std.f32.ceil(formula.up(size) - kind.stand()) + 1.0)
+        under = std.f32.max(under, std.f32.ceil(formula.down(size) - kind.line() + kind.stand()) + 1.0)
+    }
+    (over, under)
+}
+
+/// How high all the lines are together.
+fn height_of_lines(spans: [Span], lines: [Vec<Piece>], kind: Type, width: f32) -> f32 {
+    let all: f32 = 0.0
+    for line in lines {
+        let (over, under) = line_rest(spans, line, kind, width)
+        all += kind.line() + over + under
+    }
+    all
+}
+
+priv fn write_piece<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, n: u64, spans: [Span], piece: Piece, kind: Type, ink: ui.Color, over: f32, under: f32, ltr: bool, move open: Option<Msg>) {
+    let span = spans[piece.span]
+    let height = kind.line()
+    let font = span.font(kind)
+    let raw_text = span.text[piece.from..piece.to]
+    let text = if ltr && !(span.mark is .Code | .Mention | .Formula) && has_non_ascii(raw_text) { "\u{200E}${raw_text}" } else { raw_text.clone() }
+    v.stack_at("piece", n, ui.Box { w: .Hug, h: .Fill, pad: insets(piece.gap, over, 0.0, under) }) { v =>
+        v.row("words", ui.Box { w: .Hug, h: .Fill, align: .Center }) { v =>
+            if span.mark is .Code && span.url.len() > 0 && open is .Some(_) {
+                let blue = look.tone(.Blue)
+                press(mut v, look, "link", text, Press { fill: on.pressed, hover: look.tint(on, .Blue), radius: 4.0, ring: blue.mark }, .Hug, .Fixed(18.0), ui.Box { align: .Center, pad: sides(CODE_PAD, CODE_PAD) }, move open) { v, _ =>
+                    v.text_box("text", text, .Hug, .Fixed(16.0), v.style(ui.Style { color: .Some(blue.text), font }))
+                }
+            } else if span.mark is .Code {
+                let style = v.style(ui.Style { bg: .Some(on.pressed), radius: 4.0 })
+                v.row("code", ui.Box { style, ..tight(18.0, 0.0, sides(CODE_PAD, CODE_PAD)) }) { v =>
+                    v.text_box("text", text, .Hug, .Fixed(16.0), v.style(ui.Style { color: .Some(look.card.ink), font }))
+                }
+            } else if span.mark is .Mention {
+                let (lead, tail) = span.pads()
+                let pad_left = if span.has_visual() { 3.0 } else { lead }
+                let bg = if span.hue is .Some(h) { look.tint(on, h) } else { on.pressed }
+                let label_ink = if span.hue is .Some(h) { look.tone(h).text } else { on.ink }
+                if span.url.len() > 0 && open is .Some(_) {
+                    let ring = if span.hue is .Some(h) { look.tone(h).mark } else { on.ink }
+                    let hover = if span.hue is .Some(h) { look.tone(h).mark.with_alpha(0.18) } else { on.hover }
+                    press(mut v, look, "who", text, Press { fill: bg, hover, radius: 5.0, ring }, .Hug, .Fixed(20.0), ui.Box { gap: 4.0, align: .Center, pad: sides(pad_left, tail) }, move open) { v, _ =>
+                        mention_visual(mut v, look, on, span, label_ink)
+                        v.text_box("text", text, .Hug, .Fixed(20.0), v.style(ui.Style { color: .Some(label_ink), font: ui.Font { line_height: 20.0, ..font } }))
+                    }
+                } else {
+                    let style = v.style(ui.Style { bg: .Some(bg), radius: 5.0 })
+                    v.row("who", ui.Box { style, ..tight(20.0, 4.0, sides(pad_left, tail)) }) { v =>
+                        mention_visual(mut v, look, on, span, label_ink)
+                        v.text_box("text", text, .Hug, .Fixed(20.0), v.style(ui.Style { color: .Some(label_ink), font: ui.Font { line_height: 20.0, ..font } }))
+                    }
+                }
+            } else if span.mark is .Link && open is .Some(_) {
+                let blue = look.tone(.Blue).mark
+                press(mut v, look, "link", text, Press { radius: 4.0, ring: blue }, .Hug, .Fixed(height), ui.Box {}, move open) { v, hovered =>
+                    v.stack("in", ui.Box { w: .Hug, h: .Fill }) { v =>
+                        v.text_box("text", text, .Hug, .Fixed(height), v.style(ui.Style { color: .Some(blue), font: ui.Font { line_height: height, ..font } }))
+                        v.col("under", ui.Box { h: .Fill, justify: .End, pad: insets(0.0, 0.0, 0.0, 2.0) }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(if hovered { blue } else { on.strong_line }) }), h: .Fixed(1.0) }) }
+                    }
+                }
+            } else {
+                v.text_box("text", text, .Hug, .Fixed(height), v.style(ui.Style { color: .Some(ink), font: ui.Font { line_height: height, ..font } }))
+            }
+        }
+        if span.struck {
+            // The middle of small letters is a little below the middle of the line.
+            v.row("strike", ui.Box { h: .Fill, align: .Center, pad: insets(0.0, 2.0, 0.0, 0.0) }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(ink) }), h: .Fixed(1.0) }) }
+        }
+    }
+}
+
+priv fn mention_visual<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, span: Span, ink: ui.Color) {
+    if span.face is .Some(face) {
+        avatar(mut v, look, on, "face", face, 16.0)
+    } else if span.logo is .Some(own) {
+        logo_image(mut v, look, own, 14.0)
+    } else if span.favicon is .Some(img) {
+        favicon_box(mut v, look, "fav", img, span.favicon_dark, 14.0)
+    } else if span.icon is .Some(which) {
+        icon(mut v, "icon", which, if span.hue is .Some(h) { look.tone(h).mark } else { ink }, 14.0)
+    }
+}
+
+/// Renders a raster favicon with an automatic light backing plate in dark mode when the icon is dark-ink.
+pub fn favicon_box<Msg>(mut v: ui.View<Msg>, look: Look, key: str, img: ui.ImageId, dark_ink: bool, size: f32 = 14.0) {
+    let needs_plate = look.dark && dark_ink
+    let box_size = if needs_plate { size + 2.0 } else { size }
+    let plate = if needs_plate { ui.Style { bg: .Some(ui.Color { r: 0.93, g: 0.93, b: 0.95, a: 1.0 }), radius: 4.0, clip_children: true } } else { ui.Style { radius: 3.0, clip_children: true } }
+    v.row(key, ui.Box { style: v.style(plate), w: .Fixed(box_size), h: .Fixed(box_size), align: .Center, justify: .Center }) { v =>
+        v.image("img", ui.Size { w: size, h: size }, img)
+    }
+}
+
+/// A piece together with its unpadded `f64` advance so long words wrap without quadratic re-measurement or drift.
+@derive(Copy)
+priv struct WordPart { piece: Piece, inner: f64 }
+
+/// Where each piece goes. Words that follow each other in a span and on a line are one piece.
+fn break_lines<Msg>(mut v: ui.View<Msg>, spans: [Span], kind: Type, width: f32, fit: Fit = .Break) -> Vec<Vec<Piece>> {
+    let flow = Flow { width, fit }
+    // The pieces of the word that is being read. Spans that touch, such as code and the dot after it, are one word.
+    let word: Vec<WordPart> = []
+    // The space before that word. It goes when the word starts a new line.
+    let gap: f32 = 0.0
+    for s in 0..spans.len() {
+        let span = spans[s]
+        let font = span.font(kind)
+        let (lead, tail) = span.pads()
+        let pad: f64 = (lead + tail).to_f64()
+        let whole = span.mark is .Mention | .Formula
+        let space = v.measure_text("a a", font) - v.measure_text("aa", font)
+        let ascii: Vec<f32> = if span.text.len() >= 16 { Vec.filled(128, -1.0) } else { [] }
+        let at = 0u64
+        while at < span.text.len() {
+            let c = span.text.byte(at)
+            if !whole && (c == '\n' || c == ' ') {
+                flow.place(mut v, spans, kind, std.mem.replace(mut word, []), gap)
+                gap = if c == ' ' { space } else { 0.0 }
+                if c == '\n' { flow.turn() }
+                at += 1
+                continue
+            }
+            let end = at
+            while end < span.text.len() && (whole || (span.text.byte(end) != ' ' && span.text.byte(end) != '\n')) { end += 1 }
+            let inner: f64 = if span.formula is .Some(formula) { formula.wide(formula.fit(kind.font().size_pt, width)).to_f64() } else { letters_width(mut v, span.text[at..end], font, mut ascii.items.slice_mut(0, ascii.len())) }
+            word.push(WordPart { piece: Piece { span: s, from: at, to: end, w: (inner + pad).to_f32() }, inner })
+            at = end
+        }
+    }
+    flow.place(mut v, spans, kind, move word, gap)
+    if flow.line.len() > 0 { flow.turn() }
+    flow.lines
+}
+
+/// Where the last piece of a line ends.
+fn line_end(line: [Piece]) -> f32 { if line.len() > 0 { line[line.len() - 1].x + line[line.len() - 1].w } else { 0.0 } }
+
+/// Lines while they are filled.
+priv struct Flow { width: f32, fit: Fit, lines: Vec<Vec<Piece>> = [], line: Vec<Piece> = [], x: f32 = 0.0 }
+
+priv fn Flow.turn(mut f: Flow) {
+    f.lines.push(std.mem.replace(mut f.line, []))
+    f.x = 0.0
+}
+
+/// How much of a line is left after `gap`.
+priv fn Flow.room(f: Flow, gap: f32) -> f32 { f.width - f.x - gap }
+
+priv fn Flow.place<Msg>(mut f: Flow, mut v: ui.View<Msg>, spans: [Span], kind: Type, move word: Vec<WordPart>, move gap: f32) {
+    let total: f64 = 0.0
+    for part in word { total += part.piece.w.to_f64() }
+    if f.x > 0.0 && total > f.room(gap).to_f64() {
+        f.turn()
+        gap = 0.0
+    }
+    for part in word {
+        let span = spans[part.piece.span]
+        let (lead, tail) = span.pads()
+        let pad: f64 = (lead + tail).to_f64()
+        let breakable = f.fit is .Break && !(span.mark is .Mention | .Formula)
+        let rest = part.piece
+        let rem_inner = part.inner
+        let ascii: Vec<f32> = if breakable && rest.to - rest.from >= 16 && rest.w > f.room(gap) { Vec.filled(128, -1.0) } else { [] }
+        let font = span.font(kind)
+        while breakable {
+            let room = f.room(gap)
+            let est_fits = rest.w <= room
+            let near_edge = f.x + gap + rest.w > f.width * 0.80
+            if est_fits && !near_edge { break }
+            if est_fits {
+                let n = f.line.len()
+                let merged = n > 0 && f.line[n - 1].span == rest.span
+                let check_from = if merged { f.line[n - 1].from } else { rest.from }
+                if rest.to - check_from > 4096 { break }
+                let actual = v.measure_text(span.text[check_from..rest.to], font) + lead + tail
+                let base_x = if merged { f.line[n - 1].x } else { f.x + gap }
+                if base_x + actual <= f.width { break }
+                if f.x > 0.0 {
+                    f.turn()
+                    gap = 0.0
+                    continue
+                }
+            }
+            // The next line has room for all of it, or this one has none left.
+            if f.x > 0.0 && rest.w <= f.width {
+                f.turn()
+                gap = 0.0
+                continue
+            }
+            let (raw_cut, cut_inner) = fit_prefix(mut v, span.text, rest.from, rest.to, pad, font, room, mut ascii.items.slice_mut(0, ascii.len()))
+            if raw_cut == rest.from && f.x > 0.0 {
+                f.turn()
+                gap = 0.0
+                continue
+            }
+            let min_cut = rest.from + first_char(span.text[rest.from..rest.to])
+            let seed_cut = if raw_cut > rest.from { raw_cut } else { min_cut }
+            let cut = shrink_to_fit(mut v, span.text, rest.from, seed_cut, min_cut, room, font, lead + tail)
+            if cut >= rest.to { break }
+            let piece_w = if cut == raw_cut && raw_cut > rest.from {
+                (cut_inner + pad).to_f32()
+            } else {
+                v.measure_text(span.text[rest.from..cut], font) + lead + tail
+            }
+            f.put(spans, Piece { to: cut, w: piece_w, ..rest }, gap)
+            f.turn()
+            gap = 0.0
+            let used_inner = if cut == raw_cut && raw_cut > rest.from { cut_inner } else { std.f64.max(0.0, piece_w.to_f64() - pad) }
+            rem_inner = std.f64.max(0.0, rem_inner - used_inner)
+            rest = Piece { from: cut, w: (rem_inner + pad).to_f32(), ..rest }
+        }
+        f.put(spans, rest, gap)
+        gap = 0.0
+    }
+}
+
+/// Shrinks a candidate line break until the host-shaped width fits `room - pads`, keeping at least one character.
+priv fn shrink_to_fit<Msg>(mut v: ui.View<Msg>, text: str, from: u64, raw_cut: u64, min_cut: u64, room: f32, font: ui.Font, pads: f32) -> u64 {
+    let cut = raw_cut
+    let avail = room - pads
+    if cut <= min_cut || avail <= 0.0 { return cut }
+    for _ in 0..8 {
+        if cut <= min_cut { break }
+        let slice = text[from..cut]
+        if slice.len() > 4096 { break }
+        let measured = v.measure_text(slice, font)
+        if measured <= avail || measured <= 0.0 { break }
+        let est = (slice.len().to_f32() * avail / measured).to_u64()
+        let next_len = std.num.min(est, slice.len() - 1)
+        let next_cut = from + slice.floor_char_boundary(next_len)
+        if next_cut <= min_cut { return min_cut }
+        cut = next_cut
+    }
+    cut
+}
+
+priv fn Flow.put(mut f: Flow, spans: [Span], piece: Piece, gap: f32) {
+    let n = f.line.len()
+    if n > 0 && f.line[n - 1].span == piece.span {
+        // The room around the words is there already.
+        let (lead, tail) = spans[piece.span].pads()
+        f.line[n - 1].to = piece.to
+        f.line[n - 1].w += gap + piece.w - lead - tail
+    } else { f.line.push(Piece { gap, x: f.x + gap, ..piece }) }
+    f.x = line_end(f.line)
+}
+
+priv fn char_width<Msg>(mut v: ui.View<Msg>, text: str, at: u64, next: u64, font: ui.Font, mut ascii: [f32]) -> f32 {
+    if next == at + 1 && ascii.len() == 128 {
+        let b = text.byte(at).to_u64()
+        if b < 128 {
+            let cached = ascii[b]
+            if cached >= 0.0 { return cached }
+            let w = v.measure_text(text[at..next], font)
+            ascii[b] = w
+            return w
+        }
+    }
+    v.measure_text(text[at..next], font)
+}
+
+/// `ui` remembers only 1024 texts that it measured, and guesses the width of all others. A long talk has more words than that,
+/// but few letters.
+priv fn letters_width<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, mut ascii: [f32]) -> f64 {
+    let (wide, at): (f64, u64) = (0.0, 0)
+    while at < text.len() {
+        let next = at + first_char(text[at..])
+        wide += char_width(mut v, text, at, next, font, mut ascii).to_f64()
+        at = next
+    }
+    wide
+}
+
+/// How far into `text[from..to]` fits in `room`, returning `(end_byte, inner_width)`.
+/// Breaks after a slash if one sits in the last third of the fitted prefix.
+priv fn fit_prefix<Msg>(mut v: ui.View<Msg>, text: str, from: u64, to: u64, pad: f64, font: ui.Font, room: f32, mut ascii: [f32]) -> (u64, f64) {
+    let limit = room.to_f64()
+    let (at, wide): (u64, f64) = (from, 0.0)
+    let (slash_at, slash_w): (u64, f64) = (from, 0.0)
+    while at < to {
+        let next = at + first_char(text[at..to])
+        let cw = char_width(mut v, text, at, next, font, mut ascii).to_f64()
+        if pad + wide + cw > limit { break }
+        wide += cw
+        at = next
+        if text.byte(at - 1) == '/' {
+            slash_at = at
+            slash_w = wide
+        }
+    }
+    if at == to { return (at, wide) }
+    if slash_at > from && (slash_at - from) * 3 >= (at - from) * 2 { (slash_at, slash_w) } else { (at, wide) }
+}
+
+priv fn first_char(text: str) -> u64 {
+    if text.len() == 0 { return 0 }
+    let b = text.byte(0)
+    if b < 128u8 { return 1 }
+    let end = if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+    if end <= text.len() && text.floor_char_boundary(end) == end { return end }
+    let scan = 1u64
+    while scan < text.len() && text.floor_char_boundary(scan) != scan { scan += 1 }
+    std.num.min<u64>(scan, text.len())
+}
+
+/// Points below each other, each with a dot in front of its first line. `width` is for the dot too.
+pub fn bullets<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, points: [Vec<Span>], kind: Type, ink: ui.Color, width: f32) {
+    v.col(key, ui.Box {}) { v =>
+        for i in 0..points.len() {
+            v.row_ix(i, ui.Box { gap: 11.0, pad: sides(4.0, 0.0) }) { v =>
+                v.row("mark", tight(look.fit(22.0, 24.0), 0.0)) { v => disc(mut v, "dot", ink, 5.0) }
+                prose(mut v, look, on, "text", points[i], kind, ink, width - 20.0)
+            }
+        }
+    }
+}
+
+/// One line with strong words in it: what stands out is `on.ink` and the rest is `on.second`. The last span is cut when there is no room.
+fn phrase<Msg>(mut v: ui.View<Msg>, on: Ground, key: str, spans: [Span]) {
+    v.row(key, ui.Box { h: .Fixed(20.0), gap: 3.5 }) { v =>
+        for i in 0..spans.len() {
+            let (kind, ink): (Type, ui.Color) = if spans[i].mark is .Strong { (.BodyStrong, on.ink) } else { (.Body, on.second) }
+            v.row_ix(i, ui.Box { w: if i + 1 == spans.len() { .Fill } else { .Hug } }) { v =>
+                if i + 1 == spans.len() { cut_words(mut v, "text", spans[i].text, kind, ink) } else { words(mut v, "text", spans[i].text, kind, ink) }
+            }
+        }
+    }
+}

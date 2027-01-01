@@ -1,0 +1,114 @@
+namespace seven
+
+priv fn five() -> Panes { Panes.new(["a", "b", "c", "d", "e"], []) }
+
+test "the side takes what the main pane leaves, and both share a page that is too narrow" {
+    let wide = main_span(1200.0, .None)
+    assert wide.now == 600.0
+    assert main_span(1200.0, .Some(100.0)).now == 400.0
+    assert main_span(1200.0, .Some(5000.0)).now == 1200.0 - EDGE - 360.0
+    let narrow = main_span(401.0, .Some(600.0))
+    assert narrow.now > 0.0 && narrow.now < 400.0 && narrow.least == narrow.most
+    let at = pane_plan(PaneSizes { bottom: .Some(9000.0) }, 1200.0, 800.0, 1.0, true, 1.0)
+    assert at.main.w + EDGE + at.side.w == 1200.0
+    assert at.side.h + EDGE + at.split.h == at.main.h
+    assert at.bottom.h == 560.0 && at.main.h + EDGE + at.bottom.h == 800.0
+    let shut = pane_plan(PaneSizes {}, 1200.0, 800.0, 0.0, false, 0.0)
+    assert shut.main.w == 1200.0 && shut.main.h == 800.0 && shut.side.w == 0.0
+}
+
+test "Escape puts an edge back, and the rest of that drag does nothing" {
+    let p = five()
+    let _ = p.take(.Size { edge: .Main, size: 500.0 })
+    let _ = p.take(.Grab { edge: .Main, size: 500.0 })
+    let _ = p.take(.Pull { edge: .Main, size: 620.0 })
+    assert p.kept.sizes.main == .Some(620.0)
+    let _ = p.take(.Undo)
+    let _ = p.take(.Pull { edge: .Main, size: 700.0 })
+    let _ = p.take(.Release)
+    assert p.kept.sizes.main == .Some(500.0) && p.hand == .Empty
+    let _ = p.take(.Even(.Main))
+    assert p.kept.sizes.main is .None
+}
+
+test "after the tab that shows, the next one shows, or the one before at the end" {
+    let p = five()
+    let _ = p.take(.Pick { key: "b" })
+    let _ = p.take(.Close { key: "b" })
+    assert p.shown(.Side) == "c"
+    let _ = p.take(.Close { key: "a" })
+    assert p.shown(.Side) == "c"
+    let _ = p.take(.Pick { key: "e" })
+    let _ = p.take(.Close { key: "e" })
+    assert p.shown(.Side) == "d"
+    let _ = p.take(.Reopen)
+    assert p.shown(.Side) == "e" && p.keys(.Side) == ["c", "d", "e"]
+}
+
+test "the side closes with its last tab" {
+    let p = Panes.new(["a"], [])
+    let _ = p.take(.CloseShown)
+    assert !p.is_open(.Side)
+    let _ = p.take(.ToggleSide)
+    assert p.is_open(.Side) && p.shows(NEW_TAB)
+    p.open("b")
+    assert p.keys(.Side) == ["b"]
+}
+
+test "panes with only fixed tabs open no others, and an empty tab from before is gone" {
+    let kept = PanesKept { tabs: [PaneTab { key: NEW_TAB, pane: .Bottom }, PaneTab { key: "board", pane: .Split }], side_open: true, bottom_open: true, bottom: NEW_TAB, split: "board" }
+    let p = Panes.restore(move kept, { key => key == "a" || key == "b" }, ["a", "b"], false)
+    let _ = p.take(.Add(.Side))
+    let _ = p.take(.ToggleBottom)
+    assert p.keys(.Side) == ["a", "b"] && !p.is_open(.Split) && !p.is_open(.Bottom)
+    let _ = p.take(.ToggleSide)
+    assert !p.is_open(.Side)
+}
+
+test "a tab moves before another one, and to other panes" {
+    let p = five()
+    p.move_to("e", Drop { pane: .Side, before: .Some("b") })
+    assert p.keys(.Side) == ["a", "e", "b", "c", "d"] && p.shown(.Side) == "e"
+    p.move_to("e", Drop { pane: .Split })
+    assert p.is_open(.Split) && p.shown(.Side) == "a"
+    p.move_to("a", Drop { pane: .Bottom })
+    assert p.is_open(.Bottom) && p.keys(.Bottom) == ["a"]
+    p.move_to("a", Drop { pane: .Split, before: .Some("e") })
+    assert !p.is_open(.Bottom) && p.keys(.Split) == ["a", "e"]
+}
+
+test "the lower half moves up when nothing is left above it" {
+    let p = Panes.new(["a", "b"], [])
+    p.move_to("b", Drop { pane: .Split })
+    let _ = p.take(.Close { key: "a" })
+    assert p.keys(.Side) == ["b"] && !p.is_open(.Split) && p.is_open(.Side)
+}
+
+test "what was written down comes back without the tabs that are gone" {
+    let p = five()
+    p.move_to("c", Drop { pane: .Bottom })
+    let _ = p.take(.Size { edge: .Bottom, size: 200.0 })
+    let text = std.json.encode(p.kept)
+    let again = Panes.restore(std.json.decode<PanesKept>(text)?, { _ => true }, [])
+    assert again.kept == p.kept
+    let fewer = Panes.restore(std.json.decode<PanesKept>(text)?, { key => key != "c" }, [])
+    assert !fewer.is_open(.Bottom) && fewer.keys(.Side) == ["a", "b", "d", "e"]
+}
+
+test "the wide tabs get narrower first, down to a least width" {
+    assert tab_most([80.0, 200.0, 200.0], 388.0) == 150.0
+    assert tab_most([80.0, 90.0], 500.0) >= 90.0
+    assert tab_most([200.0, 200.0, 200.0], 100.0) == 136.0
+}
+
+test "a fixed tab stays first at the side, whatever is done with it or was written down" {
+    let p = Panes.new(["x"], ["a", "b"])
+    let _ = p.take(.Close { key: "a" })
+    let _ = p.take(.CloseShown)
+    p.move_to("b", Drop { pane: .Bottom })
+    p.move_to("x", Drop { pane: .Side, before: .Some("a") })
+    assert p.keys(.Side) == ["a", "b", "x"] && !p.is_open(.Bottom)
+    let kept = PanesKept { tabs: [PaneTab { key: "x", pane: .Side }, PaneTab { key: "b", pane: .Bottom }], side: "x", side_open: true }
+    let again = Panes.restore(move kept, { _ => true }, ["a", "b"])
+    assert again.keys(.Side) == ["a", "b", "x"] && again.shown(.Side) == "x"
+}

@@ -1,0 +1,292 @@
+namespace voice_gateway.ai_bridge
+
+// ============================================================================
+// HTTP Control & Observability Admin Loop (--admin-port)
+// ============================================================================
+
+priv fn parse_query_param(path: str, key: str) -> str {
+    let q_idx = try {
+        path.find("?")?
+    } catch {
+        std.NotFound { .. } => return ""
+    }
+    let query = path[(q_idx + 1u64)..path.len()].clone()
+    let prefix = "$key="
+    for part in query.split("&") {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_bool_param(val: str, fallback: bool) -> bool {
+    if val == "true" || val == "1" || val == "yes" {
+        return true
+    }
+    if val == "false" || val == "0" || val == "no" {
+        return false
+    }
+    fallback
+}
+
+priv struct BridgeSharedView {
+    metrics: AiBridgeMetrics
+    events_json: str
+    speakers_json: str
+    tools_json: str
+}
+
+priv fn encode_raw_json_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("[")
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str(items[i])
+    }
+    out.push_str("]")
+    let vec = std.bytes.Bytes.into_vec(move out)
+    try {
+        std.text.from_utf8(vec)?
+    } catch {
+        std.Malformed { .. } => "[]"
+    }
+}
+
+priv fn run_admin_http_server(
+    host: str,
+    admin_port: u16,
+    view_shared: std.sync.Shared<std.sync.Mutex<BridgeSharedView>>,
+    cmd_inbox: std.sync.Shared<std.sync.Mutex<Vec<ControlCmd>>>,
+    shutdown: std.tasks.CancelSource,
+)
+needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    let ip = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        std.Malformed { .. } => return
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: admin_port }
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 128i32,
+            },
+        )?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+    }
+
+    let _ = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let _ = try {
+        std.sys.Poll.register(
+            mut poller,
+            listener.borrow().raw_fd(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let tok = shutdown.token()
+    let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+
+    while !tok.is_cancelled() {
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(10000000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if tok.is_cancelled() {
+            break
+        }
+        loop {
+            let client_res: Result<std.os.Fd, std.sys.IoKind> = try {
+                Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { kind, .. } => Result.Err(kind)
+            }
+            let .Ok(client_fd) = move client_res else {
+                break
+            }
+            req_buf.clear()
+            let _ = try {
+                std.sys.Net.set_nonblocking(client_fd, false)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = try {
+                std.sys.Net.recv_upto(client_fd, mut req_buf, 2048u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            let head_opt: Option<voice_gateway.transport.HttpHead> = try {
+                let s = std.text.from_utf8_slice(req_buf.view_of())?
+                voice_gateway.transport.parse_http_head(s)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            let resp = match head_opt {
+                .Some(head) => {
+                    if head.path == "/health" {
+                        let health_json = std.sync.Shared.with_mutex<BridgeSharedView, str>(view_shared, |mut cur: BridgeSharedView| {
+                            let nid = cur.metrics.node_id.clone()
+                            let aid = cur.metrics.ai_id.clone()
+                            let ssrc = cur.metrics.ai_ssrc
+                            let sb = cur.metrics.stun_bound
+                            let bc = cur.metrics.backend_connected
+                            let shm = cur.metrics.shm_enabled
+                            let vad_ok = cur.metrics.vad_model_loaded
+                            let st_ok = cur.metrics.smart_turn_model_loaded
+                            "{\"ok\":true,\"node_id\":\"$nid\",\"ai_id\":\"$aid\",\"ai_ssrc\":$ssrc,\"stun_bound\":$sb,\"backend_connected\":$bc,\"shm_enabled\":$shm,\"vad_model_loaded\":$vad_ok,\"smart_turn_model_loaded\":$st_ok}"
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", health_json)
+                    } else if head.path == "/metrics" {
+                        let body = std.sync.Shared.with_mutex<BridgeSharedView, str>(view_shared, |mut cur: BridgeSharedView| {
+                            std.json.encode<AiBridgeMetrics>(cur.metrics)
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", body)
+                    } else if head.path == "/events" {
+                        let body = std.sync.Shared.with_mutex<BridgeSharedView, str>(view_shared, |mut cur: BridgeSharedView| {
+                            cur.events_json.clone()
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", body)
+                    } else if head.path == "/speakers" {
+                        let body = std.sync.Shared.with_mutex<BridgeSharedView, str>(view_shared, |mut cur: BridgeSharedView| {
+                            cur.speakers_json.clone()
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", body)
+                    } else if head.path == "/tools" {
+                        let body = std.sync.Shared.with_mutex<BridgeSharedView, str>(view_shared, |mut cur: BridgeSharedView| {
+                            cur.tools_json.clone()
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", body)
+                    } else if head.path.starts_with("/control/address") {
+                        let addressed = parse_bool_param(parse_query_param(head.path, "addressed"), true)
+                        let ssrc_str = parse_query_param(head.path, "speaker_ssrc")
+                        if !ssrc_str.is_empty() {
+                            match parse_u64_strict(ssrc_str) {
+                                .Some(ssrc_u64) => {
+                                    std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                                        cmds.push(ControlCmd.SetSpeakerAddressed {
+                                            speaker_ssrc: ssrc_u64.to_u32(),
+                                            addressed,
+                                        })
+                                    })
+                                    voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true}")
+                                },
+                                .None => {
+                                    voice_gateway.transport.encode_http_json_response(400u16, "Bad Request", "{\"error\":\"invalid_ssrc\"}")
+                                },
+                            }
+                        } else {
+                            std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                                cmds.push(ControlCmd.SetChannelAddressed { addressed })
+                            })
+                            voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true}")
+                        }
+                    } else if head.path.starts_with("/control/push-to-address") {
+                        let active = parse_bool_param(parse_query_param(head.path, "active"), true)
+                        let ssrc_str = parse_query_param(head.path, "speaker_ssrc")
+                        let speaker_ssrc = match parse_u64_strict(ssrc_str) {
+                            .Some(v) => v.to_u32(),
+                            .None => 0u32,
+                        }
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.SetPushToAddress { speaker_ssrc, active })
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true,\"active\":$active}")
+                    } else if head.path.starts_with("/control/invite") {
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.InviteAi)
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true,\"invited\":true}")
+                    } else if head.path.starts_with("/control/dismiss") {
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.DismissAi)
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true,\"invited\":false}")
+                    } else if head.path.starts_with("/control/tool-start") {
+                        let call_id = parse_u64_strict(parse_query_param(head.path, "call_id")) ?? 0u64
+                        let name_raw = parse_query_param(head.path, "name")
+                        let tool_name = if name_raw.is_empty() { "tool" } else { name_raw }
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.RegisterTool { call_id, tool_name })
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true}")
+                    } else if head.path.starts_with("/control/tool-result") {
+                        let call_id = parse_u64_strict(parse_query_param(head.path, "call_id")) ?? 0u64
+                        let epoch = parse_u64_strict(parse_query_param(head.path, "turn_epoch")) ?? 0u64
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.CommitTool { call_id, turn_epoch: epoch })
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true}")
+                    } else if head.path.starts_with("/control/end-turn") {
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.EndTurn)
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true}")
+                    } else if head.path.starts_with("/control/mute") {
+                        let muted = parse_bool_param(parse_query_param(head.path, "muted"), true)
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.SetMute { muted })
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true,\"muted\":$muted}")
+                    } else if head.path.starts_with("/control/deafen") {
+                        let deafened = parse_bool_param(parse_query_param(head.path, "deafened"), true)
+                        std.sync.Shared.with_mutex<Vec<ControlCmd>, ()>(cmd_inbox, |mut cmds: Vec<ControlCmd>| {
+                            cmds.push(ControlCmd.SetDeafen { deafened })
+                        })
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"ok\":true,\"deafened\":$deafened}")
+                    } else if head.path.starts_with("/admin/shutdown") {
+                        shutdown.cancel()
+                        voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"shutting_down\":true}")
+                    } else {
+                        voice_gateway.transport.encode_http_json_response(404u16, "Not Found", "{\"error\":\"not_found\"}")
+                    }
+                },
+                .None => {
+                    voice_gateway.transport.encode_http_json_response(400u16, "Bad Request", "{\"error\":\"bad_request\"}")
+                },
+            }
+            let _ = try {
+                std.sys.Net.send(client_fd, resp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.Net.close_quiet(move client_fd)
+        }
+    }
+
+    let _ = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

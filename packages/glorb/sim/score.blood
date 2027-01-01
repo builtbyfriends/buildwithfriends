@@ -1,0 +1,205 @@
+namespace glorb.sim
+
+/// What a character is doing. The first five and the last three are activities
+/// it can hold for as long as it likes, the rest are reactions that play once.
+/// The last three are Glorb's own: a hand up for you, a star and a sleeping moon.
+@derive(Copy, Eq)
+pub enum Cue {
+    Ready, Listening, Thinking, Working, Waiting,
+    Joy, Sad, Frustrated, Curious, Startled, Drowsy, Love, HighFive, Pearl,
+    NeedsYou, Done, Asleep,
+}
+
+/// The resting pool passes through these in turn.
+@derive(Copy, Eq)
+pub enum Mood { Flow, Curious, Drowsy, Startled }
+
+/// How many blobs of glass a take can place, and how many numbers each needs:
+/// x, y, width, height, depth, shear and softness.
+pub const PARTS: u64 = 19
+pub const FIELDS: u64 = 7
+
+/// One continuously moving pool. A take specifies where the glass wants to go.
+/// Each section carries its own momentum, even when the performance changes.
+pub struct Score {
+    values: [f64; 133] = [0.0; 133],
+    /// x, y, tilt, open, smile, brow, look x, look y, flash, heat, then the lid's
+    /// slope, offset, level and curve, then how hard to stare and at which bead.
+    gaze: [f64; 16] = [0.0; 16],
+    spans: [f64; 5] = [0.0; 5],
+    current: [f64; 6] = [0.0; 6],
+    undertow: [f64; 6] = [0.0; 6],
+}
+
+pub const DURATION: f64 = 7.5
+pub const PI: f64 = 3.141592653589793
+pub const TAU: f64 = 6.283185307179586
+
+// Shared by every actor. Only the moving spans are local.
+const ROOTS: [f64; 4] = [-0.283, -0.088, 0.11, 0.289]
+const FINGERS: [f64; 4] = [0.497, 0.531, 0.492, 0.392]
+const SLANTS: [f64; 4] = [-0.233, -0.064, 0.141, 0.423]
+const CURRENTS: [u64; 3] = [14, 16, 17]
+const DELAY: [f64; 4] = [0.0, 0.009, 0.022, 0.056]
+const ENDS: [u64; 5] = [7, 8, 9, 10, 14]
+const FLICKS: [u64; 7] = [7, 8, 9, 10, 14, 16, 17]
+const MOON_ARC: [u64; 15] = [9, 8, 7, 6, 5, 4, 1, 0, 2, 3, 10, 13, 14, 16, 17]
+const WAVE_TIPS: [u64; 8] = [8, 9, 10, 13, 14, 15, 16, 17]
+const GEARS: [u64; 14] = [4, 5, 6, 7, 8, 9, 13, 15, 14, 16, 10, 17, 2, 3]
+const QUESTION: [[f64; 3]; 11] = [
+    [0.009, 0.101, 0.098],
+    [0.041, 0.208, 0.098],
+    [0.161, 0.263, 0.102],
+    [0.277, 0.343, 0.114],
+    [0.327, 0.459, 0.116],
+    [0.278, 0.565, 0.122],
+    [0.151, 0.649, 0.126],
+    [0.002, 0.676, 0.129],
+    [-0.149, 0.646, 0.124],
+    [-0.283, 0.571, 0.117],
+    [-0.348, 0.437, 0.122],
+]
+
+/// A hot fold travels up the right flank, breaks away and cools. Each row is a
+/// time, a place, a size and a strain.
+const TRACK: [[f64; 5]; 13] = [
+    [0.0, 0.27, -0.32, 0.24, 1.13],
+    [0.72, 0.415, 0.005, 0.222, 1.21],
+    [1.28, 0.44, 0.334, 0.177, 1.19],
+    [1.8, 0.467, 0.624, 0.127, 1.06],
+    [2.49, 0.31, 0.782, 0.134, 0.93],
+    [2.95, 0.14, 0.797, 0.129, 1.02],
+    [3.73, -0.24, 0.731, 0.142, 0.94],
+    [4.05, -0.325, 0.614, 0.139, 1.05],
+    [4.39, -0.342, 0.342, 0.155, 1.22],
+    [4.7, -0.34, 0.069, 0.185, 1.09],
+    [5.36, -0.436, -0.164, 0.227, 1.16],
+    [6.21, -0.272, -0.37, 0.233, 0.97],
+    [6.91, -0.044, -0.419, 0.239, 1.02],
+]
+
+/// Nonuniform Hermite spline, matching velocities through the loop boundary.
+fn bead(t: f64) -> (f64, f64, f64, f64) {
+    let n = TRACK.len()
+    let i: u64 = 0
+    while i + 1 < n && TRACK[i + 1][0] <= t { i += 1 }
+    let before = TRACK[(i + n - 1) % n]
+    let here = TRACK[i]
+    let next = TRACK[(i + 1) % n]
+    let after = TRACK[(i + 2) % n]
+    let a = before[0] - (if i == 0 { DURATION } else { 0.0 })
+    let b = here[0]
+    let c = next[0] + (if i == n - 1 { DURATION } else { 0.0 })
+    let d = after[0] + (if i + 2 >= n { DURATION } else { 0.0 })
+    let u = (t - b) / (c - b)
+    let v = 1.0 - u
+    let out: [f64; 5] = [0.0; 5]
+    for j in 1..5 {
+        out[j] = here[j] * v * v * (1.0 + 2.0 * u) +
+            next[j] * u * u * (1.0 + 2.0 * v) +
+            u * v * (c - b) *
+                (v * (next[j] - before[j]) / (c - a) - u * (after[j] - here[j]) / (d - b))
+    }
+    (out[1], out[2], out[3], out[4])
+}
+
+/// Which leg of the question mark a place along it falls on.
+fn station(at: f64) -> u64 {
+    let last = QUESTION.len() - 2
+    let i: u64 = 0
+    while i < last && (i + 1).to_f64() <= at { i += 1 }
+    i
+}
+
+fn Score.lids(mut s: Score, slope: f64, offset: f64, level: f64, curve: f64) {
+    s.gaze[10] = slope
+    s.gaze[11] = offset
+    s.gaze[12] = level
+    s.gaze[13] = curve
+}
+
+/// Places one blob of glass. `soft` is how far it melts into its neighbours.
+fn Score.lens(mut s: Score, i: u64, x: f64, y: f64, w: f64, h: f64, z: f64, shear: f64, soft: f64) {
+    let k = i * FIELDS
+    s.values[k] = x
+    s.values[k + 1] = y
+    s.values[k + 2] = w
+    s.values[k + 3] = h
+    s.values[k + 4] = z
+    s.values[k + 5] = shear
+    s.values[k + 6] = soft
+}
+
+/// A blob that melts in proportion to its own depth.
+fn Score.blob(mut s: Score, i: u64, x: f64, y: f64, w: f64, h: f64, z: f64, shear: f64) {
+    s.lens(i, x, y, w, h, z, shear, z * z * 1.92)
+}
+
+fn Score.look_at(
+    mut s: Score,
+    x: f64,
+    y: f64,
+    tilt: f64,
+    open: f64,
+    smile: f64,
+    brow: f64,
+    tx: f64,
+    ty: f64,
+    flash: f64 = 0.0,
+    heat: f64 = 0.0,
+) {
+    s.gaze[0] = x
+    s.gaze[1] = y
+    s.gaze[2] = tilt
+    s.gaze[3] = open
+    s.gaze[4] = smile
+    s.gaze[5] = brow
+    s.gaze[6] = tx
+    s.gaze[7] = ty
+    s.gaze[8] = flash
+    s.gaze[9] = heat
+}
+
+/// The moment a take is asked for.
+pub struct Beat {
+    /// The character's own clock.
+    t: f64,
+    /// Seconds into the take.
+    age: f64,
+    /// Where the resting pool's loop is, its mood and which way it runs.
+    bead: f64 = 0.0,
+    mood: Mood = .Flow,
+    dir: f64 = 1.0,
+    /// Which side the speaker is on.
+    lean: f64 = 0.0,
+    /// When the hands met, in seconds into the take.
+    met: Option<f64> = .None,
+    /// Seven live sound levels: the whole signal, then six bands from low to high.
+    voice: Option<[f64; 7]> = .None,
+}
+
+pub fn Score.prepare(mut s: Score, cue: Cue, b: Beat) {
+    s.values = [0.0; 133]
+    s.spans = [0.0; 5]
+    s.gaze[14] = 0.0
+    s.gaze[15] = 0.0
+    match cue {
+        .Pearl => s.pearl(b.t, b.age),
+        .Joy => s.joy(b.t, b.age),
+        .Sad => s.sad(b.t, b.age),
+        .Frustrated => s.frustrated(b.t, b.age),
+        .Waiting => s.wait(b.t, b.age),
+        .Listening => s.listen(b.t, b.age, b.lean, b.voice),
+        .Thinking => s.think(b.t, b.age),
+        .Working => s.work(b.t, b.age),
+        .Love => s.heart(b.t, b.age),
+        .HighFive => s.palm(b.t, b.age, b.met ?? -1.0),
+        .Curious => s.curious(b.t, b.age),
+        .Drowsy => s.moon(b.t, b.age, b.age),
+        .NeedsYou => s.needs_you(b.t, b.age),
+        .Done => s.done(b.t, b.age),
+        .Asleep => s.asleep(b.t, b.age),
+        .Startled => s.surprise(b.t, b.age),
+        .Ready => s.drift(b.bead, b.mood, b.t, b.dir),
+    }
+}

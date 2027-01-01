@@ -1,0 +1,199 @@
+/// Outbound HTTP/HTTPS client using system `curl` with `--config -` over stdin so auth tokens and
+/// secrets never appear in process arguments.
+namespace daemon
+
+pub struct HttpAnswer {
+    status: u64
+    headers: Vec<(str, str)>
+    body: str
+}
+
+pub fn http_request(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    max_time_secs: u64 = 120,
+) -> Option<HttpAnswer> needs { std.sys.Process } {
+    let lines: Vec<str> = [
+        "url = ${curl_quote(url)}"
+        "request = ${curl_quote(method)}"
+    ]
+    for (name, value) in headers {
+        lines.push("header = ${curl_quote("${name}: ${value}")}")
+    }
+    if body.len() > 0 {
+        lines.push("data-raw = ${curl_quote(body)}")
+    }
+    let settings = std.text.join(lines, "\n")
+    let command = std.sys.command("curl")
+    for word in [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--include",
+        "--suppress-connect-headers",
+        "--proto",
+        "=https,http",
+        "--connect-timeout",
+        "5",
+    ] {
+        std.sys.arg(mut command, word)
+    }
+    if max_time_secs > 0 {
+        std.sys.arg(mut command, "--max-time")
+        std.sys.arg(mut command, "${max_time_secs}")
+    }
+    std.sys.arg(mut command, "--config")
+    std.sys.arg(mut command, "-")
+    let child = std.sys.spawn_io(
+        command,
+        std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Null
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) ?? return .None
+    child.write_all(std.bytes.of_str(settings)) ?? {
+        (move child).abort()
+        return .None
+    }
+    let done = (move child).close() ?? return .None
+    parse_http_answer(done.stdout)
+}
+
+priv fn remove_tmp_quiet(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Binary-safe outbound HTTP request forwarding raw bytes (PCM/Opus/multipart) via a temporary
+/// file referenced in curl `--config -` stdin so auth headers never appear in argv and binary
+/// payloads are never corrupted by UTF-8 conversion.
+pub fn http_request_bytes(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_time_secs: u64 = 25,
+) -> Option<HttpAnswer> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp_path = ""
+    let lines: Vec<str> = [
+        "url = ${curl_quote(url)}"
+        "request = ${curl_quote(method)}"
+    ]
+    for (name, value) in headers {
+        lines.push("header = ${curl_quote("${name}: ${value}")}")
+    }
+    if body.len() > 0 {
+        let pid = std.sys.Process.pid()
+        let ts = std.sys.Clock.wall().ns
+        tmp_path = "/tmp/bwf-req-${pid}-${ts}.bin"
+        let vec_body: Vec<u8> = []
+        for b in body {
+            vec_body.push(b)
+        }
+        try {
+            std.sys.Fs.write(tmp_path, vec_body)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        lines.push("data-binary = ${curl_quote("@${tmp_path}")}")
+    } else {
+        lines.push("header = \"Content-Length: 0\"")
+    }
+    let settings = std.text.join(lines, "\n")
+    let command = std.sys.command("curl")
+    let max_time = "${max_time_secs}"
+    for word in [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--include",
+        "--suppress-connect-headers",
+        "--proto",
+        "=https,http",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        max_time,
+        "--config",
+        "-",
+    ] {
+        std.sys.arg(mut command, word)
+    }
+    let answer = {
+        let child = std.sys.spawn_io(
+            command,
+            std.sys.SpawnOptions {
+                stdin: .Pipe
+                stdout: .Capture
+                stderr: .Null
+                own_group: false
+                reset_sigpipe: true
+            },
+        ) ?? {
+            remove_tmp_quiet(tmp_path)
+            return .None
+        }
+        child.write_all(std.bytes.of_str(settings)) ?? {
+            (move child).abort()
+            remove_tmp_quiet(tmp_path)
+            return .None
+        }
+        let done = (move child).close() ?? {
+            remove_tmp_quiet(tmp_path)
+            return .None
+        }
+        parse_http_answer(done.stdout)
+    }
+    remove_tmp_quiet(tmp_path)
+    answer
+}
+
+pub fn curl_quote(text: str) -> str {
+    let escaped = std.text.replace(text, "\\", "\\\\")
+    let escaped = std.text.replace(escaped, "\"", "\\\"")
+    let escaped = std.text.replace(escaped, "\n", "\\n")
+    let escaped = std.text.replace(escaped, "\r", "\\r")
+    "\"${escaped}\""
+}
+
+pub fn parse_http_answer(raw: str) -> Option<HttpAnswer> {
+    let split = std.text.split_once(raw, "\r\n\r\n") ?? return .None
+    let head = split.before
+    let body = split.after.clone()
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 || !status_parts[0].starts_with("HTTP/") { return .None }
+    let status = std.text.parse_u64(status_parts[1]) ?? return .None
+    // Handle 100 Continue if present by recursively parsing the trailing response.
+    if status == 100 {
+        return parse_http_answer(body)
+    }
+    let headers: Vec<(str, str)> = []
+    for line in lines[1..] {
+        let pair = std.text.split_once(line, ":") ?? continue
+        headers.push((std.text.lower(pair.before), std.text.trim(pair.after)))
+    }
+    .Some(HttpAnswer { status, headers, body })
+}
+
+pub fn query_param(raw_query: str, name: str) -> str {
+    if raw_query.len() == 0 { return "" }
+    let prefix = "${name}="
+    for part in raw_query.split("&") {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..].clone()
+        }
+    }
+    ""
+}

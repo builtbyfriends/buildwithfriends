@@ -1,0 +1,500 @@
+/// Where models come from, and whether each of these sources can answer. A source is a provider that someone signed in to, or a command line tool
+/// that runs the models of a plan: on the worker in the cloud, or on this computer.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum ToolPlace { Cloud, Computer }
+
+/// A command line tool, with the ids that opencode has for it in both places.
+priv struct Tool { id: str, name: str, cloud: str, computer: str }
+
+priv const TOOLS: [Tool; 3] = [
+    Tool { id: "claude", name: "Claude Code", cloud: "bwf-cli-claude", computer: "bwf-cli-claude-local" }
+    Tool { id: "codex", name: "Codex", cloud: "bwf-cli-codex", computer: "bwf-cli-codex-local" }
+    Tool { id: "agy", name: "Antigravity", cloud: "bwf-cli-agy", computer: "bwf-cli-agy-local" }
+]
+
+/// How a source is doing, as far as the app knows. What goes wrong while it answers counts more than what a sign-in says.
+@derive(Eq)
+pub enum SourceState {
+    Ready
+    /// Someone signed in, and nobody looked if that still works.
+    Unchecked
+    Checking
+    SignedOut
+    /// It was signed in, and it doesn’t answer with that.
+    Expired { why: str }
+    /// The tool isn’t there.
+    Missing
+    /// Nothing gets to where it runs.
+    Away { why: str }
+}
+
+/// What the worker in the cloud says about one of its tools. `signed_in` is nothing when it couldn’t tell.
+@derive(Eq)
+pub struct WorkerTool { id: str, installed: bool, signed_in: Option<bool> }
+
+/// The answer of the worker. An older server looks only at the sign-in that all of a space share, and not at the accounts from the settings.
+@derive(Eq)
+pub struct WorkerReport { tools: Vec<WorkerTool>, by_account: bool }
+
+@derive(Eq)
+pub enum CloudWorker {
+    /// Nobody asked.
+    Unknown
+    Asking
+    Runs { report: WorkerReport, at: i64 }
+    Away { why: str, at: i64 }
+}
+
+/// What came of a source while it was used, in milliseconds since 1970.
+pub struct SourceUse { provider: str, fine_at: i64 = 0, failed_at: i64 = 0, trouble: Trouble = .None, why: str = "" }
+
+/// An answer of the worker is good for this long when someone opens the page again.
+priv const WORKER_FRESH: i64 = 300_000
+
+/// One of several accounts has an id of its own, as "bwf-cli-agy:account".
+pub fn source_base(id: str) -> str { id.split(":")[0].clone() }
+
+priv fn tool_of(id: str) -> Option<(Tool, ToolPlace)> {
+    let base = source_base(id)
+    for x in TOOLS {
+        if x.cloud == base { return .Some((x.clone(), .Cloud)) }
+        if x.computer == base { return .Some((x.clone(), .Computer)) }
+    }
+    .None
+}
+
+pub fn place_of_tool(id: str) -> Option<ToolPlace> { if tool_of(id) is .Some((_, place)) { .Some(place) } else { .None } }
+
+pub fn is_in_cloud(id: str) -> bool { place_of_tool(id) == .Some(.Cloud) }
+
+/// The name of the tool or the provider alone, where its place is known.
+pub fn App.short_name(s: App, id: str) -> str {
+    if tool_of(id) is .Some((tool, _)) { return tool.name.clone() }
+    if s.provider_at(id) is .Some(at) { s.providers[at].name.clone() } else { id.clone() }
+}
+
+pub fn App.provider_name(s: App, id: str) -> str {
+    let .Some((tool, place)) = tool_of(id) else { return s.short_name(id) }
+    let name = i18n.fmt(s.locale, match place { .Cloud => .ModelsPlaceCloud, .Computer => .ModelsPlaceComputer }, [("name", tool.name.clone())])
+    let label = s.account_of(id)
+    if label.len() > 0 { "${name} · ${label}" } else { name }
+}
+
+/// Which of several accounts this source answers with. The server names an account that didn’t say who it is by the start of its id.
+pub fn App.account_of(s: App, id: str) -> str {
+    let parts = id.split(":")
+    if parts.len() < 2 { return "" }
+    if s.source_names.find_index({ x => x.0 == id }) is .Some(at) { return s.source_names[at].1.clone() }
+    parts[1][..std.num.min(parts[1].len(), 6)].clone()
+}
+
+/// The server lists the account in use twice: as the tool, and under its own name.
+pub fn App.is_listed_twice(s: App, id: str) -> bool {
+    let label = s.account_of(id)
+    label.len() > 0 && s.provider_at(source_base(id)) is .Some(at) && s.providers[at].accounts.len() > 0 && s.providers[at].accounts[0].label == label
+}
+
+/// The names of the sources in the answer to `GET /api/provider`, for those that are one of several accounts.
+pub fn source_names_in(answer: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in list_at(answer, ["data"]) {
+        let id = text_at(one, ["id"])
+        let parts = text_at(one, ["name"]).split(" · ")
+        if std.text.contains(id, ":") && parts.len() > 1 { out.push((id, parts[parts.len() - 1].clone())) }
+    }
+    out
+}
+
+/// What the worker answered to `GET status`.
+pub fn worker_report_in(answer: std.json.Value) -> WorkerReport {
+    let tools: Vec<WorkerTool> = []
+    for one in list_at(answer, ["profiles"]) {
+        let signed_in: Option<bool> = if one.get_view("authenticated") is .Some(x) { x.as_bool() } else { .None }
+        tools.push(WorkerTool { id: text_at(one, ["id"]), installed: yes_at(one, "installed"), signed_in })
+    }
+    WorkerReport { tools, by_account: text_at(answer, ["accounts"]) == "active" }
+}
+
+pub fn App.source_state(s: App, id: str) -> SourceState {
+    let use = s.last_use(id)
+    let failed = use.failed_at > use.fine_at
+    let signed = s.has_account(id)
+    let state: SourceState = match place_of_tool(id) {
+        .Some(.Cloud) => s.state_in_cloud(id, signed)
+        .Some(.Computer) => s.state_on_computer(id)
+        .None => if s.account_trouble(id) is .Some(why) { .Expired { why } } else { .Ready }
+    }
+    // It answered, which says more than nobody having looked.
+    if state is .Unchecked && use.fine_at > 0 && !failed { return .Ready }
+    // The tool or its place is gone, and that says more.
+    if !failed || state is .Missing | .Away { .. } | .SignedOut | .Checking { return state }
+    // Nothing got there then, and it does now.
+    let back = place_of_tool(id) == .Some(.Computer) || s.worker is .Runs { at, .. } && at > use.failed_at
+    if use.trouble is .NoModel && back { return state }
+    if use.trouble is .SignedOut { .Expired { why: use.why.clone() } } else { .Away { why: use.why.clone() } }
+}
+
+priv fn App.has_account(s: App, id: str) -> bool { if s.provider_at(source_base(id)) is .Some(at) { s.providers[at].accounts.len() > 0 } else { false } }
+
+/// The server knows that the account in use needs a new sign-in.
+priv fn App.account_trouble(s: App, id: str) -> Option<str> {
+    let at = s.provider_at(id)?
+    if s.providers[at].accounts.len() == 0 { return .None }
+    s.providers[at].accounts[0].trouble.clone()
+}
+
+priv fn App.state_in_cloud(s: App, id: str, signed: bool) -> SourceState {
+    let unsure: SourceState = if signed { .Unchecked } else { .SignedOut }
+    let (tool, _) = tool_of(id) ?? return unsure
+    match s.worker {
+        .Unknown => unsure
+        .Asking => if signed { .Checking } else { .SignedOut }
+        .Away { why, .. } => .Away { why: why.clone() }
+        .Runs { report, .. } => {
+            let at = report.tools.find_index({ x => x.id == tool.id }) ?? return unsure
+            if !report.tools[at].installed { return .Missing }
+            // Only the account in use was looked at.
+            if signed && (!report.by_account || std.text.contains(id, ":")) { return .Unchecked }
+            match report.tools[at].signed_in {
+                .Some(true) => .Ready
+                .Some(false) => if signed { .Expired { why: "" } } else { .SignedOut }
+                .None => unsure
+            }
+        }
+    }
+}
+
+priv fn App.state_on_computer(s: App, id: str) -> SourceState {
+    let t = s.cli_tunnel
+    match t.phase {
+        .Connecting => return .Checking
+        .Disabled | .Offline | .Error => return .Away { why: t.error.clone() }
+        .Connected => ()
+    }
+    let (tool, _) = tool_of(id) ?? return .Missing
+    let at = t.profiles.find_index({ x => x.id == tool.id }) ?? return .Missing
+    if !t.profiles[at].installed { .Missing } else if t.profiles[at].authenticated { .Ready } else { .SignedOut }
+}
+
+/// Nothing says that it can’t answer.
+pub fn SourceState.can_answer(state: SourceState) -> bool { state is .Ready | .Unchecked | .Checking }
+
+/// Connected providers currently showing as expired ("Sign-in isn't working"), as `(provider_id, target, reason)`.
+pub fn App.expired_sources(s: App) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for tool in TOOLS {
+        if s.source_state(tool.cloud) is .Expired { why } {
+            out.push((tool.id.clone(), "cloud", if why.len() > 0 { why } else { "unauthenticated" }))
+        }
+        if s.source_state(tool.computer) is .Expired { why } {
+            out.push((tool.id.clone(), "local", if why.len() > 0 { why } else { "unauthenticated" }))
+        }
+    }
+    for p in s.providers {
+        if place_of_tool(p.id) is .None && s.source_state(p.id) is .Expired { why } {
+            out.push((p.id.clone(), "api", if why.len() > 0 { why } else { "unauthenticated" }))
+        }
+    }
+    out
+}
+
+pub fn SourceState.words(state: SourceState, loc: i18n.Locale) -> str {
+    i18n.t(loc, match state {
+        .Ready => .ModelsStateReady
+        .Unchecked => .ModelsStateUnchecked
+        .Checking => .ModelsStateChecking
+        .SignedOut => .ModelsStateSignedOut
+        .Expired { .. } => .ModelsStateExpired
+        .Missing => .ModelsStateMissing
+        .Away { .. } => .ModelsStateAway
+    })
+}
+
+pub fn SourceState.hue(state: SourceState) -> seven.Hue {
+    match state {
+        .Ready => .Green
+        .Expired { .. } | .Away { .. } => .Orange
+        .Checking => .Blue
+        .Unchecked | .SignedOut | .Missing => .Gray
+    }
+}
+
+priv fn App.last_use(s: App, id: str) -> SourceUse { if s.source_uses.find_index({ x => x.provider == id }) is .Some(at) { s.source_uses[at].clone() } else { SourceUse { provider: id.clone() } } }
+
+priv fn App.keep_use(mut s: App, move use: SourceUse) {
+    let id = use.provider.clone()
+    s.source_uses.retain({ x => x.provider != id })
+    s.source_uses.push(move use)
+}
+
+/// It answered, or someone signed in to it.
+pub fn App.source_works(mut s: App, id: str, at: i64) {
+    let use = s.last_use(id)
+    if id.len() == 0 || use.fine_at >= at { return }
+    use.fine_at = at
+    s.keep_use(move use)
+}
+
+/// No answer came, because of the sign-in or because nothing gets there. Anything else says nothing about the source.
+pub fn App.source_fails(mut s: App, id: str, trouble: Trouble, why: str, at: i64) {
+    if id.len() == 0 || !(trouble is .SignedOut || has_no_runner(why) || has_lost_runner(why)) { return }
+    let use = s.last_use(id)
+    if use.failed_at >= at { return }
+    use.failed_at = at
+    use.trouble = trouble
+    use.why = reason_in(why)
+    s.keep_use(move use)
+}
+
+/// "Antigravity (Worker): authentication failed" says who failed as well, and the app does that itself.
+priv fn reason_in(why: str) -> str {
+    for mark in ["(Worker): ", "(Local): "] {
+        let parts = why.split(mark)
+        if parts.len() > 1 { return parts[parts.len() - 1].clone() }
+    }
+    why.clone()
+}
+
+/// Someone signed in to it again, so what went wrong before that is over.
+pub fn App.source_signed_in(mut s: App, id: str) {
+    let use = s.last_use(id)
+    use.fine_at = std.num.max(s.now, use.failed_at)
+    s.keep_use(move use)
+}
+
+/// What the open talk of a space says about the source that its bot used last.
+pub fn App.learn_from(mut s: App, view: SharedTalk) {
+    if !view.is_last_new() { return }
+    match view.bot {
+        .Failed { trouble, why } => s.source_fails(view.last_provider, trouble, why, view.last_at.to_i64())
+        .Quiet => s.source_works(view.last_provider, view.last_at.to_i64())
+        _ => ()
+    }
+}
+
+/// Whether the bot has begun with what people wrote last, so that `last_model` is the one that works on that.
+pub fn SharedTalk.is_last_new(t: SharedTalk) -> bool {
+    let asked: u64 = 0
+    for row in t.rows { if !row.answer && !row.event { asked = std.num.max(asked, row.created_at) } }
+    t.last_model.len() > 0 && t.last_at >= asked
+}
+
+/// Asks the worker how it is, when someone looks at that and wants it checked. Asking starts the worker, so it isn’t asked again and again.
+pub fn App.look_at_worker(mut s: App) {
+    let looking = s.connect is .Some(_) || s.place == "Settings" && s.setting == "Models"
+    if s.checks_worker && s.online && looking && s.worker is .Unknown { s.ask_worker() }
+}
+
+pub fn App.ask_worker(mut s: App) {
+    s.worker = .Asking
+    s.worker_wanted = true
+}
+
+/// Someone opens what shows the worker.
+pub fn App.freshen_worker(mut s: App) {
+    let at = match s.worker { .Unknown | .Asking => return, .Runs { at, .. } => at, .Away { at, .. } => at }
+    if s.now - at > WORKER_FRESH { s.worker = .Unknown }
+}
+
+pub fn App.switch_worker_check(mut s: App) {
+    s.checks_worker = !s.checks_worker
+    s.worker = .Unknown
+}
+
+pub fn App.hear_worker(mut s: App, space: str, report: Option<WorkerReport>, why: str) {
+    // The person may have left the space or turned the check off since.
+    if !s.checks_worker || space != s.active_space_id { return }
+    s.worker = if report is .Some(told) { .Runs { report: told.clone(), at: s.now } } else { .Away { why: why.clone(), at: s.now } }
+}
+
+/// The parts of the page of the models: what is connected, and the tools in the cloud and on this computer.
+pub fn sources(mut v: ui.View<Msg>, s: App) {
+    let loc = s.locale
+    let (signed, others) = s.used_providers()
+    let plain: Vec<str> = []
+    for id in signed { if place_of_tool(id) is .None { plain.push(id.clone()) } }
+    for id in others { if place_of_tool(id) is .None { plain.push(id.clone()) } }
+    if plain.len() > 0 {
+        seven.settings_list(mut v, s.look.own, "connected", i18n.t(loc, .ModelsConnected)) { v =>
+            for i in 0..plain.len() { source_row(mut v, s, plain[i], i == 0, i + 1 == plain.len()) }
+        }
+    }
+    connect_row(mut v, s)
+    cloud_tools(mut v, s)
+    computer_tools(mut v, s)
+}
+
+priv fn connect_row(mut v: ui.View<Msg>, s: App) {
+    seven.settings_list(mut v, s.look.own, "connect", "") { v => seven.setting_link(mut v, s.look.own, "open", seven.SettingLink { title: i18n.t(s.locale, .ModelsConnect), text: "", icon: .Some(.Add), first: true, last: true }, .Connect(.Open)) }
+}
+
+/// The tools of one place, and for each of them the other accounts.
+priv fn App.tools_in(s: App, place: ToolPlace) -> Vec<str> {
+    let out: Vec<str> = []
+    for tool in TOOLS {
+        let base = match place { .Cloud => tool.cloud.clone(), .Computer => tool.computer.clone() }
+        out.push(base.clone())
+        for m in s.models { if m.provider_id.starts_with("${base}:") && !has(out, m.provider_id) && !s.is_listed_twice(m.provider_id) { out.push(m.provider_id.clone()) } }
+    }
+    out
+}
+
+/// A card with a name, and what the place that it is about is doing at the end of that.
+@inline
+priv fn place_card(mut v: ui.View<Msg>, s: App, key: str, name: str, hue: Option<seven.Hue>, end: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let look = s.look.own
+    seven.tray(mut v, look, key) { v =>
+        seven.tray_label(mut v, look, name, hue) { v => end(mut v) }
+        seven.card(mut v, look, "rows") { v => body(mut v) }
+    }
+}
+
+priv fn cloud_tools(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let hue: Option<seven.Hue> = match s.worker {
+        .Unknown => .None
+        .Asking => .Some(.Blue)
+        .Runs { .. } => .Some(.Green)
+        .Away { .. } => .Some(.Orange)
+    }
+    place_card(mut v, s, "cloud", i18n.t(loc, .ModelsCloudHeading), hue, { v =>
+        match s.worker {
+            .Unknown => if !s.checks_worker { seven.button(mut v, look, look.tray, "check", i18n.t(loc, .ModelsCloudCheck), seven.Button { size: .Small }, .Some(.CheckWorker)) }
+            .Asking => seven.words(mut v, "state", i18n.t(loc, .ModelsCloudStarting), .Meta, look.tray.second)
+            .Runs { at, .. } => {
+                seven.words(mut v, "state", i18n.fmt(loc, .ModelsCloudCheckedAt, [("time", time_of_day(at, s.inbox.zone))]), .Meta, look.tray.second)
+                seven.icon_button(mut v, look, look.tray, "again", i18n.t(loc, .ModelsCloudCheckAgain), .Reload, .Some(.AskWorker), .Ghost, .Small)
+            }
+            .Away { .. } => seven.button(mut v, look, look.tray, "again", i18n.t(loc, .ModelsCloudCheckAgain), seven.Button { size: .Small }, .Some(.AskWorker))
+        }
+    }) { v =>
+        if s.worker is .Away { why, .. } { place_trouble(mut v, s, if why.len() > 0 { i18n.fmt(loc, .ModelsCloudAwayWhy, [("why", why.clone())]) } else { i18n.t(loc, .ModelsCloudAway) }) } else { tool_rows(mut v, s, .Cloud) }
+    }
+}
+
+priv fn computer_tools(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let t = s.cli_tunnel
+    let hue: Option<seven.Hue> = match t.phase {
+        .Connected => if t.profiles.any({ x => x.installed && x.authenticated }) { .Some(.Green) } else { .None }
+        .Connecting => .Some(.Blue)
+        .Error => .Some(.Orange)
+        .Disabled | .Offline => .None
+    }
+    place_card(mut v, s, "computer", i18n.t(loc, .ModelsComputerHeading), hue, { v =>
+        if t.enabled { seven.icon_button(mut v, look, look.tray, "again", i18n.t(loc, .ModelsComputerLookAgain), .Reload, .Some(.RefreshCliTunnel), .Ghost, .Small) }
+        seven.switch(mut v, look, look.tray, "use", i18n.t(loc, .ModelsComputerUse), t.enabled, .Some(.ToggleCliTunnel))
+    }) { v =>
+        match t.phase {
+            .Connected => tool_rows(mut v, s, .Computer)
+            .Connecting => place_trouble(mut v, s, i18n.t(loc, .ModelsComputerConnecting))
+            .Disabled => place_trouble(mut v, s, i18n.t(loc, .ModelsComputerOff))
+            .Offline => place_trouble(mut v, s, i18n.t(loc, .ModelsComputerWaiting))
+            .Error => place_trouble(mut v, s, if t.error.len() > 0 { i18n.fmt(loc, .ModelsComputerLostWhy, [("why", t.error.clone())]) } else { i18n.t(loc, .ModelsComputerLost) })
+        }
+    }
+}
+
+/// Why nothing of this place works, in place of a sentence at every tool.
+priv fn place_trouble(mut v: ui.View<Msg>, s: App, text: str) {
+    v.row("why", ui.Box { min_h: 44.0, align: .Center, pad: insets(12.0, 8.0, 12.0, 8.0) }) { v => seven.paragraph(mut v, "text", text, .Meta, s.look.own.card.second) }
+}
+
+priv fn tool_rows(mut v: ui.View<Msg>, s: App, place: ToolPlace) {
+    let list = s.tools_in(place)
+    for i in 0..list.len() { source_row(mut v, s, list[i], i == 0, i + 1 == list.len()) }
+}
+
+/// One source, how it is, and the one thing that helps: its switch and its models when it works, and else a way to make it work.
+priv fn source_row(mut v: ui.View<Msg>, s: App, id: str, first: bool, last: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let state = s.source_state(id)
+    let logo: Option<Option<seven.Logo>> = .Some(s.look.provider_logo(id))
+    let title = if place_of_tool(id) is .None { s.provider_name(id) } else if s.account_of(id).len() > 0 { "${s.short_name(id)} · ${s.account_of(id)}" } else { s.short_name(id) }
+    let has = s.models.any({ m => m.provider_id == id })
+    match state {
+        .Ready | .Unchecked | .Checking => {
+            let on = s.models.any({ m => m.provider_id == id && s.shows_model(m) })
+            let turn: Option<Msg> = if has { .Some(.Model(.SwitchAll { provider: id.clone(), company: .None, on: !on })) } else { .None }
+            seven.setting_link(mut v, look, id, seven.SettingLink { title, text: s.source_words(id), logo, state: .Some((state.hue(), state.words(loc))), on: if has { .Some(on) } else { .None }, first, last }, .Model(.Provider(id.clone())), turn)
+        }
+        .SignedOut | .Expired { .. } => seven.setting(mut v, look, id, seven.Setting { title, text: s.state_reason(state), logo, first }) { v =>
+            seven.state_words(mut v, look, "state", state.hue(), state.words(loc))
+            seven.button(mut v, look, look.card, "in", if state is .SignedOut { i18n.t(loc, .SigninActionSignIn) } else { i18n.t(loc, .ModelsSignInAgain) }, seven.Button { kind: if state is .SignedOut { .Raised } else { .Solid }, size: .Small }, .Some(.Connect(.SignIn(source_base(id)))))
+        }
+        .Missing | .Away { .. } => seven.setting(mut v, look, id, seven.Setting { title, text: s.state_help(id, state), logo, disabled: true, first }) { v =>
+            seven.state_words(mut v, look, "state", state.hue(), state.words(loc))
+        }
+    }
+}
+
+priv fn App.state_reason(s: App, state: SourceState) -> str {
+    match state {
+        .Expired { why } | .Away { why } => if why.len() > 0 { i18n.fmt(s.locale, .ModelsNoAnswer, [("why", why.clone())]) } else { "" }
+        _ => ""
+    }
+}
+
+/// The same, and what to do about a tool that isn't there.
+pub fn App.state_help(s: App, id: str, state: SourceState) -> str {
+    if state is .Missing && place_of_tool(id) == .Some(.Computer) { i18n.fmt(s.locale, .ModelsToolInstall, [("name", s.short_name(id))]) } else { s.state_reason(state) }
+}
+
+/// Who is signed in, and how many of its models show.
+priv fn App.source_words(s: App, id: str) -> str {
+    let loc = s.locale
+    let (all, on) = (0u64, 0u64)
+    for m in s.models {
+        if m.provider_id != id { continue }
+        all += 1
+        if s.shows_model(m) { on += 1 }
+    }
+    let count = if all == 0 { "" } else if on == all { i18n.plural(loc, .ModelsCount, all) } else { i18n.fmt(loc, .ModelsCountEnabled, [("on", "${on}"), ("all", "${all}")]) }
+    if s.provider_at(id) is .Some(at) && s.providers[at].accounts.len() > 0 {
+        let label = s.providers[at].accounts[0].label.clone()
+        if label.len() == 0 || label == s.providers[at].name || label.starts_with("account-") { return count }
+        return if count.len() > 0 { "${label} · ${count}" } else { label }
+    }
+    if place_of_tool(id) is .None { i18n.fmt(loc, .ModelsFromSpace, [("count", count)]) } else { count }
+}
+
+/// Why a bot gave no answer, when that is about where its model comes from.
+pub enum NoAnswer {
+    /// There is no model yet.
+    Unconnected
+    SignIn { model: str, provider: str }
+    Away { model: str, provider: str }
+}
+
+pub fn App.no_answer(s: App, trouble: Trouble, why: str, model: str, provider: str) -> Option<NoAnswer> {
+    if !(trouble is .NoModel | .SignedOut) { return .None }
+    if model.len() == 0 || provider.len() == 0 { return .Some(.Unconnected) }
+    let name = s.model_named(model, provider).name.clone()
+    if trouble is .SignedOut { return .Some(.SignIn { model: name, provider: provider.clone() }) }
+    if has_no_runner(why) || place_of_tool(provider) is .Some(_) { return .Some(.Away { model: name, provider: provider.clone() }) }
+    .Some(.Unconnected)
+}
+
+pub fn NoAnswer.words(no: NoAnswer, s: App) -> str {
+    match no {
+        .Unconnected => i18n.t(s.locale, .ChatBotNoModel)
+        .SignIn { model, provider } => i18n.fmt(s.locale, .ChatBotSignIn, [("model", model.clone()), ("source", s.provider_name(provider))])
+        .Away { model, provider } => i18n.fmt(s.locale, .ChatBotAway, [("model", model.clone()), ("source", s.provider_name(provider))])
+    }
+}
+
+/// The button that goes where this is put right.
+pub fn NoAnswer.help(no: NoAnswer, mut v: ui.View<Msg>, s: App) {
+    let loc = s.locale
+    let (words, act): (str, Msg) = match no {
+        .Unconnected => (i18n.t(loc, .AnswersActionConnectModel), .Connect(.Open))
+        .SignIn { provider, .. } => (i18n.fmt(loc, .AnswersActionSignInTo, [("name", s.short_name(provider))]), .Connect(.SignIn(source_base(provider))))
+        .Away { .. } => (i18n.t(loc, .AnswersActionSeeConnection), .ModelSettings)
+    }
+    seven.button(mut v, s.look.own, s.look.own.page, "help", words, seven.Button { kind: .Solid, size: .Large }, .Some(move act))
+}

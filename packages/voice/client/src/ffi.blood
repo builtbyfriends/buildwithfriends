@@ -1,0 +1,503 @@
+namespace voice.client.ffi
+
+// ============================================================================
+// Constants & Error Types
+// ============================================================================
+
+pub const OPUS_APPLICATION_VOIP: i32 = 2048i32
+pub const OPUS_APPLICATION_AUDIO: i32 = 2049i32
+pub const OPUS_APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051i32
+
+pub const AEAD_KEY_LEN: u64 = 32u64
+pub const AEAD_NONCE_LEN: u64 = 12u64
+pub const AEAD_TAG_LEN: u64 = 16u64
+pub const OPUS_MAX_PACKET_BYTES: u64 = 4000u64
+
+@derive(Copy, Eq, Show)
+pub enum FfiError {
+    SodiumInitFailed { code: i32 }
+    InvalidKeyLen { got: u64, expected: u64 }
+    InvalidNonceLen { got: u64, expected: u64 }
+    InvalidTagLen { got: u64, expected: u64 }
+    AeadEncryptFailed
+    AeadDecryptFailed
+    CryptoPrimitiveFailed
+    OpusCreateFailed { sample_rate: u32, channels: u8 }
+    OpusCtlFailed { code: i32 }
+    OpusEncodeFailed { code: i32 }
+    OpusDecodeFailed { code: i32 }
+    OpusDredCreateFailed
+    SonoraCreateFailed
+    SonoraProcessFailed { code: i32 }
+    InvalidFrameSize { got: u64, expected: u64 }
+}
+
+@derive(Eq, Show)
+pub struct SealedAead {
+    pub ciphertext: Vec<u8>
+    pub auth_tag: [u8; 16]
+}
+
+// ============================================================================
+// Sandboxed Local FFI Service (libopus + libsodium)
+// ============================================================================
+
+pub extern service VoiceNativeFfi {
+    fn sodium_init() -> i32 = "bwf_sodium_init";
+
+    fn aead_encrypt_detached(
+        @ptr mut ciphertext: [u8],
+        @ptr mut mac: [u8],
+        @ptr plaintext: [u8],
+        plaintext_len: u64,
+        @ptr aad: [u8],
+        aad_len: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "bwf_aead_chacha20poly1305_ietf_encrypt_detached";
+
+    fn aead_decrypt_detached(
+        @ptr mut plaintext: [u8],
+        @ptr ciphertext: [u8],
+        ciphertext_len: u64,
+        @ptr mac: [u8],
+        @ptr aad: [u8],
+        aad_len: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "bwf_aead_chacha20poly1305_ietf_decrypt_detached";
+
+    fn sha256(
+        @ptr mut out: [u8],
+        @ptr input: [u8],
+        in_len: u64,
+    ) -> i32 = "bwf_sha256";
+
+    fn hkdf_sha256_extract(
+        @ptr mut prk_out: [u8],
+        @ptr salt: [u8],
+        salt_len: u64,
+        @ptr ikm: [u8],
+        ikm_len: u64,
+    ) -> i32 = "bwf_hkdf_sha256_extract";
+
+    fn hkdf_sha256_expand(
+        @ptr mut okm_out: [u8],
+        okm_len: u64,
+        @ptr prk: [u8],
+        @ptr info: [u8],
+        info_len: u64,
+    ) -> i32 = "bwf_hkdf_sha256_expand";
+
+    fn x25519_scalarmult_base(
+        @ptr mut pk_out: [u8],
+        @ptr sk: [u8],
+    ) -> i32 = "bwf_x25519_scalarmult_base";
+
+    fn x25519_scalarmult(
+        @ptr mut shared_out: [u8],
+        @ptr sk: [u8],
+        @ptr peer_pk: [u8],
+    ) -> i32 = "bwf_x25519_scalarmult";
+
+    fn ed25519_seed_keypair(
+        @ptr mut pk_out: [u8],
+        @ptr mut sk_out: [u8],
+        @ptr seed: [u8],
+    ) -> i32 = "bwf_ed25519_seed_keypair";
+
+    fn ed25519_sign_detached(
+        @ptr mut sig_out: [u8],
+        @ptr msg: [u8],
+        msg_len: u64,
+        @ptr sk: [u8],
+    ) -> i32 = "bwf_ed25519_sign_detached";
+
+    fn ed25519_verify_detached(
+        @ptr sig: [u8],
+        @ptr msg: [u8],
+        msg_len: u64,
+        @ptr pk: [u8],
+    ) -> i32 = "bwf_ed25519_verify_detached";
+
+    fn randombytes(
+        @ptr mut out: [u8],
+        len: u64,
+    ) = "bwf_randombytes";
+
+    fn opus_encoder_create(sample_rate: i32, channels: i32, application: i32) -> u64 = "bwf_opus_encoder_create";
+    fn opus_encoder_destroy(handle: u64) = "bwf_opus_encoder_destroy";
+    fn opus_encoder_set_bitrate(handle: u64, bitrate_bps: i32) -> i32 = "bwf_opus_encoder_set_bitrate";
+    fn opus_encoder_set_dtx(handle: u64, enabled: i32) -> i32 = "bwf_opus_encoder_set_dtx";
+    fn opus_encoder_set_inband_fec(handle: u64, enabled: i32) -> i32 = "bwf_opus_encoder_set_inband_fec";
+    fn opus_encoder_set_packet_loss_perc(handle: u64, perc: i32) -> i32 = "bwf_opus_encoder_set_packet_loss_perc";
+    fn opus_encoder_set_dred_duration(handle: u64, dred_frames_10ms: i32) -> i32 = "bwf_opus_encoder_set_dred_duration";
+    fn opus_encoder_encode(
+        handle: u64,
+        @ptr pcm: [i16],
+        frame_size: i32,
+        @ptr mut out_data: [u8],
+        max_data_bytes: i32,
+    ) -> i32 = "bwf_opus_encoder_encode";
+
+    fn opus_decoder_create(sample_rate: i32, channels: i32) -> u64 = "bwf_opus_decoder_create";
+    fn opus_decoder_destroy(handle: u64) = "bwf_opus_decoder_destroy";
+    fn opus_decoder_decode(
+        handle: u64,
+        @ptr data: [u8],
+        len: i32,
+        @ptr mut pcm_out: [i16],
+        frame_size: i32,
+        decode_fec: i32,
+    ) -> i32 = "bwf_opus_decoder_decode";
+    fn opus_decoder_decode_plc(
+        handle: u64,
+        @ptr mut pcm_out: [i16],
+        frame_size: i32,
+    ) -> i32 = "bwf_opus_decoder_decode_plc";
+
+    fn opus_dred_decoder_create() -> u64 = "bwf_opus_dred_decoder_create";
+    fn opus_dred_decoder_destroy(handle: u64) = "bwf_opus_dred_decoder_destroy";
+    fn opus_dred_alloc() -> u64 = "bwf_opus_dred_alloc";
+    fn opus_dred_free(handle: u64) = "bwf_opus_dred_free";
+    fn opus_dred_parse(
+        dred_dec: u64,
+        dred: u64,
+        @ptr data: [u8],
+        len: i32,
+        max_dred_samples: i32,
+        sampling_rate: i32,
+        @ptr mut dred_end_out: [i32],
+        defer_processing: i32,
+    ) -> i32 = "bwf_opus_dred_parse";
+    fn opus_dred_process(
+        dred_dec: u64,
+        src_dred: u64,
+        dst_dred: u64,
+    ) -> i32 = "bwf_opus_dred_process";
+    fn opus_decoder_dred_decode(
+        dec: u64,
+        dred: u64,
+        dred_offset: i32,
+        @ptr mut pcm_out: [i16],
+        frame_size: i32,
+    ) -> i32 = "bwf_opus_decoder_dred_decode";
+
+    fn sonora_create(
+        sample_rate: u32,
+        channels: u8,
+        enable_aec3: i32,
+        enable_ns: i32,
+        enable_agc2: i32,
+    ) -> u64 = "bwf_sonora_create";
+    fn sonora_process_render(
+        handle: u64,
+        @ptr farend_i16: [i16],
+        samples: u32,
+    ) -> i32 = "bwf_sonora_process_render";
+    fn sonora_process_capture(
+        handle: u64,
+        @ptr nearend_i16: [i16],
+        samples: u32,
+        stream_delay_ms: i32,
+        @ptr mut out_i16: [i16],
+    ) -> i32 = "bwf_sonora_process_capture";
+    fn sonora_destroy(handle: u64) = "bwf_sonora_destroy";
+
+    fn gtcrn_create(
+        @ptr model_path: [u8],
+        model_path_len: u64,
+    ) -> u64 = "bwf_gtcrn_create";
+    fn gtcrn_process_20ms(
+        handle: u64,
+        @ptr in_48k: [i16],
+        @ptr mut out_48k: [i16],
+    ) -> i32 = "bwf_gtcrn_process_20ms";
+    fn gtcrn_destroy(handle: u64) = "bwf_gtcrn_destroy";
+
+    fn ten_vad_create(threshold: f32) -> u64 = "bwf_ten_vad_client_create";
+    fn ten_vad_process_20ms(
+        handle: u64,
+        @ptr in_48k: [i16],
+        @ptr mut out_prob: [f32],
+    ) -> i32 = "bwf_ten_vad_client_process_20ms";
+    fn ten_vad_destroy(handle: u64) = "bwf_ten_vad_client_destroy";
+}
+
+// ============================================================================
+// libsodium AEAD Safe Wrappers (ChaCha20-Poly1305 IETF)
+// ============================================================================
+
+/// Initializes libsodium. Safe to call multiple times (returns 0 on first init, 1 if already initialized).
+pub fn init_sodium() needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.sodium_init()
+    if rc < 0i32 {
+        fail FfiError.SodiumInitFailed { code: rc }
+    }
+}
+
+/// Encrypts `plaintext` with IETF ChaCha20-Poly1305 using a 32-byte key, 12-byte nonce, and AAD.
+pub fn aead_encrypt_ietf(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plaintext: [u8],
+) -> SealedAead needs { VoiceNativeFfi } fails { FfiError } {
+    if key.len() != AEAD_KEY_LEN {
+        fail FfiError.InvalidKeyLen { got: key.len(), expected: AEAD_KEY_LEN }
+    }
+    if nonce.len() != AEAD_NONCE_LEN {
+        fail FfiError.InvalidNonceLen { got: nonce.len(), expected: AEAD_NONCE_LEN }
+    }
+    let pt_len = plaintext.len()
+    // Ensure non-empty backing storage so `@ptr` never hands NULL to libsodium for 0-byte payloads.
+    let alloc_len = if pt_len == 0u64 { 1u64 } else { pt_len }
+    let ct_buf = std.bytes.Bytes.zeroed(alloc_len)
+    let mac_buf = std.bytes.Bytes.zeroed(AEAD_TAG_LEN)
+    let pt_fallback: [u8; 1] = [0u8; 1]
+    let aad_fallback: [u8; 1] = [0u8; 1]
+    let pt_slice = if pt_len == 0u64 { pt_fallback[0..1] } else { plaintext }
+    let aad_slice = if aad.len() == 0u64 { aad_fallback[0..1] } else { aad }
+
+    let rc = VoiceNativeFfi.aead_encrypt_detached(
+        mut ct_buf.slice_mut(0u64, alloc_len),
+        mut mac_buf.slice_mut(0u64, AEAD_TAG_LEN),
+        pt_slice,
+        pt_len,
+        aad_slice,
+        aad.len(),
+        nonce,
+        key,
+    )
+    if rc != 0i32 {
+        fail FfiError.AeadEncryptFailed
+    }
+
+    let auth_tag: [u8; 16] = [0u8; 16]
+    let mac_view = mac_buf.view_of()
+    for i in 0..AEAD_TAG_LEN {
+        auth_tag[i] = mac_view[i]
+    }
+    if pt_len == 0u64 {
+        ct_buf.clear()
+    }
+    SealedAead {
+        ciphertext: std.bytes.Bytes.into_vec(move ct_buf),
+        auth_tag,
+    }
+}
+
+/// Decrypts and authenticates `ciphertext` + 16-byte `auth_tag` with IETF ChaCha20-Poly1305.
+pub fn aead_decrypt_ietf(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    ciphertext: [u8],
+    auth_tag: [u8],
+) -> Vec<u8> needs { VoiceNativeFfi } fails { FfiError } {
+    if key.len() != AEAD_KEY_LEN {
+        fail FfiError.InvalidKeyLen { got: key.len(), expected: AEAD_KEY_LEN }
+    }
+    if nonce.len() != AEAD_NONCE_LEN {
+        fail FfiError.InvalidNonceLen { got: nonce.len(), expected: AEAD_NONCE_LEN }
+    }
+    if auth_tag.len() != AEAD_TAG_LEN {
+        fail FfiError.InvalidTagLen { got: auth_tag.len(), expected: AEAD_TAG_LEN }
+    }
+    let ct_len = ciphertext.len()
+    let alloc_len = if ct_len == 0u64 { 1u64 } else { ct_len }
+    let pt_buf = std.bytes.Bytes.zeroed(alloc_len)
+    let ct_fallback: [u8; 1] = [0u8; 1]
+    let aad_fallback: [u8; 1] = [0u8; 1]
+    let ct_slice = if ct_len == 0u64 { ct_fallback[0..1] } else { ciphertext }
+    let aad_slice = if aad.len() == 0u64 { aad_fallback[0..1] } else { aad }
+
+    let rc = VoiceNativeFfi.aead_decrypt_detached(
+        mut pt_buf.slice_mut(0u64, alloc_len),
+        ct_slice,
+        ct_len,
+        auth_tag,
+        aad_slice,
+        aad.len(),
+        nonce,
+        key,
+    )
+    if rc != 0i32 {
+        fail FfiError.AeadDecryptFailed
+    }
+    if ct_len == 0u64 {
+        pt_buf.clear()
+    }
+    std.bytes.Bytes.into_vec(move pt_buf)
+}
+
+// ============================================================================
+// libsodium DAVE / MLS Safe Wrappers (SHA-256, HKDF-SHA256, X25519, Ed25519)
+// ============================================================================
+
+pub fn sha256(data: [u8]) -> [u8; 32] needs { VoiceNativeFfi } {
+    let out_buf = std.bytes.Bytes.zeroed(32u64)
+    let fallback: [u8; 1] = [0u8; 1]
+    let in_slice = if data.len() == 0u64 { fallback[0..1] } else { data }
+    let _ = VoiceNativeFfi.sha256(mut out_buf.slice_mut(0u64, 32u64), in_slice, data.len())
+    let out: [u8; 32] = [0u8; 32]
+    let v = out_buf.view_of()
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn hkdf_sha256_extract(salt: [u8], ikm: [u8]) -> [u8; 32] needs { VoiceNativeFfi } {
+    let prk_buf = std.bytes.Bytes.zeroed(32u64)
+    let fallback: [u8; 1] = [0u8; 1]
+    let salt_slice = if salt.len() == 0u64 { fallback[0..1] } else { salt }
+    let ikm_slice = if ikm.len() == 0u64 { fallback[0..1] } else { ikm }
+    let _ = VoiceNativeFfi.hkdf_sha256_extract(
+        mut prk_buf.slice_mut(0u64, 32u64),
+        salt_slice,
+        salt.len(),
+        ikm_slice,
+        ikm.len(),
+    )
+    let out: [u8; 32] = [0u8; 32]
+    let v = prk_buf.view_of()
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn hkdf_sha256_expand(prk: [u8], info: [u8], out_len: u64) -> Vec<u8> needs { VoiceNativeFfi } fails { FfiError } {
+    if prk.len() != 32u64 {
+        fail FfiError.InvalidKeyLen { got: prk.len(), expected: 32u64 }
+    }
+    if out_len == 0u64 {
+        return []
+    }
+    let okm_buf = std.bytes.Bytes.zeroed(out_len)
+    let fallback: [u8; 1] = [0u8; 1]
+    let info_slice = if info.len() == 0u64 { fallback[0..1] } else { info }
+    let rc = VoiceNativeFfi.hkdf_sha256_expand(
+        mut okm_buf.slice_mut(0u64, out_len),
+        out_len,
+        prk,
+        info_slice,
+        info.len(),
+    )
+    if rc != 0i32 {
+        fail FfiError.CryptoPrimitiveFailed
+    }
+    std.bytes.Bytes.into_vec(move okm_buf)
+}
+
+pub fn x25519_base(secret: [u8]) -> [u8; 32] needs { VoiceNativeFfi } fails { FfiError } {
+    if secret.len() != 32u64 {
+        fail FfiError.InvalidKeyLen { got: secret.len(), expected: 32u64 }
+    }
+    let pk_buf = std.bytes.Bytes.zeroed(32u64)
+    let rc = VoiceNativeFfi.x25519_scalarmult_base(mut pk_buf.slice_mut(0u64, 32u64), secret)
+    if rc != 0i32 {
+        fail FfiError.CryptoPrimitiveFailed
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let v = pk_buf.view_of()
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn x25519_dh(secret: [u8], peer_public: [u8]) -> [u8; 32] needs { VoiceNativeFfi } fails { FfiError } {
+    if secret.len() != 32u64 {
+        fail FfiError.InvalidKeyLen { got: secret.len(), expected: 32u64 }
+    }
+    if peer_public.len() != 32u64 {
+        fail FfiError.InvalidKeyLen { got: peer_public.len(), expected: 32u64 }
+    }
+    let sh_buf = std.bytes.Bytes.zeroed(32u64)
+    let rc = VoiceNativeFfi.x25519_scalarmult(mut sh_buf.slice_mut(0u64, 32u64), secret, peer_public)
+    if rc != 0i32 {
+        fail FfiError.CryptoPrimitiveFailed
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let v = sh_buf.view_of()
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn ed25519_keypair_from_seed(seed: [u8]) -> voice.dave.Ed25519Keypair needs { VoiceNativeFfi } fails { FfiError } {
+    if seed.len() != 32u64 {
+        fail FfiError.InvalidKeyLen { got: seed.len(), expected: 32u64 }
+    }
+    let pk_buf = std.bytes.Bytes.zeroed(32u64)
+    let sk_buf = std.bytes.Bytes.zeroed(64u64)
+    let rc = VoiceNativeFfi.ed25519_seed_keypair(
+        mut pk_buf.slice_mut(0u64, 32u64),
+        mut sk_buf.slice_mut(0u64, 64u64),
+        seed,
+    )
+    if rc != 0i32 {
+        fail FfiError.CryptoPrimitiveFailed
+    }
+    let pk: [u8; 32] = [0u8; 32]
+    let sk: [u8; 64] = [0u8; 64]
+    let pv = pk_buf.view_of()
+    let sv = sk_buf.view_of()
+    for i in 0..32u64 {
+        pk[i] = pv[i]
+    }
+    for i in 0..64u64 {
+        sk[i] = sv[i]
+    }
+    voice.dave.Ed25519Keypair {
+        public_key: pk,
+        secret_key: sk,
+    }
+}
+
+pub fn ed25519_sign(secret_key: [u8], message: [u8]) -> [u8; 64] needs { VoiceNativeFfi } fails { FfiError } {
+    if secret_key.len() != 64u64 {
+        fail FfiError.InvalidKeyLen { got: secret_key.len(), expected: 64u64 }
+    }
+    let sig_buf = std.bytes.Bytes.zeroed(64u64)
+    let fallback: [u8; 1] = [0u8; 1]
+    let msg_slice = if message.len() == 0u64 { fallback[0..1] } else { message }
+    let rc = VoiceNativeFfi.ed25519_sign_detached(
+        mut sig_buf.slice_mut(0u64, 64u64),
+        msg_slice,
+        message.len(),
+        secret_key,
+    )
+    if rc != 0i32 {
+        fail FfiError.CryptoPrimitiveFailed
+    }
+    let sig: [u8; 64] = [0u8; 64]
+    let v = sig_buf.view_of()
+    for i in 0..64u64 {
+        sig[i] = v[i]
+    }
+    sig
+}
+
+pub fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) -> bool needs { VoiceNativeFfi } {
+    if public_key.len() != 32u64 || signature.len() != 64u64 {
+        return false
+    }
+    let fallback: [u8; 1] = [0u8; 1]
+    let msg_slice = if message.len() == 0u64 { fallback[0..1] } else { message }
+    VoiceNativeFfi.ed25519_verify_detached(signature, msg_slice, message.len(), public_key) == 0i32
+}
+
+pub fn random_bytes_32() -> [u8; 32] needs { VoiceNativeFfi } {
+    let buf = std.bytes.Bytes.zeroed(32u64)
+    VoiceNativeFfi.randombytes(mut buf.slice_mut(0u64, 32u64), 32u64)
+    let out: [u8; 32] = [0u8; 32]
+    let v = buf.view_of()
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}

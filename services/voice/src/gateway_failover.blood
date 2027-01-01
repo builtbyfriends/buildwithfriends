@@ -1,0 +1,256 @@
+namespace voice_gateway.gateway
+
+/// Marks `failed_sfu_id` unhealthy, migrates all rooms on it to a healthy backup SFU,
+/// and fans out Critical `SFU_MIGRATE` frames to all connected members without dropping calls.
+pub fn Core.trigger_sfu_failover(
+    mut core: Core,
+    failed_sfu_id: str,
+    now_secs: i64,
+) -> (FailoverReport, Vec<u64>) fails { GatewayError } {
+    for s in mut core.sfus {
+        if s.sfu_id == failed_sfu_id {
+            s.healthy = false
+        }
+    }
+    let .Some(backup) = pick_healthy_sfu(core.sfus) else {
+        fail GatewayError.NoHealthySfu
+    }
+
+    let room_keys: Vec<str> = []
+    for rk in core.rooms.keys_view() {
+        if core.rooms.get_view(rk) is .Some(r) {
+            if r.sfu_id == failed_sfu_id || failed_sfu_id == "all" {
+                room_keys.push(rk.clone())
+            }
+        }
+    }
+
+    let rooms_migrated: u64 = 0u64
+    let sessions_notified: u64 = 0u64
+    let woken_shards: Vec<u64> = []
+
+    for rk in room_keys {
+        let .Some(room) = core.rooms.remove(rk) else {
+            continue
+        }
+        let mig_id = core.next_migration_id
+        core.next_migration_id = core.next_migration_id + 1u64
+        rooms_migrated = rooms_migrated + 1u64
+
+        let targets: Vec<(u64, str, u32)> = []
+        for mk in room.members.keys_view() {
+            if room.members.get_view(mk) is .Some(m) {
+                if m.connected && m.active_session_id > 0u64 {
+                    targets.push((m.active_session_id, m.resume_token.clone(), m.ssrc))
+                }
+            }
+        }
+
+        let updated_room = DurableRoom {
+            room_key: room.room_key,
+            tenant_id: room.tenant_id,
+            channel_id: room.channel_id,
+            sfu_id: backup.sfu_id.clone(),
+            sfu_endpoint: backup.endpoint.clone(),
+            migration_id: mig_id,
+            dave_epoch: room.dave_epoch,
+            roster_epoch: room.roster_epoch,
+            floor_state: room.floor_state,
+            floor_holder_ssrc: room.floor_holder_ssrc,
+            floor_holder_id: room.floor_holder_id,
+            ai_raised_hand: room.ai_raised_hand,
+            media_key: room.media_key,
+            members: room.members,
+        }
+        core.rooms.insert(rk.clone(), move updated_room)
+
+        for t in move targets {
+            let sid = t.0
+            let rtok = t.1
+            let ufrag = gateway_media_credential(core, rk, t.2, now_secs)
+            let seq = core.next_seq
+            core.next_seq = core.next_seq + 1u64
+            let mig_frame = voice.proto.new_signal_frame(
+                seq,
+                .SfuMigrate(voice.proto.SfuMigratePayload {
+                    migration_id: mig_id,
+                    new_sfu_endpoint: backup.endpoint.clone(),
+                    ice_ufrag: ufrag,
+                    ice_pwd: "pwd_mig_${mig_id}_$seq",
+                    resume_token: move rtok,
+                }),
+            )
+            let wire = voice.proto.encode_signal_frame(mig_frame)
+            if enqueue_for_session(mut core, sid, .Critical, wire) is .Some(sh) {
+                sessions_notified = sessions_notified + 1u64
+                if !woken_shards.contains(sh) {
+                    woken_shards.push(sh)
+                }
+            }
+        }
+    }
+
+    core.sfu_migrations_triggered = core.sfu_migrations_triggered + 1u64
+    core.sfu_migrate_frames_sent = core.sfu_migrate_frames_sent + sessions_notified
+
+    (
+        FailoverReport {
+            failed_sfu_id: failed_sfu_id.clone(),
+            backup_sfu_id: backup.sfu_id,
+            backup_endpoint: backup.endpoint,
+            rooms_migrated,
+            sessions_notified,
+        },
+        woken_shards,
+    )
+}
+
+/// Cleans up a disconnected session.
+/// `ExplicitLeave` deletes member & resume token and cleans up empty rooms (0 leaked state).
+/// `TransientDrop` / `HeartbeatTimeout` preserve durable member & resume token for reconnect.
+priv fn gateway_disconnect_session_with_info(
+    mut core: Core,
+    session_id: u64,
+    kind: DisconnectKind,
+) -> Option<(str, str, str, u64, bool)> {
+    let explicit_leave = kind == .ExplicitLeave
+    let timed_out = kind == .HeartbeatTimeout
+    let _ = core.queues.remove(session_id)
+    if core.active_connections > 0u64 {
+        core.active_connections = core.active_connections - 1u64
+    }
+    core.sessions_cleaned_up = core.sessions_cleaned_up + 1u64
+    if timed_out {
+        core.heartbeat_timeouts = core.heartbeat_timeouts + 1u64
+    }
+
+    let .Some(binding) = core.sessions.remove(session_id) else {
+        return .None
+    }
+    let .Some(room) = core.rooms.remove(binding.room_key) else {
+        return .None
+    }
+
+    let tenant_id = room.tenant_id.clone()
+    let channel_id = room.channel_id.clone()
+    let expected_epoch = room.roster_epoch
+
+    if room.members.remove(binding.participant_id) is .Some(m) {
+        if explicit_leave {
+            let _ = core.resume_index.remove(m.resume_token)
+        } else if m.active_session_id == session_id {
+            let disconnected = DurableMember {
+                participant_id: m.participant_id,
+                tenant_id: m.tenant_id,
+                channel_id: m.channel_id,
+                role: m.role,
+                ssrc: m.ssrc,
+                resume_token: m.resume_token,
+                home_node_id: m.home_node_id,
+                dave_epoch: m.dave_epoch,
+                connected: false,
+                active_session_id: 0u64,
+                last_seen_ms: m.last_seen_ms,
+                push_to_address: m.push_to_address,
+                is_ai: m.is_ai,
+            }
+            room.members.insert(binding.participant_id.clone(), move disconnected)
+        } else {
+            // Member already reconnected on a newer session_id; preserve newer session.
+            room.members.insert(binding.participant_id.clone(), move m)
+        }
+    }
+
+    if room.members.is_empty() {
+        core.rooms_cleaned_up = core.rooms_cleaned_up + 1u64
+    } else {
+        core.rooms.insert(binding.room_key, move room)
+    }
+
+    .Some((tenant_id, channel_id, binding.participant_id, expected_epoch, explicit_leave))
+}
+
+pub fn Core.disconnect_session(
+    mut core: Core,
+    session_id: u64,
+    kind: DisconnectKind,
+) {
+    let _ = gateway_disconnect_session_with_info(mut core, session_id, kind)
+}
+
+/// Sweeps expired disconnected durable members and deletes empty channels.
+pub fn Core.sweep_expired(mut core: Core, now_ms: u64) -> u64 {
+    let ttl = core.config.resume_ttl_ms
+    let room_keys: Vec<str> = []
+    for rk in core.rooms.keys_view() {
+        room_keys.push(rk.clone())
+    }
+    let swept: u64 = 0u64
+    for rk in room_keys {
+        let .Some(room) = core.rooms.remove(rk) else {
+            continue
+        }
+        let member_keys: Vec<str> = []
+        for mk in room.members.keys_view() {
+            member_keys.push(mk.clone())
+        }
+        for mk in member_keys {
+            if room.members.get_view(mk) is .Some(m) {
+                if !m.connected && now_ms > m.last_seen_ms && (now_ms - m.last_seen_ms) >= ttl {
+                    if room.members.remove(mk) is .Some(removed) {
+                        let _ = core.resume_index.remove(removed.resume_token)
+                        swept = swept + 1u64
+                    }
+                }
+            }
+        }
+        if room.members.is_empty() {
+            core.rooms_cleaned_up = core.rooms_cleaned_up + 1u64
+        } else {
+            core.rooms.insert(rk.clone(), move room)
+        }
+    }
+    swept
+}
+
+pub fn Core.metrics(core: Core) -> Metrics {
+    let durable_members: u64 = 0u64
+    for rk in core.rooms.keys_view() {
+        if core.rooms.get_view(rk) is .Some(r) {
+            durable_members = durable_members + r.members.len()
+        }
+    }
+    let healthy_sfus: u64 = 0u64
+    for s in core.sfus {
+        if s.healthy {
+            healthy_sfus = healthy_sfus + 1u64
+        }
+    }
+    Metrics {
+        node_id: core.config.node_id.clone(),
+        total_connections: core.total_connections,
+        active_connections: core.sessions.len(),
+        active_rooms: core.rooms.len(),
+        durable_members,
+        tokens_verified: core.tokens_verified,
+        tokens_rejected: core.tokens_rejected,
+        resumes_succeeded: core.resumes_succeeded,
+        resumes_rejected: core.resumes_rejected,
+        heartbeats_acked: core.heartbeats_acked,
+        heartbeat_timeouts: core.heartbeat_timeouts,
+        sfu_migrations_triggered: core.sfu_migrations_triggered,
+        sfu_migrate_frames_sent: core.sfu_migrate_frames_sent,
+        batches_dispatched: core.batches_dispatched,
+        serializations_saved: core.serializations_saved,
+        frames_shed_low: core.frames_shed_low,
+        frames_shed_normal: core.frames_shed_normal,
+        critical_frames_preserved: core.critical_frames_preserved,
+        rooms_cleaned_up: core.rooms_cleaned_up,
+        sessions_cleaned_up: core.sessions_cleaned_up,
+        healthy_sfus,
+        healthy_peers: core.mesh.healthy_peer_count(),
+        social_sync_requests: core.social_sync_requests,
+        social_conflicts_reconciled: core.social_conflicts_reconciled,
+        lazy_hydrations: core.lazy_hydrations,
+    }
+}

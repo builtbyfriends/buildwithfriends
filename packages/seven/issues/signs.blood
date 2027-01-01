@@ -1,0 +1,88 @@
+/// The small signs of an issue: how it goes, its labels, and facts about it.
+namespace seven
+
+/// How an issue goes. `Canceled` is over without being done.
+@derive(Copy, Eq)
+pub enum IssueSign { Queued, Working, Needs, Blocked, Done, Canceled }
+
+pub fn issue_sign<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, sign: IssueSign) {
+    match sign {
+        .Queued => status_icon(mut v, look, on, key, .Queued)
+        .Working => status_icon(mut v, look, on, key, .Working)
+        .Needs => status_icon(mut v, look, on, key, .Needs)
+        .Blocked => icon(mut v, key, .StatusFailed, look.tone(.Red).mark)
+        .Done => status_icon(mut v, look, on, key, .Done)
+        .Canceled => icon(mut v, key, .StatusFailed, on.third)
+    }
+}
+
+/// The color of a label, from `#rrggbb`. A text that isn't one gives gray.
+pub fn label_color(look: Look, hex: str) -> ui.Color {
+    let bytes = std.bytes.of_str(hex)
+    if bytes.len() != 7 || bytes[0] != 35u8 { return look.page.third }
+    let rgb = 0u32
+    for x in bytes[1..] {
+        let digit: u32 = if x >= 48 && x <= 57 { x.to_u32() - 48 } else if x >= 97 && x <= 102 { x.to_u32() - 87 } else if x >= 65 && x <= 70 { x.to_u32() - 55 } else { return look.page.third }
+        rgb = rgb * 16 + digit
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// The colors that a new label can have, in turn.
+pub const LABEL_COLORS: [str; 8] = ["#4c8dff", "#3fb68b", "#f2a93b", "#e5534b", "#e0559b", "#3fc1c4", "#e8c547", "#8a8f98"]
+
+pub struct LabelMark { name: str, color: ui.Color }
+
+const LABEL_HEIGHT: f32 = 20.0
+
+/// A label, with its color in the dot.
+pub fn label_chip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, mark: LabelMark) {
+    v.row(key, ui.Box { style: v.style(raised(look, LABEL_HEIGHT / 2.0)), ..tight(LABEL_HEIGHT, 6.0, sides(7.0, 8.0)) }) { v =>
+        disc(mut v, "dot", mark.color, 7.0)
+        words(mut v, "name", mark.name, .Meta, look.card.second)
+    }
+}
+
+/// How many labels show before the others are only a number.
+const LABELS_SHOWN: u64 = 2
+
+/// The first labels, and how many more there are. `open` is what a press of that number does.
+pub fn label_chips<Msg>(mut v: ui.View<Msg>, look: Look, marks: [LabelMark], move open: Option<Msg> = .None, most: u64 = LABELS_SHOWN) {
+    let shown = std.num.min(marks.len(), most)
+    for i in 0..shown { label_chip(mut v, look, "label ${i}", marks[i]) }
+    if marks.len() == shown { return }
+    let count = "+${marks.len() - shown}"
+    v.stack("others", ui.Box { w: .Fixed(v.measure_text(count, Type.Figures.font()).ceil() + 16.0), h: .Fixed(LABEL_HEIGHT) }) { v =>
+        v.row("count", ui.Box { style: v.style(raised(look, LABEL_HEIGHT / 2.0)), ..tight(LABEL_HEIGHT, 0.0, sides(8.0, 8.0)) }) { v => words(mut v, "text", count, .Figures, look.card.second) }
+        let names = std.text.join([x.name.clone() for x in marks[shown..]], ", ")
+        if move open is .Some(msg) { press_flat(mut v, look, names, Press { ring: look.card.ink, radius: LABEL_HEIGHT / 2.0 }, .Some(move msg)) } else { v.describe(0u8, names) }
+    }
+}
+
+/// The labels behind a "+2", one under the other. Draw it over the page, at the number.
+pub fn label_list<Msg>(mut v: ui.View<Msg>, look: Look, key: str, marks: [LabelMark]) {
+    v.col(key, ui.Box { style: v.style(floating(look, look.menu_shadow)), w: .Hug, gap: 4.0, pad: ui.Insets.all(8.0) }) { v => for i in 0..marks.len() { label_chip(mut v, look, "label ${i}", marks[i]) } }
+}
+
+/// How high a `label_list` is.
+pub fn label_list_height(count: u64) -> f32 { 16.0 + count.to_f32() * (LABEL_HEIGHT + 4.0) - 4.0 }
+
+/// A small fact with its icon, such as a branch.
+pub fn issue_fact<Msg>(mut v: ui.View<Msg>, on: Ground, key: str, which: Icon, ink: ui.Color, text: str, code: bool = false) {
+    v.row(key, tight(20.0, 4.0)) { v =>
+        icon(mut v, "icon", which, ink)
+        if text.len() > 0 { words(mut v, "text", text, if code { .Code } else { .Figures }, on.second) }
+    }
+    if text.len() > 0 { v.describe(0u8, text) }
+}
+
+/// How far something is.
+pub fn progress_line<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, done: u64, total: u64, width: f32 = 48.0) {
+    let part = if total == 0 { 0.0f32 } else { done.to_f32() / total.to_f32() }
+    let wide = v.spring("${key} part", width * part, motion.SWIFT)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(4.0) }) { v =>
+        v.rect("all", ui.Box { style: v.style(ui.Style { bg: .Some(on.strong_line), radius: 2.0 }), h: .Fill })
+        if wide > 0.5 { v.rect("done", ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(.Green).mark), radius: 2.0 }), w: .Fixed(wide), h: .Fill }) }
+    }
+    v.describe(0u8, i18n.fmt(look.locale, .UiChecklistProgress, [("done", "${done}"), ("total", "${total}")]))
+}

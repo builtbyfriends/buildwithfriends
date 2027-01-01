@@ -1,0 +1,113 @@
+/// Streaming worker loop for local headless CLI agents.
+namespace local_agent
+
+pub fn models_for(driver: Driver, home: str) -> Vec<ModelInfo> needs { std.sys.Process, std.sys.Fs } {
+    match driver {
+        .Agy => agy_models(home)
+        .Claude => claude_models()
+    }
+}
+
+pub fn run_worker(asks: std.sync.Channel<TurnControl>, events: std.sync.Channel<AgentEvent>) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let control = asks.recv() ?? return
+        let .Start(req) = control else { continue }
+        run_turn(req, asks, events)
+    }
+}
+
+priv fn run_turn(req: TurnRequest, asks: std.sync.Channel<TurnControl>, events: std.sync.Channel<AgentEvent>) needs { std.sys.Process, std.sys.Fs } {
+    let binary = resolve_binary(req.home, req.driver.binary())
+    if binary.len() == 0 {
+        let _ = events.send(.Done {
+            channel_id: req.channel_id.clone()
+            turn: req.turn
+            response: ""
+            error: "${req.driver.binary()} CLI not found on this machine."
+            input_tokens: 0
+            output_tokens: 0
+        })
+        return
+    }
+    let cmd = match req.driver {
+        .Agy => agy_command(binary, req)
+        .Claude => claude_command(binary, req)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+    }) ?? {
+        let _ = events.send(.Done {
+            channel_id: req.channel_id.clone()
+            turn: req.turn
+            response: ""
+            error: "Could not start ${req.driver.binary()}."
+            input_tokens: 0
+            output_tokens: 0
+        })
+        return
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let pending = ""
+    let emitted = false
+    let finished = false
+    let stopped = false
+
+    while !finished {
+        if asks.try_recv() is .Ok(ctrl) {
+            if ctrl is .Stop(cid) && cid == req.channel_id {
+                stopped = true
+                break
+            }
+        }
+        buf.clear()
+        let n = try { child.read_stdout_within(mut buf, 80_000_000)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { break }
+        }
+        if n == 0 { break }
+        let chunk = std.text.from_utf8_lossy(buf.view_of())
+        pending = "${pending}${chunk}"
+        loop {
+            let .Ok(pair) = try std.text.split_once(pending, "\n") else { break }
+            let line = pair.before.clone()
+            pending = pair.after.clone()
+            if dispatch_line(req, line, mut emitted, events) {
+                finished = true
+                break
+            }
+        }
+    }
+
+    if !stopped && !finished && std.text.trim(pending).len() > 0 {
+        finished = dispatch_line(req, pending, mut emitted, events)
+    }
+
+    let close_err = ""
+    if stopped {
+        (move child).abort()
+    } else {
+        try { let _ = (move child).close()? } catch { std.sys.IoError { .. } => { close_err = "Process exited unexpectedly." } }
+    }
+
+    if !finished {
+        let _ = events.send(.Done {
+            channel_id: req.channel_id.clone()
+            turn: req.turn
+            response: ""
+            error: if stopped { "" } else { close_err }
+            input_tokens: 0
+            output_tokens: 0
+        })
+    }
+}
+
+priv fn dispatch_line(req: TurnRequest, line: str, mut emitted: bool, events: std.sync.Channel<AgentEvent>) -> bool {
+    match req.driver {
+        .Agy => parse_agy_line(req, line, mut emitted, events)
+        .Claude => parse_claude_line(req, line, mut emitted, events)
+    }
+}

@@ -1,0 +1,207 @@
+/// Plain chats with an AI, outside of any project. Only the person sees them, and they stay in the sidebar until they are deleted.
+namespace desktop
+
+/// What the person is asked about before it goes.
+pub enum Deleting { Nothing, Chat, Message(str), Project { id: str, name: str }, Space { id: str, name: str }, Linear, Email(str) }
+
+/// `id` is what `place` has after `CHAT`. The one with the newest message is the last one in the list.
+@derive(std.Json, Eq)
+pub struct Chat {
+    id: u64
+    title: str
+    /// An answer came while the person was somewhere else.
+    fresh: bool = false
+}
+
+/// The page where a chat starts. It becomes a chat with the first message.
+pub const NEW_CHAT: str = "New chat"
+priv const CHAT: str = "chat/"
+
+/// Names the session of a chat. Nobody sees it, because the model that answers has its own name.
+pub const ASSISTANT: str = "Assistant"
+
+pub fn is_chat(place: str) -> bool { place.starts_with(CHAT) }
+
+fn place_of(id: u64) -> str { "${CHAT}${id}" }
+
+/// The person writes to a bot here.
+pub fn App.in_chat(s: App) -> bool { s.place == NEW_CHAT || is_chat(s.place) }
+
+pub fn App.chat_at(s: App, place: str) -> Option<u64> { s.chats.find_index({ x => place_of(x.id) == place }) }
+
+/// Turns the page of a new chat into a chat that starts with this message, and gives back its place.
+pub fn App.begin_chat(mut s: App, text: str) -> str {
+    let id: u64 = 1
+    for x in s.chats { id = std.num.max(id, x.id + 1) }
+    s.chats.push(Chat { id, title: title_of(text) })
+    let spoken = s.dictation.place == s.place
+    s.place = place_of(id)
+    if spoken { s.dictation.place = s.place.clone() }
+    s.place.clone()
+}
+
+/// The longest title that is kept, in bytes. The sidebar cuts it where its room ends.
+priv const TITLE: u64 = 80
+
+/// The first line of the message.
+pub fn title_of(text: str) -> str {
+    let line = std.text.trim(std.text.trim(text).lines()[0])
+    if line.len() <= TITLE { return line.clone() }
+    "${std.text.trim_end(line[..line.floor_char_boundary(TITLE)])}…"
+}
+
+/// The chat with the newest message comes first in the sidebar.
+pub fn App.raise_chat(mut s: App, place: str) {
+    let .Some(at) = s.chat_at(place) else { return }
+    let chat = s.chats[at].clone()
+    s.chats.retain({ x => x.id != chat.id })
+    s.chats.push(move chat)
+}
+
+/// An answer in this chat has ended.
+pub fn App.note_answer(mut s: App, place: str) { if s.place != place && s.chat_at(place) is .Some(at) { s.chats[at].fresh = true } }
+
+/// The person looks at what is open now.
+pub fn App.see_chat(mut s: App) { if s.chat_at(s.place) is .Some(at) { s.chats[at].fresh = false } }
+
+pub fn App.open_new_chat(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    s.searching = false
+    s.go(NEW_CHAT.clone())
+    cmds.focus(s.chat_field())
+}
+
+/// Asks before the open chat goes, because nothing brings it back.
+pub fn App.ask_delete(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    if s.chat_at(s.place) is .None { return }
+    s.ask_about(mut cmds, .Chat)
+}
+
+/// Opens the question, with the keyboard on its "no". Otherwise the person would go on writing behind it.
+pub fn App.ask_about(mut s: App, mut cmds: ui.Cmds<Msg>, move what: Deleting) {
+    s.deleting = move what
+    cmds.focus(ui.key("window").child(DELETE).child("place").child("frame").child("actions").child("no").child("press"))
+}
+
+pub fn App.answer_delete(mut s: App, mut cmds: ui.Cmds<Msg>, yes: bool) {
+    let what = std.mem.replace(mut s.deleting, .Nothing)
+    if yes { match what {
+        .Nothing => ()
+        .Chat => s.delete_chat()
+        .Message(id) => s.delete_message(id)
+        .Project { id, .. } => {
+            s.gateway_turn += 1
+            s.gateway_asks.push(.DeleteProject { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), project_id: move id })
+        }
+        .Space { id, name } => {
+            s.gateway_turn += 1
+            s.gateway_asks.push(.LeaveSpace { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: move id, user_id: s.multiplayer.view.user_id.clone(), name: move name })
+        }
+        .Linear => s.linear_act(mut cmds, .Disconnect)
+        .Email(email) => s.account_link_act(mut cmds, .Unlink(move email))
+    } }
+    cmds.focus(s.chat_field())
+}
+
+/// Takes the open chat out of the app and out of opencode, which also stops an answer that goes on there.
+priv fn App.delete_chat(mut s: App) {
+    let place = s.place.clone()
+    let .Some(at) = s.chat_at(place) else { return }
+    for x in s.sent {
+        if x.place != place { continue }
+        let .Some(r) = x.reply else { continue }
+        // The app doesn't know yet where this message goes. `Made` says it.
+        if r.stage is .Sending { s.lost_turns.push(r.turn) }
+        let turn = r.turn
+        s.shown.retain({ y => y.turn != turn })
+    }
+    for x in s.sessions { if x.place == place { s.forgets.push(x.id.clone()) } }
+    s.sessions.retain({ x => x.place != place })
+    s.sent.retain({ x => x.place != place })
+    s.past.retain({ x => x != place })
+    let id = s.chats[at].id
+    s.chats.retain({ x => x.id != id })
+    s.main.draft.set("")
+    let _ = s.move_to(NEW_CHAT.clone())
+    s.forget()
+}
+
+/// Asks opencode to delete what the person deleted. It stays in the list until opencode did.
+pub fn App.forget(mut s: App) {
+    if !s.online { return }
+    for session in s.forgets { s.asks.push(.Forget { session: session.clone() }) }
+}
+
+/// The text of the newest answer in the open chat.
+pub fn App.last_answer(s: App) -> str {
+    let last = ""
+    for x in s.sent { if x.place == s.place && x.reply is .Some(r) && r.text().len() > 0 { last = r.text() } }
+    last
+}
+
+/// What the bot of a chat knows about itself and where it is.
+pub fn about_assistant() -> str {
+    "You answer in the app buildwithfriends. A person talks to you in a private chat that belongs to no project, about anything they like and not only about code.\nAnswer in Markdown, as in a chat: short when the question is short. Use tools only when the answer needs them."
+}
+
+/// The rows of the chats in the sidebar, if there are any.
+pub fn chat_rows(mut v: ui.View<Msg>, s: App) {
+    if s.chats.len() == 0 { return }
+    let look = s.look.own
+    let open = s.is_open("side/Chats")
+    seven.sidebar_section(mut v, look, "side/Chats", i18n.t(s.locale, .ChatSidebarSection), seven.SidebarSection { open }, .Fold("side/Chats"), .Some(.NewChat))
+    if !open { return }
+    let n = s.chats.len()
+    for i in 0..n {
+        let chat = s.chats[n - 1 - i]
+        let place = place_of(chat.id)
+        let here = s.place == place
+        let unread: Option<seven.Hue> = if here { .None } else if s.waits_in(place) { .Some(.Orange) } else if chat.fresh { .Some(.Gray) } else { .None }
+        if s.naming == (.Chat(chat.id)) {
+            name_row(mut v, s, place, i18n.t(s.locale, .ChatSidebarNamePlaceholder), .Message)
+            continue
+        }
+        seven.sidebar_row(mut v, look, place, chat.title, seven.SidebarRow { icon: .Message, open: here, unread }, .Go(place.clone()))
+    }
+}
+
+/// The bot needs an answer from the person in this chat.
+priv fn App.waits_in(s: App, place: str) -> bool { s.sent.any({ x => x.place == place && if x.reply is .Some(r) { r.stage is .Needs } else { false } }) }
+
+/// A chat, or the page where one starts.
+pub fn chat_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let page = look.page
+    let wide = s.readable(width)
+    let loc = s.locale
+    let at = s.chat_at(s.place)
+    if at is .None && s.place != NEW_CHAT { return empty_page(mut v, s, width, i18n.t(loc, .ChatEmptyMissingTitle), i18n.t(loc, .ChatEmptyMissingDescription)) { _ => () } }
+    let name = if at is .Some(i) { s.chats[i].title.clone() } else { i18n.t(loc, .ChatNewTitle) }
+    talk_pane(mut v, s, "chat", width, true, { v => title(mut v, page, name) }, { v =>
+        if at is .Some(_) { seven.icon_button(mut v, look, page, "more", i18n.t(loc, .ChatActionMore), .More, .Some(.Open(.More))) }
+    }) { v =>
+        conversation(mut v, s, width) { v =>
+            sent(mut v, s, wide)
+        }
+    }
+}
+
+priv const DELETE: str = "delete chat"
+
+/// The question before a chat, a message or a project is deleted, over the whole window.
+pub fn delete_question(mut v: ui.View<Msg>, s: App) {
+    let loc = s.locale
+    let ask = match s.deleting {
+        .Nothing => return
+        .Chat => seven.Question { title: i18n.t(loc, .ChatDeleteChatTitle), text: i18n.t(loc, .ChatDeleteChatText), act: i18n.t(loc, .ChatDeleteChatAction) }
+        .Message(_) => seven.Question { title: i18n.t(loc, .ChatDeleteMessageTitle), text: i18n.t(loc, .ChatDeleteMessageText), act: i18n.t(loc, .ChatDeleteMessageAction) }
+        .Project { name, .. } => seven.Question { title: i18n.fmt(loc, .ChatDeleteProjectTitle, [("name", name.clone())]), text: i18n.t(loc, .ChatDeleteProjectText), act: i18n.t(loc, .ChatDeleteProjectAction) }
+        .Space { name, .. } => seven.Question { title: i18n.fmt(loc, .ChatDeleteSpaceTitle, [("name", name.clone())]), text: i18n.t(loc, .ChatDeleteSpaceText), act: i18n.t(loc, .ChatDeleteSpaceAction) }
+        .Email(email) => {
+            let used = s.spaces_with(email)
+            let after = if used.len() > 0 { " ${i18n.fmt(loc, .SettingsAccountUnlinkSpaces, [("spaces", and_list(loc, used)), ("email", s.primary_email())])}" } else { "" }
+            seven.Question { title: i18n.fmt(loc, .SettingsAccountUnlinkTitle, [("email", email.clone())]), text: "${i18n.t(loc, .SettingsAccountUnlinkText)}${after}", act: i18n.t(loc, .SettingsAccountUnlink) }
+        }
+        .Linear => seven.Question { title: i18n.t(loc, .ChatDeleteLinearTitle), text: i18n.t(loc, .ChatDeleteLinearText), act: i18n.t(loc, .ChatDeleteLinearAction) }
+    }
+    seven.confirm(mut v, s.look.own, DELETE, ask, .Delete(false), .Delete(true))
+}

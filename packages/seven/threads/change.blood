@@ -1,0 +1,261 @@
+/// Changes to code in a list: what they do, who made them and how they went.
+namespace seven
+
+@derive(Copy, Eq, Show)
+pub enum ChangeStatus { Open, Ready, Merged, Checking, Passed, Failed, Fixing, Blocked, Parked, Closed }
+
+pub fn ChangeStatus.name(status: ChangeStatus, locale: i18n.Locale = .En) -> str {
+    i18n.t(locale, match status {
+        .Open => .UiChangeStatusOpen
+        .Ready => .UiChangeStatusReady
+        .Merged => .UiChangeStatusMerged
+        .Checking => .UiChangeStatusChecking
+        .Passed => .UiChangeStatusPassed
+        .Failed => .UiChangeStatusFailed
+        .Fixing => .UiChangeStatusFixing
+        .Blocked => .UiChangeStatusBlocked
+        .Parked => .UiChangeStatusParked
+        .Closed => .UiChangeStatusClosed
+    })
+}
+
+/// Only what went well or wrong in a check, or needs someone, has a color.
+pub fn change_sign<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, status: ChangeStatus) {
+    match status {
+        .Open | .Ready => icon(mut v, key, .PullRequest, on.second)
+        .Merged | .Closed => icon(mut v, key, if status is .Closed { .Close } else { .Merge }, on.third)
+        .Checking | .Fixing => status_icon(mut v, look, on, key, .Working)
+        .Passed => status_icon(mut v, look, on, key, .Done)
+        .Failed => status_icon(mut v, look, on, key, .Failed)
+        .Blocked => status_icon(mut v, look, on, key, .Needs)
+        .Parked => status_icon(mut v, look, on, key, .Queued)
+    }
+}
+
+/// How tall a row in the list of changes is, with one line and with two.
+priv const CHANGE_LANE: f32 = 32.0
+priv const CHANGE_ROW: f32 = 52.0
+
+pub struct ChangeRow {
+    title: str
+    status: ChangeStatus
+    /// Quiet words below the title, such as what runs now.
+    detail: str = ""
+    /// The color of `detail`, when it says that something went wrong.
+    hue: Option<Hue> = .None
+    time: str = ""
+    /// It is open next to the list.
+    open: bool = false
+}
+
+/// A change that someone has to look at, or that is on its way. Its title has the first line for itself.
+pub fn change_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, row: ChangeRow, move msg: Msg) {
+    let on = look.page
+    row_of(mut v, look, key, "${row.title}, ${row.status.name(look.locale)}", Press { radius: CONTROL_RADIUS, ..open_row(on, row.open) }, CHANGE_ROW, ui.Box { gap: 10.0, pad: insets(10.0, 7.0, 10.0, 0.0) }, .Some(move msg)) { v, _ =>
+        v.row("at", tight(Type.Body.line(), 0.0)) { v => change_sign(mut v, look, on, "sign", row.status) }
+        v.col("words", ui.Box { gap: 2.0 }) { v =>
+            cut_words(mut v, "title", row.title, .Body, on.ink)
+            v.row("facts", ui.Box { gap: 8.0, align: .Center }) { v =>
+                cut_words(mut v, "detail", row.detail, .Meta, if row.hue is .Some(hue) { look.tone(hue).text } else { on.third })
+                words(mut v, "time", row.time, .Figures, on.third)
+            }
+        }
+    }
+}
+
+pub struct ChangeLane {
+    title: str
+    /// Who made it. Without a face the `sign` stands there.
+    face: Option<Face> = .None
+    sign: Option<ChangeStatus> = .None
+    note: str = ""
+    open: bool = false
+}
+
+/// A line of the list that needs nobody: a change that landed, or how a branch is.
+pub fn change_lane<Msg>(mut v: ui.View<Msg>, look: Look, key: str, lane: ChangeLane, move msg: Msg) {
+    let on = look.page
+    let label = if lane.sign is .Some(status) { "${lane.title}, ${status.name(look.locale)}" } else { lane.title.clone() }
+    row_of(mut v, look, key, label, Press { radius: CONTROL_RADIUS, ..open_row(on, lane.open) }, CHANGE_LANE, ui.Box { gap: 10.0, align: .Center, pad: sides(10.0, 10.0) }, .Some(move msg)) { v, _ =>
+        if lane.face is .Some(face) { avatar(mut v, look, on, "face", face, 16.0) } else if lane.sign is .Some(status) { change_sign(mut v, look, on, "sign", status) }
+        cut_words(mut v, "title", lane.title, .Body, on.ink)
+        words(mut v, "note", lane.note, .Figures, on.third)
+    }
+}
+
+/// What a change did with a function, a type or a file.
+@derive(Copy, Eq, Show)
+pub enum PartEdit { Added, Changed, Renamed, Moved, Removed }
+
+pub fn PartEdit.name(edit: PartEdit, locale: i18n.Locale = .En) -> str {
+    i18n.t(locale, match edit {
+        .Added => .UiChangePartAdded
+        .Changed => .UiChangePartChanged
+        .Renamed => .UiChangePartRenamed
+        .Moved => .UiChangePartMoved
+        .Removed => .UiChangePartRemoved
+    })
+}
+
+pub struct PartRow {
+    /// Such as "App.open_change".
+    name: str
+    edit: PartEdit
+    /// Such as "+12 −3".
+    size: str = ""
+    /// Someone said something about one of its lines.
+    noted: bool = false
+    /// The person read it.
+    read: bool = false
+    open: bool = false
+}
+
+/// One part of the code that a change touches, in the list that leads through all of them.
+pub fn part_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, part: PartRow, move msg: Msg) {
+    let on = look.page
+    let (mark, ink): (str, ui.Color) = match part.edit {
+        .Added => ("+", look.tone(.Green).text)
+        .Removed => ("−", look.tone(.Red).text)
+        .Renamed | .Moved => ("→", on.third)
+        .Changed => ("~", on.third)
+    }
+    row_of(mut v, look, key, "${part.name}, ${part.edit.name(look.locale)}", Press { radius: CONTROL_RADIUS, ..open_row(on, part.open) }, 30.0, ui.Box { gap: 10.0, align: .Center, pad: sides(10.0, 10.0) }, .Some(move msg)) { v, _ =>
+        v.row("mark", ui.Box { w: .Fixed(16.0), justify: .Center }) { v => words(mut v, "text", mark, .CodeLine, ink) }
+        cut_words(mut v, "name", part.name, .Code, if part.read && !part.open { on.third } else { on.ink })
+        if part.noted { icon(mut v, "noted", .Message, on.third) }
+        if part.read { icon(mut v, "read", .Check, look.tone(.Green).mark) }
+        words(mut v, "size", part.size, .Figures, on.third)
+    }
+}
+
+pub struct Evidence {
+    icon: Icon = .Code
+    /// How it went, which takes the place of the icon.
+    run: Option<RunStatus> = .None
+    title: str
+    detail: str = ""
+}
+
+/// A card that sums a page up in two lines, and leads there.
+pub fn evidence_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, card: Evidence, width: f32, move msg: Msg) {
+    let on = look.card
+    let shape = Press { fill: on.fill, hover: on.hover, pressed: on.pressed, line: look.card_edge, line_width: HAIRLINE, shadow: look.card_shadow, radius: PANEL_RADIUS, ring: on.ink }
+    press(mut v, look, key, "${card.title}, ${card.detail}", shape, .Fixed(width), .Fixed(62.0), ui.Box { gap: 10.0, pad: insets(12.0, 12.0, 12.0, 0.0) }, .Some(move msg)) { v, over =>
+        v.row("at", tight(Type.Body.line(), 0.0)) { v => if card.run is .Some(status) { run_sign(mut v, look, on, "sign", status) } else { icon(mut v, "icon", card.icon, on.second) } }
+        v.col("words", ui.Box { gap: 2.0 }) { v =>
+            cut_words(mut v, "title", card.title, .Body, on.ink)
+            cut_words(mut v, "detail", card.detail, .Meta, on.third)
+        }
+        v.row("leads", tight(Type.Body.line(), 0.0)) { v => icon(mut v, "icon", .ChevronRight, if over { on.ink } else { on.third }) }
+    }
+}
+
+/// Why a change doesn't work: what went wrong, what that means, and what else the caller has to say about it.
+@inline
+pub fn trouble_panel<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, text: str, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.page
+    v.row(key, ui.Box { gap: 10.0, pad: insets(16.0, 14.0, 16.0, 14.0), style: v.style(ui.Style { bg: .Some(look.wash(on, .Red, 0.12)), radius: look.round(PANEL_RADIUS) }) }) { v =>
+        v.row("at", tight(Type.Body.line(), 0.0)) { v => status_icon(mut v, look, on, "sign", .Failed) }
+        v.col("words", ui.Box { gap: 10.0 }) { v =>
+            v.col("why", ui.Box { gap: 2.0 }) { v =>
+                paragraph(mut v, "title", title, .BodyStrong, on.ink)
+                if text.len() > 0 { paragraph(mut v, "text", text, .Body, on.second) }
+            }
+            body(mut v)
+        }
+    }
+}
+
+pub struct ChangeEvent { time: str, status: Option<RunStatus> = .None, text: str, detail: str = "" }
+
+/// What happened to a change, one thing after the other.
+pub fn change_events<Msg>(mut v: ui.View<Msg>, look: Look, key: str, events: [ChangeEvent]) {
+    let on = look.page
+    v.col(key, ui.Box { gap: 8.0 }) { v => for i in 0..events.len() {
+        let event = events[i]
+        v.row_ix(i, bar(Type.Body.line(), 10.0)) { v =>
+            v.row("time", ui.Box { w: .Fixed(60.0) }) { v => words(mut v, "text", event.time, .Figures, on.third) }
+            if event.status is .Some(status) { run_sign(mut v, look, on, "sign", status) } else { icon(mut v, "sign", .Merge, on.third) }
+            words(mut v, "text", event.text, .Body, on.ink)
+            cut_words(mut v, "detail", event.detail, .Body, on.third)
+        }
+    } }
+}
+
+/// How a check went at one time. Without a status it didn't run then.
+pub struct CheckCell { status: Option<RunStatus> = .None, text: str }
+
+/// A line of the table that has every check once, with how it went each time.
+pub fn check_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, cells: [CheckCell], cell: f32, open: bool, move msg: Msg) {
+    let on = look.page
+    let label = std.text.join([x.text.clone() for x in cells], ", ")
+    row_of(mut v, look, key, "${name}, ${label}", Press { radius: CONTROL_RADIUS, ..open_row(on, open) }, 36.0, ui.Box { align: .Center, pad: sides(10.0, 10.0) }, .Some(move msg)) { v, _ =>
+        cut_words(mut v, "name", name, .Body, on.ink)
+        for i in 0..cells.len() { v.row_ix(i, ui.Box { w: .Fixed(cell), gap: 8.0, align: .Center, pad: sides(12.0, 0.0) }) { v =>
+            if cells[i].status is .Some(status) { run_sign(mut v, look, on, "sign", status) }
+            cut_words(mut v, "text", cells[i].text, .Meta, if cells[i].status is .None { on.third } else { on.second })
+        } }
+    }
+}
+
+/// The names above the cells of `check_row`.
+pub fn check_head<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, cells: [str], cell: f32) {
+    let on = look.page
+    v.col(key, ui.Box {}) { v =>
+        v.row("names", bar(32.0, 0.0, sides(10.0, 10.0))) { v =>
+            cut_words(mut v, "name", name, .MetaStrong, on.third)
+            for i in 0..cells.len() { v.row_ix(i, ui.Box { w: .Fixed(cell), pad: sides(12.0, 0.0) }) { v => cut_words(mut v, "text", cells[i], .MetaStrong, on.third) } }
+        }
+        across(mut v, "line", on.line)
+    }
+}
+
+/// A small picture that shows the large one when it is pressed. The one that is shown has a line around it.
+pub fn thumbnail<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, image: Option<ui.ImageId>, shown: bool, move msg: Msg) {
+    let on = look.page
+    let (w, h): (f32, f32) = (52.0, 32.0)
+    let shape = Press { fill: look.inset.fill, hover: look.inset.fill, pressed: look.inset.fill, radius: 6.0, ring: on.ink }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        press_flat(mut v, look, name, shape, .Some(move msg))
+        v.describe(if shown { ui.SELECTED } else { 0u8 }, name)
+        if image is .Some(id) { v.stack("frame", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 6.0, clip_children: true }) }) { v => v.image("picture", ui.Size { w, h }, id) } }
+        v.rect("edge", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 6.0, border_w: if shown { 1.5 } else { HAIRLINE }, border: .Some(if shown { on.ink } else { on.strong_line }) }) })
+        ring(mut v, look, v.scope_id().child("press"), on.ink, 6.0, RING_OUT)
+    }
+}
+
+pub struct FoldLine {
+    label: str
+    status: Option<ChangeStatus> = .None
+    /// How it went with something that a server ran, which takes the place of `status`.
+    run: Option<RunStatus> = .None
+    /// Quiet words after the label. They are in the letters of code, unless there is a `run`, and are cut first.
+    detail: str = ""
+    /// A figure at the end.
+    note: str = ""
+    open: bool = false
+    /// It leads to another place, and has nothing below it.
+    leads: bool = false
+}
+
+/// A line on the page that has more below it. The caller draws that while it is open.
+pub fn fold_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str, line: FoldLine, move msg: Msg) {
+    let on = look.page
+    row_of(mut v, look, key, line.label, Press { ring: on.ink, out: RING_IN }, 32.0, ui.Box { gap: 8.0, align: .Center }, .Some(move msg)) { v, over =>
+        if !line.leads { icon(mut v, "chevron", if line.open { .ChevronDown } else { .ChevronRight }, if over { on.ink } else { on.third }) }
+        if line.run is .Some(status) { run_sign(mut v, look, on, "sign", status) } else if line.status is .Some(status) { change_sign(mut v, look, on, "sign", status) }
+        words(mut v, "label", line.label, .Body, on.ink)
+        cut_words(mut v, "detail", line.detail, if line.run is .None { .Code } else { .Meta }, on.third)
+        words(mut v, "note", line.note, .Figures, on.third)
+    }
+}
+
+/// A problem that a review found in a change, above what was said about it.
+pub fn problem_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, priority: str, resolved: bool) {
+    let on = look.page
+    v.row(key, ui.Box { gap: 8.0 }) { v =>
+        v.row("sign", ui.Box { w: .Hug, h: .Fixed(Type.BodyStrong.line()), align: .Center }) { v => status_icon(mut v, look, on, "icon", if resolved { .Done } else { .Needs }) }
+        v.col("words", ui.Box {}) { v => paragraph(mut v, "title", title, .BodyStrong, on.ink) }
+        words(mut v, "priority", priority, .Figures, on.third)
+    }
+}

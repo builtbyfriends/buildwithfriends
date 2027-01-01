@@ -1,0 +1,412 @@
+namespace voice.dave
+
+// ============================================================================
+// Timeout-Bounded MLS Transitions
+// ============================================================================
+
+pub fn Group.begin_transition(
+    mut g: Group,
+    transition_id: u16,
+    target_epoch: u32,
+    commit_hash: [u8; 32],
+    started_at_ms: u64,
+    timeout_ms: u64,
+) fails { DaveError } {
+    if timeout_ms == 0u64 || timeout_ms > MAX_TRANSITION_WINDOW_MS {
+        fail DaveError.TransitionWindowTooLarge {
+            got_ms: timeout_ms,
+            max_ms: MAX_TRANSITION_WINDOW_MS,
+        }
+    }
+    for t in g.pending_transitions {
+        if t.transition_id == transition_id {
+            fail DaveError.TransitionAlreadyExists { transition_id }
+        }
+    }
+    g.pending_transitions.push(PendingTransition {
+        transition_id,
+        target_epoch,
+        started_at_ms,
+        deadline_ms: started_at_ms + timeout_ms,
+        commit_hash,
+        acked_ssrcs: [],
+    })
+}
+
+pub fn Group.ack_transition(
+    mut g: Group,
+    ssrc: u32,
+    transition_id: u16,
+    now_ms: u64,
+) -> bool fails { DaveError } {
+    let found_idx: Option<u64> = .None
+    for i in 0..g.pending_transitions.len() {
+        if g.pending_transitions[i].transition_id == transition_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail DaveError.TransitionNotFound { transition_id }
+    }
+    let deadline = g.pending_transitions[idx].deadline_ms
+    if now_ms > deadline {
+        let _ = g.expire_transitions(now_ms)
+        fail DaveError.TransitionTimedOut {
+            transition_id,
+            deadline_ms: deadline,
+            now_ms,
+        }
+    }
+
+    let valid_member = for m in g.members {
+        if m.identity.ssrc == ssrc {
+            break true
+        }
+    } else {
+        false
+    }
+    if !valid_member {
+        fail DaveError.MemberNotFound
+    }
+
+    if !contains_u32(g.pending_transitions[idx].acked_ssrcs, ssrc) {
+        g.pending_transitions[idx].acked_ssrcs.push(ssrc)
+    }
+
+    for m in g.members {
+        if !contains_u32(g.pending_transitions[idx].acked_ssrcs, m.identity.ssrc) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+pub fn Group.expire_transitions(mut g: Group, now_ms: u64) -> Vec<PendingTransition> {
+    let active: Vec<PendingTransition> = []
+    let expired: Vec<PendingTransition> = []
+    for t in move std.mem.take(mut g.pending_transitions) {
+        if now_ms > t.deadline_ms {
+            expired.push(move t)
+        } else {
+            active.push(move t)
+        }
+    }
+    g.pending_transitions = active
+    expired
+}
+
+pub fn Group.has_pending_transition(g: Group, transition_id: u16) -> bool {
+    for t in g.pending_transitions {
+        if t.transition_id == transition_id {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Group Inspection, Explicit AI Member Audit Roster & Sender Key Lookup
+// ============================================================================
+
+/// Returns all cryptographically attested AI voice participants currently in the MLS group.
+/// Zero silent wiretapping: any AI participant decrypting audio MUST appear here.
+pub fn Group.ai_members_present(g: Group) -> Vec<AiAttestation> {
+    let out: Vec<AiAttestation> = []
+    for m in g.members {
+        if m.identity.kind == MemberKind.Ai {
+            out.push(AiAttestation {
+                participant_id: m.identity.participant_id.clone(),
+                ssrc: m.identity.ssrc,
+                model: m.identity.model.clone(),
+                identity_pub: m.identity.identity_pub,
+                joined_epoch: m.joined_epoch,
+                signature: m.key_package_sig,
+            })
+        }
+    }
+    out
+}
+
+pub fn Group.has_ai_members(g: Group) -> bool {
+    for m in g.members {
+        if m.identity.kind == MemberKind.Ai {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Group.member_count(g: Group) -> u64 {
+    g.members.len()
+}
+
+pub fn Group.contains_member(g: Group, participant_id: str) -> bool {
+    for m in g.members {
+        if m.identity.participant_id == participant_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Group.local_sender_key(g: Group) -> SenderKeySlot {
+    g.local_sender_slot
+}
+
+pub fn Group.sender_keys(g: Group) -> Vec<SenderKeySlot> {
+    let out: Vec<SenderKeySlot> = Vec.with_capacity<SenderKeySlot>(g.current_senders.len())
+    for s in g.current_senders {
+        out.push(s)
+    }
+    out
+}
+
+pub fn Group.expire_grace_window(mut g: Group, now_ms: u64) {
+    if g.previous_epoch != 0u32 && now_ms > g.previous_expires_at_ms {
+        g.previous_epoch = 0u32
+        g.previous_expires_at_ms = 0u64
+        g.previous_senders = []
+    }
+}
+
+pub fn Group.clear_grace_window(mut g: Group) {
+    g.previous_epoch = 0u32
+    g.previous_expires_at_ms = 0u64
+    g.previous_senders = []
+}
+
+/// Resolves the active or grace-window `SenderKeySlot` for `(epoch, ssrc)`.
+pub fn Group.resolve_rx_sender_key(
+    g: Group,
+    epoch: u32,
+    ssrc: u32,
+    now_ms: u64,
+) -> SenderKeySlot fails { DaveError } {
+    if epoch == g.epoch {
+        for s in g.current_senders {
+            if s.ssrc == ssrc {
+                return s
+            }
+        }
+        fail DaveError.SenderKeyUnavailable { epoch, ssrc }
+    }
+    if g.previous_epoch != 0u32 && epoch == g.previous_epoch && now_ms <= g.previous_expires_at_ms {
+        for s in g.previous_senders {
+            if s.ssrc == ssrc {
+                return s
+            }
+        }
+        fail DaveError.SenderKeyUnavailable { epoch, ssrc }
+    }
+    fail DaveError.EpochKeyUnavailable { epoch }
+}
+
+// ============================================================================
+// Codec-Aware Opus Per-Frame Encryption & SFrame AAD v2 Binding
+// ============================================================================
+
+/// Builds the 12-byte IETF ChaCha20-Poly1305 per-frame nonce by XORing `base_nonce`
+/// with `(ssrc_be || timestamp_be || seq_be || low 16 bits of epoch_be)`.
+///
+/// The sequence number alone starts over after 65,536 packets, about 22 minutes of talking. The
+/// timestamp counts every 20 ms whether anyone talks or not, so the pair takes days to repeat.
+/// A sender that starts its counters again needs a new SSRC.
+pub fn build_frame_nonce(base_nonce: [u8; 12], header: voice.proto.RtpHeader, epoch: u32) -> [u8; 12] {
+    let n = base_nonce
+    for i in 0u32..4u32 {
+        let shift = 24u32 - 8u32 * i
+        let at = i.to_u64()
+        n[at] = n[at] ^ ((header.ssrc >> shift) & 0xFFu32).to_u8()
+        n[at + 4u64] = n[at + 4u64] ^ ((header.timestamp >> shift) & 0xFFu32).to_u8()
+    }
+    n[8] = n[8] ^ ((header.seq >> 8u16) & 0xFFu16).to_u8()
+    n[9] = n[9] ^ (header.seq & 0xFFu16).to_u8()
+    n[10] = n[10] ^ ((epoch >> 8u32) & 0xFFu32).to_u8()
+    n[11] = n[11] ^ (epoch & 0xFFu32).to_u8()
+    n
+}
+
+priv fn build_dave_footer(epoch: u32, is_dtx: bool, unencrypted_len: u8) -> [u8; 10] {
+    let flags: u8 = DAVE_FLAG_UNENCRYPTED_TOC | (if is_dtx { DAVE_FLAG_DTX } else { 0u8 })
+    let f: [u8; 10] = [0u8; 10]
+    f[0] = ((epoch >> 24u32) & 0xFFu32).to_u8()
+    f[1] = ((epoch >> 16u32) & 0xFFu32).to_u8()
+    f[2] = ((epoch >> 8u32) & 0xFFu32).to_u8()
+    f[3] = (epoch & 0xFFu32).to_u8()
+    f[4] = flags
+    f[5] = unencrypted_len
+    f[6] = DAVE_FOOTER_LEN.to_u8()
+    f[7] = DAVE_FRAME_VERSION
+    f[8] = ((DAVE_MAGIC_MARKER >> 8u16) & 0xFFu16).to_u8()
+    f[9] = (DAVE_MAGIC_MARKER & 0xFFu16).to_u8()
+    f
+}
+
+/// Builds SFrame AAD v2 binding RTP header, `{ssrc, turn_id, vad, addressee}`,
+/// unencrypted Opus TOC byte, and 10-byte DAVE footer.
+pub fn build_dave_frame_aad(
+    rtp_header: voice.proto.RtpHeader,
+    ctx: voice.proto.DaveFrameContext,
+    opus_toc: u8,
+    footer: [u8; 10],
+) -> Vec<u8> fails { DaveError } {
+    if ctx.ssrc != rtp_header.ssrc {
+        fail DaveError.ContextMismatch
+    }
+    let aad = std.bytes.Bytes.with_capacity(72u64)
+    aad.push_str("bwf-sframe-aad-v2")
+    try {
+        voice.proto.encode_rtp_header_into(rtp_header, mut aad)?
+    } catch {
+        e => fail DaveError.Proto(e)
+    }
+    aad.push_u32_be(ctx.ssrc)
+    aad.push_u32_be(ctx.turn_id)
+    aad.push_byte(ctx.vad)
+    aad.push_u32_be(ctx.addressee)
+    aad.push_byte(opus_toc)
+    aad.push_bytes(footer)
+    std.bytes.Bytes.into_vec(move aad)
+}
+
+/// Encrypts an Opus frame in codec-aware DAVE format using the sender's `SenderKeySlot`
+/// and SFrame AAD v2 binding `{ssrc, turn_id, vad, addressee}`.
+pub fn encrypt_opus_frame(
+    slot: SenderKeySlot,
+    rtp_header: voice.proto.RtpHeader,
+    ctx: voice.proto.DaveFrameContext,
+    opus_packet: [u8],
+) -> EncryptedFrame needs { Crypto } fails { DaveError } {
+    if opus_packet.len() == 0u64 {
+        fail DaveError.MalformedFrame
+    }
+    if rtp_header.ssrc != slot.ssrc || ctx.ssrc != slot.ssrc {
+        fail DaveError.ContextMismatch
+    }
+    let opus_toc = opus_packet[0]
+    let is_dtx = opus_packet.len() <= 2u64
+    let footer = build_dave_footer(slot.epoch, is_dtx, 1u8)
+    let aad = build_dave_frame_aad(rtp_header, ctx, opus_toc, footer)?
+    let nonce = build_frame_nonce(slot.base_nonce, rtp_header, slot.epoch)
+    let body_plain = opus_packet[1..opus_packet.len()]
+
+    let sealed = Crypto.aead_encrypt(slot.sender_key, nonce, aad, body_plain)?
+
+    let wire = std.bytes.Bytes.with_capacity(1u64 + sealed.ciphertext.len() + DAVE_FOOTER_LEN)
+    wire.push_byte(opus_toc)
+    wire.push_bytes(sealed.ciphertext)
+    wire.push_bytes(footer)
+
+    EncryptedFrame {
+        wire_payload: std.bytes.Bytes.into_vec(move wire),
+        auth_tag: sealed.auth_tag,
+        epoch: slot.epoch,
+        opus_toc,
+        is_dtx,
+    }
+}
+
+/// Zero-key SFU inspection of a codec-aware DAVE wire payload.
+pub fn inspect_sfu_frame(wire_payload: [u8]) -> SfuFrameMetadata fails { DaveError } {
+    if wire_payload.len() < 1u64 + DAVE_FOOTER_LEN {
+        fail DaveError.MalformedFrame
+    }
+    let f_start = wire_payload.len() - DAVE_FOOTER_LEN
+    let magic = (wire_payload[f_start + 8u64].to_u16() << 8u16) | wire_payload[f_start + 9u64].to_u16()
+    if magic != DAVE_MAGIC_MARKER {
+        fail DaveError.MalformedFrame
+    }
+    let version = wire_payload[f_start + 7u64]
+    if version != DAVE_FRAME_VERSION {
+        fail DaveError.MalformedFrame
+    }
+    let footer_len = wire_payload[f_start + 6u64].to_u64()
+    if footer_len != DAVE_FOOTER_LEN {
+        fail DaveError.MalformedFrame
+    }
+    let unencrypted_len = wire_payload[f_start + 5u64]
+    if unencrypted_len != 1u8 {
+        fail DaveError.MalformedFrame
+    }
+    let flags = wire_payload[f_start + 4u64]
+    let epoch =
+        (wire_payload[f_start + 0u64].to_u32() << 24u32) |
+        (wire_payload[f_start + 1u64].to_u32() << 16u32) |
+        (wire_payload[f_start + 2u64].to_u32() << 8u32) |
+        wire_payload[f_start + 3u64].to_u32()
+    let opus_toc = wire_payload[0]
+    let encrypted_body_len = wire_payload.len() - 1u64 - DAVE_FOOTER_LEN
+
+    SfuFrameMetadata {
+        opus_toc,
+        epoch,
+        is_dtx: (flags & DAVE_FLAG_DTX) != 0u8,
+        unencrypted_len,
+        encrypted_body_len,
+        protocol_version: version,
+        magic,
+    }
+}
+
+/// Verifies AEAD authentication (including RTP header, `{ssrc, turn_id, vad, addressee}`,
+/// Opus TOC, and DAVE footer AAD) using the sender's `SenderKeySlot` and decrypts the Opus body.
+pub fn decrypt_opus_frame(
+    slot: SenderKeySlot,
+    rtp_header: voice.proto.RtpHeader,
+    ctx: voice.proto.DaveFrameContext,
+    wire_payload: [u8],
+    auth_tag: [u8; 16],
+) -> Vec<u8> needs { Crypto } fails { DaveError } {
+    if rtp_header.ssrc != slot.ssrc || ctx.ssrc != slot.ssrc {
+        fail DaveError.ContextMismatch
+    }
+    let meta = inspect_sfu_frame(wire_payload)?
+    if meta.epoch != slot.epoch {
+        fail DaveError.InvalidEpoch {
+            got: meta.epoch,
+            expected: slot.epoch,
+        }
+    }
+    let f_start = wire_payload.len() - DAVE_FOOTER_LEN
+    let footer: [u8; 10] = [0u8; 10]
+    for i in 0..DAVE_FOOTER_LEN {
+        footer[i] = wire_payload[f_start + i]
+    }
+    let aad = build_dave_frame_aad(rtp_header, ctx, meta.opus_toc, footer)?
+    let nonce = build_frame_nonce(slot.base_nonce, rtp_header, slot.epoch)
+    let ct_slice = wire_payload[1..f_start]
+    let body_plain = Crypto.aead_decrypt(slot.sender_key, nonce, aad, ct_slice, auth_tag)?
+
+    let opus_out = std.bytes.Bytes.with_capacity(1u64 + body_plain.len())
+    opus_out.push_byte(meta.opus_toc)
+    opus_out.push_bytes(body_plain)
+    std.bytes.Bytes.into_vec(move opus_out)
+}
+
+/// Encrypts an Opus packet strictly with the local member's per-leaf `SenderKeySlot`.
+pub fn Group.encrypt_opus(
+    g: Group,
+    rtp_header: voice.proto.RtpHeader,
+    ctx: voice.proto.DaveFrameContext,
+    opus_packet: [u8],
+) -> EncryptedFrame needs { Crypto } fails { DaveError } {
+    encrypt_opus_frame(g.local_sender_slot, rtp_header, ctx, opus_packet)?
+}
+
+/// Decrypts an Opus packet by resolving `(epoch, rtp_header.ssrc)` to that sender's
+/// `SenderKeySlot` in either the current epoch or the grace-window epoch.
+pub fn Group.decrypt_opus(
+    mut g: Group,
+    rtp_header: voice.proto.RtpHeader,
+    ctx: voice.proto.DaveFrameContext,
+    epoch: u32,
+    wire_payload: [u8],
+    auth_tag: [u8; 16],
+    now_ms: u64,
+) -> Vec<u8> needs { Crypto } fails { DaveError } {
+    g.expire_grace_window(now_ms)
+    let slot = g.resolve_rx_sender_key(epoch, rtp_header.ssrc, now_ms)?
+    decrypt_opus_frame(slot, rtp_header, ctx, wire_payload, auth_tag)?
+}

@@ -1,0 +1,118 @@
+/// Settings, Profiles: what others see of the person, in every space or in one.
+namespace desktop
+
+priv const SAMPLE_CARD: f32 = 236.0
+priv const ABOUT_WIDTH: f32 = 260.0
+
+priv fn profiles_body() -> ui.Id { OPEN_PAGE.child("main").child("both").child("page") }
+
+/// The button that opens the menu with this name, so that it hangs from there.
+pub fn App.menu_button(s: App) -> Option<ui.Id> {
+    match s.menu {
+        .Profiles => .Some(profiles_body().child("title").child("pick").child("press"))
+        .ProfileEmail => .Some(profiles_body().child("list").child("mail").child("rows").child("mail").child("in").child("change").child("press"))
+        .LinkedEmail(email) => .Some(profiles_body().child("list").child("linked").child("rows").child("email ${email}").child("in").child("more").child("press"))
+        _ => .None
+    }
+}
+
+/// Where the text about the person is written.
+pub fn about_field_id() -> ui.Id { profiles_body().child("list").child("fields").child("rows").child("about").child("in").child("field").child("box").child("in").child("text") }
+
+pub fn profiles_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let who = s.profiles.who
+    let base = who.len() == 0
+    let title = if base { i18n.t(loc, .SettingsProfilesBase) } else { s.space_name_of(who) }
+    settings_frame_with(mut v, s, width, i18n.t(loc, .SettingsPageProfiles), .None, { v =>
+        if s.profiles.info is .Some(_) { seven.switch_button(mut v, look, look.page, "pick", title, if base { .None } else { .Some(s.server_face(who)) }, s.menu is .Profiles, .Some(.Open(.Profiles))) }
+    }) { v => settings_scroll(mut v) { v =>
+        let .Some(info) = s.profiles.info else {
+            v.row("wait", ui.Box { h: .Fixed(120.0), align: .Center, justify: .Center }) { v => seven.spinner(mut v, look, "spin", look.page.second) }
+            return
+        }
+        let draft = s.profile_draft()
+        let since = if info.spaces.find_index({ x => x.id == who }) is .Some(at) && info.spaces[at].joined > 0 { i18n.fmt(loc, .PersonJoined, [("date", month_name(info.spaces[at].joined.to_i64(), s.inbox.zone))]) } else { "" }
+        seven.settings_list(mut v, look, "seen", i18n.t(loc, .SettingsProfilesSeen)) { v => sample(mut v, s, draft, since) }
+        profile_fields(mut v, s, info, draft)
+        if !base {
+            seven.settings_list(mut v, look, "mail", i18n.fmt(loc, .SettingsProfilesEmailHeading, [("space", title.clone())])) { v =>
+                let own = info.spaces.find_index({ x => x.id == who })
+                let email = if own is .Some(at) && info.spaces[at].email.len() > 0 { info.spaces[at].email.clone() } else { s.primary_email() }
+                seven.setting(mut v, look, "mail", seven.Setting { title: email, text: i18n.t(loc, .SettingsProfilesEmailNote), first: true }) { v =>
+                    seven.button(mut v, look, look.card, "change", i18n.t(loc, .UiActionChange), seven.Button { size: .Small }, .Some(.Open(.ProfileEmail)))
+                }
+            }
+        }
+    } }
+}
+
+/// A short chat and the card, on the color of the page where they are for others.
+priv fn sample(mut v: ui.View<Msg>, s: App, me: ProfileLook, since: str) {
+    let look = s.look.own
+    let loc = s.locale
+    let face = s.face_in(me)
+    v.col("edge", ui.Box { pad: ui.Insets.all(1.0) }) { v => v.row("in", ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill), radius: look.round(seven.PANEL_RADIUS - 1.0) }), gap: 16.0, align: .Center, pad: ui.Insets.all(12.0) }) { v =>
+        v.col("chat", ui.Box { gap: 20.0 }) { v =>
+            seven.message(mut v, look, look.page, "question", seven.Author { name: "Hannah", face: seven.Face.person("Hannah", .Green) }, "9:40 AM") { v => seven.paragraph(mut v, "text", i18n.t(loc, .SettingsProfilesSampleQuestion), look.message_kind(), look.page.ink) }
+            seven.message(mut v, look, look.page, "answer", seven.Author { name: me.name.clone(), face }, "9:41 AM") { v => seven.paragraph(mut v, "text", i18n.t(loc, .SettingsProfilesSampleAnswer), look.message_kind(), look.page.ink) }
+        }
+        v.col("card", ui.Box { w: .Fixed(SAMPLE_CARD) }) { v => seven.person_sample(mut v, look, "me", face, me.name, me.about, since) }
+    } }
+}
+
+priv fn use_base(mut v: ui.View<Msg>, s: App, field: ProfileField) { seven.button(mut v, s.look.own, s.look.own.card, "base", i18n.t(s.locale, .SettingsProfilesUseBase), seven.Button { kind: .Ghost, size: .Small }, .Some(.Profile(.UseBase(field)))) }
+
+priv fn profile_fields(mut v: ui.View<Msg>, s: App, info: ProfileInfo, draft: ProfileLook) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let base = s.profiles.who.len() == 0
+    let own = info.own(s.profiles.who)
+    let same = i18n.t(loc, .SettingsProfilesSame)
+    seven.settings_list(mut v, look, "fields", "") { v =>
+        seven.setting(mut v, look, "picture", seven.Setting { title: i18n.t(loc, .SettingsProfilesPicture), text: if !base && own.picture.len() == 0 { same.clone() } else { "" }, first: true }) { v =>
+            if !base && own.picture.len() > 0 { use_base(mut v, s, .Picture) }
+            if draft.picture.len() == 64 && (base || info.base.picture.len() == 64) { seven.button(mut v, look, on, "remove", i18n.t(loc, .SettingsProfilesRemove), seven.Button { kind: .Ghost, size: .Small }, .Some(.Profile(.RemovePicture))) }
+            seven.button(mut v, look, on, "choose", i18n.t(loc, .SettingsProfilesChoosePhoto), seven.Button { size: .Small }, .Some(.Photo(.Pick)))
+        }
+        let (name, can_name) = s.profile_name()
+        let empty = base && std.text.trim(name.value).len() == 0
+        seven.setting(mut v, look, "name", seven.Setting { title: i18n.t(loc, .SettingsProfilesName), text: if empty { i18n.t(loc, .SettingsProfilesNameEmpty) } else if !base && name.value.len() == 0 { same.clone() } else { "" } }) { v =>
+            if !base && own.name.len() > 0 && s.profiles.name is .None { use_base(mut v, s, .Name) }
+            v.col("field", ui.Box { w: .Fixed(200.0) }) { v =>
+                seven.text_field(mut v, look, on, "name", seven.Field { label: "", hint: if base { i18n.t(loc, .SettingsProfilesNameHint) } else { info.base.name.clone() } }, name, .Some(.Profile(.Save(.Name))), if s.profiles.name is .Some(_) { .Some(.Profile(.Revert(.Name))) } else { .None }) { move change => .Profile(.WriteName(move change)) }
+            }
+            if can_name { seven.button(mut v, look, on, "save", i18n.t(loc, .CommonSave), seven.Button { kind: .Solid, size: .Small }, .Some(.Profile(.Save(.Name)))) }
+        }
+        let (about, can_about) = s.profile_about()
+        seven.setting(mut v, look, "about", seven.Setting { title: i18n.t(loc, .SettingsProfilesAbout), text: if !base && about.value.len() == 0 { same.clone() } else { "" } }) { v =>
+            if !base && own.about.len() > 0 && s.profiles.about is .None { use_base(mut v, s, .About) }
+            let wide = ABOUT_WIDTH - 18.0
+            let high = std.f32.max(seven.lines_height(mut v, about, .Body, wide, 4), 2.0 * seven.Type.Body.line())
+            v.col("field", ui.Box { w: .Fixed(ABOUT_WIDTH) }) { v => seven.text_area(mut v, look, on, "box", "", false, high + 16.0) { v =>
+                let keys: Vec<(ui.KeyIn, Msg)> = if s.profiles.about is .Some(_) { [(.Escape, .Profile(.Revert(.About)))] } else { [] }
+                seven.lines_field(mut v, look, on, "text", if base || info.base.about.len() == 0 { i18n.t(loc, .SettingsProfilesAboutHint) } else { info.base.about.clone() }, about, .Body, wide, .Some(.Profile(.Save(.About))), { move edit => .Profile(.WriteAbout(move edit)) }, move keys, 4, [], true)
+            } }
+            if can_about { seven.button(mut v, look, on, "save", i18n.t(loc, .CommonSave), seven.Button { kind: .Solid, size: .Small }, .Some(.Profile(.Save(.About)))) }
+        }
+        let accent = if draft.hue is .None { i18n.t(loc, .SettingsProfilesAccentFromName) } else if !base && own.hue is .None { same.clone() } else { "" }
+        seven.setting(mut v, look, "accent", seven.Setting { title: i18n.t(loc, .SettingsProfilesAccent), text: accent }) { v =>
+            if !base && own.hue is .Some(_) { use_base(mut v, s, .Hue) }
+            seven.hue_slider(mut v, look, on, "hue", look.turn_of(draft.color()), 200.0) { hue => .Profile(.Color(hue)) }
+            seven.button(mut v, look, on, "shuffle", i18n.t(loc, .SettingsProfilesShuffle), seven.Button { size: .Small }, .Some(.Profile(.Shuffle)))
+        }
+    }
+}
+
+/// What a space has of its own, such as "Own name and picture".
+pub fn App.profile_note(s: App, own: ProfileLook) -> str {
+    let loc = s.locale
+    let parts: Vec<str> = []
+    if own.picture.len() > 0 { parts.push(i18n.t(loc, .SettingsProfilesOwnPicture)) }
+    if own.name.len() > 0 { parts.push(i18n.t(loc, .SettingsProfilesOwnName)) }
+    if own.about.len() > 0 { parts.push(i18n.t(loc, .SettingsProfilesOwnAbout)) }
+    if own.hue is .Some(_) { parts.push(i18n.t(loc, .SettingsProfilesOwnAccent)) }
+    if parts.len() == 0 { i18n.t(loc, .SettingsProfilesSame) } else { i18n.fmt(loc, .SettingsProfilesOwn, [("what", and_list(loc, parts))]) }
+}

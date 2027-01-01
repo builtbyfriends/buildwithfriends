@@ -1,0 +1,61 @@
+/// Minimal JSON and text helpers for parsing CLI NDJSON streams.
+namespace local_agent
+
+priv const MOST_NAME: u64 = 60
+
+pub fn parsed(raw: str) -> Option<std.json.Value> {
+    if std.text.trim(raw).len() == 0 { return .None }
+    match try std.json.decode<std.json.Value>(raw) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+pub fn value_at(root: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let cur = root.clone()
+    for key in path {
+        let .Some(next) = cur.get_view(key) else { return .None }
+        cur = next.to_owned()
+    }
+    .Some(cur)
+}
+
+pub fn text_at(root: std.json.Value, path: [str]) -> str {
+    let .Some(v) = value_at(root, path) else { return "" }
+    v.as_str() ?? ""
+}
+
+pub fn number_at(root: std.json.Value, path: [str]) -> u64 {
+    let .Some(v) = value_at(root, path) else { return 0 }
+    if v.as_i64() is .Some(n) && n > 0 { return n.to_u64() }
+    0
+}
+
+pub fn bool_at(root: std.json.Value, path: [str]) -> bool {
+    let .Some(v) = value_at(root, path) else { return false }
+    v.as_bool() ?? false
+}
+
+pub fn list_at(root: std.json.Value, path: [str]) -> Vec<std.json.Value> {
+    let .Some(v) = value_at(root, path) else { return [] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..(if v.is_array() { v.len() } else { 0 }) {
+        if v.at_view(i) is .Some(one) { out.push(one.to_owned()) }
+    }
+    out
+}
+
+pub fn short_label(text: str) -> str {
+    let line = std.text.trim(text).split("\n")[0].clone()
+    if line.len() <= MOST_NAME { return line }
+    let end = MOST_NAME
+    while !line.is_char_boundary(end) { end -= 1 }
+    "${line[..end]}…"
+}
+
+pub fn file_basename(path: str) -> str {
+    let trimmed = std.text.trim(path)
+    if trimmed.len() == 0 { return "" }
+    let parts = trimmed.split("/")
+    parts[parts.len() - 1].clone()
+}

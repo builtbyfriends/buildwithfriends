@@ -1,0 +1,650 @@
+/// Issue user actions, navigation, drag-and-drop, text editing, and draft handling.
+namespace desktop
+
+// -- Everything that can be pressed -----------------------------------------------------------
+
+pub fn App.issues_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: IssuesAct) {
+    let own = s.view_at()
+    match move act {
+        .Nothing => ()
+        .Layout => s.lay_out(!s.board.views[own].board)
+        .Board(yes) => s.lay_out(yes)
+        .Menu(menu, from) => s.open_menu(mut cmds, move menu, move from)
+        .About(id, menu, from) => {
+            let picked = s.board.views[own].picked.clone()
+            // On one of the picked issues it is about all of them, and on another one only about that.
+            s.board.targets = if id == DRAFT || !has(picked, id) || !s.sees_issues() { [id.clone()] } else { picked }
+            if s.sees_issues() && id != DRAFT && !has(s.board.views[own].picked, id) {
+                s.board.views[own].picked = []
+                s.board.views[own].here = id.clone()
+            }
+            s.hang_menu(mut cmds, move menu, move from)
+        }
+        .Shut => s.board.menu = .None
+        .Query(change) => {
+            let _ = s.board.query.apply_change(change)
+            s.board.at = 0
+            let rows = s.issue_lines()
+            s.board.at = seven.pick_next([x.look.clone() for x in rows], if rows.len() > 0 { rows.len() - 1 } else { 0 }, true)
+            s.board.at_moved = true
+        }
+        .At(at) => {
+            s.board.at = at
+            s.board.at_moved = true
+            if !s.issue_menu_finds() { s.focus_menu(mut cmds) }
+        }
+        .Pick(at) => {
+            let lines = s.issue_lines()
+            if at < lines.len() { s.issues_act(mut cmds, lines[at].does.clone()) }
+        }
+        .Find(open) => {
+            if !open || s.board.finding is .Off { s.board.find.set("") }
+            s.board.finding = if open { .Typing } else { .Off }
+            if open { cmds.focus(s.issue_tools().child("find").child("field").child("box").child("press")) }
+        }
+        .Found => {
+            if std.text.trim(s.board.find.value).len() == 0 {
+                s.board.finding = .Off
+                return
+            }
+            s.board.finding = .Kept
+            s.board.views[own].here = ""
+            s.step_issue(0, false)
+        }
+        .Search(change) => { let _ = s.board.find.apply_change(change) }
+        .Group(prop) => {
+            s.board.views[own].group = prop
+            s.board.views[own].folded = []
+            s.board.views[own].hidden = []
+            s.back_to_display(mut cmds)
+        }
+        .Order(order) => {
+            s.board.views[own].order = order
+            s.back_to_display(mut cmds)
+        }
+        .Flip(which) => match which {
+            .Empty => s.board.views[own].empty = !s.board.views[own].empty
+            .Canceled => s.board.views[own].canceled = !s.board.views[own].canceled
+            _ => s.board.views[own].shows.flip(which)
+        }
+        .Reset => {
+            let old = s.board.views[own].clone()
+            s.board.views[own] = IssuesViewState { scope: old.scope, board: old.board, filters: old.filters, picked: old.picked, here: old.here, lane: old.lane, anchor: old.anchor }
+        }
+        .Retry => {
+            s.issues.trouble = ""
+            s.command("issues_refresh", "")
+        }
+        .Filter(prop, value) => {
+            s.board.views[own].toggle_value(prop, value)
+            // A press in the first menu is one filter. In that of a property the person can go on.
+            if s.board.menu is .Filter(.None) { s.board.menu = .None }
+        }
+        .SetOp(at, op) => {
+            if at < s.board.views[own].filters.len() { s.board.views[own].filters[at].op = op }
+            s.board.menu = .None
+        }
+        .Unfilter(at) => if at < s.board.views[own].filters.len() { let _ = s.board.views[own].filters.remove(at) ?? return }
+        .UnfilterLast => { let _ = s.board.views[own].filters.pop() ?? return }
+        .ClearFilters => {
+            s.board.views[own].filters = []
+            s.board.find.set("")
+            s.board.finding = .Off
+        }
+        .Set(prop, value) => {
+            let targets = s.board.targets.clone()
+            if !(prop is .Labels) { s.board.menu = .None }
+            s.set_issues(targets, prop, value)
+        }
+        .Unlabel(id) => {
+            let targets = s.board.targets.clone()
+            s.board.menu = .None
+            let changes: Vec<IssueChange> = []
+            for x in targets { if s.issues.issue(x) is .Some(issue) && has(issue.label_ids, id) { changes.push(IssueChange { id: x.clone(), label_ids: .Some([y.clone() for y in issue.label_ids if y != id]) }) } }
+            s.change_shown(changes, targets)
+        }
+        .NewLabel(name) => {
+            let color = s.free_color()
+            let id = s.issues.create_label(name, color)
+            s.board.query.set("")
+            s.set_issues(s.board.targets.clone(), .Labels, id)
+            s.send_issues()
+        }
+        .Point { id, lane, x, y } => {
+            let (was_x, was_y) = (s.board.pointer_x, s.board.pointer_y)
+            s.board.pointer_x = x
+            s.board.pointer_y = y
+            // The list moved under it, and not the pointer.
+            if s.board.keyed && (x - was_x).abs() < 3.0 && (y - was_y).abs() < 3.0 { return }
+            s.board.keyed = false
+            s.board.views[own].here = id
+            s.board.views[own].lane = lane
+        }
+        .Step(by, extend) => s.step_issue(by, extend)
+        .Side(by) => s.step_lane(by)
+        .Check(id) => {
+            toggle_in(mut s.board.views[own].picked, id)
+            s.board.views[own].anchor = id
+        }
+        .CheckTo(id) => s.check_to(id)
+        .CheckHere(range) => {
+            let here = s.board.views[own].here.clone()
+            if here.len() == 0 { return }
+            if range { s.check_to(here) } else { s.issues_act(mut cmds, .Check(here)) }
+        }
+        .CheckAll => s.board.views[own].picked = unique([x.0.clone() for x in s.issues_in_order()])
+        .CheckLane(key) => {
+            let key = if key.len() == 0 && !(s.board.views[own].group is .Nothing) { s.board.views[own].lane.clone() } else { key }
+            s.board.menu = .None
+            if s.board.lanes.find_index({ x => x.key == key }) is .Some(at) { s.board.views[own].picked = [s.issues.all[x].id.clone() for x in s.board.lanes[at].rows] }
+        }
+        .Uncheck => if s.board.views[own].picked.len() > 0 { s.board.views[own].picked = [] } else { s.board.views[own].here = "" }
+        .Open(id) => s.go_to_issue(id)
+        .OpenHere => if s.board.views[own].here.len() > 0 { s.go_to_issue(s.board.views[own].here.clone()) }
+        .OpenThread(id) => if s.issues.issue(id) is .Some(issue) && issue.linked_thread_id.len() > 0 && issue.project_id.len() > 0 { s.go_to_thread(issue.project_id, issue.linked_thread_id) }
+        .Turn(by) => {
+            let order = unique([x.0.clone() for x in s.issues_in_order()])
+            let open = s.open_issue()
+            let .Some(at) = order.find_index({ x => x == open }) else { return }
+            let to = at.to_i64() + by
+            if to < 0 || to >= order.len().to_i64() { return }
+            let from = s.board.from.clone()
+            // Going on to the next one isn't a place to go back to.
+            s.save_issue()
+            let _ = s.move_to(issue_place(order[to.to_u64()]))
+            s.board.from = from
+            s.read_issue()
+            s.see_issue(order[to.to_u64()])
+        }
+        .Close => {
+            s.save_issue()
+            if s.past.len() > 0 { s.then.push(.Back) } else { s.go(ISSUES_PLACE.clone()) }
+        }
+        .Fold(key) => toggle_in(mut s.board.views[own].folded, key)
+        .Hide(key) => {
+            s.board.menu = .None
+            toggle_in(mut s.board.views[own].hidden, key)
+        }
+        .Unhide(key) => if key == "canceled" && !s.board.views[own].shows_canceled() { s.board.views[own].canceled = true } else { s.board.views[own].hidden.retain({ x => x != key }) }
+        .Across(dx) => if s.issue_view().board { s.board.across = std.f32.max(s.board.across + dx, 0.0) }
+        .Drag(event, id, lane) => s.drag_issue(mut cmds, event, id, lane)
+        .LetGo => s.board.drag = .None
+        .Nudge(by) => {
+            let ids = s.issue_targets()
+            let view = s.issue_view()
+            let keys = [x.key.clone() for x in s.board.lanes if !x.hidden]
+            let .Some(at) = keys.find_index({ x => x == view.lane }) else { return }
+            let to = at.to_i64() + by
+            if ids.len() == 0 || view.group is .Nothing || to < 0 || to >= keys.len().to_i64() { return }
+            s.move_issues(ids, view.lane, keys[to.to_u64()], .None)
+            s.board.seek = true
+        }
+        .Shift(by) => s.shift_issues(by)
+        .Cancel => {
+            s.board.menu = .None
+            s.set_issues(s.board.targets.clone(), .Status, "canceled")
+        }
+        .Archive => {
+            let targets = s.board.targets.clone()
+            s.board.menu = .None
+            s.change_issues([IssueChange { id: x.clone(), archived_at: .Some(std.num.max(s.now, 1).to_u64()) } for x in targets])
+            s.offer_undo(if targets.len() == 1 { i18n.fmt(s.locale, .IssuesNoticeArchivedOne, [("issue", s.issue_name(targets[0]))]) } else { i18n.plural(s.locale, .IssuesNoticeArchivedMany, targets.len()) })
+            if s.open_issue().len() > 0 { s.then.push(.Back) }
+        }
+        .Delete => {
+            s.board.menu = .None
+            s.board.deleting = s.board.targets.clone()
+            cmds.focus(ui.key("window").child(DELETE_ISSUES).child("place").child("frame").child("actions").child("no").child("press"))
+        }
+        .DeleteNow(yes) => {
+            let ids = std.mem.replace(mut s.board.deleting, [])
+            if !yes { return }
+            for id in ids { s.issues.delete(id) }
+            for view in mut s.board.views { view.picked.retain({ x => !has(ids, x) }) }
+            let open = s.open_issue()
+            s.issues_changed()
+            s.send_issues()
+            s.say(mut cmds, if ids.len() == 1 { i18n.t(s.locale, .IssuesNoticeDeletedOne) } else { i18n.plural(s.locale, .IssuesNoticeDeletedMany, ids.len()) })
+            if open.len() > 0 && has(ids, open) {
+                s.go(ISSUES_PLACE.clone())
+                s.past.retain({ x => x != issue_place(open) })
+            }
+        }
+        .CopyKey(id) => {
+            s.board.menu = .None
+            if s.issues.issue(id) is .Some(issue) && issue.key.len() > 0 {
+                s.copied = issue.key.clone()
+                s.say(mut cmds, i18n.fmt(s.locale, .IssuesNoticeKeyCopied, [("key", issue.key.clone())]))
+            }
+        }
+        .CopyBranch(id) => {
+            s.board.menu = .None
+            if s.issues.issue(id) is .Some(issue) {
+                s.copied = issue.branch_name()
+                s.say(mut cmds, i18n.t(s.locale, .IssuesNoticeBranchCopied))
+            }
+        }
+        .Undo => if s.issues.undo(s.now) {
+            s.hush()
+            s.issues_changed()
+            s.send_issues()
+        }
+        .Offer => {
+            let offer = std.mem.replace(mut s.board.offer, .None)
+            s.hush()
+            match move offer {
+                .None => ()
+                .Undo => s.issues_act(mut cmds, .Undo)
+                .Again(lost) => s.change_issues(lost)
+            }
+        }
+        .Write(which, change) => s.write_issue(mut cmds, which, move change)
+        .WriteBody(yes) => {
+            s.board.doc.writes = yes
+            s.board.doc.holds = false
+            if yes {
+                s.board.doc.body.selection = ui.doc.Selection { anchor: s.board.doc.body.value.len(), caret: s.board.doc.body.value.len() }
+                cmds.focus(s.issue_field(.Body))
+            } else { s.save_issue() }
+        }
+        .Tick(nth) => if s.issues.issue(s.open_issue()) is .Some(issue) { s.change_issues([IssueChange { id: issue.id.clone(), description: .Some(ticked(issue.description, nth)) }]) }
+        .Mine(yes) => if std.mem.replace(mut s.board.doc.clash, .None) is .Some(clash) && yes { s.change_issues([clash.mine.clone()]) }
+        .Sub(open) => {
+            s.board.doc.sub = if open { .Some(ui.TextField {}) } else { .None }
+            if open { cmds.focus(s.sub_field()) }
+        }
+        .SubName(change) => if std.mem.replace(mut s.board.doc.sub, .None) is .Some(field) {
+            let next = field
+            let _ = next.apply_change(change)
+            s.board.doc.sub = .Some(next)
+        }
+        .MakeSub => {
+            let .Some(parent) = s.issues.issue(s.open_issue()) else { return }
+            let title = if s.board.doc.sub is .Some(field) { std.text.trim(field.value).clone() } else { "" }
+            if title.len() == 0 { return s.board.doc.sub = .None }
+            let _ = s.create_issue(Issue { id: "", title, project_id: parent.project_id.clone(), parent_id: parent.id.clone() })
+            // The field stays for the next one.
+            s.board.doc.sub = .Some(ui.TextField {})
+        }
+        .Say => {
+            let text = std.text.trim(seven.lines_text(s.board.doc.comment))
+            let id = s.open_issue()
+            if text.len() == 0 || id.len() == 0 { return }
+            s.issues.say(id, s.multiplayer.view.user_id, text, s.now)
+            s.board.doc.comment.set("")
+            s.board.doc.shows = true
+            s.send_issues()
+        }
+        .EditComment(id) => {
+            s.board.doc.edits = id.clone()
+            if s.issues.comments.find_index({ x => x.id == id }) is .Some(at) {
+                seven.set_lines(mut s.board.doc.edited, s.issues.comments[at].body)
+                cmds.focus(s.issue_field(.Edited))
+            }
+        }
+        .SaveComment => {
+            let id = std.mem.replace(mut s.board.doc.edits, "")
+            let text = std.text.trim(seven.lines_text(s.board.doc.edited))
+            if text.len() > 0 { s.issues.edit_comment(id, text) }
+            s.send_issues()
+        }
+        .DropComment(id) => {
+            s.issues.delete_comment(id)
+            s.send_issues()
+        }
+        .Inspector => s.board.inspector = !s.board.inspector
+        .New(lane) => s.start_issue(mut cmds, lane)
+        .NewSub(id) => {
+            s.board.menu = .None
+            if s.open_issue() == id { return s.issues_act(mut cmds, .Sub(true)) }
+            let .Some(parent) = s.issues.issue(id) else { return }
+            s.start_issue(mut cmds, "")
+            s.board.draft.parent_id = parent.id.clone()
+            s.board.draft.project_id = parent.project_id.clone()
+        }
+        .Expand => {
+            s.board.composer = if s.board.composer is .Full { .Small } else { .Full }
+            cmds.focus(s.issue_field(.DraftTitle))
+        }
+        .Leave => if s.has_draft() { s.board.leaving = true } else {
+            s.board.composer = .Closed
+            s.clear_draft()
+        }
+        .Stay => {
+            s.board.leaving = false
+            cmds.focus(s.issue_field(.DraftTitle))
+        }
+        .KeepDraft => {
+            s.board.leaving = false
+            s.board.composer = .Closed
+        }
+        .Discard => {
+            s.board.leaving = false
+            s.board.composer = .Closed
+            s.clear_draft()
+        }
+        .Many => s.board.many = !s.board.many
+        .Make(stay) => s.make_draft(mut cmds, stay || s.board.many)
+    }
+}
+
+priv fn toggle_in(mut list: Vec<str>, id: str) { if has(list, id) { list.retain({ x => x != id }) } else { list.push(id.clone()) } }
+
+fn unique(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list { if !has(out, x) { out.push(x.clone()) } }
+    out
+}
+
+/// A name for a branch: its key and the first words of its title.
+pub fn Issue.branch_name(issue: Issue) -> str {
+    if issue.branch.len() > 0 { return issue.branch.clone() }
+    let slug = project_slug(issue.title)
+    let short = if slug.len() > 40 { slug[0..40].clone() } else { slug }
+    if issue.key.len() > 0 { "${std.text.lower(issue.key)}-${short}" } else { short }
+}
+
+/// The text with the checklist item at this place turned.
+pub fn ticked(text: str, nth: u64) -> str {
+    let lines: Vec<str> = []
+    let seen = 0u64
+    for line in text.split("\n") {
+        let start = std.text.trim_start(line)
+        let item = start.starts_with("- [ ]") || start.starts_with("- [x]") || start.starts_with("- [X]") || start.starts_with("* [ ]") || start.starts_with("* [x]") || start.starts_with("* [X]")
+        if item && seen == nth {
+            let at = line.len() - start.len() + 3
+            lines.push("${line[0..at]}${if line[at..at + 1] == " " { "x" } else { " " }}${line[at + 1..]}")
+        } else { lines.push(line.clone()) }
+        if item { seen += 1 }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn App.lay_out(mut s: App, board: bool) {
+    let at = s.view_at()
+    s.board.views[at].board = board
+    s.board.seek = s.board.views[at].here.len() > 0
+}
+
+/// Opens the page of an issue, and remembers the view that it was opened from.
+pub fn App.go_to_issue(mut s: App, id: str) {
+    let from = s.issue_scope()
+    s.board.composer = .Closed
+    s.board.menu = .None
+    if s.open_issue() == id { return }
+    s.save_issue()
+    s.go(issue_place(id))
+    s.board.from = from
+    s.lay_issues()
+    s.read_issue()
+    s.see_issue(id)
+}
+
+/// The view stays on the issue that was open last.
+priv fn App.see_issue(mut s: App, id: str) {
+    let at = s.view_at()
+    s.board.views[at].here = id.clone()
+    if s.issues_in_order().find_index({ x => x.0 == id }) is .Some(i) { s.board.views[at].lane = s.issues_in_order()[i].1.clone() }
+    s.board.seek = true
+}
+
+/// Called when the page is another.
+pub fn App.issues_arrive(mut s: App) {
+    s.save_issue()
+    let (was, text) = (s.board.doc.id.clone(), seven.lines_text(s.board.doc.comment))
+    if was.len() > 0 {
+        s.board.unsaid.retain({ x => x.0 != was })
+        if std.text.trim(text).len() > 0 { s.board.unsaid.push((was, text)) }
+    }
+    s.board.menu = .None
+    s.board.drag = .None
+    s.board.find.set("")
+    s.board.finding = .Off
+    if s.board.composer is .Full { s.board.composer = .Closed }
+    if is_issue_place(s.place) {
+        s.board.doc = IssueDoc {}
+        s.read_issue()
+        let open = s.board.doc.id.clone()
+        if s.board.unsaid.find_index({ x => x.0 == open }) is .Some(at) { seven.set_lines(mut s.board.doc.comment, s.board.unsaid[at].1) }
+    }
+    s.lay_issues()
+    s.board.seek = true
+}
+
+priv fn App.step_issue(mut s: App, by: i64, extend: bool) {
+    let own = s.view_at()
+    let order = s.issues_in_order()
+    if order.len() == 0 { return }
+    let (here, lane) = (s.board.views[own].here.clone(), s.board.views[own].lane.clone())
+    let at = order.find_index({ x => x.0 == here && x.1 == lane })
+    let to: u64 = if at is .Some(i) { std.num.clamp(i.to_i64() + by, 0, order.len().to_i64() - 1).to_u64() } else { 0 }
+    // On a board the arrows stay in the column.
+    if s.board.views[own].board && at is .Some(_) && order[to].1 != lane { return }
+    if extend {
+        if here.len() > 0 && !has(s.board.views[own].picked, here) { s.board.views[own].picked.push(here) }
+        if !has(s.board.views[own].picked, order[to].0) { s.board.views[own].picked.push(order[to].0.clone()) }
+    }
+    s.board.views[own].here = order[to].0.clone()
+    s.board.views[own].lane = order[to].1.clone()
+    s.board.keyed = true
+    s.board.seek = true
+}
+
+/// To the column next to it, at the same height. In a list it goes to the next group.
+priv fn App.step_lane(mut s: App, by: i64) {
+    let own = s.view_at()
+    let lanes = [i for i in 0..s.board.lanes.len() if !s.board.lanes[i].hidden && !s.board.lanes[i].folded && s.board.lanes[i].rows.len() > 0]
+    if lanes.len() == 0 { return }
+    let view = s.board.views[own].clone()
+    let .Some(at) = lanes.find_index({ i => s.board.lanes[i].key == view.lane }) else { return s.step_issue(0, false) }
+    let next = s.board.lanes[lanes[std.num.clamp(at.to_i64() + by, 0, lanes.len().to_i64() - 1).to_u64()]].clone()
+    let row = s.board.lanes[lanes[at]].rows.find_index({ i => s.issues.all[i].id == view.here }) ?? 0
+    let to = next.rows[if view.board { std.num.min(row, next.rows.len() - 1) } else { 0 }]
+    s.board.views[own].here = s.issues.all[to].id.clone()
+    s.board.views[own].lane = next.key.clone()
+    s.board.keyed = true
+    s.board.seek = true
+}
+
+priv fn App.check_to(mut s: App, id: str) {
+    let own = s.view_at()
+    let order = unique([x.0.clone() for x in s.issues_in_order()])
+    // The first issue of a range stays where the next ones start from.
+    if !has(order, s.board.views[own].anchor) { s.board.views[own].anchor = id.clone() }
+    let anchor = s.board.views[own].anchor.clone()
+    let to = order.find_index({ x => x == id }) ?? return
+    let from = order.find_index({ x => x == anchor }) ?? to
+    for x in order[std.num.min(from, to)..std.num.max(from, to) + 1] { if !has(s.board.views[own].picked, x) { s.board.views[own].picked.push(x.clone()) } }
+}
+
+/// Moves the issues one place up or down in their group.
+priv fn App.shift_issues(mut s: App, by: i64) {
+    let view = s.issue_view()
+    if !(view.order is .Manual) { return s.say_later(i18n.t(s.locale, .IssuesNoticeManualOrderRequired)) }
+    let ids = s.issue_targets()
+    let .Some(at) = s.board.lanes.find_index({ x => x.key == view.lane }) else { return }
+    let order = [s.issues.all[x].id.clone() for x in s.board.lanes[at].rows]
+    let moved = [x.clone() for x in order if has(ids, x)]
+    if moved.len() == 0 { return }
+    let first = order.find_index({ x => x == moved[0] }) ?? 0
+    let to = first.to_i64() + by
+    if to < 0 || to > (order.len() - moved.len()).to_i64() { return }
+    s.move_issues(moved, view.lane, view.lane, .Some(to.to_u64()))
+    s.board.keyed = true
+    s.board.seek = true
+}
+
+/// The least that the pointer has to move before a card goes with it.
+priv const GRIP: f32 = 5.0
+
+priv fn App.drag_issue(mut s: App, mut cmds: ui.Cmds<Msg>, event: ui.DragEvent, id: str, lane: str) {
+    match event.kind {
+        .Start => {
+            let picked = s.issue_view().picked
+            let ids: Vec<str> = if has(picked, id) { [x.0.clone() for x in s.issues_in_order() if has(picked, x.0)] } else { [id.clone()] }
+            s.board.drag = .Some(IssueDrag { id: id.clone(), from: lane.clone(), ids: unique(ids), x: event.x, y: event.y, grip_x: std.f32.min(event.x - event.rect.x, seven.HELD_WIDTH - 24.0), grip_y: event.y - event.rect.y })
+        }
+        .Move => if std.mem.replace(mut s.board.drag, .None) is .Some(drag) {
+            let next = drag
+            next.x = event.x
+            next.y = event.y
+            if (event.x - event.start_x).abs() + (event.y - event.start_y).abs() > GRIP { next.moving = true }
+            s.board.drag = .Some(next)
+        }
+        .End => if std.mem.replace(mut s.board.drag, .None) is .Some(drag) {
+            // The drag took the click, so a card that didn't move opens here.
+            if !drag.moving { return s.issues_act(mut cmds, .Open(id.clone())) }
+            let next = drag
+            next.x = event.x
+            next.y = event.y
+            next.dropped = true
+            s.board.drag = .Some(next)
+        }
+        .Cancel => s.board.drag = .None
+    }
+}
+
+/// Puts the cards down where the window says that they are.
+fn App.drop_issues(mut s: App) {
+    let .Some(drag) = std.mem.replace(mut s.board.drag, .None) else { return }
+    let .Some(spot) = drag.spot else { return }
+    let view = s.issue_view()
+    if spot.lane == drag.from && !(view.order is .Manual) { return s.say_later(i18n.t(s.locale, .IssuesNoticeManualOrderRequired)) }
+    s.move_issues(drag.ids, drag.from, spot.lane, spot.at)
+    let own = s.view_at()
+    s.board.views[own].here = drag.id.clone()
+}
+
+// -- Writing ----------------------------------------------------------------------------------
+
+priv fn App.write_issue(mut s: App, mut cmds: ui.Cmds<Msg>, which: IssueText, move given: seven.LinesEdit) {
+    let change = if given is .Put(text) && text == "\n" { s.next_line(which) } else { given }
+    if change is .Paste { s.pasting = true }
+    if change is .Place { id, .. } { cmds.focus(id) }
+    let before = s.issue_text(which)
+    let copied = match which {
+        .Title => seven.edit_lines(mut s.board.doc.title, move change)
+        .Body => seven.edit_lines(mut s.board.doc.body, move change)
+        .Comment => seven.edit_lines(mut s.board.doc.comment, move change)
+        .Edited => seven.edit_lines(mut s.board.doc.edited, move change)
+        .DraftTitle => seven.edit_lines(mut s.board.draft_title, move change)
+        .DraftBody => seven.edit_lines(mut s.board.draft_body, move change)
+    }
+    if copied.len() > 0 { s.copied = move copied }
+    if s.issue_text(which) == before { return }
+    if which is .Comment { s.board.doc.shows = true }
+    if which is .Title | .Body {
+        if s.issues.issue(s.board.doc.id) is .Some(issue) {
+            if which is .Title && !s.board.doc.title_new { s.board.doc.title_was = issue.title }
+            if which is .Body && !s.board.doc.body_new { s.board.doc.body_was = issue.description }
+        }
+        if which is .Title { s.board.doc.title_new = true } else { s.board.doc.body_new = true }
+        s.board.doc.due = s.now + SAVE_AFTER
+    }
+}
+
+/// Enter goes on with a list, and in an empty point it ends the list.
+priv fn App.next_line(mut s: App, which: IssueText) -> seven.LinesEdit {
+    let field = match which { .Body => s.board.doc.body.clone(), .Comment => s.board.doc.comment.clone(), .Edited => s.board.doc.edited.clone(), .DraftBody => s.board.draft_body.clone(), _ => return .Put("") }
+    if field.selection.anchor != field.selection.caret { return .Put("\n") }
+    let start = seven.line_start(field)
+    let line = field.value[start..field.selection.caret]
+    let indent = line[..line.len() - std.text.trim_start(line).len()].clone()
+    let rest = std.text.trim_start(line)
+    let mark = if rest.starts_with("- [ ] ") || rest.starts_with("- [x] ") { "- [ ] " } else if rest.starts_with("- ") { "- " } else if rest.starts_with("* ") { "* " } else { "" }
+    if mark.len() == 0 { return .Put("\n") }
+    if rest.len() > mark.len() { return .Put("\n${indent}${mark}") }
+    // The mark goes away together with the point.
+    let caret = field.selection.caret
+    let left = ui.doc.Selection { anchor: start, caret }
+    match which { .Body => s.board.doc.body.selection = left, .Comment => s.board.doc.comment.selection = left, .Edited => s.board.doc.edited.selection = left, _ => s.board.draft_body.selection = left }
+    // Without an empty line, what comes next would still belong to the last point.
+    .Put("\n")
+}
+
+pub fn App.issue_text(s: App, which: IssueText) -> str {
+    match which {
+        .Title => seven.lines_text(s.board.doc.title)
+        .Body => seven.lines_text(s.board.doc.body)
+        .Comment => seven.lines_text(s.board.doc.comment)
+        .Edited => seven.lines_text(s.board.doc.edited)
+        .DraftTitle => seven.lines_text(s.board.draft_title)
+        .DraftBody => seven.lines_text(s.board.draft_body)
+    }
+}
+
+/// The text field that has the keyboard, if it is one of an issue.
+pub fn App.issue_writing(s: App) -> Option<IssueText> {
+    let held = s.look.own.writing.field
+    for which in [IssueText.Title, .Body, .Comment, .Edited, .DraftTitle, .DraftBody] { if s.issue_field(which) == held { return .Some(which) } }
+    .None
+}
+
+/// The window moved the caret in one of the fields. True when it was somewhere else.
+pub fn App.follow_issue_caret(mut s: App, writing: seven.Writing) -> bool {
+    if writing.field == s.issue_field(.Title) { return writing.follow(mut s.board.doc.title) }
+    if writing.field == s.issue_field(.Body) { return writing.follow(mut s.board.doc.body) }
+    if writing.field == s.issue_field(.Comment) { return writing.follow(mut s.board.doc.comment) }
+    if writing.field == s.issue_field(.Edited) { return writing.follow(mut s.board.doc.edited) }
+    if writing.field == s.issue_field(.DraftTitle) { return writing.follow(mut s.board.draft_title) }
+    if writing.field == s.issue_field(.DraftBody) { return writing.follow(mut s.board.draft_body) }
+    false
+}
+
+/// The color that the fewest labels have.
+priv fn App.free_color(s: App) -> str {
+    let best = seven.LABEL_COLORS[0].clone()
+    let least = s.issues.labels.len() + 1
+    for color in seven.LABEL_COLORS {
+        let used = [x.id.clone() for x in s.issues.labels if std.text.lower(x.color) == color].len()
+        if used < least { least = used; best = color.clone() }
+    }
+    best
+}
+
+// -- A new issue ------------------------------------------------------------------------------
+
+pub fn App.has_draft(s: App) -> bool { std.text.trim(seven.lines_text(s.board.draft_title)).len() > 0 || std.text.trim(seven.lines_text(s.board.draft_body)).len() > 0 }
+
+/// The draft that the person left opens again. An empty one starts with what the view shows.
+fn App.start_issue(mut s: App, mut cmds: ui.Cmds<Msg>, lane: str) {
+    s.board.menu = .None
+    if !s.has_draft() || lane.len() > 0 {
+        let words = (s.board.draft.title.clone(), s.board.draft.description.clone())
+        s.board.draft = s.issue_view().new_issue(lane)
+        s.board.draft.title = words.0
+        s.board.draft.description = words.1
+    }
+    s.board.composer = .Small
+    cmds.focus(s.issue_field(.DraftTitle))
+}
+
+priv fn App.clear_draft(mut s: App) {
+    s.board.draft = Issue { id: "", title: "" }
+    s.board.draft_title.set("")
+    s.board.draft_body.set("")
+}
+
+/// With `stay` the next one starts with the same properties.
+priv fn App.make_draft(mut s: App, mut cmds: ui.Cmds<Msg>, stay: bool) {
+    let title = std.text.trim(std.text.replace(seven.lines_text(s.board.draft_title), "\n", " ")).clone()
+    if title.len() == 0 { return cmds.focus(s.issue_field(.DraftTitle)) }
+    let id = s.create_issue(Issue { id: "", title: title.clone(), description: std.text.trim(seven.lines_text(s.board.draft_body)).clone(), ..s.board.draft.clone() })
+    let kept = s.board.draft.clone()
+    s.clear_draft()
+    if stay {
+        s.board.draft = Issue { title: "", description: "", ..kept }
+        cmds.focus(s.issue_field(.DraftTitle))
+    } else { s.board.composer = .Closed }
+    if s.sees_issues() && s.in_view(id) { s.see_issue(id) } else { s.offer_undo(if s.sees_issues() { i18n.fmt(s.locale, .IssuesNoticeCreatedHidden, [("title", title)]) } else { i18n.fmt(s.locale, .IssuesNoticeCreated, [("title", title)]) }) }
+}
+
+/// What the person began to write, for the file.
+pub fn App.kept_draft(s: App) -> Option<Issue> { if s.has_draft() { .Some(Issue { title: seven.lines_text(s.board.draft_title), description: seven.lines_text(s.board.draft_body), ..s.board.draft.clone() }) } else { .None } }
+
+pub fn App.restore_draft(mut s: App, move draft: Option<Issue>) {
+    let .Some(issue) = draft else { return }
+    s.board.draft = issue.clone()
+    seven.set_lines(mut s.board.draft_title, issue.title)
+    seven.set_lines(mut s.board.draft_body, issue.description)
+}

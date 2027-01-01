@@ -1,0 +1,243 @@
+/// `bwf` — Unified Build with Friends CLI (written in Blood).
+/// Works standalone in sandboxes/containers for auth & hosted MCP operations (`login`, `logout`,
+/// `status`, `mcp`, `issue`, `decision`, `checklist`, `prefs`) and orchestrates multi-step repo
+/// workflows (`dev`, `check`, `verify`, `snap`, `land`) inside a BWF checkout.
+namespace cli
+
+pub const VERSION: str = "0.1.0"
+
+/// Detects the active CLI locale from `BWF_LOCALE`, falling back to `LC_ALL`, `LC_MESSAGES`, `LANG`, then `.En`.
+pub fn cli_locale() -> i18n.Locale needs { std.sys.Env } {
+    let raw = std.sys.Env.var_non_empty("BWF_LOCALE")
+        ?? std.sys.Env.var_non_empty("LC_ALL")
+        ?? std.sys.Env.var_non_empty("LC_MESSAGES")
+        ?? std.sys.Env.var_non_empty("LANG")
+        ?? ""
+    i18n.Locale.detect(raw)
+}
+
+pub fn is_help_arg(a: str) -> bool {
+    a == "-h" || a == "--help" || a == "help"
+}
+
+pub fn has_flag(args: [str], flag: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == flag { return true }
+        if a.starts_with("--") && !a.contains("=") && takes_value_flag(a) && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn flag_value(args: [str], flag: str) -> Option<str> {
+    let prefix = "${flag}="
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        if a.starts_with(prefix) {
+            return .Some(slice_str(a, prefix.len(), a.len()))
+        }
+        if a.starts_with("--") && !a.contains("=") && takes_value_flag(a) && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn flag_values(args: [str], flag: str) -> Vec<str> {
+    let prefix = "${flag}="
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == flag && i + 1 < args.len() {
+            out.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with(prefix) {
+            out.push(slice_str(a, prefix.len(), a.len()))
+            i += 1
+            continue
+        }
+        if a.starts_with("--") && !a.contains("=") && takes_value_flag(a) && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn positional_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            i += 1
+            while i < args.len() {
+                out.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a.starts_with("--") {
+            if !a.contains("=") && takes_value_flag(a) && i + 1 < args.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            i += 1
+            continue
+        }
+        out.push(a.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn takes_value_flag(flag: str) -> bool {
+    flag == "--project"
+        || flag == "--status"
+        || flag == "--priority"
+        || flag == "--assignee"
+        || flag == "--query"
+        || flag == "--id"
+        || flag == "--version"
+        || flag == "--title"
+        || flag == "--description"
+        || flag == "--key"
+        || flag == "--context"
+        || flag == "--option"
+        || flag == "--step"
+        || flag == "--email"
+        || flag == "--code"
+        || flag == "--name"
+        || flag == "--token"
+        || flag == "--host"
+        || flag == "--auth-url"
+        || flag == "--ca-cert"
+        || flag == "--frames"
+        || flag == "--out"
+        || flag == "--label"
+        || flag == "--intent"
+        || flag == "--proof"
+        || flag == "--domain"
+        || flag == "--tool"
+        || flag == "--space"
+        || flag == "--slug"
+        || flag == "--summary"
+        || flag == "--instructions"
+        || flag == "--repo"
+        || flag == "--ket-url"
+        || flag == "--limit"
+        || flag == "--log"
+        || flag == "--offset"
+        || flag == "--socket"
+        || flag == "--daemon-url"
+        || flag == "--check"
+        || flag == "--setup"
+        || flag == "--good"
+        || flag == "--change"
+        || flag == "--cwd"
+        || flag == "--transcript"
+}
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("bwf: stdout error (${kind})") }
+}
+
+pub fn fail_msg(code: u8, message: str, json_mode: bool) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        write_stdout(json_error_line(code, message))
+    } else {
+        std.sys.Stdio.eprintln("bwf: ${message}")
+    }
+    code
+}
+
+pub fn dispatch(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.fmt(locale, .CliHelp, [("version", VERSION)]))
+        return 0
+    }
+    let cmd = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        if has_flag(rest, "--json") {
+            write_stdout("${json_obj([("name", json_str("bwf")), ("version", json_str(VERSION))])}\n")
+        } else {
+            write_stdout("bwf ${VERSION}\n")
+        }
+        return 0
+    }
+
+    let repo_root = detect_repo_root()
+
+    if cmd == "login" { return run_login_cmd(rest, repo_root) }
+    if cmd == "logout" { return run_logout_cmd(rest) }
+    if cmd == "status" { return run_status(rest, repo_root) }
+    if cmd == "mcp" { return run_mcp_cmd(rest, repo_root) }
+    if cmd == "account" { return run_account_cmd(rest, repo_root) }
+    if cmd == "space" || cmd == "spaces" { return run_space_cmd(rest, repo_root) }
+    if cmd == "project" || cmd == "projects" { return run_project_cmd(rest, repo_root) }
+    if cmd == "issue" || cmd == "issues" { return run_issue_cmd(rest, repo_root) }
+    if cmd == "change" || cmd == "changes" { return run_changes_cmd(rest, repo_root) }
+    if cmd == "run" || cmd == "runs" { return run_runs_cmd(rest, repo_root) }
+    if cmd == "decision" || cmd == "decisions" { return run_decision_cmd(rest, repo_root) }
+    if cmd == "checklist" { return run_checklist_cmd(rest, repo_root) }
+    if cmd == "prefs" { return run_prefs_cmd(rest, repo_root) }
+    if cmd == "secret" || cmd == "secrets" { return run_secret_cmd(rest, repo_root) }
+
+    if cmd == "setup" { return run_setup_cmd(rest, repo_root) }
+    if cmd == "validate" { return run_validate_cmd(rest, repo_root) }
+    if cmd == "dev" { return run_dev_cmd(rest, repo_root) }
+    if cmd == "check" { return run_check_cmd(rest, repo_root) }
+    if cmd == "verify" { return run_verify_cmd(rest, repo_root) }
+    if cmd == "snap" { return run_snap_cmd(rest, repo_root) }
+    if cmd == "ket" { return run_ket_cmd(rest, repo_root) }
+    if cmd == "sync" { return run_sync_cmd(rest, repo_root) }
+    if cmd == "merge-file" { return run_merge_file_cmd(rest) }
+    if cmd == "find-break" { return run_find_break_cmd(rest, repo_root) }
+    if cmd == "sem" { return run_sem_cmd(rest, repo_root) }
+    if cmd == "land" { return run_land_cmd(rest, repo_root) }
+    if cmd == "git-credential" { return run_git_credential_cmd(rest) }
+    if cmd == "deploy" { return run_deploy_cmd(rest, repo_root) }
+    if cmd == "feedback" { return run_feedback_cmd(rest, repo_root) }
+    if cmd == "plugin" || cmd == "plugins" { return run_plugin_cmd(rest) }
+
+    if try_dispatch_plugin(cmd, rest, repo_root) is .Some(code) { return code }
+
+    fail_msg(2, i18n.fmt(locale, .CliErrorUnknownCommand, [("command", cmd.clone())]), has_flag(args, "--json"))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Unix.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live } {
+        let args: Vec<str> = []
+        let idx: u64 = 0
+        while std.sys.Env.arg(idx) is .Some(a) {
+            args.push(move a)
+            idx += 1
+        }
+        dispatch(args.view_of())
+    }
+}

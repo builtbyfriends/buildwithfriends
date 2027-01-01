@@ -1,0 +1,81 @@
+/// Threads next to a chat: groups that fold, with two lines for each thread.
+namespace seven
+
+/// The name of a group. A click on it folds what the caller draws below. `end` draws buttons at the end of the line.
+@inline
+pub fn thread_section<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, count: u64, open: bool, move toggle: Msg, end: |mut ui.View<Msg>| -> ()) {
+    let on = look.page
+    v.row(key, bar(look.fit(28.0, 40.0), 0.0)) { v =>
+        press(mut v, look, "fold", "${name}, ${count}", Press { radius: 6.0, ring: on.ink }, .Hug, .Fixed(24.0), ui.Box { gap: 6.0, align: .Center, pad: sides(8.0, 4.0) }, .Some(move toggle)) { v, over =>
+            words(mut v, "name", name, .MetaStrong, if over { on.ink } else { on.second })
+            words(mut v, "count", "${count}", .Figures, on.third)
+            icon(mut v, "chevron", if open { .ChevronDown } else { .ChevronRight }, on.third, 12.0)
+        }
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        push(mut v, "rest")
+        end(mut v)
+    }
+}
+
+pub struct ThreadLine {
+    title: str
+    /// What happens in it now. Without it the title has the row to itself.
+    text: str = ""
+    time: str = ""
+    status: Status
+    /// What the body draws shows below it.
+    open: bool = false
+}
+
+/// How much narrower what a `thread_line` draws below it is than the line.
+pub const THREAD_LINE_INSET: f32 = 44.0
+
+/// A file, a document or a link in a list. `note` is a word about it at the end, such as "Not saved".
+pub fn file_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str, mark: Icon, name: str, note: str, open: bool, move msg: Msg) {
+    let on = look.page
+    let fill = if open { on.hover } else { ui.Color.clear() }
+    row_of(mut v, look, key, name, Press { fill, hover: on.hover, pressed: on.pressed, ring: on.ink, out: RING_IN }, look.fit(32.0, 44.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        icon(mut v, "icon", mark, if open { on.second } else { on.third })
+        cut_words(mut v, "name", name, look.kind(if open { .BodyStrong } else { .Body }), if open { on.ink } else { on.second })
+        if note.len() > 0 { words(mut v, "note", note, .Meta, on.third) }
+    }
+}
+
+/// A thread in the middle of a talk, where someone started it.
+pub fn thread_link<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, status: Status, move msg: Msg) {
+    let on = look.page
+    v.row(key, bar(look.fit(32.0, 44.0), 0.0)) { v =>
+        press(mut v, look, "open", title, Press { fill: on.hover, hover: on.pressed, pressed: on.pressed, radius: CONTROL_RADIUS, ring: on.ink }, .Hug, .Fixed(look.fit(32.0, 40.0)), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+            status_icon(mut v, look, on, "status", status)
+            words(mut v, "title", title, look.kind(.Body), on.ink)
+            icon(mut v, "go", .ChevronRight, on.third, 12.0)
+        }
+    }
+}
+
+/// A thread in a list. With `more`, the time makes room for the button that shows more while the pointer or the keyboard is on the row.
+@inline
+pub fn thread_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: ThreadLine, move msg: Msg, move more: Option<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.page
+    let plate = if shape.open { ui.Style { bg: .Some(on.hover), radius: look.round(PANEL_RADIUS) } } else { ui.Style {} }
+    v.col(key, ui.Box { style: v.style(plate) }) { v =>
+        v.stack("row", ui.Box { h: .Fixed(if shape.text.len() > 0 { look.fit(48.0, 56.0) } else { look.fit(36.0, 48.0) }) }) { v =>
+            let whole = v.scope_id()
+            let (id, button) = (whole.child("press"), whole.child("in").child("end").child("more").child("press"))
+            press_flat(mut v, look, shape.title, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: PANEL_RADIUS }, .Some(move msg))
+            let here = shape.open || v.hover_within(whole) || look.live.focus == id || look.live.focus == button
+            v.row("in", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }) { v =>
+                status_icon(mut v, look, on, "status", shape.status)
+                v.col("words", ui.Box {}) { v =>
+                    cut_words(mut v, "title", shape.title, look.kind(.Body), if shape.status is .Done { on.second } else { on.ink })
+                    if shape.text.len() > 0 { cut_words(mut v, "text", shape.text, .Meta, on.third) }
+                }
+                v.row("end", ui.Box { w: .Fixed(if shape.time.len() > 3 { 60.0 } else { 32.0 }), justify: .End, align: .Center }) { v =>
+                    if here && more is .Some(_) { icon_button(mut v, look, on, "more", i18n.t(look.locale, .UiActionMore), .More, move more) } else { words(mut v, "time", shape.time, .Figures, on.third) }
+                }
+            }
+            ring_of(mut v, look, id, Press { ring: on.ink, radius: PANEL_RADIUS, out: RING_IN })
+        }
+        if shape.open { v.col("more", ui.Box { gap: 12.0, pad: insets(32.0, 4.0, 12.0, 12.0) }) { v => body(mut v) } }
+    }
+}

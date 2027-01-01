@@ -1,0 +1,230 @@
+/// The spotlights of the app: what's new, one new thing, and a way through a build channel. Each opens by itself once for a person,
+/// on whatever computer, and can be opened again from the menu it belongs to.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum SpotlightId { News, Issues, Build, FirstIssue }
+
+@derive(Copy)
+pub enum SpotlightMsg {
+    Open(SpotlightId)
+    Do(seven.SpotlightAct)
+    /// In the card on the empty page of issues.
+    Card(seven.SpotlightAct)
+}
+
+pub struct Spotlights {
+    open: Option<SpotlightId> = .None
+    at: u64 = 0
+    /// What it explains, in the window.
+    about: Option<ui.Rect> = .None
+    /// The ids that the person has seen, which their account keeps.
+    seen: Vec<str> = []
+    /// The account said what it keeps, or can't.
+    heard: bool = false
+    asked: u64 = 0
+    /// One opened by itself since the app started. Another waits for the next time.
+    had: bool = false
+    /// Since when one could open.
+    ready: i64 = 0
+    /// They are new here, so nothing is news to them.
+    newcomer: bool = false
+    film: Film = Film {}
+}
+
+/// The page settles before something opens over it.
+priv const SETTLES: i64 = 1500
+
+/// The name that the account keeps. New news get a new one, which has the month that it is from.
+fn SpotlightId.kept(id: SpotlightId) -> str {
+    match id { .News => "news-2026-12", .Issues => "issues", .Build => "build", .FirstIssue => "first-issue" }
+}
+
+/// The films of its steps, in `assets/spotlight`.
+priv fn SpotlightId.films(id: SpotlightId) -> Vec<str> {
+    match id {
+        .News => ["copy", "connect", "signin"]
+        .Issues | .FirstIssue => ["issues"]
+        .Build => ["ask", "app", "code"]
+    }
+}
+
+priv fn SpotlightId.shape(id: SpotlightId) -> seven.SpotlightShape { if id is .News { .Beside } else { .Below } }
+
+priv fn spotlight_step(loc: i18n.Locale, title: i18n.Key, text: i18n.Key) -> seven.SpotlightStep { seven.SpotlightStep { title: i18n.t(loc, title), text: i18n.t(loc, text) } }
+
+priv fn App.spotlight_of(s: App, id: SpotlightId, at: u64) -> seven.Spotlight {
+    let loc = s.locale
+    let film = s.spotlights.film
+    let base = seven.Spotlight { name: "", steps: [], at, has_media: !film.missing, media: if film.shown is .Some(image) { .Some(seven.SpotlightMedia { image, playing: if film.count > 1 { .Some(!film.still) } else { .None } }) } else { .None } }
+    match id {
+        .News => seven.Spotlight { name: i18n.t(loc, .SpotlightName), steps: [spotlight_step(loc, .SpotlightCopyTitle, .SpotlightCopyText), spotlight_step(loc, .SpotlightConnectTitle, .SpotlightConnectText), spotlight_step(loc, .SpotlightSigninTitle, .SpotlightSigninText)], more: if s.has_changes() { i18n.t(loc, .SpotlightAll) } else { "" }, ..base }
+        .Issues => seven.Spotlight { name: i18n.t(loc, .SpotlightIssuesTitle), steps: [spotlight_step(loc, .SpotlightIssuesTitle, .SpotlightIssuesText)], fresh: true, later: true, last: i18n.t(loc, .SpotlightIssuesOpen), ..base }
+        .FirstIssue => seven.Spotlight { name: i18n.t(loc, .SpotlightFirstTitle), steps: [spotlight_step(loc, .SpotlightFirstTitle, .SpotlightFirstText)], last: i18n.t(loc, .IssuesActionNewIssue), ..base }
+        .Build => seven.Spotlight { name: i18n.t(loc, .SpotlightBuildName), steps: [spotlight_step(loc, .SpotlightAskTitle, .SpotlightAskText), spotlight_step(loc, .SpotlightAppTitle, .SpotlightAppText), spotlight_step(loc, .SpotlightCodeTitle, .SpotlightCodeText)], last: i18n.t(loc, .SpotlightBuildEnd), ..base }
+    }
+}
+
+/// What a step explains. The first of these that is there gets lit up.
+priv fn App.spotlight_places(s: App, id: SpotlightId, at: u64) -> Vec<ui.Id> {
+    match id {
+        // The menu it opens from again.
+        .News => [side_bar().child("parts").child("foot").child("me").child("person")]
+        .Issues => [seven.sidebar_place(side_bar(), "issues")]
+        .FirstIssue => []
+        .Build => {
+            let environment = seven.side_place(seven.main_pane(PANES).child("both").child("details").child("column"), "environment")
+            if at == 0 { return [s.talk_of(s.main).child("dock").child("composer").child("middle").child("box").child("tray")] }
+            // A new channel has no app and no branch yet.
+            let rows: Vec<str> = if at == 1 { ["app", "cloud"] } else { ["branch", "repository", "cloud"] }
+            let places = [environment.child(row) for row in rows]
+            // The app or the code is open in the place of that column.
+            places.push(s.panes.tab(PANES, if at == 1 { "app" } else { "code" }))
+            places
+        }
+    }
+}
+
+priv fn App.spotlight_place(s: App, scene: ui.Scene<Msg>, id: SpotlightId, at: u64) -> Option<ui.Rect> {
+    for place in s.spotlight_places(id, at) { if scene.rect_of(place) is .Some(rect) { return .Some(rect) } }
+    .None
+}
+
+priv fn App.is_new(s: App, id: SpotlightId) -> bool { !has(s.spotlights.seen, id.kept()) }
+
+/// Which one could open here and now. The way through a channel comes first, because the person is there.
+priv fn App.next_spotlight(s: App) -> Option<SpotlightId> {
+    if s.in_build() && s.shows_column() && s.build.state is .Some(_) && s.can_send(s.main) && s.is_new(.Build) { return .Some(.Build) }
+    if s.sidebar_hidden || s.place == "Settings" { return .None }
+    if s.is_new(.News) { return .Some(.News) }
+    if s.has_issues() && s.place != ISSUES_PLACE && !is_issue_place(s.place) && s.is_new(.Issues) { return .Some(.Issues) }
+    .None
+}
+
+/// Keeps up with the account and the page. True when something else shows.
+pub fn App.follow_spotlight(mut s: App, scene: ui.Scene<Msg>, now: u64) -> bool {
+    s.ask_spotlights()
+    let was = (s.spotlights.open, s.spotlights.at, s.spotlights.about)
+    if s.gate is .Some(_) || s.account is .None { s.spotlights.open = .None }
+    if s.spotlights.open is .None && s.can_open_spotlight() {
+        let id = s.next_spotlight()
+        if id is .Some(next) && s.spotlight_place(scene, next, 0) is .Some(_) {
+            if s.spotlights.ready == 0 { s.spotlights.ready = s.now } else if s.now >= s.spotlights.ready + SETTLES { s.open_spotlight(next); s.spotlights.had = true }
+        } else { s.spotlights.ready = 0 }
+    }
+    if s.spotlights.open is .Some(id) {
+        s.spotlights.about = s.spotlight_place(scene, id, s.spotlights.at)
+        // They went somewhere else. What's new is about no place, so it goes on in the middle.
+        if s.spotlights.about is .None && !(id is .News) && !s.menu_open() { s.spotlights.open = .None }
+        if id is .Issues && s.place == ISSUES_PLACE { s.spotlights.open = .None }
+    }
+    let film = if s.spotlight_showing() is .Some((id, at)) { "assets/spotlight/${id.films()[at]}-${if s.is_dark() { "dark" } else { "light" }}.film" } else { s.log_film() }
+    let turned = s.spotlights.film.play(film, now)
+    turned || was != (s.spotlights.open, s.spotlights.at, s.spotlights.about)
+}
+
+priv fn App.can_open_spotlight(s: App) -> bool {
+    s.spotlights.heard && !s.spotlights.had && s.flags.is_on(.Spotlights) && s.multiplayer.view.link is .Live && s.active_space_id.len() > 0 && !s.menu_open() && s.channel_modal is .None && s.lightbox is .None && s.main.draft.value.len() == 0
+}
+
+/// The one that shows now, and its step. The card on the empty page of issues counts too.
+priv fn App.spotlight_showing(s: App) -> Option<(SpotlightId, u64)> {
+    if s.spotlights.open is .Some(id) { return .Some((id, s.spotlights.at)) }
+    if s.shows_first_issue() { .Some((.FirstIssue, 0)) } else { .None }
+}
+
+pub fn App.shows_first_issue(s: App) -> bool { s.place == ISSUES_PLACE && s.gate is .None && s.has_no_issues() && !has(s.spotlights.seen, SpotlightId.FirstIssue.kept()) }
+
+priv fn App.open_spotlight(mut s: App, id: SpotlightId) {
+    s.spotlights.open = .Some(id)
+    s.spotlights.at = 0
+    s.spotlights.film.still = false
+    s.see_spotlights([id.kept()])
+}
+
+/// Asks what was seen on other computers, once for each sign-in.
+priv fn App.ask_spotlights(mut s: App) {
+    if s.account is .None || s.gate is .Some(_) || s.tokens().access_token.len() == 0 || s.spotlights.asked == s.multiplayer.turn { return }
+    s.spotlights.asked = s.multiplayer.turn
+    s.gateway_asks.push(.Spotlights { turn: s.multiplayer.turn, tokens: s.tokens(), seen: s.spotlights.seen.clone() })
+}
+
+priv fn App.see_spotlights(mut s: App, ids: [str]) {
+    let new = [id.clone() for id in ids if !has(s.spotlights.seen, id)]
+    if new.len() == 0 { return }
+    for id in new { s.spotlights.seen.push(id.clone()) }
+    s.gateway_asks.push(.Spotlights { turn: s.multiplayer.turn, tokens: s.tokens(), seen: new })
+}
+
+/// Without an answer, or from a bwf.chat that can't keep them yet, what this computer remembers counts.
+pub fn App.hear_spotlights(mut s: App, turn: u64, seen: Vec<str>) {
+    if turn != s.multiplayer.turn || s.account is .None { return }
+    for id in seen { if !has(s.spotlights.seen, id) { s.spotlights.seen.push(id.clone()) } }
+    s.spotlights.heard = true
+    if s.spotlights.newcomer {
+        s.spotlights.newcomer = false
+        s.see_spotlights([SpotlightId.News.kept(), SpotlightId.Issues.kept()])
+    }
+}
+
+@derive(std.Json)
+priv struct SpotlightsSeen { seen: Vec<str> = [] }
+
+/// All that the account keeps, together with these.
+pub fn Gateway.see_spotlights(g: Gateway, mut tokens: Tokens, seen: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let answer = try { g.call(mut tokens, GatewayRequest { method: "POST", path: "/u/preferences/spotlights", body: std.json.encode(SpotlightsSeen { seen: seen.clone() }) })? } catch {
+        // An older bwf.chat has no place for them.
+        GatewayError { .. } => return []
+    }
+    (std.json.decode<SpotlightsSeen>(answer.body) ?? SpotlightsSeen {}).seen
+}
+
+pub fn App.spotlight_act(mut s: App, mut cmds: ui.Cmds<Msg>, msg: SpotlightMsg) {
+    match msg {
+        .Open(id) => {
+            s.menu = .None
+            s.open_spotlight(id)
+        }
+        .Do(act) => {
+            let .Some(id) = s.spotlights.open else { return }
+            match act {
+                .Go(at) => s.spotlights.at = std.num.min(at, id.films().len() - 1)
+                .Play(on) => s.spotlights.film.still = !on
+                .Close => s.spotlights.open = .None
+                .More => {
+                    s.spotlights.open = .None
+                    s.then.push(.Go(CHANGES))
+                }
+                .Finish => {
+                    s.spotlights.open = .None
+                    match id {
+                        .Issues => s.then.push(.Go(ISSUES_PLACE))
+                        .Build => cmds.focus(s.chat_field())
+                        _ => ()
+                    }
+                }
+            }
+        }
+        .Card(act) => match act {
+            .Play(on) => s.spotlights.film.still = !on
+            .Finish => s.then.push(.Issues(.New("")))
+            .Close => s.see_spotlights([SpotlightId.FirstIssue.kept()])
+            .Go(_) | .More => ()
+        }
+    }
+}
+
+/// Under the menus, which can open while it is there.
+pub fn spotlight_layer(mut v: ui.View<Msg>, s: App) {
+    let .Some(id) = s.spotlights.open else { return }
+    let look = s.look.own
+    if !s.menu_open() { v.key(.Escape, ui.Mods {}, .Spotlight(.Do(.Close))) }
+    let shown = s.spotlight_of(id, s.spotlights.at)
+    let round = if id is .Build && s.spotlights.at == 0 { seven.composer_radius(look) } else { look.round(seven.CONTROL_RADIUS) }
+    if s.spotlights.about is .Some(about) { seven.spotlight_popover(mut v, look, "spotlight", shown, id.shape(), about, round, s.free(v.vp())) { act => .Spotlight(.Do(act)) } } else if id is .News { seven.spotlight_dialog(mut v, look, "spotlight", shown, id.shape()) { act => .Spotlight(.Do(act)) } }
+}
+
+/// In place of an empty list.
+pub fn first_issue_card(mut v: ui.View<Msg>, s: App) {
+    seven.spotlight(mut v, s.look.own, "first", s.spotlight_of(.FirstIssue, 0), .Below, .Card) { act => .Spotlight(.Card(act)) }
+}

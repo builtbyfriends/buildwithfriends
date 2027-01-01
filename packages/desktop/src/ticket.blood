@@ -1,0 +1,60 @@
+namespace desktop
+
+@derive(Eq, std.Json)
+pub struct Ticket { user: str, access: str, refresh: str }
+
+pub fn ticket_in(body: str) -> Option<Ticket> {
+    let tokens = tokens_in(body)?
+    let access = tokens.access_token.clone()
+    let parts = access.split(".")
+    if parts.len() != 3 { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? return .None
+    let claims = parsed(std.text.from_utf8_lossy(bytes.view_of()))?
+    let user = text_at(claims, ["properties", "userID"])
+    if !user.starts_with("usr_") { return .None }
+    .Some(Ticket { user, access, refresh: tokens.refresh_token.clone() })
+}
+
+pub fn account_key(origin: str, issuer: str, email: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("${origin}\n${issuer}\n${std.text.lower(email)}")), .UrlNoPad)
+}
+
+pub struct Credential { turn: u64, key: str, value: str }
+
+/// The native Keychain service requires the window thread.
+pub fn mac_credential(name: str, action: str, value: str) -> Option<str> needs { ui.desktop.CredentialHost } {
+    if action == "lookup" {
+        let secret = ui.desktop.CredentialHost.get("chat.bwf.desktop", name) ?? return .None
+        return .Some(std.text.from_utf8_lossy(secret.view_of()))
+    }
+    if action == "store" {
+        ui.desktop.CredentialHost.set("chat.bwf.desktop", name, std.bytes.of_str(value)) ?? return .None
+    } else {
+        ui.desktop.CredentialHost.delete("chat.bwf.desktop", name) ?? return .None
+    }
+    .Some("")
+}
+
+pub bundle Secrets = { std.sys.Process }
+
+/// Secret Service accepts the secret on stdin. No fallback to a file if it isn't available.
+pub fn keyring(name: str, action: str, value: str) -> Option<str> needs { Secrets, WinVault } {
+    if std.os.target() is .Windows {
+        return provide { std.mem.Arena } { windows_credential(name, action, value) }
+    }
+    if !(std.os.target() is .Linux) { return .None }
+    let cmd = std.sys.command("secret-tool")
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    std.sys.arg(mut cmd, action)
+    if action == "store" { std.sys.arg(mut cmd, "--label=Build with Friends") }
+    for arg in ["application", "chat.bwf.desktop", "account", name.clone()] { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    if value.len() > 0 {
+        child.write_all(std.bytes.of_str(value)) ?? {
+            (move child).abort()
+            return .None
+        }
+    }
+    let done = (move child).close() ?? return .None
+    if done.status == (.Code { code: 0u8 }) { .Some(done.stdout.clone()) } else { .None }
+}

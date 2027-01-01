@@ -1,0 +1,433 @@
+namespace desktop
+
+/// Connection phase for the active voice channel session.
+@derive(Eq)
+pub enum VoicePhase {
+    Idle
+    Connecting {
+        tenant_id: str
+        channel_id: str
+        channel_name: str
+    }
+    Connected {
+        tenant_id: str
+        channel_id: str
+        channel_name: str
+        room_name: str
+        url: str
+        token: str
+        expires_at: u64
+        muted: bool = false
+        deafened: bool = false
+    }
+    Failed {
+        tenant_id: str
+        channel_id: str
+        channel_name: str
+        error: str
+    }
+}
+
+/// The question before a channel is deleted.
+pub enum ChannelModal {
+    None
+    Delete { id: str, name: str, kind: ChannelKind, turn: u64 = 0 }
+}
+
+/// Actions for deleting a channel, and synced history refresh.
+pub enum ChannelAct {
+    Refresh
+    StartDelete { id: str, name: str, kind: ChannelKind }
+    ConfirmDelete
+    CancelModal
+}
+
+/// Actions for joining, controlling, and leaving a voice channel.
+pub enum VoiceAct {
+    Join(str, str)
+    ToggleMute
+    ToggleDeafen
+    Leave
+    OpenRoom
+    TogglePushToAddress
+    InviteAI(str, str)
+    DismissAI(str, str)
+    ToggleNotes
+}
+
+pub fn App.channel_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ChannelAct) {
+    if !(s.multiplayer.channel_change is .None) && !(act is .Refresh) {
+        s.say_later(i18n.t(s.locale, .ChannelsNoticeWaitingChange))
+        return
+    }
+    match move act {
+        .Refresh => s.command("refresh", "")
+        .StartDelete { id, name, kind } => {
+            s.channel_modal = .Delete { id, name, kind, turn: 0 }
+        }
+        .ConfirmDelete => s.submit_delete_channel()
+        .CancelModal => { s.channel_modal = .None }
+    }
+}
+
+priv fn App.submit_delete_channel(mut s: App) {
+    let .Delete { id, name, kind, turn } = s.channel_modal.clone() else { return }
+    if turn != 0 { return }
+    let tokens = s.tokens()
+    if tokens.access_token.len() == 0 || s.active_space_id.len() == 0 { return }
+    s.gateway_turn += 1
+    let next_turn = s.gateway_turn
+    s.multiplayer.channel_change = .Delete { id: id.clone(), name, kind, turn: next_turn }
+    s.channel_modal = .None
+    s.gateway_asks.push(.DeleteChannel {
+        turn: next_turn
+        tokens
+        tenant_id: s.active_space_id.clone()
+        channel_id: id.clone()
+    })
+}
+
+pub fn App.channel_label(s: App, ch: ChannelInfo) -> str {
+    if s.multiplayer.channel_change is .Delete { id, .. } && id == ch.id { return i18n.fmt(s.locale, .ChannelsLabelDeleting, [("name", ch.name.clone())]) }
+    ch.name.clone()
+}
+
+pub fn App.voice_act(mut s: App, move act: VoiceAct) {
+    match move act {
+        .Join(channel_id, channel_name) => s.join_voice_channel(channel_id, channel_name)
+        .ToggleMute => {
+            if s.voice is .Connected { tenant_id, channel_id, channel_name, room_name, url, token, expires_at, muted, deafened } {
+                let next_muted = !muted
+                let next_deaf = if !next_muted { false } else { deafened }
+                s.voice = .Connected {
+                    tenant_id: tenant_id.clone()
+                    channel_id: channel_id.clone()
+                    channel_name: channel_name.clone()
+                    room_name: room_name.clone()
+                    url: url.clone()
+                    token: token.clone()
+                    expires_at
+                    muted: next_muted
+                    deafened: next_deaf
+                }
+            }
+        }
+        .ToggleDeafen => {
+            if s.voice is .Connected { tenant_id, channel_id, channel_name, room_name, url, token, expires_at, muted, deafened } {
+                let next_deaf = !deafened
+                let next_muted = if next_deaf { true } else { muted }
+                s.voice = .Connected {
+                    tenant_id: tenant_id.clone()
+                    channel_id: channel_id.clone()
+                    channel_name: channel_name.clone()
+                    room_name: room_name.clone()
+                    url: url.clone()
+                    token: token.clone()
+                    expires_at
+                    muted: next_muted
+                    deafened: next_deaf
+                }
+            }
+        }
+        .Leave => {
+            s.multiplayer.leaving = s.voice_channel_id()
+            s.multiplayer.voice_preview = .None
+            s.command("voice", "")
+            s.voice = .Idle
+        }
+        .OpenRoom => {
+            let cid = s.voice_channel_id()
+            if cid.len() > 0 { s.go(channel_place(cid)) }
+        }
+        .ToggleNotes => { s.voice_notes = !s.voice_notes }
+        .TogglePushToAddress => {
+            let id = s.voice_channel_id()
+            let .Some(room) = s.voice_room(id) else { return }
+            let .Some(me) = room.meta.find_index({ m => m.user_id == s.multiplayer.view.user_id }) else { return }
+            if !room.meta.any({ m => m.is_ai }) { return }
+            let on = !room.meta[me].push_to_address
+            room.meta[me].push_to_address = on
+            s.command("voice_pta", "${id}|${if on { "1" } else { "0" }}|${room.epoch}")
+            s.multiplayer.voice_preview = .Some(move room)
+        }
+        .InviteAI(channel_id, ai_id) => {
+            let .Some(room) = s.voice_room(channel_id) else { return }
+            s.command("voice_ai_invite", "${channel_id}|${ai_id}|${room.epoch}")
+            room.ai_raised_hand = false
+            if !room.meta.any({ m => m.user_id == ai_id }) {
+                room.meta.push(VoiceParticipantMeta { user_id: ai_id, name: "", is_ai: true })
+            }
+            s.multiplayer.voice_preview = .Some(move room)
+        }
+        .DismissAI(channel_id, ai_id) => {
+            let .Some(room) = s.voice_room(channel_id) else { return }
+            s.command("voice_ai_dismiss", "${channel_id}|${ai_id}|${room.epoch}")
+            room.ai_raised_hand = false
+            room.meta.retain({ m => m.user_id != ai_id })
+            room.people.retain({ m => m.userID != ai_id })
+            s.multiplayer.voice_preview = .Some(move room)
+        }
+    }
+}
+
+pub fn App.voice_channel_id(s: App) -> str {
+    match s.voice {
+        .Idle => ""
+        .Connecting { channel_id, .. } => channel_id.clone()
+        .Connected { channel_id, .. } => channel_id.clone()
+        .Failed { channel_id, .. } => channel_id.clone()
+    }
+}
+
+/// Submits `POST /api/tenants/:tenantID/channels` for the active space.
+pub fn App.submit_new_channel(mut s: App, name: str, kind: ChannelKind) {
+    let tokens = s.tokens()
+    if tokens.access_token.len() == 0 || s.active_space_id.len() == 0 { return }
+    s.gateway_turn += 1
+    s.naming_turn = s.gateway_turn
+    let slug = project_slug(name)
+    s.gateway_asks.push(.CreateChannel {
+        turn: s.gateway_turn
+        tokens
+        tenant_id: s.active_space_id.clone()
+        input: CreateChannelInput { name: name.clone(), slug, kind }
+    })
+}
+
+pub fn App.join_voice_channel(mut s: App, channel_id: str, channel_name: str) {
+    let tokens = s.tokens()
+    if tokens.access_token.len() == 0 || s.active_space_id.len() == 0 || channel_id.len() == 0 { return }
+    if s.voice is .Connected { channel_id: cur, .. } {
+        if cur == channel_id { return }
+        s.multiplayer.leaving = cur.clone()
+        s.command("voice", "")
+    }
+    s.multiplayer.voice_preview = .None
+    if s.multiplayer.leaving == channel_id { s.multiplayer.leaving = "" }
+    s.voice = .Connecting {
+        tenant_id: s.active_space_id.clone()
+        channel_id: channel_id.clone()
+        channel_name: channel_name.clone()
+    }
+    s.call.misses = 0
+    s.call.ask_at = 0
+    s.ask_voice_token(channel_id, channel_name)
+}
+
+pub fn App.ask_voice_token(mut s: App, channel_id: str, channel_name: str) {
+    let tokens = s.tokens()
+    s.gateway_turn += 1
+    s.multiplayer.voice_turn = s.gateway_turn
+    s.gateway_asks.push(.MintVoiceToken {
+        turn: s.gateway_turn
+        tokens
+        tenant_id: s.active_space_id.clone()
+        channel_id: channel_id.clone()
+        channel_name: channel_name.clone()
+    })
+}
+
+pub fn App.online_users_in_space(s: App) -> Vec<str> { s.multiplayer.view.present.clone() }
+
+pub fn App.is_user_online(s: App, user_id: str) -> bool {
+    if user_id.len() == 0 { return false }
+    s.online_users_in_space().any({ u => u == user_id })
+}
+
+pub struct VoiceParticipant { user_id: str, name: str, is_ai: bool = false, speech: seven.Speech = .Quiet }
+
+pub fn App.voice_room(s: App, channel_id: str) -> Option<Roster> {
+    if s.multiplayer.voice_preview is .Some(room) && room.channel == channel_id { return .Some(room.clone()) }
+    if s.multiplayer.view.voice.find_index({ r => r.channel == channel_id }) is .Some(i) { .Some(s.multiplayer.view.voice[i].clone()) } else { .None }
+}
+
+/// Who is in a voice room of the open space, and who of them talks.
+pub fn App.voice_people(s: App, channel_id: str) -> Vec<VoiceParticipant> {
+    let out: Vec<VoiceParticipant> = []
+    let me = s.multiplayer.view.user_id.clone()
+    let joined = s.voice is .Connecting { channel_id: own, .. } | .Connected { channel_id: own, .. } && own == channel_id
+    if s.voice_room(channel_id) is .Some(room) {
+        for p in room.people { out.push(VoiceParticipant { user_id: p.userID.clone(), name: p.name.clone() }) }
+        for m in room.meta {
+            if out.find_index({ p => p.user_id == m.user_id }) is .Some(i) { out[i].is_ai = m.is_ai }
+            else { out.push(VoiceParticipant { user_id: m.user_id.clone(), name: if m.is_ai && m.name.len() == 0 { i18n.t(s.locale, .ChatUnknownModel) } else { m.name.clone() }, is_ai: m.is_ai }) }
+        }
+        // Of the people, the call itself says who talks.
+        if room.floor_state is .AiSpeaking && out.find_index({ p => p.is_ai && p.user_id == room.floor_holder_user_id }) is .Some(i) { out[i].speech = .Speaking }
+    }
+    if s.multiplayer.leaving == channel_id { out.retain({ p => p.user_id != me }) }
+    // As they are called here now.
+    for i in 0..out.len() { if !out[i].is_ai && s.person(out[i].user_id) is .Some(who) && who.name.len() > 0 { out[i].name = who.name.clone() } }
+    if !joined { return out }
+    for i in 0..out.len() { if s.call.others.find_index({ x => x.id == out[i].user_id }) is .Some(at) { out[i].speech = s.call.others[at].speech } }
+    // The server lists the person a moment after they join.
+    if !out.any({ p => p.user_id == me }) { out.push(VoiceParticipant { user_id: me.clone(), name: if s.me().len() > 0 { s.me() } else { i18n.t(s.locale, .ChatMessageYou) } }) }
+    if out.find_index({ p => p.user_id == me }) is .Some(i) {
+        out[i].speech = if s.voice_effective_muted() { .Muted } else if s.call.speaking { .Speaking } else { .Quiet }
+    }
+    out
+}
+
+pub fn App.voice_face(s: App, p: VoiceParticipant) -> seven.Face {
+    if p.is_ai { s.look.bot(UNKNOWN_BOT, if s.multiplayer.view.voice_hands.any({ h => h.ai_id == p.user_id }) { .RoomHand } else { .Room }) } else if s.person(p.user_id) is .Some(who) { s.person_face(who) } else { s.face(p.name) }
+}
+
+/// A bot in this room wants a word.
+pub fn App.voice_hand(s: App, channel_id: str) -> Option<VoiceAiHand> {
+    if s.multiplayer.voice_preview is .Some(room) && room.channel == channel_id && !room.ai_raised_hand { return .None }
+    if s.multiplayer.view.voice_hands.find_index({ h => h.channel_id == channel_id }) is .Some(i) { .Some(s.multiplayer.view.voice_hands[i].clone()) } else { .None }
+}
+
+/// How long ago this was, in words.
+priv fn ago(loc: i18n.Locale, ms: i64) -> str {
+    let minutes = ms / 60_000
+    if minutes < 1 { i18n.t(loc, .ChannelsTimeJustNow) } else if minutes < 60 { i18n.fmt(loc, .ChannelsTimeMinutesAgo, [("minutes", std.text.show(minutes))]) } else { i18n.fmt(loc, .ChannelsTimeHoursAgo, [("hours", std.text.show(minutes / 60))]) }
+}
+
+pub fn channel_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    if s.active_channel() is .Some(ch) && ch.kind is .Voice { return voice_channel_page(mut v, s, ch, width) }
+    shared_page(mut v, s, width)
+}
+
+/// The room for the controls below the people, and for the name of a button above them.
+priv const VOICE_DOCK: f32 = 80.0
+/// The room for a bot that wants a word.
+priv const VOICE_ASK: f32 = 92.0
+priv const VOICE_NOTES: f32 = 300.0
+
+priv fn voice_channel_page(mut v: ui.View<Msg>, s: App, ch: ChannelInfo, width: f32) {
+    let look = s.look.own
+    let thoughts: Vec<VoiceAiThought> = []
+    for t in s.multiplayer.view.voice_thoughts { if t.channel_id == ch.id { thoughts.push(t.clone()) } }
+    let joined = s.voice is .Connecting { channel_id, .. } | .Connected { channel_id, .. } && channel_id == ch.id
+    let notes = joined && s.voice_notes && thoughts.len() > 0
+    let (words, hue) = s.call_words()
+    let can_manage = s.active_space_id.len() > 0 && s.tokens().access_token.len() > 0
+    v.col("voice-page", ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill) }), w: .Fixed(width), h: .Fill }) { v =>
+        pane_bar(mut v, s, true, { v =>
+            v.row("room", ui.Box { w: .Hug, gap: 1.0, align: .Center, pad: sides(6.0, 0.0) }) { v =>
+                seven.icon(mut v, "icon", .Voice, look.page.second)
+                title(mut v, look.page, s.channel_label(ch))
+            }
+            // A call that is well says nothing.
+            if joined && !(hue is .Green) { seven.words(mut v, "status", words, .Meta, look.tone(hue).text) }
+        }, { v =>
+            if joined && thoughts.len() > 0 { seven.icon_button(mut v, look, look.page, "notes", if notes { i18n.t(s.locale, .ChannelsVoiceHideNotes) } else { i18n.t(s.locale, .ChannelsVoiceShowNotes) }, .Transcript, .Some(.Voice(.ToggleNotes)), if notes { .Raised } else { .Ghost }) }
+            if can_manage {
+                seven.icon_button(mut v, look, look.page, "ch-more", i18n.t(s.locale, .ChannelsActionOptions), .More, .Some(.Open(.Channel { id: ch.id.clone(), name: ch.name.clone(), kind: ch.kind, by: .Bar })))
+            }
+        })
+        v.row("room", ui.Box { h: .Fill }) { v =>
+            let alone = notes && width < 2.0 * VOICE_NOTES
+            let beside = if notes { if alone { width } else { VOICE_NOTES } } else { 0.0 }
+            if !alone { if joined { voice_stage(mut v, s, ch, width - beside) } else { voice_lobby(mut v, s, ch, width) } }
+            if notes {
+                let list: Vec<seven.CallNote> = []
+                for i in 0..thoughts.len() {
+                    let t = thoughts[thoughts.len() - 1 - i]
+                    list.push(seven.CallNote { time: ago(s.locale, s.now - t.timestamp_ms), text: t.text.clone() })
+                }
+                seven.call_notes(mut v, look, "notes", i18n.t(s.locale, .ChannelsVoiceNotesTitle), list, beside, .Voice(.ToggleNotes))
+            }
+        }
+    }
+}
+
+/// The question before a channel is deleted, over the whole window.
+pub fn channel_modal(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    match s.channel_modal {
+        .None => ()
+        .Delete { name, kind, .. } => {
+            let title_str = if kind is .Voice { i18n.fmt(loc, .ChannelsDeleteVoiceTitle, [("name", name.clone())]) } else { i18n.fmt(loc, .ChannelsDeleteChannelTitle, [("name", name.clone())]) }
+            let ask = seven.Question { title: title_str, text: i18n.t(loc, .ChannelsDeleteText), act: i18n.t(loc, .ChannelsDeleteAction) }
+            seven.confirm(mut v, look, "delete-channel", ask, .Channel(.CancelModal), .Channel(.ConfirmDelete))
+        }
+    }
+}
+
+priv fn voice_stage(mut v: ui.View<Msg>, s: App, ch: ChannelInfo, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let people = s.voice_people(ch.id)
+    let bot = people.find_index({ p => p.is_ai })
+    let callers: Vec<seven.Caller> = []
+    for p in people { callers.push(seven.Caller { name: p.name.clone(), face: s.voice_face(p), speech: p.speech }) }
+    let high = std.f32.max(s.page_area(v.vp()).h - 44.0 - VOICE_DOCK - if s.voice_hand(ch.id) is .Some(_) { VOICE_ASK } else { 0.0 }, 120.0)
+    v.stack("stage", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.col("people", ui.Box { pad: insets(16.0, 0.0, 16.0, 0.0) }) { v =>
+            seven.call_stage(mut v, look, "tiles", callers, width - 32.0, high) { i => if people[i].is_ai { .Some((i18n.fmt(loc, .ChannelsVoiceDismissAi, [("name", people[i].name.clone())]), .Voice(.DismissAI(ch.id.clone(), people[i].user_id.clone())))) } else { .None } }
+        }
+        v.col("foot", ui.Box { h: .Fill, justify: .End, align: .Center, gap: 12.0, pad: insets(0.0, 0.0, 0.0, 16.0) }) { v =>
+            if s.voice_hand(ch.id) is .Some(hand) {
+                let who = if people.find_index({ p => p.user_id == hand.ai_id }) is .Some(i) { people[i].name.clone() } else { i18n.t(loc, .ChatUnknownModel) }
+                seven.call_ask(mut v, look, "ask", s.look.bot(UNKNOWN_BOT, .RoomHand), i18n.fmt(loc, .ChannelsVoiceWantsToSpeak, [("who", who)]), hand.topic, std.f32.min(width - 32.0, 440.0), i18n.t(loc, .ChannelsVoiceLetSpeak), .Voice(.InviteAI(ch.id.clone(), hand.ai_id.clone())), .Voice(.DismissAI(ch.id.clone(), hand.ai_id.clone())))
+            }
+            let more: Vec<seven.CallTool> = []
+            if bot is .Some(i) {
+                let on = s.voice_room(ch.id) is .Some(room) && room.meta.any({ m => m.user_id == s.multiplayer.view.user_id && m.push_to_address })
+                more.push(seven.CallTool { act: .Address, label: if on { i18n.t(loc, .ChannelsVoiceTalkEveryone) } else { i18n.fmt(loc, .ChannelsVoiceTalkTo, [("name", people[i].name.clone())]) }, icon: .Bot, on, keys: "⌘⇧A" })
+            }
+            let hearing: seven.Hearing = if s.voice is .Connected { deafened: true, .. } { .Deafened } else if s.voice_effective_muted() { .Muted } else { .On }
+            seven.call_controls(mut v, look, "tools", width, hearing, more, voice_msg)
+        }
+    }
+}
+
+/// The room while the person isn't in it: who they would meet, and the way in.
+priv fn voice_lobby(mut v: ui.View<Msg>, s: App, ch: ChannelInfo, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let people = s.voice_people(ch.id)
+    v.col("lobby", ui.Box { w: .Fixed(width), h: .Fill, gap: 16.0, align: .Center, justify: .Center, pad: insets(24.0, 0.0, 24.0, 44.0) }) { v =>
+        if people.len() > 0 {
+            v.row("faces", ui.Box { w: .Hug, gap: 8.0 }) { v => for i in 0..std.num.min(people.len(), 6) { v.row_ix(i, ui.Box { w: .Hug }) { v => seven.avatar(mut v, look, look.page, "face", s.voice_face(people[i]), 40.0) } } }
+        }
+        v.col("words", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { v =>
+            seven.words(mut v, "name", ch.name, .PanelTitle, look.page.ink)
+            if s.voice is .Failed { channel_id, error, .. } && channel_id == ch.id {
+                seven.words(mut v, "error", if error.len() > 0 { error.clone() } else { i18n.t(loc, .ChannelsVoiceFailedDefault) }, .Body, look.tone(.Red).text)
+            } else {
+                seven.words(mut v, "who", who_is_here(loc, people), .Body, look.page.second)
+            }
+        }
+        seven.button(mut v, look, look.page, "join", if s.voice is .Failed { channel_id, .. } && channel_id == ch.id { i18n.t(loc, .ChatActionTryAgain) } else { i18n.t(loc, .ChannelsVoiceJoin) }, seven.Button { kind: .Solid, size: .Large }, .Some(.Voice(.Join(ch.id.clone(), ch.name.clone()))))
+    }
+}
+
+priv fn who_is_here(loc: i18n.Locale, people: Vec<VoiceParticipant>) -> str {
+    match people.len() {
+        0 => i18n.t(loc, .ChannelsVoiceNobodyHere)
+        1 => i18n.fmt(loc, .ChannelsVoiceOneHere, [("name", people[0].name.clone())])
+        2 => i18n.fmt(loc, .ChannelsVoiceTwoHere, [("first", people[0].name.clone()), ("second", people[1].name.clone())])
+        _ => i18n.fmt(loc, .ChannelsVoiceManyHere, [("first", people[0].name.clone()), ("second", people[1].name.clone()), ("count", std.text.show(people.len() - 2))])
+    }
+}
+
+priv fn voice_msg(act: seven.CallAct) -> Msg {
+    match act {
+        .Mute => .Voice(.ToggleMute)
+        .Deafen => .Voice(.ToggleDeafen)
+        .Leave => .Voice(.Leave)
+        .Address => .Voice(.TogglePushToAddress)
+        .Open | .Transcript | .Camera | .Share => .Voice(.OpenRoom)
+    }
+}
+
+/// The call that goes on while another page is open.
+pub fn voice_bar(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let (name, status, hue, hearing, live): (str, str, seven.Hue, seven.Hearing, bool) = match s.voice {
+        .Idle => return
+        .Connecting { channel_name, .. } => (channel_name.clone(), i18n.t(s.locale, .CallsStatusConnecting), .Blue, .On, false)
+        .Connected { channel_name, deafened, .. } => {
+            let (words, hue) = s.call_words()
+            (channel_name.clone(), words, hue, if deafened { .Deafened } else if s.voice_effective_muted() { .Muted } else { .On }, true)
+        }
+        // Its own page says it, and a notice did when it happened.
+        .Failed { .. } => return
+    }
+    if s.place == channel_place(s.voice_channel_id()) { return }
+    seven.call_strip(mut v, look, "voice-bar", name, status, hue, hearing, live, voice_msg)
+}

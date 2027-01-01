@@ -1,0 +1,248 @@
+/// A change shown large in the changelog: a film, a picture, or how it was before with a line that goes across it, next to its steps.
+namespace seven
+
+/// What a step shows. With a `cut` it is before and now in one picture, and so much of its width, from 0 to 1, is before.
+@derive(Copy)
+pub struct Stage {
+    now: Option<ui.ImageId> = .None
+    natural: ui.Size = ui.Size { w: 16.0, h: 10.0 }
+    before: Option<ui.ImageId> = .None
+    before_natural: ui.Size = ui.Size { w: 16.0, h: 10.0 }
+    cut: Option<f32> = .None
+    /// Only for a film.
+    playing: Option<bool> = .None
+}
+
+pub struct Highlight {
+    name: str
+    /// Who asked for it, and when.
+    note: str
+    steps: Vec<SpotlightStep>
+    at: u64 = 0
+    stage: Stage = Stage {}
+    /// The picture as a small blur, which shines out from behind the card.
+    glow: Option<ui.ImageId> = .None
+    /// All that is known about it shows below.
+    open: bool = false
+}
+
+@derive(Copy)
+pub enum HighlightAct {
+    Go(u64)
+    Play(bool)
+    /// The pointer holds the line there, or let it go.
+    Hold(Option<f32>)
+    Large
+    Open
+    /// To the step after this one or before it, in any change.
+    Turn(i64)
+    Close
+}
+
+/// Where the parts of a highlight are next to each other.
+priv const HIGHLIGHT_BOTH: f32 = 800.0
+priv const HIGHLIGHT_ROUND: f32 = 20.0
+/// The glow is this much larger than the picture. `glow` has the empty edge that this takes.
+pub const GLOW_SCALE: f32 = 1.6
+priv const LARGE_WIDE: f32 = 1000.0
+/// What stands below the picture, and the room around both.
+priv const LARGE_FOOT: f32 = 180.0
+
+@budget(max_heap_allocs: 0)
+priv fn wide_screen(width: f32) -> ui.Size { ui.Size { w: width, h: std.f32.round(width * 10.0 / 16.0) } }
+
+/// Where the media of a highlight is, below the place of the highlight itself.
+pub fn highlight_media(place: ui.Id) -> ui.Id { place.child("card").child("top").child("media") }
+
+/// The best change of a day, or a smaller one below it. `more` is what shows once it is open.
+pub fn highlight<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, h: Highlight, width: f32, lead: bool, send: |HighlightAct| -> Msg, more: |mut ui.View<Msg>, f32| -> ()) {
+    let both = lead && width >= HIGHLIGHT_BOTH
+    let size = wide_screen(if both { std.f32.round(width * 2.0 / 3.0) } else { width })
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Hug }) { v =>
+        if lead && h.glow is .Some(image) { v.image_styled("glow", size, image, v.style(ui.Style { scale: GLOW_SCALE, opacity: if look.dark { 0.62 } else { 0.5 }, blocks_input: false })) }
+        let round = look.round(if lead { HIGHLIGHT_ROUND } else { BASE_RADIUS })
+        v.col("card", ui.Box { w: .Fixed(width), style: v.style(ui.Style { bg: .Some(look.card.fill), radius: round, border_w: HAIRLINE, border: .Some(look.card_edge), clip_children: true }) }) { v =>
+            if both {
+                v.row("top", ui.Box { w: .Fixed(width) }) { v =>
+                    stage(mut v, look, "media", h, size, false, send)
+                    v.col("words", ui.Box { h: .Fill, pad: insets(12.0, 20.0, 12.0, 12.0) }) { v =>
+                        highlight_head(mut v, look, h)
+                        highlight_steps(mut v, look, h, send)
+                        v.spacer("rest", .Fixed(1.0), .Fill)
+                        v.row("foot", ui.Box {}) { v => highlight_more(mut v, look, h, send) }
+                    }
+                }
+            } else {
+                v.col("top", ui.Box { w: .Fixed(width) }) { v =>
+                    stage(mut v, look, "media", h, size, false, send)
+                    across(mut v, "line", look.card.line)
+                    highlight_below(mut v, look, h, send)
+                }
+            }
+            if h.open {
+                across(mut v, "edge", look.card.line)
+                v.col("more", ui.Box { gap: 16.0, pad: insets(24.0, 20.0, 24.0, 20.0) }) { v => more(mut v, width - 48.0) }
+            }
+        }
+    }
+}
+
+priv fn highlight_head<Msg>(mut v: ui.View<Msg>, look: Look, h: Highlight) {
+    v.col("head", ui.Box { gap: 4.0, pad: insets(12.0, 0.0, 12.0, 16.0) }) { v =>
+        paragraph(mut v, "name", h.name, .PageTitle, look.card.ink)
+        words(mut v, "note", h.note, .Body, look.card.third)
+    }
+}
+
+/// Every step is in the list, and the one that shows says more.
+priv fn highlight_steps<Msg>(mut v: ui.View<Msg>, look: Look, h: Highlight, send: |HighlightAct| -> Msg) {
+    v.col("steps", ui.Box { gap: 2.0 }) { v => for i in 0..h.steps.len() { step_row(mut v, look, h.steps[i], i, i == h.at, if h.steps.len() > 1 { .Some(send(.Go(i))) } else { .None }) } }
+}
+
+priv fn highlight_more<Msg>(mut v: ui.View<Msg>, look: Look, h: Highlight, send: |HighlightAct| -> Msg) {
+    button(mut v, look, look.card, "more", i18n.t(look.locale, if h.open { .UiHighlightLess } else { .UiHighlightMore }), Button { kind: .Ghost }, .Some(send(.Open)))
+    v.describe(if h.open { ui.EXPANDED } else { 0u8 }, "")
+}
+
+/// A name and what the step says, a dot for each step, and who asked for it.
+priv fn highlight_below<Msg>(mut v: ui.View<Msg>, look: Look, h: Highlight, send: |HighlightAct| -> Msg) {
+    let on = look.card
+    let at = std.num.min(h.at, h.steps.len().saturating_sub(1))
+    v.col("words", ui.Box { gap: 8.0, pad: insets(16.0, 14.0, 8.0, 8.0) }) { v =>
+        v.stack("say", ui.Box { h: .Hug }) { v =>
+            // Room for two lines of each, so that it keeps its height from step to step and is as high as the one beside it.
+            v.spacer("room", .Fixed(1.0), .Fixed(84.0))
+            v.col("text", ui.Box { gap: 2.0, pad: insets(0.0, 0.0, 8.0, 0.0) }) { v =>
+                paragraph(mut v, "name", h.name, .PanelTitle, on.ink)
+                if h.steps.len() > 0 {
+                    let step = h.steps[at]
+                    paragraph(mut v, "about", if step.title.len() > 0 && step.text.len() > 0 { "${step.title}. ${step.text}" } else if step.text.len() > 0 { step.text.clone() } else { step.title.clone() }, .Body, on.second)
+                }
+            }
+        }
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { v =>
+            if h.steps.len() > 1 { dots(mut v, look, h.steps, at) { i => send(.Go(i)) } }
+            cut_words(mut v, "note", h.note, .Body, on.third)
+            highlight_more(mut v, look, h, send)
+        }
+    }
+}
+
+/// The picture fills it from its top left, as a window does.
+priv fn stage<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, h: Highlight, size: ui.Size, large: bool, send: |HighlightAct| -> Msg) {
+    let on = look.card
+    let shape = h.stage
+    v.stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { bg: .Some(look.inset.fill), radius: if large { look.round(BASE_RADIUS) } else { 0.0 }, clip_children: true }) }) { v =>
+        if shape.now is .Some(image) { v.image("now", covering(shape.natural, size), image) }
+        if shape.cut is .Some(cut) {
+            let at = std.f32.round(std.f32.clamp(cut, 0.0, 1.0) * size.w)
+            if at > 0.0 { v.stack("before", ui.Box { w: .Fixed(at), h: .Fill, style: v.style(ui.Style { bg: .Some(look.inset.fill), clip_children: true }) }) { v => if shape.before is .Some(image) { v.image("picture", covering(shape.before_natural, size), image) } } }
+            if at > 0.0 && at < size.w { v.row("cut", ui.Box { h: .Fill, pad: sides(at - 1.0, 0.0) }) { v => v.rect("line", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }), shadow_blur: 16.0, shadow_alpha: 0.4 }) }) } }
+            stage_mark(mut v, look, "was", i18n.t(look.locale, .UiChangeBefore), true, at > 84.0)
+            stage_mark(mut v, look, "is", i18n.t(look.locale, .UiChangeNow), false, size.w - at > 64.0)
+        }
+        if !large {
+            let step = if h.at < h.steps.len() { h.steps[h.at].title } else { "" }
+            press(mut v, look, "large", "${i18n.t(look.locale, .UiHighlightLarge)}: ${if step.len() > 0 { step } else { h.name }}", Press { radius: 0.0, ring: on.ink, out: RING_IN }, .Fill, .Fill, ui.Box { h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(8.0) }, .Some(send(.Large))) { v, over =>
+                if over { v.row("say", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: sides(10.0, 10.0), style: v.style(ui.Style { bg: .Some(on.fill.with_alpha(0.86)), radius: CONTROL_RADIUS, blocks_input: false }) }) { v => words(mut v, "text", i18n.t(look.locale, .UiHighlightLarge), .Body, on.ink) } }
+            }
+        }
+        if shape.playing is .Some(playing) { v.col("over", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(8.0) }) { v => on_media(mut v, look, "play", i18n.t(look.locale, if playing { .UiSpotlightPause } else { .UiSpotlightPlay }), if playing { .Pause } else { .Play }, send(.Play(!playing))) } }
+    }
+    // On the whole stage and not on a part of it, because the button that opens it large lies over all parts.
+    if shape.cut is .Some(_) {
+        v.on_input_masked(ui.InputMask.pointer()) { move ev => match ev.kind {
+            .Move => .Send(send(.Hold(.Some(std.f32.clamp(ev.x / std.f32.max(ev.rect.w, 1.0), 0.0, 1.0)))))
+            .Leave => .Send(send(.Hold(.None)))
+            _ => .Pass
+        } }
+    }
+}
+
+/// It has its own ground, because anything can be under it.
+priv fn stage_mark<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, left: bool, shown: bool) {
+    let opacity = v.spring(key, if shown { 1.0 } else { 0.0 }, motion.LEAD)
+    v.col(key, ui.Box { h: .Fill, align: if left { .Start } else { .End }, justify: .End, pad: ui.Insets.all(12.0) }) { v =>
+        v.row("mark", ui.Box { w: .Hug, pad: insets(8.0, 2.0, 8.0, 2.0), style: v.style(ui.Style { bg: .Some(look.card.fill.with_alpha(0.86)), radius: 6.0, opacity, blocks_input: false }) }) { v => words(mut v, "text", text, .MetaStrong, look.card.ink) }
+    }
+}
+
+/// How large a picture has to be drawn to fill `size`.
+@budget(max_heap_allocs: 0)
+priv fn covering(natural: ui.Size, size: ui.Size) -> ui.Size {
+    if natural.w <= 0.0 || natural.h <= 0.0 { return size }
+    let by = std.f32.max(size.w / natural.w, size.h / natural.h)
+    ui.Size { w: natural.w * by, h: natural.h * by }
+}
+
+test "a picture covers its place whatever its shape" {
+    assert covering(ui.Size { w: 1600.0, h: 1000.0 }, ui.Size { w: 640.0, h: 400.0 }) == ui.Size { w: 640.0, h: 400.0 }
+    assert covering(ui.Size { w: 800.0, h: 1000.0 }, ui.Size { w: 640.0, h: 400.0 }) == ui.Size { w: 640.0, h: 800.0 }
+    assert covering(ui.Size { w: 2000.0, h: 1000.0 }, ui.Size { w: 640.0, h: 400.0 }) == ui.Size { w: 800.0, h: 400.0 }
+}
+
+/// One step over the whole window, which is `room` large. It is dark in both themes, as a film is.
+/// The arrow keys go to the next one and back, and Escape closes it.
+pub fn highlight_large<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, h: Highlight, count: str, room: ui.Size, send: |HighlightAct| -> Msg) {
+    let on = look.card
+    let size = wide_screen(std.f32.max(std.f32.min(LARGE_WIDE, std.f32.min(room.w - 96.0, (room.h - LARGE_FOOT) * 1.6)), 240.0))
+    v.stack(key, ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), overlay: true, blocks_input: true, fade_enter: true }), ..ui.Box.fill() }) { v =>
+        v.key(.Escape, ui.Mods {}, send(.Close))
+        v.key(.Left, ui.Mods {}, send(.Turn(-1)))
+        v.key(.Right, ui.Mods {}, send(.Turn(1)))
+        v.col("in", ui.Box { h: .Fill, gap: 18.0, ..middle() }) { v =>
+            v.stack("frame", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { v =>
+                if h.glow is .Some(image) { v.image_styled("glow", size, image, v.style(ui.Style { scale: GLOW_SCALE, opacity: 0.5, blocks_input: false })) }
+                stage(mut v, look, "media", h, size, true, send)
+            }
+            v.row("foot", ui.Box { w: .Fixed(size.w), gap: 16.0, align: .Center }) { v =>
+                v.col("say", ui.Box { gap: 2.0 }) { v =>
+                    let step = h.steps[std.num.min(h.at, h.steps.len() - 1)]
+                    paragraph(mut v, "title", if step.title.len() > 0 { step.title } else { h.name }, .DialogTitle, on.ink)
+                    paragraph(mut v, "text", step.text, .Message, on.second)
+                }
+                words(mut v, "count", count, .BodyFigures, on.second)
+                v.row("turn", ui.Box { w: .Hug, gap: 2.0 }) { v =>
+                    icon_button(mut v, look, on, "back", i18n.t(look.locale, .UiActionBack), .ChevronLeft, .Some(send(.Turn(-1))))
+                    icon_button(mut v, look, on, "next", i18n.t(look.locale, .UiSpotlightNext), .ChevronRight, .Some(send(.Turn(1))))
+                    icon_button(mut v, look, on, "close", i18n.t(look.locale, .UiActionClose), .Close, .Some(send(.Close)))
+                }
+            }
+        }
+    }
+}
+
+/// Where the line between before and now is after so many seconds: a while all of it is before, then it goes to now, stays there, and comes back.
+@budget(max_heap_allocs: 0)
+pub fn sweep(seconds: f32) -> f32 {
+    let part = seconds / SWEEP
+    let at = part - std.f32.floor(part)
+    if at < 0.12 { 1.0 } else if at < 0.48 { 1.0 - eased((at - 0.12) / 0.36) } else if at < 0.82 { 0.0 } else { eased((at - 0.82) / 0.18) }
+}
+
+/// Whether it moves just now. While it rests nothing has to be drawn.
+@budget(max_heap_allocs: 0)
+pub fn sweeps(seconds: f32) -> bool {
+    let at = seconds / SWEEP - std.f32.floor(seconds / SWEEP)
+    at >= 0.12 && at < 0.49 || at >= 0.82
+}
+
+/// When it goes on from `cut` toward now, so that it doesn't jump once the pointer leaves.
+@budget(max_heap_allocs: 0)
+pub fn sweep_from(cut: f32) -> f32 {
+    let (from, to) = (0.12 * SWEEP, 0.48 * SWEEP)
+    for _ in 0..16u64 { if sweep((from + to) / 2.0) > cut { from = (from + to) / 2.0 } else { to = (from + to) / 2.0 } }
+    from
+}
+
+/// How long it takes there and back, in seconds.
+priv const SWEEP: f32 = 7.0
+
+@budget(max_heap_allocs: 0)
+priv fn eased(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+test "the line goes on from where it was let go" {
+    assert sweep(0.0) == 1.0
+    assert sweep(4.0) == 0.0
+    assert (sweep(sweep_from(0.3)) - 0.3).abs() < 0.01
+}

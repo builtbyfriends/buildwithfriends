@@ -1,0 +1,255 @@
+/// Pure-Blood (`caps: []`) Full-Duplex AI Turn-Taking & Barge-In State Machine.
+///
+/// Combines:
+///   1. Schmitt-trigger VAD hysteresis (prevents chatter on borderline frames)
+///   2. 3-class Personal VAD gating (roommates / TV never barge in on the AI)
+///   3. `smart-turn-v3` End-of-Turn (EOT) probability on silence transitions (prevents cutting off
+///      mid-sentence pauses while keeping turn handoff fast when the user finishes)
+///   4. 50-200 ms speculative barge-in evaluation window (`PauseDuck -> ConfirmBargeIn | ResumeFromBackchannel`)
+///      so short backchannels ("yeah", "uh-huh") don't kill the AI's response.
+namespace voice.turn_fsm
+
+/// User-facing preset for AI turn-taking and interruption responsiveness.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BargeInPreset {
+    Responsive
+    Balanced
+    Patient
+}
+
+pub fn BargeInPreset.wire(p: BargeInPreset) -> str {
+    match p {
+        .Responsive => "responsive"
+        .Balanced => "balanced"
+        .Patient => "patient"
+    }
+}
+
+/// Explicit full-duplex conversation turn state.
+@derive(Copy, Eq, Show)
+pub enum TurnState {
+    Listening
+    Thinking
+    Speaking
+    BargeInEval
+    Backchannel
+}
+
+/// Discrete action emitted by `TurnFsm.step` on each 20 ms tick.
+@derive(Copy, Eq, Show)
+pub enum TurnAction {
+    None
+    HoldMidSentence
+    TriggerEot
+    PauseDuck
+    ConfirmBargeIn
+    ResumeFromBackchannel
+}
+
+@derive(Copy, Show)
+pub struct TurnConfig {
+    pub vad_open_threshold: f64 = 0.50f64
+    pub vad_close_threshold: f64 = 0.32f64
+    pub barge_in_window_ms: u32 = 120u32
+    pub min_barge_in_speech_ms: u32 = 80u32
+    pub eot_yield_threshold: f64 = 0.62f64
+    pub min_silence_before_eot_ms: u32 = 220u32
+    pub hard_silence_eot_ms: u32 = 1200u32
+    pub aec_double_talk_guard_ms: u32 = 60u32
+    pub frame_ms: u32 = 20u32
+}
+
+pub fn TurnConfig.for_preset(preset: BargeInPreset) -> TurnConfig {
+    match preset {
+        .Responsive => TurnConfig {
+            vad_open_threshold: 0.45f64,
+            vad_close_threshold: 0.28f64,
+            barge_in_window_ms: 80u32,
+            min_barge_in_speech_ms: 60u32,
+            eot_yield_threshold: 0.52f64,
+            min_silence_before_eot_ms: 160u32,
+            hard_silence_eot_ms: 900u32,
+            aec_double_talk_guard_ms: 40u32,
+            frame_ms: 20u32,
+        }
+        .Balanced => TurnConfig {}
+        .Patient => TurnConfig {
+            vad_open_threshold: 0.58f64,
+            vad_close_threshold: 0.38f64,
+            barge_in_window_ms: 200u32,
+            min_barge_in_speech_ms: 140u32,
+            eot_yield_threshold: 0.72f64,
+            min_silence_before_eot_ms: 360u32,
+            hard_silence_eot_ms: 1600u32,
+            aec_double_talk_guard_ms: 80u32,
+            frame_ms: 20u32,
+        }
+    }
+}
+
+@derive(Copy, Show)
+pub struct TurnInput {
+    pub vad_prob: f64
+    pub speaker_class: voice.voiceprint.SpeakerClass = .TargetSpeaker
+    pub smart_turn_prob: Option<f64> = .None
+    pub aec_echo_residual: bool = false
+}
+
+pub struct TurnFsm {
+    pub config: TurnConfig
+    pub state: TurnState
+    schmitt_active: bool
+    user_spoke_in_turn: bool
+    silence_ms: u32
+    ai_speak_ms: u32
+    eval_elapsed_ms: u32
+    eval_speech_ms: u32
+    eval_silence_ms: u32
+}
+
+pub fn TurnFsm.new(config: TurnConfig) -> TurnFsm {
+    TurnFsm {
+        config,
+        state: .Listening,
+        schmitt_active: false,
+        user_spoke_in_turn: false,
+        silence_ms: 0u32,
+        ai_speak_ms: 0u32,
+        eval_elapsed_ms: 0u32,
+        eval_speech_ms: 0u32,
+        eval_silence_ms: 0u32,
+    }
+}
+
+pub fn TurnFsm.set_preset(mut fsm: TurnFsm, preset: BargeInPreset) {
+    fsm.config = TurnConfig.for_preset(preset)
+}
+
+pub fn TurnFsm.on_ai_response_start(mut fsm: TurnFsm) {
+    fsm.state = .Speaking
+    fsm.ai_speak_ms = 0u32
+    fsm.eval_elapsed_ms = 0u32
+    fsm.eval_speech_ms = 0u32
+    fsm.eval_silence_ms = 0u32
+}
+
+pub fn TurnFsm.on_ai_response_done(mut fsm: TurnFsm) {
+    fsm.state = .Listening
+    fsm.user_spoke_in_turn = false
+    fsm.silence_ms = 0u32
+    fsm.ai_speak_ms = 0u32
+}
+
+/// Evaluates Schmitt-trigger hysteresis combined with 3-class Personal VAD gating.
+priv fn update_target_speech(mut fsm: TurnFsm, input: TurnInput) -> bool {
+    if input.speaker_class is .NonTargetSpeech {
+        fsm.schmitt_active = false
+        return false
+    }
+    if input.speaker_class is .Silence {
+        if input.vad_prob < fsm.config.vad_close_threshold {
+            fsm.schmitt_active = false
+        }
+        return fsm.schmitt_active
+    }
+    if fsm.schmitt_active {
+        if input.vad_prob < fsm.config.vad_close_threshold {
+            fsm.schmitt_active = false
+        }
+    } else if input.vad_prob >= fsm.config.vad_open_threshold {
+        fsm.schmitt_active = true
+    }
+    fsm.schmitt_active
+}
+
+/// Advances the full-duplex turn FSM by one frame (`config.frame_ms`, default 20 ms).
+pub fn TurnFsm.step(mut fsm: TurnFsm, input: TurnInput) -> TurnAction {
+    let dt = fsm.config.frame_ms
+    let target_speaking = update_target_speech(mut fsm, input)
+
+    match fsm.state {
+        .Listening => {
+            if target_speaking {
+                fsm.user_spoke_in_turn = true
+                fsm.silence_ms = 0u32
+                return .None
+            }
+            if !fsm.user_spoke_in_turn {
+                return .None
+            }
+            fsm.silence_ms += dt
+            if fsm.silence_ms < fsm.config.min_silence_before_eot_ms {
+                return .None
+            }
+            if input.smart_turn_prob is .Some(eot_prob) {
+                if eot_prob >= fsm.config.eot_yield_threshold {
+                    fsm.state = .Thinking
+                    fsm.user_spoke_in_turn = false
+                    fsm.silence_ms = 0u32
+                    return .TriggerEot
+                }
+                if fsm.silence_ms < fsm.config.hard_silence_eot_ms {
+                    return .HoldMidSentence
+                }
+            }
+            if fsm.silence_ms >= fsm.config.hard_silence_eot_ms {
+                fsm.state = .Thinking
+                fsm.user_spoke_in_turn = false
+                fsm.silence_ms = 0u32
+                return .TriggerEot
+            }
+            .HoldMidSentence
+        }
+
+        .Thinking => .None
+
+        .Speaking => {
+            fsm.ai_speak_ms += dt
+            if input.aec_echo_residual && fsm.ai_speak_ms < fsm.config.aec_double_talk_guard_ms {
+                return .None
+            }
+            if target_speaking {
+                fsm.state = .BargeInEval
+                fsm.eval_elapsed_ms = dt
+                fsm.eval_speech_ms = dt
+                fsm.eval_silence_ms = 0u32
+                return .PauseDuck
+            }
+            .None
+        }
+
+        .BargeInEval => {
+            fsm.eval_elapsed_ms += dt
+            if target_speaking {
+                fsm.eval_speech_ms += dt
+                fsm.eval_silence_ms = 0u32
+            } else {
+                fsm.eval_silence_ms += dt
+            }
+            if fsm.eval_elapsed_ms < fsm.config.barge_in_window_ms {
+                return .None
+            }
+            let still_speaking = fsm.eval_silence_ms < (dt * 2u32)
+            let sustained = fsm.eval_speech_ms >= fsm.config.min_barge_in_speech_ms
+            if sustained && still_speaking {
+                fsm.state = .Listening
+                fsm.user_spoke_in_turn = true
+                fsm.silence_ms = 0u32
+                fsm.eval_elapsed_ms = 0u32
+                fsm.eval_speech_ms = 0u32
+                fsm.eval_silence_ms = 0u32
+                return .ConfirmBargeIn
+            }
+            fsm.state = .Backchannel
+            fsm.eval_elapsed_ms = 0u32
+            fsm.eval_speech_ms = 0u32
+            fsm.eval_silence_ms = 0u32
+            .ResumeFromBackchannel
+        }
+
+        .Backchannel => {
+            fsm.state = .Speaking
+            .None
+        }
+    }
+}

@@ -1,0 +1,309 @@
+/// What a server runs for the code that landed: the card of the one that runs now, and a row for each one that is over.
+namespace seven
+
+@derive(Copy, Eq, Show)
+pub enum RunStatus { Running, Passed, Failed, Skipped, Dry, Stopped }
+
+pub fn RunStatus.name(status: RunStatus, locale: i18n.Locale = .En) -> str {
+    i18n.t(locale, match status {
+        .Running => .UiRunStatusRunning
+        .Passed => .UiRunStatusPassed
+        .Failed => .UiRunStatusFailed
+        .Skipped => .UiRunStatusSkipped
+        .Dry => .UiRunStatusDry
+        .Stopped => .UiRunStatusStopped
+    })
+}
+
+/// Only what runs now moves, and only what went well or wrong has a color.
+pub fn run_sign<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, status: RunStatus) {
+    match status {
+        .Running => status_icon(mut v, look, on, key, .Working)
+        .Passed => status_icon(mut v, look, on, key, .Done)
+        .Failed => status_icon(mut v, look, on, key, .Failed)
+        .Stopped => status_icon(mut v, look, on, key, .Needs)
+        .Dry => icon(mut v, key, .Transcript, on.third)
+        .Skipped => icon(mut v, key, .Minus, on.third)
+    }
+}
+
+pub struct RunRecord {
+    title: str
+    status: RunStatus
+    /// What ran, or what failed.
+    detail: str = ""
+    /// The part of the code, where there is more than one.
+    place: str = ""
+    took: str = ""
+    time: str = ""
+    open: bool = false
+}
+
+pub const RUN_ROW: f32 = 36.0
+pub const RUN_ROW_NARROW: f32 = 52.0
+
+/// A row on the page. In a list that is `narrow` its title has the first line for itself.
+pub fn run_record<Msg>(mut v: ui.View<Msg>, look: Look, key: str, row: RunRecord, narrow: bool, move msg: Msg) {
+    let on = look.page
+    let shape = Press { radius: CONTROL_RADIUS, ..open_row(on, row.open) }
+    let ink = if row.status is .Skipped { on.second } else { on.ink }
+    row_of(mut v, look, key, "${row.title}, ${row.status.name(look.locale)}", shape, if narrow && row.detail.len() > 0 { RUN_ROW_NARROW } else { RUN_ROW }, ui.Box { gap: 10.0, align: .Center, pad: sides(10.0, 10.0) }, .Some(move msg)) { v, _ =>
+        run_sign(mut v, look, on, "sign", row.status)
+        if narrow && row.detail.len() > 0 {
+            v.col("words", ui.Box { gap: 2.0 }) { v =>
+                cut_words(mut v, "title", row.title, .Body, ink)
+                v.row("facts", ui.Box { gap: 6.0, align: .Center }) { v =>
+                    cut_words(mut v, "detail", row.detail, .Meta, on.third)
+                    words(mut v, "time", row.time, .Figures, on.third)
+                }
+            }
+            return
+        }
+        cut_words(mut v, "title", row.title, .Body, ink)
+        if narrow { return words(mut v, "time", row.time, .Figures, on.third) }
+        if row.detail.len() > 0 { words(mut v, "detail", row.detail, .Meta, if row.status is .Failed { look.tone(.Red).text } else { on.third }) }
+        if row.place.len() > 0 { v.row("place", ui.Box { w: .Fixed(96.0), pad: sides(12.0, 0.0) }) { v => cut_words(mut v, "text", row.place, .Meta, on.third) } }
+        v.row("took", ui.Box { w: .Fixed(64.0), justify: .End }) { v => words(mut v, "text", row.took, .Figures, on.third) }
+        v.row("time", ui.Box { w: .Fixed(72.0), justify: .End }) { v => words(mut v, "text", row.time, .Figures, on.third) }
+    }
+}
+
+/// One of the workflows of the run, as a line that fills up.
+pub struct RunBar {
+    name: str
+    status: RunStatus
+    /// How far it is, or none when nobody knows how long it takes.
+    part: Option<f32> = .None
+}
+
+pub struct RunStage {
+    title: str
+    status: RunStatus
+    /// Quiet words below the title: what part of the code, and which commits.
+    facts: str = ""
+    /// The step that runs now.
+    step: str = ""
+    /// How long it runs already.
+    clock: str
+    /// Quiet words below the clock, such as how long it usually takes.
+    usual: str = ""
+    part: Option<f32> = .None
+    bars: Vec<RunBar> = []
+    /// Seconds since it was over, or less than 0 while it runs.
+    since: f32 = -1.0
+}
+
+pub const RUN_STAGE: f32 = 308.0
+pub const RUN_STAGE_NARROW: f32 = 116.0
+/// What it prints is under this.
+priv const STAGE_HEAD: f32 = 172.0
+priv const RING: f32 = 124.0
+priv const LOG_LINE: f32 = 18.0
+/// How many lines of the log are seen. Give it one more, so that they can move up.
+pub const RUN_LOG_LINES: u64 = 6
+
+/// The card of a run. `lines` are the last ones that it printed, and the newest of them came up this far.
+pub fn run_stage<Msg>(mut v: ui.View<Msg>, look: Look, key: str, stage: RunStage, lines: [str], grown: f32, w: f32, h: f32, move msg: Msg) {
+    let on = look.card
+    let narrow = w < 560.0
+    let shape = Press { fill: on.fill, hover: on.fill, pressed: on.fill, line: look.card_edge, line_width: HAIRLINE, radius: PANEL_RADIUS, shadow: look.card_shadow, ring: on.ink }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        press(mut v, look, "press", "${stage.title}, ${stage.status.name(look.locale)}", shape, .Fixed(w), .Fixed(h), ui.Box {}, .Some(move msg)) { v, _ =>
+            v.stack("in", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, radius: shape.radius }) }) { v =>
+                if narrow { small_stage(mut v, look, stage, w) } else { large_stage(mut v, look, stage, lines, grown, w) }
+            }
+        }
+        if stage.since < 0.0 || stage.status is .Passed && stage.since < 1.6 { edge_light(mut v, look, w, h, shape.radius, stage.since) }
+    }
+}
+
+priv fn small_stage<Msg>(mut v: ui.View<Msg>, look: Look, stage: RunStage, w: f32) {
+    let on = look.card
+    v.col("small", ui.Box { gap: 10.0, pad: insets(12.0, 12.0, 12.0, 12.0) }) { v =>
+        v.row("title", ui.Box { gap: 8.0, align: .Center }) { v =>
+            run_sign(mut v, look, on, "sign", stage.status)
+            cut_words(mut v, "text", stage.title, .BodyStrong, on.ink)
+            words(mut v, "clock", stage.clock, .Figures, on.third)
+        }
+        cut_words(mut v, "step", stage_words(look, stage), .Meta, on.second)
+        run_bars(mut v, look, stage.bars, w - 24.0)
+    }
+}
+
+/// What it does now, or how it ended.
+priv fn stage_words(look: Look, stage: RunStage) -> str { if stage.since >= 0.0 { stage.status.name(look.locale) } else if stage.step.len() > 0 { stage.step.clone() } else { "Starting" } }
+
+priv fn large_stage<Msg>(mut v: ui.View<Msg>, look: Look, stage: RunStage, lines: [str], grown: f32, w: f32) {
+    let on = look.card
+    v.row("head", ui.Box { h: .Fixed(STAGE_HEAD), gap: 28.0, align: .Center, pad: sides(24.0, 24.0) }) { v =>
+        run_ring(mut v, look, stage)
+        v.col("words", ui.Box {}) { v =>
+            cut_words(mut v, "title", stage.title, .DialogTitle, on.ink)
+            v.spacer("a", .Fill, .Fixed(2.0))
+            cut_words(mut v, "facts", stage.facts, .Meta, on.third)
+            v.spacer("b", .Fill, .Fixed(18.0))
+            cut_words(mut v, "step", stage_words(look, stage), .Body, if stage.since < 0.0 { on.second } else { look.tone(if stage.status is .Passed { .Green } else { .Red }).text })
+            v.spacer("c", .Fill, .Fixed(10.0))
+            run_bars(mut v, look, stage.bars, w - 48.0 - RING - 28.0)
+        }
+    }
+    v.col("under", ui.Box { pad: insets(8.0, STAGE_HEAD, 8.0, 8.0) }) { v =>
+        v.stack("log", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(look.inset.fill), radius: CONTROL_RADIUS, clip_children: true }) }) { v =>
+            v.col("lines", ui.Box { h: .Fill, justify: .End, pad: insets(12.0, 0.0, 12.0, 7.0) }) { v =>
+                for i in 0..lines.len() {
+                    // While the newest line comes, the oldest one goes, and the others move up.
+                    let part = if i + 1 == lines.len() { grown } else if i == 0 && lines.len() > RUN_LOG_LINES { 1.0 - grown } else { 1.0 }
+                    v.row_ix(i, ui.Box { h: .Fixed(LOG_LINE * part), align: .Center, style: v.style(ui.Style { opacity: part }) }) { v => log_words(mut v, look, look.inset, lines[i]) }
+                }
+            }
+            if lines.len() == 0 { v.row("none", middle()) { v => words(mut v, "text", i18n.t(look.locale, .UiRunLogPlaceholder), .Meta, look.inset.third) } }
+        }
+    }
+}
+
+/// A line of a log. What starts a group is strong, and an error is red.
+priv fn log_words<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, line: str) {
+    let group = line.starts_with("::group::")
+    let text = if group { line[9..].clone() } else if line.starts_with("::error") || line.starts_with("::warning") || line.starts_with("::notice") { after_mark(line) } else { line.clone() }
+    let ink = if group { on.ink } else if line.starts_with("::error") { look.tone(.Red).text } else if line.starts_with("::warning") { look.tone(.Orange).text } else { on.second }
+    cut_words(mut v, "text", text, .Code, ink)
+}
+
+/// The words of "::error file=a.ts::They are here".
+pub fn after_mark(line: str) -> str { try { line[std.text.find(line[2..], "::")? + 4..].clone() } catch { std.NotFound { .. } => line.clone() } }
+
+/// The workflows next to each other, with a line for each that fills up.
+priv fn run_bars<Msg>(mut v: ui.View<Msg>, look: Look, bars: [RunBar], w: f32) {
+    let on = look.card
+    let count = std.num.max(bars.len(), 1)
+    let wide = std.f32.min((w - 8.0 * (count.to_f32() - 1.0)) / count.to_f32(), 220.0)
+    v.row("bars", ui.Box { gap: 8.0 }) { v =>
+        for i in 0..bars.len() {
+            let bar = bars[i]
+            let going = bar.status is .Running
+            v.col_at("bar", i, ui.Box { w: .Fixed(wide), gap: 6.0 }) { v =>
+                let ink = look.tone(match bar.status { .Running => .Accent, .Failed | .Stopped => .Red, _ => .Green }).mark
+                let part = if going { bar.part ?? 0.0 } else { 1.0 }
+                let long = v.spring("part", std.f32.max(wide * part, 4.0), motion.SWIFT)
+                v.stack("line", ui.Box { h: .Fixed(4.0) }) { v =>
+                    v.rect("all", ui.Box { style: v.style(ui.Style { bg: .Some(on.strong_line), radius: 2.0 }), h: .Fill })
+                    v.rect("done", ui.Box { style: v.style(ui.Style { bg: .Some(ink), radius: 2.0 }), w: .Fixed(long), h: .Fill })
+                }
+                cut_words(mut v, "name", bar.name, .Meta, if going { on.ink } else { on.third })
+            }
+        }
+    }
+}
+
+/// How far the run is, around how long it runs. In the end it is a tick, or a cross. When nobody knows how long it takes, a part of the ring goes around.
+priv fn run_ring<Msg>(mut v: ui.View<Msg>, look: Look, stage: RunStage) {
+    let on = look.card
+    let since = stage.since
+    let over = since >= 0.0
+    let good = !(stage.status is .Failed | .Stopped)
+    let turned = std.f32.clamp(since / 0.25, 0.0, 1.0)
+    let ink = ui.Color.mix_srgb(look.tone(.Accent).mark, look.tone(if good { .Green } else { .Red }).mark, turned)
+    // It swells once when it is decided.
+    let swell = if over { 5.0 * std.f32.exp(-since * 5.0) * std.f32.sin(std.f32.min(since * 9.0, motion.TAU / 2.0)) } else { 0.0 }
+    let part = v.spring("part", if over { 1.0 } else { stage.part ?? 0.25 }, motion.SWIFT)
+    let turn = if !over && stage.part is .None { look.live.seconds / SPINNER_LOOP * 3.0 } else { 0.0 }
+    v.stack("ring", ui.Box { w: .Fixed(RING), h: .Fixed(RING) }) { v =>
+        v.canvas("lines", ui.Size { w: RING, h: RING }) { c, _ =>
+            let middle = ui.canvas.Pt.new(RING / 2.0, RING / 2.0)
+            let radius = 52.0 + swell
+            let top = (turn - 0.25) * motion.TAU
+            c.arc(middle, radius, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 8.0, ink: on.strong_line })
+            if part >= 0.999 { c.arc(middle, radius, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 8.0, ink }) } else if part > 0.0 { c.arc(middle, radius, top, top + part * motion.TAU, ui.canvas.StrokeStyle { width: 8.0, ink, caps: ui.CAP_ROUND }) }
+            if !over { return }
+            let pen = ui.canvas.StrokeStyle { width: 7.0, ink, caps: ui.CAP_ROUND }
+            let drawn: [f32; 2] = [std.f32.clamp((since - 0.1) / 0.14, 0.0, 1.0), std.f32.clamp((since - 0.24) / 0.2, 0.0, 1.0)]
+            let lines: [[f32; 4]; 2] = if good { [[43.0, 64.0, 56.0, 77.0], [56.0, 77.0, 82.0, 49.0]] } else { [[47.0, 47.0, 77.0, 77.0], [77.0, 47.0, 47.0, 77.0]] }
+            for i in 0u64..2u64 {
+                let l = lines[i]
+                if drawn[i] > 0.0 { c.line(ui.canvas.Pt.new(l[0], l[1]), ui.canvas.Pt.new(l[0] + (l[2] - l[0]) * drawn[i], l[1] + (l[3] - l[1]) * drawn[i]), pen) }
+            }
+        }
+        if !over {
+            v.col("clock", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                words(mut v, "now", stage.clock, .Figure, on.ink)
+                words(mut v, "usual", stage.usual, .Meta, on.third)
+            }
+        }
+    }
+    v.describe(0u8, if over { stage.status.name(look.locale) } else { "Running for ${stage.clock}" })
+}
+
+/// Draws the edge of a card between two places, both as far from the middle of its top. Going around to the right counts up.
+priv fn draw_edge(mut c: ui.canvas.Ctx, w: f32, h: f32, r: f32, from: f32, to: f32, pen: ui.canvas.StrokeStyle) {
+    let (a, b, corner) = (w - 2.0 * r, h - 2.0 * r, r * motion.TAU / 4.0)
+    let whole = 2.0 * (a + b) + 4.0 * corner
+    let start = from + a / 2.0
+    start -= std.f32.floor(start / whole) * whole
+    let end = start + to - from
+    // The four sides, each with the corner after it: where it starts, where it goes, how long it is, and the middle of its corner.
+    let sides: [[f32; 7]; 4] = [[r, 0.0, 1.0, 0.0, a, w - r, r], [w, r, 0.0, 1.0, b, w - r, h - r], [w - r, h, -1.0, 0.0, a, r, h - r], [0.0, h - r, 0.0, -1.0, b, r, r]]
+    let at: f32 = 0.0
+    for i in 0u64..8u64 {
+        if at >= end { return }
+        let s = sides[i % 4]
+        let (near, far) = (std.f32.max(start - at, 0.0), std.f32.min(end - at, s[4]))
+        if near < far { c.line(ui.canvas.Pt.new(s[0] + s[2] * near, s[1] + s[3] * near), ui.canvas.Pt.new(s[0] + s[2] * far, s[1] + s[3] * far), pen) }
+        at += s[4]
+        let (near, far) = (std.f32.max(start - at, 0.0), std.f32.min(end - at, corner))
+        let turn = ((i % 4).to_f32() - 1.0) * motion.TAU / 4.0
+        if near < far { c.arc(ui.canvas.Pt.new(s[5], s[6]), r, turn + near / r, turn + far / r, pen) }
+        at += corner
+    }
+}
+
+/// A light that goes around the card while it runs. When it went well, the whole edge lights up from the top and goes out.
+priv fn edge_light<Msg>(mut v: ui.View<Msg>, look: Look, w: f32, h: f32, r: f32, since: f32) {
+    let whole = 2.0 * (w + h - 4.0 * r) + motion.TAU * r
+    v.canvas("edge", ui.Size { w, h }) { c, _ =>
+        if since >= 0.0 {
+            let far = std.f32.min(since / 0.55, 1.0) * whole / 2.0
+            let ink = look.tone(.Green).mark.with_alpha(std.f32.clamp((1.6 - since) / 0.5, 0.0, 1.0))
+            draw_edge(mut c, w, h, r, -far, far, ui.canvas.StrokeStyle { width: 2.0, ink })
+            return
+        }
+        for tail in 0u64..2u64 {
+            // Once around in the time after which `Live.seconds` starts again.
+            let head = (look.live.seconds / SPINNER_LOOP + tail.to_f32() / 2.0) * whole
+            for i in 0u64..44u64 {
+                let dim = 1.0 - i.to_f32() / 44.0
+                draw_edge(mut c, w, h, r, head - (i.to_f32() + 1.0) * 6.0, head - i.to_f32() * 6.0, ui.canvas.StrokeStyle { width: 2.0, ink: look.tone(.Accent).mark.with_alpha(dim * dim) })
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// A number between 0 and 1 that is always the same for the same piece.
+priv fn chance(a: u64, b: u64) -> f32 {
+    let n = (a * 7_919 + b * 104_729 + 13) % 65_521
+    let n = (n * n + 31) % 65_521
+    n.to_f32() / 65_521.0
+}
+
+/// How long the paper is in the air, in seconds.
+pub const PARTY: f32 = 2.0
+
+/// Small pieces of paper that fly up from a point of an area. Put it over that area once something big went well.
+pub fn party<Msg>(mut v: ui.View<Msg>, look: Look, key: str, w: f32, h: f32, x: f32, y: f32, since: f32) {
+    let hues: [Hue; 5] = [.Accent, .Green, .Blue, .Yellow, .Orange]
+    v.canvas(key, ui.Size { w, h }) { c, _ =>
+        for i in 0u64..90u64 {
+            let turn = (0.5 + 0.42 * (chance(i, 3) * 2.0 - 1.0)) * motion.TAU / 2.0
+            let fast = 200.0 + 380.0 * chance(i, 7)
+            // The air slows it down, and then it falls.
+            let slow = (1.0 - std.f32.exp(-2.4 * since)) / 2.4
+            let at_x = x + std.f32.cos(turn) * fast * slow + std.f32.sin(since * 5.0 + i.to_f32()) * 5.0
+            let at_y = y - std.f32.sin(turn) * fast * slow + 150.0 * since * since
+            let spin = since * (4.0 + 8.0 * chance(i, 11)) + i.to_f32()
+            let (dx, dy) = (std.f32.cos(spin) * 3.5, std.f32.sin(spin) * 3.5)
+            let left = std.f32.clamp((PARTY - 0.5 * chance(i, 13) - since) / 0.5, 0.0, 1.0)
+            c.line(ui.canvas.Pt.new(at_x - dx, at_y - dy), ui.canvas.Pt.new(at_x + dx, at_y + dy), ui.canvas.StrokeStyle { width: 2.0 + 3.0 * std.f32.abs(std.f32.sin(spin * 0.7)), ink: look.tone(hues[i % 5]).mark.with_alpha(left) })
+        }
+    }
+    v.decorative()
+}

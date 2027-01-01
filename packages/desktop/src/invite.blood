@@ -1,0 +1,55 @@
+/// Inviting friends into the open space, with a link that anyone can use for a week.
+namespace desktop
+
+@derive(Copy)
+pub enum InviteAct { Open, Copy, Close }
+
+@derive(Eq)
+pub enum Inviting {
+    Closed
+    /// bwf.chat makes the link, and answers with this turn.
+    Asking { turn: u64 }
+    Ready { link: str, copied: bool }
+    Failed(str)
+}
+
+pub fn App.can_invite(s: App) -> bool { s.active_space() is .Some(_) && s.tokens().access_token.len() > 0 }
+
+pub fn App.invite(mut s: App, act: InviteAct) {
+    match act {
+        .Open => {
+            if !s.can_invite() { return }
+            s.gateway_turn += 1
+            s.inviting = .Asking { turn: s.gateway_turn }
+            s.gateway_asks.push(.MakeInviteLink { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+        }
+        .Copy => if s.inviting is .Ready { link, .. } {
+            s.copied = link.clone()
+            s.inviting = .Ready { link: link.clone(), copied: true }
+            if s.account is .Some(a) { s.account = .Some(Profile { invited: true, ..a.clone() }) }
+        }
+        .Close => { s.inviting = .Closed }
+    }
+}
+
+/// Draw it after the page.
+pub fn invite_dialog(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let (link, copied, trouble): (str, bool, str) = match s.inviting {
+        .Closed => return
+        .Asking { .. } => ("", false, "")
+        .Ready { link, copied } => (link.clone(), copied, "")
+        .Failed(why) => ("", false, why.clone())
+    }
+    let failed = trouble.len() > 0
+    seven.short_dialog(mut v, look, "invite", 460.0, i18n.fmt(loc, .InviteDialogTitle, [("space", s.server_name())]), .Invite(.Close), { v =>
+        if s.inviting is .Asking { .. } { seven.paragraph(mut v, "pending", i18n.t(loc, .InviteDialogCreating), .Body, look.base.second) }
+        else if failed { seven.gate_trouble(mut v, look, "trouble", trouble) } else {
+            seven.link_field(mut v, look, look.base, "link", seven.LinkField { label: "", link, help: i18n.t(loc, .InviteDialogHelp), copied }, .Invite(.Copy))
+        }
+    }) { v =>
+        if failed { seven.button(mut v, look, look.base, "again", i18n.t(loc, .InviteDialogTryAgain), seven.Button { kind: .Solid }, .Some(.Invite(.Open))) }
+        seven.button(mut v, look, look.base, "done", i18n.t(loc, .CommonDone), seven.Button {}, .Some(.Invite(.Close)))
+    }
+}

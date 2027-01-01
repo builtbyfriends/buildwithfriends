@@ -1,0 +1,500 @@
+/// Live microphone waveform comparison and mutable loopback preview for Voice settings.
+/// Runs `voice-helper` (`packages/voice/call`) in `"preview"` mode so the user sees and hears
+/// their actual microphone processed through the real `VoiceClient` DSP chain.
+namespace desktop
+
+/// Commands sent from the UI loop to `voice_preview_worker`.
+pub enum VoicePreviewOrder {
+    Start(str)
+    Say(str)
+    Stop
+}
+
+/// One JSON line read back from `voice-helper` in preview mode.
+@derive(std.Json, Eq)
+pub struct VoicePreviewNews {
+    kind: str
+    raw: f64 = 0.0
+    proc: f64 = 0.0
+    vad_prob: f64 = 0.0
+    vad_open: bool = false
+    vad_neural: bool = false
+    proximity: f64 = 0.0
+    speaker_class: str = "silence"
+    speaker_sim: f64 = 0.0
+    enroll_pct: f64 = 0.0
+    voiceprint: Vec<f64> = []
+    note: str = ""
+}
+
+@derive(std.Json)
+priv struct PreviewLine {
+    action: str
+    profile: str = ""
+    on: bool = false
+    muted: bool = false
+    vad_threshold: f64 = 0.50
+    barge_in: str = ""
+    voiceprint: Vec<f64> = []
+    proximity_gate: bool = false
+    proximity_threshold: f64 = 0.66
+    gtcrn: bool = true
+    expander_depth: f64 = 0.65
+    exciter_amount: f64 = 0.45
+    comp_ratio: f64 = 2.5
+    deesser_amount: f64 = 0.55
+    limiter_ceil_db: f64 = -1.0
+    eq_warmth_db: f64 = 1.0
+    eq_mud_db: f64 = -2.0
+    eq_presence_db: f64 = 1.8
+}
+
+/// Live state for the real-microphone audio profile waveform, neural VAD gate, and voiceprint enrollment.
+pub struct VoicePreview {
+    unmuted: bool = false
+    running: bool = false
+    profile: VoiceProfile = .Studio
+    vad_sensitivity: VadSensitivity = .Balanced
+    barge_in: BargeInMode = .Balanced
+    monitor: bool = false
+    voiceprint_rev: u64 = 0
+    synced_vp_rev: u64 = 0
+    synced_audio_rev: u64 = 0
+    enrolling: bool = false
+    enroll_pct: f64 = 0.0
+    /// Pending enrollment command: `0` none, `1` start, `2` cancel.
+    enroll_cmd: u8 = 0
+    vad_prob: f64 = 0.0
+    vad_open: bool = false
+    vad_neural: bool = false
+    proximity: f64 = 0.0
+    speaker_class: str = "silence"
+    raw_bars: Vec<f32> = []
+    proc_bars: Vec<f32> = []
+    live: bool = false
+    error: str = ""
+    orders: Vec<VoicePreviewOrder> = []
+}
+
+priv const PREVIEW_BARS: u64 = 92
+priv const PREVIEW_HEIGHT: f32 = 104.0
+
+/// Builds a `dsp_tune` JSON line from the current Audio Workstation tuning knobs.
+pub fn App.dsp_tune_json(s: App) -> str {
+    let vad_thr = if s.is_tuned(.AudioVadThreshold) { s.tuned(.AudioVadThreshold).to_f64() } else { s.voice_settings.vad_sensitivity.threshold() }
+    std.json.encode(PreviewLine {
+        action: "dsp_tune"
+        vad_threshold: vad_thr
+        proximity_gate: s.tuned(.AudioProximityGate) > 0.5
+        proximity_threshold: s.tuned(.AudioProximityThreshold).to_f64()
+        gtcrn: s.tuned(.AudioGtcrn) > 0.5
+        expander_depth: s.tuned(.AudioExpander).to_f64()
+        exciter_amount: s.tuned(.AudioExciter).to_f64()
+        comp_ratio: s.tuned(.AudioCompRatio).to_f64()
+        deesser_amount: s.tuned(.AudioDeesser).to_f64()
+        limiter_ceil_db: s.tuned(.AudioLimiterCeil).to_f64()
+        eq_warmth_db: s.tuned(.AudioEqWarmth).to_f64()
+        eq_mud_db: s.tuned(.AudioEqMud).to_f64()
+        eq_presence_db: s.tuned(.AudioEqPresence).to_f64()
+    })
+}
+
+/// Keeps `voice-helper` preview in sync with Settings → Voice, DevTools Audio Workstation, profile, VAD, voiceprint, and DSP knobs.
+pub fn App.follow_voice_preview(mut s: App) {
+    let on_page = (s.place == "Settings" && s.setting == "Voice") || s.shows_tool(.Audio)
+    if !on_page && s.voice_preview.unmuted { s.voice_preview.unmuted = false }
+    if !on_page && s.voice_preview.enrolling {
+        s.voice_preview.enrolling = false
+        s.voice_preview.enroll_pct = 0.0
+        s.voice_preview.enroll_cmd = 0u8
+    }
+    let want = on_page && s.glass && s.voice is .Idle
+    if !want {
+        if s.voice_preview.running {
+            s.voice_preview.running = false
+            s.voice_preview.live = false
+            s.voice_preview.monitor = false
+            s.voice_preview.orders.push(.Stop)
+        }
+        return
+    }
+    if !s.voice_preview.running {
+        s.voice_preview.running = true
+        s.voice_preview.live = false
+        s.voice_preview.error = ""
+        s.voice_preview.profile = s.voice_settings.profile
+        s.voice_preview.vad_sensitivity = s.voice_settings.vad_sensitivity
+        s.voice_preview.barge_in = s.voice_settings.barge_in
+        s.voice_preview.monitor = s.voice_preview.unmuted
+        s.voice_preview.synced_vp_rev = s.voice_preview.voiceprint_rev
+        s.voice_preview.synced_audio_rev = s.tuning.audio_rev
+        let line = std.json.encode(PreviewLine {
+            action: "preview"
+            profile: s.voice_settings.profile.wire()
+            on: s.voice_preview.unmuted
+            muted: s.voice_settings.ignore_other_voices
+            vad_threshold: s.voice_settings.vad_sensitivity.threshold()
+            barge_in: s.voice_settings.barge_in.wire()
+            voiceprint: s.voice_settings.voiceprint.clone()
+        })
+        s.voice_preview.orders.push(.Start(move line))
+        s.voice_preview.orders.push(.Say(s.dsp_tune_json()))
+        if s.voice_preview.enroll_cmd == 1u8 {
+            s.voice_preview.enroll_cmd = 0u8
+            s.voice_preview.orders.push(.Say(std.json.encode(PreviewLine { action: "enroll_start" })))
+        }
+        return
+    }
+    if s.voice_settings.profile != s.voice_preview.profile {
+        s.voice_preview.profile = s.voice_settings.profile
+        let line = std.json.encode(PreviewLine {
+            action: "profile"
+            profile: s.voice_settings.profile.wire()
+        })
+        s.voice_preview.orders.push(.Say(move line))
+        s.voice_preview.orders.push(.Say(s.dsp_tune_json()))
+    }
+    if s.tuning.audio_rev != s.voice_preview.synced_audio_rev {
+        s.voice_preview.synced_audio_rev = s.tuning.audio_rev
+        s.voice_preview.orders.push(.Say(s.dsp_tune_json()))
+    }
+    if s.voice_settings.vad_sensitivity != s.voice_preview.vad_sensitivity {
+        s.voice_preview.vad_sensitivity = s.voice_settings.vad_sensitivity
+        let line = std.json.encode(PreviewLine {
+            action: "vad"
+            vad_threshold: s.voice_settings.vad_sensitivity.threshold()
+        })
+        s.voice_preview.orders.push(.Say(move line))
+    }
+    if s.voice_settings.barge_in != s.voice_preview.barge_in {
+        s.voice_preview.barge_in = s.voice_settings.barge_in
+        let line = std.json.encode(PreviewLine {
+            action: "barge_in"
+            barge_in: s.voice_settings.barge_in.wire()
+        })
+        s.voice_preview.orders.push(.Say(move line))
+    }
+    if s.voice_preview.synced_vp_rev != s.voice_preview.voiceprint_rev {
+        s.voice_preview.synced_vp_rev = s.voice_preview.voiceprint_rev
+        let line = std.json.encode(PreviewLine {
+            action: "voiceprint"
+            on: s.voice_settings.ignore_other_voices
+            voiceprint: s.voice_settings.voiceprint.clone()
+        })
+        s.voice_preview.orders.push(.Say(move line))
+    }
+    if s.voice_preview.enroll_cmd == 1u8 {
+        s.voice_preview.enroll_cmd = 0u8
+        s.voice_preview.orders.push(.Say(std.json.encode(PreviewLine { action: "enroll_start" })))
+    } else if s.voice_preview.enroll_cmd == 2u8 {
+        s.voice_preview.enroll_cmd = 0u8
+        s.voice_preview.orders.push(.Say(std.json.encode(PreviewLine { action: "enroll_cancel" })))
+    }
+    if s.voice_preview.unmuted != s.voice_preview.monitor {
+        s.voice_preview.monitor = s.voice_preview.unmuted
+        let line = std.json.encode(PreviewLine {
+            action: "monitor"
+            on: s.voice_preview.unmuted
+        })
+        s.voice_preview.orders.push(.Say(move line))
+    }
+}
+
+/// Applies one status or live-level update from `voice_preview_worker`.
+pub fn App.hear_voice_preview(mut s: App, news: VoicePreviewNews) {
+    if !s.voice_preview.running { return }
+    match news.kind {
+        "level" => {
+            s.voice_preview.live = true
+            s.voice_preview.error = ""
+            s.voice_preview.vad_prob = std.f64.clamp(news.vad_prob, 0.0, 1.0)
+            s.voice_preview.vad_open = news.vad_open
+            s.voice_preview.vad_neural = news.vad_neural
+            s.voice_preview.proximity = std.f64.clamp(news.proximity, 0.0, 1.0)
+            s.voice_preview.speaker_class = news.speaker_class.clone()
+            if s.voice_preview.enrolling {
+                s.voice_preview.enroll_pct = std.f64.clamp(news.enroll_pct, 0.0, 1.0)
+            }
+            s.voice_preview.raw_bars.push(std.f32.clamp(news.raw.to_f32(), 0.0, 1.0))
+            s.voice_preview.proc_bars.push(std.f32.clamp(news.proc.to_f32(), 0.0, 1.0))
+            if s.voice_preview.raw_bars.len() > PREVIEW_BARS {
+                let _ = s.voice_preview.raw_bars.remove(0) ?? 0.0
+            }
+            if s.voice_preview.proc_bars.len() > PREVIEW_BARS {
+                let _ = s.voice_preview.proc_bars.remove(0) ?? 0.0
+            }
+        }
+        "enroll_done" => {
+            if news.voiceprint.len() == 24u64 {
+                s.voice_settings.voiceprint = news.voiceprint.clone()
+                s.voice_settings.ignore_other_voices = true
+                s.voice_preview.enrolling = false
+                s.voice_preview.enroll_pct = 1.0
+                s.voice_preview.voiceprint_rev += 1u64
+            }
+        }
+        "failed" => {
+            s.voice_preview.live = false
+            s.voice_preview.enrolling = false
+            s.voice_preview.error = if news.note == "The voice part of the app is missing." {
+                i18n.t(s.locale, .CallsErrorMissingHelper)
+            } else {
+                news.note.clone()
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Draws the live microphone waveform comparison (Original vs active Audio profile) and mutable sound toggle.
+pub fn voice_profile_preview(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.card
+    let loc = s.locale
+    let profile = s.voice_settings.profile
+    let unmuted = s.voice_preview.unmuted
+    let accent = profile_color(look, profile)
+    let profile_name = profile_label(loc, profile)
+    let detail = if s.voice_preview.error.len() > 0 { s.voice_preview.error.clone() } else { profile_detail(loc, profile) }
+    let detail_ink = if s.voice_preview.error.len() > 0 { look.tone(.Yellow).text } else { on.third }
+    let canvas_w = std.f32.max(width - 24.0, 120.0)
+    let raw_bars = s.voice_preview.raw_bars.clone()
+    let proc_bars = s.voice_preview.proc_bars.clone()
+    let vad_prob = s.voice_preview.vad_prob.to_f32()
+    let vad_thr = s.voice_settings.vad_sensitivity.threshold().to_f32()
+    let (gate_label, gate_ink) = vad_gate_status(look, loc, s.voice_preview, s.voice_settings.ignore_other_voices && s.voice_settings.has_voiceprint())
+    seven.setting_part(mut v, look, "preview", false) { v =>
+        v.col("in", ui.Box { gap: 10.0, pad: insets(12.0, 10.0, 12.0, 12.0) }) { v =>
+            v.row("head", ui.Box { align: .Center, gap: 12.0 }) { v =>
+                v.row("legend", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { v =>
+                    legend_item(mut v, "orig", on.third.with_alpha(0.55), i18n.t(loc, .SettingsVoiceProfileOriginal), on.third)
+                    legend_item(mut v, "proc", accent, profile_name, on.ink)
+                    legend_item(mut v, "gate", gate_ink, gate_label, gate_ink)
+                }
+                v.rect("push", ui.Box { w: .Fill, h: .Fixed(1.0) })
+                seven.button(
+                    mut v,
+                    look,
+                    on,
+                    "sound",
+                    if unmuted { i18n.t(loc, .SettingsVoiceProfileSoundOn) } else { i18n.t(loc, .SettingsVoiceProfileSoundMuted) },
+                    seven.Button {
+                        size: .Small
+                        kind: if unmuted { .Solid } else { .Raised }
+                        icon: .Some(if unmuted { .Headphones } else { .HeadphonesOff })
+                    },
+                    .Some(.VoiceSettings(.TogglePreviewSound)),
+                )
+            }
+            let well = v.style(ui.Style { bg: .Some(look.page.fill), radius: 8.0, border: .Some(on.strong_line), border_w: 1.0 })
+            v.row("stage", ui.Box { style: well, pad: ui.Insets.xy(0.0, 4.0) }) { v =>
+                v.canvas("waveform", ui.Size { w: canvas_w, h: PREVIEW_HEIGHT }) { c, _ =>
+                    paint_live_waveform(mut c, canvas_w, PREVIEW_HEIGHT, profile, raw_bars.view_of(), proc_bars.view_of(), vad_prob, vad_thr, on.strong_line, on.third, accent, gate_ink)
+                }
+            }
+            seven.words(mut v, "detail", detail, .Meta, detail_ink)
+        }
+    }
+}
+
+/// Live voiceprint enrollment prompt & progress bar shown while teaching BWF your voice.
+pub fn voice_enroll_panel(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.card
+    let loc = s.locale
+    let pct = std.f32.clamp(s.voice_preview.enroll_pct.to_f32(), 0.0, 1.0)
+    let bar_w = std.f32.max(width - 24.0, 120.0)
+    let fill_ink = look.tone(.Green).mark
+    seven.setting_part(mut v, look, "enroll_panel", false) { v =>
+        v.col("in", ui.Box { gap: 8.0, pad: insets(12.0, 10.0, 12.0, 12.0) }) { v =>
+            seven.words(mut v, "prompt", i18n.t(loc, .SettingsVoiceIsolationPrompt), .Meta, on.ink)
+            v.canvas("progress", ui.Size { w: bar_w, h: 8.0 }) { c, _ =>
+                paint_enroll_bar(mut c, bar_w, 8.0, pct, on.strong_line, fill_ink)
+            }
+        }
+    }
+}
+
+priv fn vad_gate_status(look: seven.Look, loc: i18n.Locale, preview: VoicePreview, pvad_on: bool) -> (str, ui.Color) {
+    if !preview.vad_open {
+        return (i18n.t(loc, .SettingsVoiceVadGateSilent), look.card.third)
+    }
+    if pvad_on && preview.speaker_class == "other" {
+        return (i18n.t(loc, .SettingsVoiceVadGateOther), look.tone(.Yellow).text)
+    }
+    if pvad_on && preview.speaker_class == "target" {
+        return (i18n.t(loc, .SettingsVoiceVadGateYourVoice), look.tone(.Green).text)
+    }
+    (i18n.t(loc, .SettingsVoiceVadGateVoice), look.tone(.Green).text)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_enroll_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, pct: f32, track_ink: ui.Color, fill_ink: ui.Color) {
+    let mid = h * 0.5
+    c.line(ui.canvas.Pt.new(4.0, mid), ui.canvas.Pt.new(w - 4.0, mid), ui.canvas.StrokeStyle { width: 6.0, ink: track_ink, caps: ui.CAP_ROUND })
+    let usable = std.f32.max(w - 8.0, 1.0)
+    if pct > 0.01 {
+        c.line(ui.canvas.Pt.new(4.0, mid), ui.canvas.Pt.new(4.0 + usable * pct, mid), ui.canvas.StrokeStyle { width: 6.0, ink: fill_ink, caps: ui.CAP_ROUND })
+    }
+}
+
+priv fn legend_item<Msg>(mut v: ui.View<Msg>, key: str, dot_ink: ui.Color, label: str, text_ink: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { v =>
+        v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(dot_ink), radius: 4.0 }), w: .Fixed(8.0), h: .Fixed(8.0) })
+        seven.words(mut v, "label", label, .MetaStrong, text_ink)
+    }
+}
+
+priv fn profile_color(look: seven.Look, profile: VoiceProfile) -> ui.Color {
+    match profile {
+        .Studio => look.tone(.Accent).mark
+        .Natural => look.tone(.Green).mark
+        .Raw => look.tone(.Yellow).mark
+        .Music => look.tone(.Blue).mark
+    }
+}
+
+priv fn profile_label(loc: i18n.Locale, profile: VoiceProfile) -> str {
+    match profile {
+        .Studio => i18n.t(loc, .SettingsVoiceProfileStudio)
+        .Natural => i18n.t(loc, .SettingsVoiceProfileNatural)
+        .Raw => i18n.t(loc, .SettingsVoiceProfileRaw)
+        .Music => i18n.t(loc, .SettingsVoiceProfileMusic)
+    }
+}
+
+priv fn profile_detail(loc: i18n.Locale, profile: VoiceProfile) -> str {
+    match profile {
+        .Studio => i18n.t(loc, .SettingsVoiceProfileStudioDetail)
+        .Natural => i18n.t(loc, .SettingsVoiceProfileNaturalDetail)
+        .Raw => i18n.t(loc, .SettingsVoiceProfileRawDetail)
+        .Music => i18n.t(loc, .SettingsVoiceProfileMusicDetail)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn paint_live_waveform(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    profile: VoiceProfile,
+    raw_bars: [f32],
+    proc_bars: [f32],
+    vad_prob: f32,
+    vad_thr: f32,
+    axis_ink: ui.Color,
+    raw_ink: ui.Color,
+    proc_ink: ui.Color,
+    gate_ink: ui.Color,
+) {
+    let wave_h = h - 14.0
+    let mid = wave_h * 0.5
+    let max_amp = mid - 6.0
+    let pad_x = 10.0
+    let usable_w = std.f32.max(w - 2.0 * pad_x, 10.0)
+
+    // Center baseline.
+    c.line(ui.canvas.Pt.new(pad_x, mid), ui.canvas.Pt.new(w - pad_x, mid), ui.canvas.StrokeStyle { width: 1.0, ink: axis_ink, caps: 0u32 })
+
+    // Subtle -1 dBTP limiter ceiling guides for Studio and Natural.
+    if profile is .Studio | .Natural {
+        let ceil_y = max_amp * 0.90
+        let guide = proc_ink.with_alpha(0.24)
+        c.line(ui.canvas.Pt.new(pad_x, mid - ceil_y), ui.canvas.Pt.new(w - pad_x, mid - ceil_y), ui.canvas.StrokeStyle { width: 1.0, ink: guide, caps: 0u32 })
+        c.line(ui.canvas.Pt.new(pad_x, mid + ceil_y), ui.canvas.Pt.new(w - pad_x, mid + ceil_y), ui.canvas.StrokeStyle { width: 1.0, ink: guide, caps: 0u32 })
+    }
+
+    let step = usable_w / PREVIEW_BARS.to_f32()
+    let raw_style = ui.canvas.StrokeStyle { width: 2.2, ink: raw_ink.with_alpha(0.45), caps: ui.CAP_ROUND }
+    let proc_style = ui.canvas.StrokeStyle { width: 2.4, ink: proc_ink.with_alpha(0.95), caps: ui.CAP_ROUND }
+    let count = std.num.min(raw_bars.len(), proc_bars.len())
+    let offset = if count < PREVIEW_BARS { PREVIEW_BARS - count } else { 0u64 }
+
+    for i in 0..PREVIEW_BARS {
+        let x = pad_x + (i.to_f32() + 0.5) * step
+        let (orig, proc): (f32, f32) = if i >= offset && (i - offset) < count {
+            let idx = i - offset
+            (raw_bars[idx], proc_bars[idx])
+        } else {
+            (0.0, 0.0)
+        }
+        let orig_h = std.f32.max(orig * max_amp, 1.0)
+        let proc_h = std.f32.max(proc * max_amp, 1.0)
+        c.line(ui.canvas.Pt.new(x, mid - orig_h), ui.canvas.Pt.new(x, mid + orig_h), raw_style)
+        c.line(ui.canvas.Pt.new(x, mid - proc_h), ui.canvas.Pt.new(x, mid + proc_h), proc_style)
+    }
+
+    // Bottom neural VAD probability bar + sensitivity threshold tick.
+    let bar_y = h - 5.0
+    c.line(ui.canvas.Pt.new(pad_x, bar_y), ui.canvas.Pt.new(w - pad_x, bar_y), ui.canvas.StrokeStyle { width: 3.0, ink: axis_ink, caps: ui.CAP_ROUND })
+    let clamped_prob = std.f32.clamp(vad_prob, 0.0, 1.0)
+    if clamped_prob > 0.01 {
+        c.line(ui.canvas.Pt.new(pad_x, bar_y), ui.canvas.Pt.new(pad_x + usable_w * clamped_prob, bar_y), ui.canvas.StrokeStyle { width: 3.0, ink: gate_ink, caps: ui.CAP_ROUND })
+    }
+    let thr_x = pad_x + usable_w * std.f32.clamp(vad_thr, 0.05, 0.95)
+    c.line(ui.canvas.Pt.new(thr_x, bar_y - 4.0), ui.canvas.Pt.new(thr_x, bar_y + 4.0), ui.canvas.StrokeStyle { width: 1.5, ink: raw_ink.with_alpha(0.85), caps: 0u32 })
+}
+
+/// Runs `voice-helper` in local preview mode; closing stdin stops the microphone immediately.
+pub fn voice_preview_worker(
+    program: str,
+    orders: std.sync.Channel<VoicePreviewOrder>,
+    out: std.sync.Channel<VoicePreviewNews>,
+) needs { std.sys.Process, std.tasks.Tasks } {
+    let next: Option<str> = .None
+    loop {
+        let line = if std.mem.replace(mut next, .None) is .Some(start) { start } else {
+            let order = orders.recv() ?? return
+            match order {
+                .Start(s) => s
+                _ => continue
+            }
+        }
+        let command = std.sys.command(program)
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? {
+            let _ = out.send(VoicePreviewNews { kind: "failed", note: "The voice part of the app is missing." })
+            continue
+        }
+        next = one_preview_session(mut child, line, orders, out)
+        child.close_stdin()
+        for _ in 0..10 {
+            if (child.try_wait() ?? .None) is .Some(_) { break }
+            std.tasks.sleep(std.time.millis(25)) ?? break
+        }
+        (move child).abort()
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+priv fn one_preview_session(
+    mut child: std.sys.IoChild,
+    first_line: str,
+    orders: std.sync.Channel<VoicePreviewOrder>,
+    out: std.sync.Channel<VoicePreviewNews>,
+) -> Option<str> {
+    let text = std.bytes.Bytes.new()
+    child.write_all(std.bytes.of_str("${first_line}\n")) ?? return .None
+    while !std.tasks.scope_cancelled() {
+        while orders.try_recv() is .Ok(order) {
+            match order {
+                .Start(newer) => return .Some(newer)
+                .Say(words) => child.write_all(std.bytes.of_str("${words}\n")) ?? {}
+                .Stop => return .None
+            }
+        }
+        let n = try { child.read_stdout_within(mut text, 25_000_000)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { 0u64 }
+        }
+        if n == 0 { return .None }
+        let lines = std.text.from_utf8_lossy(text.view_of()).split("\n")
+        let rest = lines.pop() ?? ""
+        text.clear()
+        text.push_str(rest)
+        for x in lines {
+            if (try std.json.decode<VoicePreviewNews>(x)) is .Ok(news) {
+                let _ = out.try_send(news)
+            }
+        }
+    }
+    .None
+}

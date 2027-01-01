@@ -1,0 +1,279 @@
+/// The tabs of a pane: they close, scroll when there are too many, and go to another place or pane when they are dragged.
+namespace seven
+
+/// As high as the bar of a page, so that both have one line of tabs and buttons.
+const TAB_ROW: f32 = 44.0
+priv const TAB: f32 = 28.0
+priv const ROW_SIDE: f32 = 8.0
+priv const CLOSE: f32 = 20.0
+/// As far from the corner as the last button in the bar of a page.
+priv const CORNER: f32 = 12.0
+/// A long name ends here, and a tab in a full row doesn't get narrower than this.
+priv const NAME_MOST: f32 = 160.0
+priv const TAB_LEAST: f32 = 136.0
+/// How far the pointer moves before a press on a tab carries it away.
+const SLACK: f32 = 4.0
+/// How far a carried tab is from the pointer, so that it doesn't cover where it lands.
+const CARRIED: f32 = 12.0
+/// Where the row fades out when there is more.
+priv const FADE: f32 = 24.0
+/// Room around the tabs for the ring of the one that has the keyboard.
+priv const RING_ROOM: f32 = 4.0
+
+/// The tabs of one pane, and where each is in its row.
+struct TabRow { pane: Pane, keys: Vec<str>, faces: Vec<Tab>, at: Vec<f32>, wide: Vec<f32>, fixed: u64, tight: bool, room: f32, scroll: f32, most: f32 }
+
+/// The width that shows the whole name, with what `has_icon` and `has_count` allow next to it.
+fn natural_width<Msg>(mut v: ui.View<Msg>, face: Tab, tight: bool, end: f32) -> f32 {
+    let name = std.f32.min(v.measure_text(face.label, Type.BodyStrong.font()), NAME_MOST)
+    let start = if face.has_icon(tight) { 8.0 + 16.0 + 8.0 } else { 10.0 }
+    let count = if face.has_count(tight) { 8.0 + v.measure_text("${face.count}", Type.Figures.font()) } else { 0.0 }
+    std.f32.ceil(start + name + count) + 1.0 + end
+}
+
+/// In a tight row, only an icon with a color stays, and no count.
+priv fn Tab.has_icon(face: Tab, tight: bool) -> bool { face.icon is .Some(_) && (!tight || face.hue is .Some(_)) }
+
+priv fn Tab.has_count(face: Tab, tight: bool) -> bool { face.count > 0 && !tight }
+
+/// The room after the name, for the button that closes the tab. A fixed tab has none, and in a tight row only the tab that shows does.
+priv fn after_name(fixed: bool, tight: bool, now: bool) -> f32 { if fixed || (tight && !now) { 10.0 } else { 6.0 + CLOSE + 4.0 } }
+
+priv fn tab_width(widths: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    for w in widths { sum += w + GAP }
+    std.f32.max(sum - GAP, 0.0)
+}
+
+/// How wide a tab can be when all of them have this room. The wide ones get narrower first.
+fn tab_most(natural: Vec<f32>, room: f32) -> f32 {
+    let n = natural.len()
+    if n == 0 { return room }
+    let free = room - GAP * (n - 1).to_f32()
+    let most = free / n.to_f32()
+    for _ in 0..n {
+        let (small, large): (f32, u64) = (0.0, 0)
+        for w in natural { if w <= most { small += w } else { large += 1 } }
+        if large == 0 { break }
+        most = (free - small) / large.to_f32()
+    }
+    std.f32.max(std.f32.floor(most), TAB_LEAST)
+}
+
+fn row_of_tabs<Msg>(mut v: ui.View<Msg>, look: Look, p: Panes, pane: Pane, place: ui.Rect, face: |str| -> Tab) -> TabRow {
+    let keys = p.keys(pane)
+    let faces = [if key == NEW_TAB { Tab { label: i18n.t(look.locale, .UiPanesNewTab) } } else { face(key) } for key in keys]
+    let shown = p.shown(pane)
+    let strip = p.strips[pane.at()]
+    let corner = if pane is .Side { GAP + TAB + CORNER } else { ROW_SIDE }
+    let room = std.f32.max(place.w - ROW_SIDE - corner - if p.adds { GAP + TAB } else { 0.0 }, 0.0)
+    let natural = [natural_width(mut v, faces[i], false, after_name(p.is_fixed(keys[i]), false, false)) for i in 0..keys.len()]
+    let tight = tab_width(natural) > room - strip.held
+    if tight { natural = [natural_width(mut v, faces[i], true, after_name(p.is_fixed(keys[i]), true, keys[i] == shown)) for i in 0..keys.len()] }
+    let cap = tab_most(natural, room - strip.held)
+    let (at, wide): (Vec<f32>, Vec<f32>) = ([], [])
+    let x: f32 = 0.0
+    let (from, to): (f32, f32) = (0.0, 0.0)
+    for i in 0..keys.len() {
+        let w = std.f32.min(natural[i], cap)
+        at.push(x)
+        wide.push(w)
+        if keys[i] == shown {
+            from = x
+            to = x + w
+        }
+        x += w + GAP
+    }
+    let most = std.f32.max(x - GAP - room, 0.0)
+    let scroll = std.f32.max(0.0, std.f32.min(strip.scroll, most))
+    if strip.follows { scroll = std.f32.max(0.0, std.f32.min(from, std.f32.max(scroll, to - room))) }
+    let fixed = if pane is .Side { p.fixed.len() } else { 0 }
+    TabRow { pane, keys, faces, at, wide, fixed, tight, room, scroll, most }
+}
+
+/// The end of the last tab, or of the room when they need more.
+priv fn TabRow.end(row: TabRow) -> f32 {
+    let n = row.keys.len()
+    if n == 0 { 0.0 } else { std.f32.min(row.at[n - 1] + row.wide[n - 1] - row.scroll, row.room) }
+}
+
+fn tab_row<Msg>(mut v: ui.View<Msg>, look: Look, p: Panes, row: TabRow, rows: Vec<TabRow>, plan: Plan, area: ui.Rect, send: |move PanesAct| -> Msg) {
+    v.row("tabs", bar(TAB_ROW, GAP - RING_ROOM, sides(ROW_SIDE - RING_ROOM, if row.pane is .Side { CORNER } else { ROW_SIDE }))) { v =>
+        let width = row.end() + 2.0 * RING_ROOM
+        v.stack("strip", ui.Box { w: .Fixed(width), h: .Fixed(TAB + 2.0 * RING_ROOM) }) { v =>
+            v.row("cut", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { v =>
+                // Wider than the room by how far it is scrolled, and at its end, so that it starts that far to the left.
+                v.row("all", ui.Box { w: .Fixed(width + row.scroll), h: .Fill, gap: GAP, align: .Center, pad: sides(RING_ROOM, RING_ROOM) }) { v =>
+                    for i in 0..row.keys.len() { one_tab(mut v, look, p, row, i, rows, plan, area, { move act => send(move act) }) }
+                }
+            }
+            if row.scroll > 0.5 { fade(mut v, look, "before", 0.0, false) }
+            if row.scroll < row.most - 0.5 { fade(mut v, look, "after", width - FADE, true) }
+        }
+        if p.adds { icon_button(mut v, look, look.page, "add", i18n.t(look.locale, .UiPanesNewTab), .Add, .Some(send(.Add(row.pane)))) }
+        push(mut v, "rest")
+        if row.pane is .Side { side_button(mut v, look, true, send(.ToggleSide)) }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, .. } => if row.most > 0.0 { .Send(send(.Scroll { pane: row.pane, to: std.f32.max(0.0, std.f32.min(row.scroll + (if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }), row.most)) })) } else { .Pass }
+            .Leave => if p.strips[row.pane.at()].held > 0.0 { .Send(send(.Rest(row.pane))) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// Opens or closes the side.
+pub fn side_button<Msg>(mut v: ui.View<Msg>, look: Look, open: bool, move msg: Msg) {
+    icon_button(mut v, look, look.page, "side", if open { i18n.t(look.locale, .UiPanesHidePanel) } else { i18n.t(look.locale, .UiPanesShowPanel) }, .Panel, .Some(move msg))
+}
+
+priv fn fade<Msg>(mut v: ui.View<Msg>, look: Look, key: str, x: f32, out: bool) {
+    let (clear, solid) = (look.page.fill.with_alpha(0.0), look.page.fill)
+    let gradient = ui.Gradient { from: if out { clear } else { solid }, to: if out { solid } else { clear }, vertical: false }
+    v.row(key, ui.Box { h: .Fill, pad: insets(std.f32.max(x, 0.0), 0.0, 0.0, 0.0) }) { v => v.rect("soft", ui.Box { style: v.style(ui.Style { gradient: .Some(gradient) }), w: .Fixed(FADE), h: .Fill }) }
+    v.decorative()
+}
+
+priv fn one_tab<Msg>(mut v: ui.View<Msg>, look: Look, p: Panes, row: TabRow, i: u64, rows: Vec<TabRow>, plan: Plan, area: ui.Rect, send: |move PanesAct| -> Msg) {
+    let on = look.page
+    let key = row.keys[i]
+    let face = row.faces[i]
+    let wide = row.wide[i]
+    let now = p.shown(row.pane) == key
+    let away = if p.hand is .Tab { key: moved, .. } { moved == key } else { false }
+    let all = v.scope_id()
+    let n = row.keys.len()
+    v.stack(tab_key(key), ui.Box { w: .Fixed(wide), h: .Fixed(TAB), style: v.style(ui.Style { opacity: if away { 0.4 } else { 1.0 } }) }) { v =>
+        let id = v.scope_id().child("press")
+        press_flat(mut v, look, face.label, tab_shape(look, now), .Some(send(.Pick { key: key.clone() })))
+        v.on_drag { ev =>
+            let (x, y) = (ev.x - area.x, ev.y - area.y)
+            match ev.kind {
+                // It shows on the way down, so that it can be dragged from there.
+                .Start => .Some(send(.Pick { key: key.clone() }))
+                .Move => if i < row.fixed { .None } else if away || std.f32.abs(ev.dx) >= SLACK || std.f32.abs(ev.dy) >= SLACK { .Some(send(.Carry { key: key.clone(), x, y })) } else { .None }
+                .End => .Some(send(.Let(if away { if landing(p, rows, plan, key, x, y) is .Some(place) { .Some(place.to) } else { .None } } else { .None })))
+                .Cancel => .Some(send(.Undo))
+            }
+        }
+        v.describe(if now { ui.SELECTED } else { 0u8 }, "")
+        for (arrow, to) in [(ui.KeyIn.Left, (i + n - 1) % n), (.Right, (i + 1) % n), (.Home, 0), (.End, n - 1)] {
+            v.on_key(arrow, ui.Mods {}, send(.Pick { key: row.keys[to].clone(), id: .Some(all.child(tab_key(row.keys[to])).child("press")) }))
+        }
+        for gone in [ui.KeyIn.Delete, .Backspace] { v.on_key(gone, ui.Mods {}, send(.Close { key: key.clone() })) }
+        let over = v.hover_within(v.scope_id())
+        let closes = i >= row.fixed && (now || over && !row.tight) && !(p.hand is .Tab { .. })
+        tab_words(mut v, look, face, row.tight, after_name(i < row.fixed, row.tight, now), now || over)
+        ring(mut v, look, id, on.ink, CONTROL_RADIUS, RING_OUT)
+        if closes {
+            v.row("end", ui.Box { h: .Fill, justify: .End, align: .Center, pad: sides(0.0, 4.0) }) { v =>
+                // Only the pointer leaves room behind. The last tab adds none, because the one before it moves there.
+                let before = p.strips[row.pane.at()].held
+                let held = if row.most > 0.0 || !(row.tight || before > 0.0) { 0.0 } else if i + 1 == n { before } else { before + wide + GAP }
+                press(mut v, look, "close", i18n.fmt(look.locale, .UiActionCloseItem, [("name", face.label.clone())]), Press { hover: on.pressed, pressed: on.pressed, radius: 6.0, ring: on.ink }, .Fixed(CLOSE), .Fixed(CLOSE), middle(), .Some(send(.Close { key: key.clone(), held }))) { v, lit =>
+                    icon(mut v, "icon", .Close, if lit { on.ink } else { on.second }, 12.0)
+                }
+            }
+        }
+    }
+}
+
+fn tab_key(key: str) -> str { "tab ${key}" }
+
+fn tab_shape(look: Look, now: bool) -> Press {
+    if now {
+        Press { fill: look.card.fill, hover: look.card.fill, pressed: look.card.fill, line: look.card_edge, line_width: HAIRLINE, shadow: look.card_shadow, ring: ui.Color.clear() }
+    } else {
+        Press { hover: look.page.hover, pressed: look.page.pressed, ring: ui.Color.clear() }
+    }
+}
+
+priv fn tab_words<Msg>(mut v: ui.View<Msg>, look: Look, face: Tab, tight: bool, end: f32, strong: bool) {
+    let on = look.page
+    let ink = if strong { on.ink } else { on.second }
+    let pictured = face.has_icon(tight)
+    v.row("in", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(if pictured { 8.0 } else { 10.0 }, end) }) { v =>
+        if pictured && face.icon is .Some(which) { icon(mut v, "icon", which, if face.hue is .Some(hue) { look.tone(hue).mark } else { ink }) }
+        cut_words(mut v, "label", face.label, .BodyStrong, ink)
+        if face.has_count(tight) { words(mut v, "count", "${face.count}", .Figures, if face.loud is .Some(hue) { look.tone(hue).text } else { on.third }) }
+    }
+}
+
+/// Where a tab lands, and what shows that: a bar between two tabs, or the part of the page that it gets.
+@derive(Eq)
+struct Landing { to: Drop, mark: ui.Rect, bar: bool }
+
+fn inside(place: ui.Rect, x: f32, y: f32) -> bool { x >= place.x && x < place.x + place.w && y >= place.y && y < place.y + place.h }
+
+/// The part of the main pane, from its lower end, that opens the bottom.
+priv const BOTTOM_PART: f32 = 0.25
+
+fn landing(p: Panes, rows: Vec<TabRow>, plan: Plan, key: str, x: f32, y: f32) -> Option<Landing> {
+    for row in rows {
+        let place = plan.of(row.pane)
+        if !inside(place, x, y) { continue }
+        let mine = row.keys.any({ k => k == key })
+        if y < place.y + TAB_ROW { return row.gap_at(place, x, key) }
+        // The lower half of a side without a lower pane makes one, when a tab stays above it.
+        let others = if mine { row.keys.len() > 1 } else { true }
+        let half = std.f32.round(place.h / 2.0)
+        if row.pane is .Side && p.shown(.Split).len() == 0 && others && y >= place.y + half {
+            return .Some(Landing { to: Drop { pane: .Split }, mark: ui.Rect { x: place.x, y: place.y + half, w: place.w, h: place.h - half }, bar: false })
+        }
+        return if mine { .None } else { .Some(Landing { to: Drop { pane: row.pane }, mark: place, bar: false }) }
+    }
+    let height = plan.main.h
+    if !p.is_open(.Bottom) && inside(plan.main, x, y) && y >= height * (1.0 - BOTTOM_PART) {
+        let low = std.f32.min(bottom_span(height, p.kept.sizes.bottom).now, std.f32.round(height / 3.0))
+        let width = std.f32.max(plan.main.w, plan.side.x + plan.side.w)
+        return .Some(Landing { to: Drop { pane: .Bottom }, mark: ui.Rect { x: 0.0, y: height - low, w: width, h: low }, bar: false })
+    }
+    .None
+}
+
+/// Between two tabs: before the first one whose middle is right of the pointer, and after the fixed ones. The places next to the tab itself change nothing.
+priv fn TabRow.gap_at(row: TabRow, place: ui.Rect, x: f32, key: str) -> Option<Landing> {
+    let start = place.x + ROW_SIDE - row.scroll
+    let n = row.keys.len()
+    let to = n
+    for i in row.fixed..n {
+        if x < start + row.at[i] + row.wide[i] / 2.0 {
+            to = i
+            break
+        }
+    }
+    if row.keys.find_index({ k => k == key }) is .Some(at) && (to == at || to == at + 1) { return .None }
+    let line = if to < n { row.at[to] - GAP / 2.0 } else { row.at[n - 1] + row.wide[n - 1] + GAP / 2.0 }
+    // At an edge of what can be seen, the bar stays in sight.
+    let seen = std.f32.max(place.x + 2.0, std.f32.min(start + line, place.x + ROW_SIDE + row.room))
+    .Some(Landing { to: Drop { pane: row.pane, before: if to < n { .Some(row.keys[to].clone()) } else { .None } }, mark: ui.Rect { x: seen - 1.0, y: place.y + 8.0, w: 2.0, h: TAB }, bar: true })
+}
+
+/// The tab that the pointer carries, over where it lands.
+fn carried<Msg>(mut v: ui.View<Msg>, look: Look, rows: Vec<TabRow>, landing: Option<Landing>, key: str, x: f32, y: f32) {
+    if landing is .Some(place) { landing_mark(mut v, look, place.mark, place.bar) }
+    for row in rows {
+        let .Some(at) = row.keys.find_index({ k => k == key }) else { continue }
+        tab_away(mut v, look, row.faces[at], row.tight, row.wide[at], x, y)
+    }
+}
+
+/// What a tab gets when the pointer lets go: a place between two others, or a whole pane.
+fn landing_mark<Msg>(mut v: ui.View<Msg>, look: Look, mark: ui.Rect, bar: bool) {
+    let ink = look.tone(.Accent).mark
+    let style = if bar { ui.Style { bg: .Some(ink), radius: 1.0 } } else { ui.Style { bg: .Some(ink.with_alpha(0.12)), radius: PANEL_RADIUS, border_w: 1.0, border: .Some(ink) } }
+    let out: f32 = if bar { 0.0 } else { GAP }
+    v.col("landing", ui.Box { w: .Hug, h: .Hug, pad: insets(mark.x + out, mark.y + out, 0.0, 0.0) }) { v =>
+        v.rect("mark", ui.Box { style: v.style(style), w: .Fixed(mark.w - 2.0 * out), h: .Fixed(mark.h - 2.0 * out) })
+    }
+    v.decorative()
+}
+
+/// A tab under the pointer that carries it.
+fn tab_away<Msg>(mut v: ui.View<Msg>, look: Look, face: Tab, tight: bool, wide: f32, x: f32, y: f32) {
+    v.col("carried", ui.Box { w: .Hug, h: .Hug, pad: insets(x, y, 0.0, 0.0) }) { v =>
+        v.stack("tab", ui.Box { style: v.style(ui.Style { opacity: 0.9, shadow_blur: look.menu_shadow.blur, shadow_dy: look.menu_shadow.dy, shadow_alpha: look.menu_shadow.alpha, ..raised(look, CONTROL_RADIUS) }), w: .Fixed(wide), h: .Fixed(TAB) }) { v => tab_words(mut v, look, face, tight, 8.0, true) }
+    }
+    v.decorative()
+}

@@ -1,0 +1,581 @@
+namespace voice.client
+
+// ============================================================================
+// Signal Analysis Helpers (RMS/dBFS, Energy+ZCR Spectral VAD, Soft Clipping)
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct FrameAnalysis {
+    pub rms: f64
+    pub dbfs: f64
+    pub zcr: f64
+    pub voice_active: bool
+}
+
+/// Computes normalized RMS [0.0, 1.0], dBFS [-96.0, 0.0], and zero-crossing rate
+/// for energy + spectral VAD classification.
+pub fn analyze_pcm_frame(samples: [i16], dbfs_threshold: f64) -> FrameAnalysis {
+    if samples.len() == 0u64 {
+        return FrameAnalysis {
+            rms: 0.0f64,
+            dbfs: -96.0f64,
+            zcr: 0.0f64,
+            voice_active: false,
+        }
+    }
+    let sum_sq: f64 = 0.0f64
+    let crossings: u64 = 0u64
+    let prev_pos = samples[0] >= 0i16
+    for i in 0..samples.len() {
+        let s = samples[i].to_f64() / 32768.0f64
+        sum_sq = sum_sq + s * s
+        let cur_pos = samples[i] >= 0i16
+        if i > 0u64 && cur_pos != prev_pos {
+            crossings = crossings + 1u64
+        }
+        prev_pos = cur_pos
+    }
+    let rms = std.f64.sqrt(sum_sq / samples.len().to_f64())
+    let dbfs = if rms <= 0.0000158489f64 {
+        -96.0f64
+    } else {
+        20.0f64 * std.f64.log10(rms)
+    }
+    let zcr = crossings.to_f64() / samples.len().to_f64()
+    // Human speech at 48 kHz sits well below ZCR 0.36 (voiced 0.01-0.18, fricatives <= 0.32;
+    // broadband white/fan hiss hovers around 0.46-0.54).
+    let voice_active = dbfs >= dbfs_threshold && zcr <= 0.36f64
+    FrameAnalysis {
+        rms,
+        dbfs,
+        zcr,
+        voice_active,
+    }
+}
+
+/// Smooth soft-clipper for multi-speaker mixing: linear below 0.75, smooth tanh knee up to 1.0.
+pub fn soft_clip_sample(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax <= 0.75f64 {
+        return x
+    }
+    let sign = if x < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let excess = (ax - 0.75f64) / 0.25f64
+    sign * (0.75f64 + 0.25f64 * std.f64.tanh(excess))
+}
+
+@overflow(wrap)
+priv fn seq_wrapping_sub(a: u16, b: u16) -> i32 {
+    let diff: u16 = a - b
+    diff.to_i16().to_i32()
+}
+
+@overflow(wrap)
+priv fn seq_wrapping_add(a: u16, delta: u16) -> u16 {
+    a + delta
+}
+
+@overflow(wrap)
+priv fn ts_wrapping_add(a: u32, delta: u32) -> u32 {
+    a + delta
+}
+
+// ============================================================================
+// Per-Speaker Adaptive Jitter Buffer & Decoder State
+// ============================================================================
+
+priv struct BufferedOpusPacket {
+    seq: u16
+    timestamp: u32
+    payload: Vec<u8>
+    arrived_ms: u64
+}
+
+priv linear struct SpeakerStream {
+    ssrc: u32
+    decoder: voice.client.ffi.OpusDecoder
+    dred_decoder: Vec<voice.client.ffi.OpusDredDecoder>
+    dred_state: Vec<voice.client.ffi.OpusDredState>
+    is_ai: bool
+    azimuth_deg: f64
+    itd_ring: Vec<f64>
+    itd_write_pos: u64
+    initialized: bool
+    started_playout: bool
+    next_playout_seq: u16
+    target_depth_frames: u32
+    jitter_ms: f64
+    last_arrival_ms: u64
+    last_rtp_ts: u32
+    has_last_arrival: bool
+    speaking: bool
+    last_dbfs: f64
+    consecutive_plc: u32
+    packets_rx: u64
+    packets_lost: u64
+    fec_recovered: u64
+    dred_recovered: u64
+    plc_generated: u64
+    rx_leveler: voice.dsp.RxLoudnessLeveler
+    queue: Vec<BufferedOpusPacket>
+}
+
+priv fn speaker_stream_create(
+    ssrc: u32,
+    sample_rate: u32,
+    channels: u8,
+    is_ai: bool,
+    azimuth_deg: f64,
+    rx_target_lufs: f64,
+) -> SpeakerStream needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    let decoder = try {
+        voice.client.ffi.OpusDecoder.create(sample_rate, channels)?
+    } catch {
+        e => fail ClientError.Ffi(e)
+    }
+    let dred_dec_list: Vec<voice.client.ffi.OpusDredDecoder> = []
+    let dred_state_list: Vec<voice.client.ffi.OpusDredState> = []
+    let dd_res = try voice.client.ffi.OpusDredDecoder.create()
+    match move dd_res {
+        .Ok(ddec) => {
+            let ds_res = try voice.client.ffi.OpusDredState.create()
+            match move ds_res {
+                .Ok(dst) => {
+                    dred_dec_list.push(move ddec)
+                    dred_state_list.push(move dst)
+                }
+                .Err(_) => {
+                    voice.client.ffi.OpusDredDecoder.destroy(move ddec)
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let itd_ring: Vec<f64> = Vec.with_capacity<f64>(BINAURAL_ITD_RING_LEN)
+    for _ in 0..BINAURAL_ITD_RING_LEN {
+        itd_ring.push(0.0f64)
+    }
+    SpeakerStream {
+        ssrc,
+        decoder,
+        dred_decoder: move dred_dec_list,
+        dred_state: move dred_state_list,
+        is_ai,
+        azimuth_deg,
+        itd_ring,
+        itd_write_pos: 0u64,
+        initialized: false,
+        started_playout: false,
+        next_playout_seq: 0u16,
+        target_depth_frames: 2u32,
+        jitter_ms: 0.0f64,
+        last_arrival_ms: 0u64,
+        last_rtp_ts: 0u32,
+        has_last_arrival: false,
+        speaking: false,
+        last_dbfs: -96.0f64,
+        consecutive_plc: 0u32,
+        packets_rx: 0u64,
+        packets_lost: 0u64,
+        fec_recovered: 0u64,
+        dred_recovered: 0u64,
+        plc_generated: 0u64,
+        rx_leveler: voice.dsp.RxLoudnessLeveler.new(sample_rate, rx_target_lufs),
+        queue: [],
+    }
+}
+
+priv fn speaker_stream_destroy(move s: SpeakerStream) needs { voice.client.ffi.VoiceNativeFfi } {
+    let SpeakerStream { decoder, dred_decoder, dred_state, .. } = move s
+    for ds in move dred_state {
+        voice.client.ffi.OpusDredState.destroy(move ds)
+    }
+    for dd in move dred_decoder {
+        voice.client.ffi.OpusDredDecoder.destroy(move dd)
+    }
+    voice.client.ffi.OpusDecoder.destroy(move decoder)
+}
+
+priv fn speaker_stream_push_packet(
+    mut s: SpeakerStream,
+    seq: u16,
+    timestamp: u32,
+    marker: bool,
+    move payload: Vec<u8>,
+    arrived_ms: u64,
+) {
+    s.packets_rx = s.packets_rx + 1u64
+
+    // RFC 3550 inter-arrival jitter estimate: J += (|D| - J) / 16.
+    // Skip talkspurt-start marker frames so DTX silence pauses do not skew jitter.
+    if s.has_last_arrival && !marker {
+        let arrival_delta_ms = arrived_ms.to_i64() - s.last_arrival_ms.to_i64()
+        let ts_delta_samples = (timestamp.to_i64() - s.last_rtp_ts.to_i64())
+        let ts_delta_ms = (ts_delta_samples.to_f64() * 1000.0f64) / SAMPLE_RATE.to_f64()
+        let d = std.f64.abs(arrival_delta_ms.to_f64() - ts_delta_ms)
+        s.jitter_ms = s.jitter_ms + (d - s.jitter_ms) / 16.0f64
+        // Adapt jitter buffer target depth: floor(jitter_ms / 20ms) + 1, clamped to [1, 8].
+        let desired = (s.jitter_ms / FRAME_MS.to_f64()).to_i64() + 1i64
+        let clamped = std.num.clamp<i64>(desired, JITTER_MIN_DEPTH_FRAMES.to_i64(), JITTER_MAX_DEPTH_FRAMES.to_i64())
+        s.target_depth_frames = clamped.to_u32()
+    }
+    s.last_arrival_ms = arrived_ms
+    s.last_rtp_ts = timestamp
+    s.has_last_arrival = true
+
+    if !s.initialized {
+        s.initialized = true
+        s.next_playout_seq = seq
+    } else if marker && s.queue.is_empty() && s.consecutive_plc >= 1u32 {
+        // Explicit talkspurt-start marker after DTX silence: re-buffer cleanly from the new talkspurt.
+        s.started_playout = false
+        s.next_playout_seq = seq
+        s.consecutive_plc = 0u32
+    } else if s.started_playout {
+        // Drop overly late packets behind current playout cursor.
+        let delta = seq_wrapping_sub(seq, s.next_playout_seq)
+        if delta < 0i32 {
+            return
+        }
+    }
+
+    // Deduplicate sequence numbers already in the jitter buffer.
+    for existing in s.queue {
+        if existing.seq == seq {
+            return
+        }
+    }
+
+    // Cap buffer size by evicting oldest if full.
+    if s.queue.len() >= JITTER_BUFFER_CAP {
+        let kept: Vec<BufferedOpusPacket> = []
+        let dropped_one = false
+        for pkt in move std.mem.take(mut s.queue) {
+            if !dropped_one {
+                dropped_one = true
+            } else {
+                kept.push(move pkt)
+            }
+        }
+        s.queue = move kept
+    }
+
+    s.queue.push(BufferedOpusPacket {
+        seq,
+        timestamp,
+        payload: move payload,
+        arrived_ms,
+    })
+}
+
+priv fn SpeakerStream.take_seq(mut s: SpeakerStream, target_seq: u16) -> Option<BufferedOpusPacket> {
+    let found: Option<BufferedOpusPacket> = .None
+    let remaining: Vec<BufferedOpusPacket> = []
+    for pkt in move std.mem.take(mut s.queue) {
+        if pkt.seq == target_seq && found is .None {
+            found = .Some(move pkt)
+        } else {
+            remaining.push(move pkt)
+        }
+    }
+    s.queue = move remaining
+    found
+}
+
+priv fn SpeakerStream.has_seq(s: SpeakerStream, target_seq: u16) -> bool {
+    for pkt in s.queue {
+        if pkt.seq == target_seq {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SpeakerStream.peek_payload(s: SpeakerStream, target_seq: u16) -> Option<Vec<u8>> {
+    for pkt in s.queue {
+        if pkt.seq == target_seq {
+            let copy = std.bytes.Bytes.with_capacity(pkt.payload.len())
+            copy.push_bytes(pkt.payload)
+            return .Some(std.bytes.Bytes.into_vec(move copy))
+        }
+    }
+    .None
+}
+
+priv fn SpeakerStream.earliest_seq(s: SpeakerStream) -> Option<u16> {
+    if s.queue.is_empty() {
+        return .None
+    }
+    let best = s.queue[0].seq
+    for i in 1..s.queue.len() {
+        let cand = s.queue[i].seq
+        if seq_wrapping_sub(cand, best) < 0i32 {
+            best = cand
+        }
+    }
+    .Some(best)
+}
+
+/// Advances playout by one 20 ms frame for this speaker:
+/// - Waits for initial adaptive jitter buffer pre-fill.
+/// - Decodes exact `next_playout_seq` if present.
+/// - If missing and `next_playout_seq + 1` is buffered, runs Opus in-band FEC recovery.
+/// - If missing and next packet is absent (and stream is still active), runs Opus PLC.
+/// - Resyncs cleanly after DTX silence gaps.
+priv fn speaker_stream_pop_decoded_frame(
+    mut s: SpeakerStream,
+    frame_size: u32,
+    dbfs_threshold: f64,
+) -> Option<Vec<i16>> needs { voice.client.ffi.VoiceNativeFfi } fails { ClientError } {
+    if !s.initialized {
+        return .None
+    }
+    if !s.started_playout {
+        if s.queue.len() < s.target_depth_frames.to_u64() {
+            return .None
+        }
+        if s.earliest_seq() is .Some(first_seq) {
+            s.next_playout_seq = first_seq
+        }
+        s.started_playout = true
+    }
+
+    // If queue has a packet much newer than cursor (e.g. resuming after a DTX silence pause),
+    // resync playout cursor directly to the new talkspurt without counting DTX silence as loss.
+    if !s.has_seq(s.next_playout_seq) {
+        if s.earliest_seq() is .Some(first_seq) {
+            let gap = seq_wrapping_sub(first_seq, s.next_playout_seq)
+            if gap > 12i32 {
+                s.next_playout_seq = first_seq
+                s.consecutive_plc = 0u32
+            }
+        }
+    }
+
+    // Two sound cards never run at quite the same speed, and a slow network moment leaves a pile of
+    // packets. Skip a frame when more waits than the buffer needs, so the delay goes down again.
+    if s.queue.len() > s.target_depth_frames.to_u64() + 3u64 {
+        let _ = s.take_seq(s.next_playout_seq)
+        s.next_playout_seq = seq_wrapping_add(s.next_playout_seq, 1u16)
+    }
+
+    let cur_seq = s.next_playout_seq
+    if s.take_seq(cur_seq) is .Some(pkt) {
+        s.next_playout_seq = seq_wrapping_add(cur_seq, 1u16)
+        s.consecutive_plc = 0u32
+        let pcm = try {
+            voice.client.ffi.OpusDecoder.decode(s.decoder, pkt.payload, frame_size, false)?
+        } catch {
+            e => fail ClientError.Ffi(e)
+        }
+        let analysis = analyze_pcm_frame(pcm, dbfs_threshold)
+        s.last_dbfs = analysis.dbfs
+        s.speaking = analysis.voice_active
+        return .Some(move pcm)
+    }
+
+    // Current sequence is missing: try Opus 1.6 DRED recovery from future packets `cur_seq + k` (k = 1..=10).
+    if !s.dred_decoder.is_empty() && !s.dred_state.is_empty() {
+        let recovered_dred: Option<Vec<i16>> = .None
+        let dred_err: Option<ClientError> = .None
+        for dd in move std.mem.take(mut s.dred_decoder) {
+            for ds in move std.mem.take(mut s.dred_state) {
+                for k_u16 in 1u16..(DRED_MAX_RECOVERY_LOOKAHEAD + 1u16) {
+                    if recovered_dred is .Some(_) || dred_err is .Some(_) {
+                        break
+                    }
+                    let fut_seq = seq_wrapping_add(cur_seq, k_u16)
+                    if s.peek_payload(fut_seq) is .Some(fut_payload) {
+                        let offset_samples = k_u16.to_i32() * frame_size.to_i32()
+                        let max_dred = offset_samples + frame_size.to_i32()
+                        let parsed = try {
+                            voice.client.ffi.OpusDredDecoder.parse(
+                                dd,
+                                ds,
+                                fut_payload,
+                                max_dred,
+                                s.decoder.sample_rate,
+                                true,
+                            )?
+                        } catch {
+                            voice.client.ffi.FfiError.OpusDecodeFailed { .. }
+                            | voice.client.ffi.FfiError.OpusDredCreateFailed
+                            | voice.client.ffi.FfiError.SodiumInitFailed { .. }
+                            | voice.client.ffi.FfiError.InvalidKeyLen { .. }
+                            | voice.client.ffi.FfiError.InvalidNonceLen { .. }
+                            | voice.client.ffi.FfiError.InvalidTagLen { .. }
+                            | voice.client.ffi.FfiError.AeadEncryptFailed
+                            | voice.client.ffi.FfiError.AeadDecryptFailed
+                            | voice.client.ffi.FfiError.CryptoPrimitiveFailed
+                            | voice.client.ffi.FfiError.OpusCreateFailed { .. }
+                            | voice.client.ffi.FfiError.OpusCtlFailed { .. }
+                            | voice.client.ffi.FfiError.OpusEncodeFailed { .. }
+                            | voice.client.ffi.FfiError.SonoraCreateFailed
+                            | voice.client.ffi.FfiError.SonoraProcessFailed { .. }
+                            | voice.client.ffi.FfiError.InvalidFrameSize { .. } => {
+                                voice.client.ffi.DredParseResult { first_sample_offset: 0i32, dred_end: 0i32 }
+                            }
+                        }
+                        if parsed.first_sample_offset >= offset_samples && parsed.dred_end < offset_samples {
+                            let pcm_res = try {
+                                voice.client.ffi.OpusDredDecoder.process(dd, ds)?
+                                voice.client.ffi.OpusDecoder.dred_decode(
+                                    s.decoder,
+                                    ds,
+                                    offset_samples,
+                                    frame_size,
+                                )?
+                            } catch {
+                                e => {
+                                    dred_err = .Some(ClientError.Ffi(e))
+                                    []
+                                }
+                            }
+                            if dred_err is .None {
+                                recovered_dred = .Some(move pcm_res)
+                            }
+                        }
+                    }
+                }
+                s.dred_state.push(move ds)
+            }
+            s.dred_decoder.push(move dd)
+        }
+        if dred_err is .Some(e) {
+            fail e
+        }
+        if recovered_dred is .Some(pcm) {
+            s.packets_lost = s.packets_lost + 1u64
+            s.dred_recovered = s.dred_recovered + 1u64
+            s.next_playout_seq = seq_wrapping_add(cur_seq, 1u16)
+            s.consecutive_plc = 0u32
+            let analysis = analyze_pcm_frame(pcm, dbfs_threshold)
+            s.last_dbfs = analysis.dbfs
+            s.speaking = analysis.voice_active
+            return .Some(move pcm)
+        }
+    }
+
+    // Fallback to single-frame in-band FEC if `cur_seq + 1` is buffered.
+    let next_seq = seq_wrapping_add(cur_seq, 1u16)
+    if s.peek_payload(next_seq) is .Some(next_payload) {
+        s.packets_lost = s.packets_lost + 1u64
+        s.fec_recovered = s.fec_recovered + 1u64
+        s.next_playout_seq = next_seq
+        s.consecutive_plc = 0u32
+        let pcm = try {
+            voice.client.ffi.OpusDecoder.decode(s.decoder, next_payload, frame_size, true)?
+        } catch {
+            e => fail ClientError.Ffi(e)
+        }
+        let analysis = analyze_pcm_frame(pcm, dbfs_threshold)
+        s.last_dbfs = analysis.dbfs
+        s.speaking = analysis.voice_active
+        return .Some(move pcm)
+    }
+
+    // No current or next packet: if queue is completely empty, play 1 graceful PLC fade-out frame
+    // and hold `next_playout_seq` for up to `DRED_MAX_RECOVERY_LOOKAHEAD` frames so an arriving
+    // post-burst packet can recover the burst via Opus 1.6 DRED before resetting for DTX silence.
+    if s.queue.is_empty() {
+        if s.consecutive_plc >= 1u32 {
+            s.consecutive_plc = s.consecutive_plc + 1u32
+            if s.consecutive_plc > DRED_MAX_RECOVERY_LOOKAHEAD.to_u32() {
+                s.speaking = false
+                s.last_dbfs = -96.0f64
+                s.started_playout = false
+            }
+            return .None
+        }
+        s.consecutive_plc = s.consecutive_plc + 1u32
+        let pcm = try {
+            voice.client.ffi.OpusDecoder.decode_plc(s.decoder, frame_size)?
+        } catch {
+            e => fail ClientError.Ffi(e)
+        }
+        let analysis = analyze_pcm_frame(pcm, dbfs_threshold)
+        s.last_dbfs = analysis.dbfs
+        return .Some(move pcm)
+    }
+
+    // Newer packets are waiting in the jitter buffer while `cur_seq` is missing -> true packet loss: conceal with Opus PLC.
+    s.packets_lost = s.packets_lost + 1u64
+    s.plc_generated = s.plc_generated + 1u64
+    s.consecutive_plc = s.consecutive_plc + 1u32
+    s.next_playout_seq = next_seq
+    let pcm = try {
+        voice.client.ffi.OpusDecoder.decode_plc(s.decoder, frame_size)?
+    } catch {
+        e => fail ClientError.Ffi(e)
+    }
+    let analysis = analyze_pcm_frame(pcm, dbfs_threshold)
+    s.last_dbfs = analysis.dbfs
+    .Some(move pcm)
+}
+
+/// Applies constant-power + head-shadowing ILD and ITD delay-line binaural panning
+/// for one 20 ms speaker frame into stereo `mix_l` / `mix_r` accumulators.
+priv fn speaker_stream_binaural_pan_frame(
+    mut s: SpeakerStream,
+    pcm: [i16],
+    channels: u8,
+    mut mix_l: Vec<f64>,
+    mut mix_r: Vec<f64>,
+) {
+    let frames = FRAME_SAMPLES.to_u64()
+    let ch_u64 = channels.to_u64()
+    let az_deg = s.azimuth_deg
+    let is_centered = std.f64.abs(az_deg) < 0.01f64
+
+    let rad = (az_deg * (std.f64.TAU / 2.0f64)) / 180.0f64
+    let pan = if is_centered { 0.0f64 } else { std.f64.sin(rad) }
+    let inv_sqrt2 = 0.7071067811865476f64
+    let gain_l = if is_centered {
+        inv_sqrt2
+    } else {
+        std.f64.clamp(inv_sqrt2 * (1.0f64 - 0.57f64 * pan), 0.15f64, 1.0f64)
+    }
+    let gain_r = if is_centered {
+        inv_sqrt2
+    } else {
+        std.f64.clamp(inv_sqrt2 * (1.0f64 + 0.41f64 * pan), 0.15f64, 1.0f64)
+    }
+    let delay_i = if is_centered {
+        0i64
+    } else {
+        std.f64.round(pan * 0.00065f64 * SAMPLE_RATE.to_f64()).to_i64()
+    }
+    let abs_delay = if delay_i < 0i64 { (-delay_i).to_u64() } else { delay_i.to_u64() }
+    let clamped_delay = std.num.min(abs_delay, BINAURAL_ITD_RING_LEN - 1u64)
+
+    for i in 0..frames {
+        let sample_norm = if ch_u64 == 1u64 {
+            if i < pcm.len() { pcm[i].to_f64() / 32768.0f64 } else { 0.0f64 }
+        } else {
+            let idx = i * ch_u64
+            if idx + 1u64 < pcm.len() {
+                ((pcm[idx].to_f64() + pcm[idx + 1u64].to_f64()) * 0.5f64) / 32768.0f64
+            } else {
+                0.0f64
+            }
+        }
+
+        s.itd_ring[s.itd_write_pos] = sample_norm
+        let delayed_idx = (s.itd_write_pos + BINAURAL_ITD_RING_LEN - clamped_delay) % BINAURAL_ITD_RING_LEN
+        let delayed_norm = s.itd_ring[delayed_idx]
+        s.itd_write_pos = (s.itd_write_pos + 1u64) % BINAURAL_ITD_RING_LEN
+
+        if is_centered || clamped_delay == 0u64 {
+            mix_l[i] = mix_l[i] + sample_norm * gain_l
+            mix_r[i] = mix_r[i] + sample_norm * gain_r
+        } else if delay_i > 0i64 {
+            // Source to the right (+azimuth): right ear leads, left ear is attenuated + delayed.
+            mix_l[i] = mix_l[i] + delayed_norm * gain_l
+            mix_r[i] = mix_r[i] + sample_norm * gain_r
+        } else {
+            // Source to the left (-azimuth): left ear leads, right ear is attenuated + delayed.
+            mix_l[i] = mix_l[i] + sample_norm * gain_l
+            mix_r[i] = mix_r[i] + delayed_norm * gain_r
+        }
+    }
+}

@@ -1,0 +1,336 @@
+/// The page with every issue of the space, and the same in a project's tab: its bar, its filters, and the list or the board.
+namespace desktop
+
+/// How high the bar is, and the line with the filters.
+priv const ISSUES_BAR: f32 = 44.0
+priv const FILTERS: f32 = 38.0
+/// Below this width the names in the bar go away.
+priv const NARROW_BAR: f32 = 420.0
+
+/// Where the issues are on the page.
+pub fn App.issues_root(s: App) -> ui.Id { if s.place == ISSUES_PLACE { OPEN_PAGE.child("issues") } else { s.panes.body(PANES, "issues").child("issues") } }
+
+/// The buttons at the end of the bar, and the field to find something.
+pub fn App.issue_tools(s: App) -> ui.Id { s.issues_root().child("bar").child("in").child("tools") }
+
+pub fn issues_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    issues_view(mut v, s, width) { v =>
+        pane_bar(mut v, s, true, { v => title(mut v, s.look.own.page, i18n.t(s.locale, .SidebarIssues)) }, { v =>
+            push(mut v, "rest")
+            issue_tools(mut v, s, width)
+        })
+    }
+}
+
+/// The tab of a project. Its bar says how far the project is.
+pub fn issues_tab(mut v: ui.View<Msg>, s: App, project: ProjectInfo, width: f32) {
+    let look = s.look.own
+    issues_view(mut v, s, width) { v =>
+        v.col("bar", ui.Box { h: .Fixed(ISSUES_BAR) }) { v =>
+            v.row("in", bar(ISSUES_BAR, 8.0, sides(16.0, SIDES))) { v =>
+                let tally = s.issues.tally(project.id)
+                if tally.total > 0 {
+                    seven.progress_line(mut v, look, look.page, "progress", tally.done, tally.total, if width < NARROW_BAR { 48.0 } else { 96.0 })
+                    seven.words(mut v, "tally", "${tally.done}/${tally.total}", .Figures, look.page.third)
+                }
+                push(mut v, "rest")
+                issue_tools(mut v, s, width)
+            }
+        }
+    }
+}
+
+@inline
+priv fn issues_view(mut v: ui.View<Msg>, s: App, width: f32, head: |mut ui.View<Msg>| -> ()) {
+    let look = s.look.own
+    let view = s.issue_view()
+    if !s.menu_open() { issues_keys(mut v, s, view) }
+    v.col("issues", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        head(mut v)
+        if view.filters.len() > 0 { filter_row(mut v, s, view, width) }
+        if !s.issues.loaded {
+            v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { v =>
+                if s.issues.trouble.len() > 0 {
+                    seven.words(mut v, "why", s.issues.trouble, .Message, look.page.second)
+                    seven.button(mut v, look, look.page, "again", i18n.t(s.locale, .InviteDialogTryAgain), seven.Button { size: .Small }, .Some(.Issues(.Retry)))
+                } else { seven.spinner(mut v, look, "busy", look.page.third) }
+            }
+            return
+        }
+        let any = s.board.lanes.any({ x => x.rows.len() > 0 })
+        if !any && (view.filters.len() > 0 || std.text.trim(s.board.find.value).len() > 0) { return no_issues(mut v, s, true) }
+        if s.shows_first_issue() { return v.col("middle", ui.Box { h: .Fill, ..seven.middle() }) { v => first_issue_card(mut v, s) } }
+        if !any && !view.board { return no_issues(mut v, s, false) }
+        if view.board { issue_board(mut v, s, view, width) } else { issue_list(mut v, s, view, width) }
+    }
+}
+
+/// The space has no issues at all, and nothing hides them.
+pub fn App.has_no_issues(s: App) -> bool { s.issues.loaded && s.issue_view().filters.len() == 0 && std.text.trim(s.board.find.value).len() == 0 && !s.board.lanes.any({ x => x.rows.len() > 0 }) }
+
+/// `sought` says that there are others, which the filters leave out.
+priv fn no_issues(mut v: ui.View<Msg>, s: App, sought: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let filtered = s.issue_view().filters.len() > 0
+    v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: sides(24.0, 24.0) }) { v =>
+        seven.words(mut v, "title", if sought { i18n.t(loc, .IssuesEmptyNoMatchTitle) } else { i18n.t(loc, .IssuesEmptyNoIssuesTitle) }, .PanelTitle, look.page.ink)
+        seven.words(mut v, "text", if sought { if filtered { i18n.t(loc, .IssuesEmptyFilteredHint) } else { i18n.t(loc, .IssuesEmptySearchHint) } } else { i18n.t(loc, .IssuesEmptyDefaultHint) }, .Message, look.page.second)
+        gap(mut v, "room", 8.0)
+        if sought { seven.button(mut v, look, look.page, "act", if filtered { i18n.t(loc, .IssuesEmptyClearFilters) } else { i18n.t(loc, .IssuesEmptyClearSearch) }, seven.Button {}, .Some(.Issues(.ClearFilters))) } else { seven.button(mut v, look, look.page, "act", i18n.t(loc, .IssuesActionNewIssue), seven.Button { icon: .Some(.Add) }, .Some(.Issues(.New("")))) }
+    }
+}
+
+priv fn issue_tools(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let view = s.issue_view()
+    v.row("tools", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { v =>
+        if s.board.finding is .Off { seven.icon_button(mut v, look, on, "search", i18n.t(loc, .IssuesSearchPlaceholder), .Search, .Some(.Issues(.Find(true)))) } else {
+            v.row("find", ui.Box { w: if s.board.finding is .Kept && s.board.find.value.len() <= 24 { .Hug } else { .Fixed(std.f32.min(220.0, width - 220.0)) }, pad: sides(0.0, 4.0) }) { v =>
+                if s.board.finding is .Kept { return seven.button(mut v, look, on, "words", s.board.find.value, seven.Button { icon: .Some(.Search) }, .Some(.Issues(.Find(true)))) }
+                seven.text_field(mut v, look, on, "field", seven.Field { label: "", hint: i18n.t(loc, .IssuesSearchPlaceholder), icon: .Some(.Search) }, s.board.find, .Some(.Issues(.Found))) { move change => .Issues(.Search(move change)) }
+            }
+            seven.icon_button(mut v, look, on, "close", i18n.t(loc, .IssuesSearchStop), .Close, .Some(.Issues(.Find(false))))
+        }
+        seven.icon_button(mut v, look, on, "filter", i18n.t(loc, .IssuesToolsFilter), .Filter, .Some(.Issues(.Menu(.Filter(.None), .Tool("filter")))))
+        seven.icon_button(mut v, look, on, "display", i18n.t(loc, .IssuesToolsDisplay), .Sliders, .Some(.Issues(.Menu(.Display, .Tool("display")))))
+        v.row("layout", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: sides(4.0, 4.0) }) { v => seven.segmented(mut v, look, on, "pick", [seven.Segment { label: i18n.t(loc, .IssuesDisplayList), icon: .Some(.List) }, seven.Segment { label: i18n.t(loc, .IssuesDisplayBoard), icon: .Some(.Board) }], if view.board { 1 } else { 0 }) { at => .Issues(.Board(at == 1)) } }
+        seven.icon_button(mut v, look, on, "new", i18n.t(loc, .IssuesActionNewIssue), .Add, .Some(.Issues(.New(""))))
+    }
+}
+
+/// The filters of the view, each to change or to take away.
+priv fn filter_row(mut v: ui.View<Msg>, s: App, view: IssuesViewState, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    v.row("filters", bar(FILTERS, 6.0, sides(12.0, 12.0))) { v =>
+        if view.scope.len() > 0 && width > 560.0 { seven.locked_filter(mut v, look, "scope", i18n.t(loc, .IssuesPropProject), s.lane_name(.Project, view.scope)) }
+        for i in 0..view.filters.len() {
+            let filter = view.filters[i]
+            seven.filter_chip(mut v, look, "chip ${i}", seven.FilterChip { name: filter.prop.name(loc), op: if filter.prop is .Labels || filter.op is .IsNot || filter.values.len() < 2 { filter.op.name(loc) } else { i18n.t(loc, .IssuesOpIsAny) }, values: s.filter_words(filter) }) { part =>
+                match part {
+                    .Op => .Issues(.Menu(.Op(i), .Chip(i)))
+                    .Values => .Issues(.Menu(.Filter(.Some(filter.prop)), .Chip(i)))
+                    .Remove => .Issues(.Unfilter(i))
+                }
+            }
+        }
+        seven.icon_button(mut v, look, look.page, "add", i18n.t(loc, .IssuesFilterAdd), .Add, .Some(.Issues(.Menu(.Filter(.None), .Tool("filter")))), .Ghost, .Small)
+        push(mut v, "rest")
+        seven.button(mut v, look, look.page, "clear", i18n.t(loc, .IssuesFilterClear), seven.Button { kind: .Ghost, size: .Small }, .Some(.Issues(.ClearFilters)))
+    }
+}
+
+priv fn App.filter_words(s: App, filter: IssueFilter) -> str {
+    if filter.values.len() > 2 {
+        let key: i18n.Key = match filter.prop { .Status => .IssuesFilterCountStatuses, .Priority => .IssuesFilterCountPriorities, .Assignee => .IssuesFilterCountPeople, .Labels => .IssuesFilterCountLabels, _ => .IssuesFilterCountProjects }
+        return i18n.fmt(s.locale, key, [("count", "${filter.values.len()}")])
+    }
+    std.text.join([s.lane_name(filter.prop, x) for x in filter.values], ", ")
+}
+
+/// What a row or a card says about an issue. Where the group says it already, it isn't said again.
+pub fn App.issue_face(s: App, issue: Issue, view: IssuesViewState) -> seven.IssueFace {
+    let look = s.look.own
+    let shows = view.shows
+    let face = seven.IssueFace { id: if shows.key { issue.key.clone() } else { "" }, title: issue.title.clone(), over: issue.status.is_over() }
+    face.id_room = s.issues.longest_key
+    if shows.status && !(view.group is .Status && view.board) { face.sign = .Some(sign_of(issue.status)) }
+    if shows.priority { face.level = .Some(level_of(issue.priority)) }
+    if shows.assignee {
+        let name = if issue.assignee_id.len() > 0 { s.person_name(issue.assignee_id) } else { "" }
+        face.owner = .Some(if name.len() > 0 { .Some(s.face(name)) } else { .None })
+        face.owner_name = name
+    }
+    if shows.labels { for id in issue.label_ids { if s.issues.label(id) is .Some(x) { face.labels.push(seven.LabelMark { name: x.name.clone(), color: seven.label_color(look, x.color) }) } } }
+    if shows.subs {
+        if issue.parent_id.len() > 0 && s.issues.issue(issue.parent_id) is .Some(parent) { face.parent = parent.title.clone() }
+        for x in s.issues.all { if x.parent_id == issue.id && x.archived_at == 0 && !(x.status is .Canceled) {
+            face.total += 1
+            if x.status is .Done { face.done += 1 }
+        } }
+    }
+    if shows.links {
+        face.branch = issue.branch.clone()
+        face.pull = pull_name(issue.pr_url)
+        face.thread = issue.linked_thread_id.len() > 0
+    }
+    if shows.project && view.scope.len() == 0 && !(view.group is .Project) && s.project_of(issue.project_id) is .Some((project, hue)) {
+        face.project = project.name.clone()
+        face.project_icon = project.sign()
+        face.hue = hue
+    }
+    if shows.date { face.date = when_came(issue.updated_at.to_i64(), s.now, s.inbox.zone) }
+    let clash = s.issues.overlaps(issue)
+    if clash.len() > 0 { face.clash = i18n.fmt(s.locale, .IssuesClashSameFiles, [("keys", std.text.join([x.0.clone() for x in clash], ", "))]) }
+    face
+}
+
+/// `#12` for the address of a pull request.
+pub fn pull_name(url: str) -> str {
+    if url.len() == 0 { return "" }
+    let parts = std.text.trim_end(url).split("/")
+    let last = parts[parts.len() - 1]
+    if (std.text.parse_u64(last) ?? 0) > 0 { "#${last}" } else { "PR" }
+}
+
+pub fn App.issue_stand(s: App, view: IssuesViewState, id: str, lane: str) -> seven.IssueStand {
+    seven.IssueStand { here: view.here == id && view.lane == lane, picked: has(view.picked, id), picking: view.picked.len() > 0, touched: s.issues.is_touched(id, s.now) }
+}
+
+/// What a press on a part of a row or a card does.
+pub fn part_act(part: seven.IssuePart, id: str) -> Msg {
+    .Issues(match part {
+        .Whole => .Open(id.clone())
+        .Box => .Check(id.clone())
+        .Key => .CopyKey(id.clone())
+        .Status => .About(id.clone(), .Set(.Status), .Row { id: id.clone(), part: "sign" })
+        .Priority => .About(id.clone(), .Set(.Priority), .Row { id: id.clone(), part: "level" })
+        .Owner => .About(id.clone(), .Set(.Assignee), .Row { id: id.clone(), part: "owner" })
+        .Labels => .About(id.clone(), .Set(.Labels), .Row { id: id.clone(), part: "labels" })
+        .Thread => .OpenThread(id.clone())
+        .More => .About(id.clone(), .About, .Row { id: id.clone(), part: "more" })
+    })
+}
+
+/// What the pointer does on a row or a card besides a plain press: it says where it is, picks with Shift or Command, and opens
+/// the menu with Control or the other button.
+pub fn issue_pointer(ev: ui.InputEvent, id: str, lane: str) -> ui.Reply<Msg> {
+    let (x, y) = (ev.rect.x + ev.x, ev.rect.y + ev.y)
+    match ev.kind {
+        .Move => .Send(.Issues(.Point { id: id.clone(), lane: lane.clone(), x, y }))
+        .Down { button, .. } => {
+            if button is .Right || is_macos() && ev.mods.ctrl { return .Send(.Issues(.About(id.clone(), .About, .Point { x, y }))) }
+            if ev.mods.shift { return .Send(.Issues(.CheckTo(id.clone()))) }
+            if ev.mods.cmd { return .Send(.Issues(.Check(id.clone()))) }
+            .Pass
+        }
+        .Wheel { dx, dy, .. } => wheel_across(dx, dy)
+        _ => .Pass
+    }
+}
+
+/// A wheel that turns sideways moves the board. Only the topmost place hears it, so cards ask for this as well.
+pub fn wheel_across(dx: f32, dy: f32) -> ui.Reply<Msg> { if dx.abs() > dy.abs() { .Send(.Issues(.Across(dx))) } else { .Pass } }
+
+/// The buttons for what is picked. They float over the end of the page.
+pub fn issues_bulk(mut v: ui.View<Msg>, s: App) {
+    if !s.sees_issues() || !(s.board.composer is .Closed) { return }
+    let look = s.look.own
+    let on = look.card
+    let picked = s.issue_view().picked
+    if picked.len() == 0 { return }
+    let area = s.page_area(v.vp())
+    let (x, width) = if s.board.area.w > 0.0 { (s.board.area.x, s.board.area.w) } else { (area.x, area.w) }
+    // Escape first closes what lies above it.
+    if !s.menu_open() { v.key(.Escape, ui.Mods {}, .Issues(.Uncheck)) }
+    let loc = s.locale
+    seven.bulk_bar(mut v, look, "issue-bulk", picked.len(), x, width, area.y + area.h - if s.notice.len() > 0 { 48.0 } else { 0.0 }) { v =>
+        for prop in PROPS {
+            let key = prop.key()
+            if prop is .Project && s.issue_view().scope.len() > 0 { continue }
+            seven.icon_button(mut v, look, on, key, "${prop.name(loc)}, ${prop.keys()}", prop_icon(prop), .Some(.Issues(.Menu(.Set(prop), .Bulk(key.clone())))))
+        }
+        seven.icon_button(mut v, look, on, "more", i18n.t(loc, .IssuesBulkMore), .More, .Some(.Issues(.Menu(.About, .Bulk("more")))))
+        seven.bulk_line(mut v, look, "line")
+        seven.icon_button(mut v, look, on, "close", i18n.t(loc, .IssuesBulkClear), .Close, .Some(.Issues(.Uncheck)))
+    }
+}
+
+// -- After a frame ----------------------------------------------------------------------------
+
+/// Looks where things came to lie, which the next drawing needs. True when it has to be drawn again.
+pub fn App.settle_issues(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    let moved = s.settle_menu(mut scene)
+    // Going elsewhere ends the writing, and shows the text as it reads.
+    if s.board.doc.writes {
+        if scene.focused() == s.issue_field(.Body) { s.board.doc.holds = true } else if s.board.doc.holds {
+            s.board.doc.writes = false
+            s.board.doc.holds = false
+            s.save_issue()
+            moved = true
+        }
+    }
+    if s.board.doc.shows {
+        s.board.doc.shows = false
+        let list = s.issue_page_id().child("body").child("scroll")
+        if scene.rect_of(list) is .Some(seen) && scene.rect_of(s.issue_words().child("say")) is .Some(box) && scroll_into(mut scene, list, seen, ui.Rect.new(box.x, box.y, box.w, box.h + 16.0), 0.0) { moved = true }
+    }
+    if moved { scene.invalidate() }
+    if !s.sees_issues() { return moved }
+    // The tab of a project opens in more than one way.
+    let scope = s.issue_scope()
+    if !(s.board.laid is .Some(laid) && laid == scope) {
+        s.lay_issues()
+        moved = true
+    }
+    if scene.rect_of(s.issues_root()) is .Some(area) && area != s.board.area {
+        s.board.area = area
+        moved = true
+    }
+    let more = s.labels_under(scene)
+    if more != s.board.more_labels {
+        s.board.more_labels = more
+        moved = true
+    }
+    if s.issue_view().board { if s.settle_board(mut scene) { moved = true } } else if s.settle_list(mut scene) { moved = true }
+    if moved { scene.invalidate() }
+    moved
+}
+
+/// The issue whose number of further labels the pointer is on.
+priv fn App.labels_under(s: App, scene: ui.Scene<Msg>) -> Option<(str, ui.Rect)> {
+    let view = s.issue_view()
+    if view.here.len() == 0 || s.menu_open() || s.board.drag is .Some(_) { return .None }
+    let row = s.issue_row_id(view.lane, view.here)
+    let labels = (if view.board { row.child("card") } else { row }).child("in").child("facts").child("labels")
+    let count = labels.child("others")
+    if scene.hovered() != count.child("press") { return .None }
+    .Some((view.here.clone(), scene.rect_of(count) ?? return .None))
+}
+
+/// The labels behind a "+2", under the number or over it.
+pub fn issue_labels(mut v: ui.View<Msg>, s: App) {
+    let .Some((id, at)) = s.board.more_labels else { return }
+    let .Some(issue) = s.issues.issue(id) else { return }
+    if !s.sees_issues() || s.menu_open() { return }
+    let marks = s.issue_face(issue, s.issue_view()).labels
+    let high = seven.label_list_height(marks.len())
+    let y = if at.y + at.h + 4.0 + high < s.free(v.vp()).h - 8.0 { at.y + at.h + 4.0 } else { at.y - 4.0 - high }
+    v.stack("issue-labels", ui.Box { pad: insets(at.x, y, 0.0, 0.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { v => seven.label_list(mut v, s.look.own, "list", marks) }
+    v.decorative()
+}
+
+priv fn App.settle_menu(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    if s.board.menu is .None { return false }
+    let moved = false
+    for id in s.menu_anchors() {
+        if scene.rect_of(id) is .Some(at) {
+            if at != s.board.near {
+                s.board.near = at
+                moved = true
+            }
+            break
+        }
+    }
+    if s.board.at_moved {
+        let list = seven.pick_list(ISSUE_MENU)
+        if scene.rect_of(list) is .Some(seen) && scene.rect_of(seven.pick_place(ISSUE_MENU, s.board.at)) is .Some(row) {
+            s.board.at_moved = false
+            if scroll_into(mut scene, list, seen, row, 0.0) { moved = true }
+        }
+    }
+    if moved { scene.invalidate() }
+    moved
+}
+
+/// Scrolls `list` as far as it takes to see `row`. `over` lies over its start.
+pub fn scroll_into(mut scene: ui.Scene<Msg>, list: ui.Id, seen: ui.Rect, row: ui.Rect, over: f32) -> bool {
+    let dy: f32 = if row.y < seen.y + over { row.y - seen.y - over } else if row.y + row.h > seen.y + seen.h { std.f32.min(row.y + row.h - seen.y - seen.h, row.y - seen.y - over) } else { 0.0 }
+    if dy.abs() < 0.5 { return false }
+    let _ = scene.eph.scroll_by(list, dy, scene.scroll_of(list) + dy, scene.now_ns)
+    scene.invalidate()
+    true
+}

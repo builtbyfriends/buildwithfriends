@@ -1,0 +1,573 @@
+namespace voice.dave
+
+/// Commits adding a new member (Human or explicitly attested Ai) to the MLS group.
+/// Uses TreeKEM copath resolution encryption (`O(log N)` encrypted path boxes) and
+/// delivers `tree` + `tree_hash` + LCA path secret in `Welcome`.
+pub fn Group.commit_add(
+    mut g: Group,
+    new_kp: KeyPackage,
+    commit_seed: [u8; 32],
+    new_committer_leaf_secret: [u8; 32],
+    now_ms: u64,
+    grace_window_ms: u64,
+) -> (Commit, Welcome) needs { Crypto } fails { DaveError } {
+    verify_key_package(new_kp)?
+
+    for m in g.members {
+        if m.identity.participant_id == new_kp.identity.participant_id
+            || m.identity.ssrc == new_kp.identity.ssrc
+            || m.identity.identity_pub == new_kp.identity.identity_pub
+        {
+            fail DaveError.MemberAlreadyExists
+        }
+    }
+
+    let new_epoch = g.epoch + 1u32
+    let new_leaf_index = match find_first_blank_leaf(g.tree) {
+        .Some(blank_leaf) => blank_leaf,
+        .None => g.next_leaf_index,
+    }
+    let next_leaf_cap = if new_leaf_index >= g.next_leaf_index {
+        new_leaf_index + 1u32
+    } else {
+        g.next_leaf_index
+    }
+    let committer_new_leaf_pub = Crypto.x25519_base(new_committer_leaf_secret)?
+
+    let next_members: Vec<GroupMember> = Vec.with_capacity<GroupMember>(g.members.len() + 1u64)
+    for m in g.members {
+        if m.leaf_index == g.local_leaf_index {
+            next_members.push(GroupMember {
+                leaf_index: m.leaf_index,
+                identity: clone_identity(m.identity),
+                leaf_pub: committer_new_leaf_pub,
+                joined_epoch: m.joined_epoch,
+                key_package_sig: m.key_package_sig,
+            })
+        } else {
+            next_members.push(clone_member(m))
+        }
+    }
+    let added_member = GroupMember {
+        leaf_index: new_leaf_index,
+        identity: clone_identity(new_kp.identity),
+        leaf_pub: new_kp.init_pub,
+        joined_epoch: new_epoch,
+        key_package_sig: new_kp.signature,
+    }
+    next_members.push(clone_member(added_member))
+
+    let next_tree = clone_tree(g.tree)
+    let needed_nodes = (2u32 * next_leaf_cap - 1u32).to_u64()
+    if next_tree.len() < needed_nodes {
+        next_tree.reserve(needed_nodes - next_tree.len())
+        while next_tree.len() < needed_nodes {
+            next_tree.push(TreeNode.Blank)
+        }
+    }
+
+    let n_leaves = tree_num_leaves(next_tree.len())
+    let committer_node = 2u32 * g.local_leaf_index
+    let new_leaf_node = 2u32 * new_leaf_index
+
+    next_tree[committer_node.to_u64()] = TreeNode.Leaf {
+        identity: clone_identity(g.local_identity),
+        leaf_pub: committer_new_leaf_pub,
+        joined_epoch: match next_tree[committer_node.to_u64()] {
+            .Leaf { joined_epoch, .. } => joined_epoch,
+            _ => 1u32,
+        },
+        key_package_sig: match next_tree[committer_node.to_u64()] {
+            .Leaf { key_package_sig, .. } => key_package_sig,
+            _ => [0u8; 64],
+        },
+    }
+    next_tree[new_leaf_node.to_u64()] = TreeNode.Leaf {
+        identity: clone_identity(new_kp.identity),
+        leaf_pub: new_kp.init_pub,
+        joined_epoch: new_epoch,
+        key_package_sig: new_kp.signature,
+    }
+
+    let c_path = direct_path(committer_node, n_leaves)
+    let j_path = direct_path(new_leaf_node, n_leaves)
+    let .Some(lca_node_index) = find_lca(c_path, j_path) else {
+        fail DaveError.DhFailed
+    }
+
+    // Add new_leaf_index to unmerged_leaves of any populated Parent strictly below LCA on joiner's path.
+    for jp in j_path {
+        if jp == lca_node_index {
+            break
+        }
+        let jp_u64 = jp.to_u64()
+        match next_tree[jp_u64] {
+            .Parent { node_pub, parent_hash, unmerged_leaves } => {
+                let next_ul = clone_u32_vec(unmerged_leaves)
+                if !contains_u32(next_ul, new_leaf_index) {
+                    next_ul.push(new_leaf_index)
+                }
+                next_tree[jp_u64] = TreeNode.Parent {
+                    node_pub,
+                    parent_hash,
+                    unmerged_leaves: move next_ul,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let path_res = build_direct_path_commit(
+        mut next_tree,
+        g.local_leaf_index,
+        new_committer_leaf_secret,
+        commit_seed,
+        new_epoch,
+        .Some(new_leaf_node),
+    )?
+
+    let lca_pos: Option<u64> = .None
+    for i in 0..c_path.len() {
+        if c_path[i] == lca_node_index {
+            lca_pos = .Some(i)
+        }
+    }
+    let .Some(lca_idx_in_path) = lca_pos else {
+        fail DaveError.DhFailed
+    }
+    let lca_path_secret = path_res.path_secrets_along_direct_path[lca_idx_in_path]
+
+    let next_tree_hash = compute_tree_hash(next_tree)
+    let next_roster_hash = compute_roster_hash(next_members)
+    let next_transcript = compute_transcript_hash(
+        g.transcript_hash,
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        committer_new_leaf_pub,
+        next_tree_hash,
+        next_roster_hash,
+    )
+
+    let commit_secret = derive_commit_secret(
+        path_res.root_path_secret,
+        new_epoch,
+        next_tree_hash,
+        next_roster_hash,
+    )?
+    let joiner_secret = Crypto.hkdf_extract(g.init_secret, commit_secret)
+    let derived = derive_epoch_secrets(
+        joiner_secret,
+        new_epoch,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        next_members,
+        g.local_leaf_index,
+    )?
+
+    // Encrypt joiner_secret and lca_path_secret to the new member's X25519 init_pub for Welcome.
+    let welcome_aad = std.bytes.Bytes.with_capacity(112u64)
+    welcome_aad.push_str("bwf-dave-welcome-v2")
+    welcome_aad.push_u32_be(new_epoch)
+    welcome_aad.push_bytes(next_tree_hash)
+    welcome_aad.push_bytes(next_roster_hash)
+    let w_eph_sk = derive_sub_ephemeral(commit_seed, lca_node_index, new_leaf_node, "bwf-dave-welcome-eph-v2")
+    let (w_eph_pub, w_sealed) = hpke_seal_32(w_eph_sk, new_kp.init_pub, welcome_aad.view_of(), joiner_secret)?
+
+    let lca_eph_sk = derive_sub_ephemeral(commit_seed, lca_node_index, new_leaf_node, "bwf-dave-welcome-lca-v2")
+    let (lca_eph_pub, lca_sealed) = hpke_seal_32(lca_eph_sk, new_kp.init_pub, welcome_aad.view_of(), lca_path_secret)?
+
+    let c_tbs = commit_tbs(
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        committer_new_leaf_pub,
+        path_res.direct_path_pubs,
+        path_res.path_parent_hashes,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        path_res.boxes,
+    )
+    let commit_sig = Crypto.ed25519_sign(g.local_identity_secret, c_tbs)?
+
+    let w_tbs = welcome_tbs(
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        new_leaf_index,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        w_eph_pub,
+        w_sealed.ciphertext,
+        w_sealed.auth_tag,
+        lca_node_index,
+        lca_eph_pub,
+        lca_sealed.ciphertext,
+        lca_sealed.auth_tag,
+    )
+    let welcome_sig = Crypto.ed25519_sign(g.local_identity_secret, w_tbs)?
+
+    rotate_grace_window(mut g, now_ms, grace_window_ms)
+    upsert_node_secret(mut g.node_secrets, committer_node, new_committer_leaf_secret, committer_new_leaf_pub)
+    for ns in path_res.new_node_secrets {
+        upsert_node_secret(mut g.node_secrets, ns.node_index, ns.secret, ns.pub_key)
+    }
+
+    g.epoch = new_epoch
+    g.next_leaf_index = next_leaf_cap
+    g.local_leaf_secret = new_committer_leaf_secret
+    g.members = clone_members(next_members)
+    g.tree = clone_tree(next_tree)
+    g.tree_hash = next_tree_hash
+    g.roster_hash = next_roster_hash
+    g.transcript_hash = next_transcript
+    g.init_secret = derived.next_init_secret
+    g.epoch_secret = derived.epoch_secret
+    g.local_sender_slot = derived.local_sender_slot
+    g.current_senders = derived.sender_slots
+
+    let commit = Commit {
+        group_id: g.group_id.clone(),
+        epoch: new_epoch,
+        committer_leaf_index: g.local_leaf_index,
+        committer_new_leaf_pub,
+        action: CommitAction.Add {
+            member: added_member,
+            key_package: KeyPackage {
+                protocol_version: new_kp.protocol_version,
+                identity: clone_identity(new_kp.identity),
+                init_pub: new_kp.init_pub,
+                signature: new_kp.signature,
+            },
+        },
+        direct_path_pubs: move path_res.direct_path_pubs,
+        path_parent_hashes: move path_res.path_parent_hashes,
+        encrypted_path_secrets: move path_res.boxes,
+        tree_hash: next_tree_hash,
+        roster_hash: next_roster_hash,
+        transcript_hash: next_transcript,
+        signature: commit_sig,
+    }
+    let welcome = Welcome {
+        group_id: g.group_id.clone(),
+        epoch: new_epoch,
+        committer_leaf_index: g.local_leaf_index,
+        recipient_leaf_index: new_leaf_index,
+        members: next_members,
+        tree: next_tree,
+        tree_hash: next_tree_hash,
+        roster_hash: next_roster_hash,
+        transcript_hash: next_transcript,
+        ephemeral_pub: w_eph_pub,
+        encrypted_joiner_secret: move w_sealed.ciphertext,
+        auth_tag: w_sealed.auth_tag,
+        lca_node_index,
+        lca_ephemeral_pub: lca_eph_pub,
+        encrypted_lca_path_secret: move lca_sealed.ciphertext,
+        lca_auth_tag: lca_sealed.auth_tag,
+        signature: welcome_sig,
+    }
+    (move commit, move welcome)
+}
+
+/// Commits removing `target_participant_id` from the MLS group.
+/// Blanks the removed leaf and its direct path, updates the committer's direct path,
+/// and encrypts path secrets strictly to copath resolution nodes (Post-Compromise Security).
+pub fn Group.commit_remove(
+    mut g: Group,
+    target_participant_id: str,
+    commit_seed: [u8; 32],
+    new_committer_leaf_secret: [u8; 32],
+    now_ms: u64,
+    grace_window_ms: u64,
+) -> Commit needs { Crypto } fails { DaveError } {
+    let target_leaf: Option<u32> = .None
+    for m in g.members {
+        if m.identity.participant_id == target_participant_id {
+            target_leaf = .Some(m.leaf_index)
+        }
+    }
+    let .Some(removed_leaf_index) = target_leaf else {
+        fail DaveError.MemberNotFound
+    }
+    if removed_leaf_index == g.local_leaf_index {
+        fail DaveError.RosterMismatch
+    }
+
+    let new_epoch = g.epoch + 1u32
+    let committer_new_leaf_pub = Crypto.x25519_base(new_committer_leaf_secret)?
+
+    let next_members: Vec<GroupMember> = Vec.with_capacity<GroupMember>(g.members.len())
+    for m in g.members {
+        if m.leaf_index == removed_leaf_index {
+            // Excluded for Post-Compromise Security
+        } else if m.leaf_index == g.local_leaf_index {
+            next_members.push(GroupMember {
+                leaf_index: m.leaf_index,
+                identity: clone_identity(m.identity),
+                leaf_pub: committer_new_leaf_pub,
+                joined_epoch: m.joined_epoch,
+                key_package_sig: m.key_package_sig,
+            })
+        } else {
+            next_members.push(clone_member(m))
+        }
+    }
+
+    let next_tree = clone_tree(g.tree)
+    let n_leaves = tree_num_leaves(next_tree.len())
+    let removed_node = 2u32 * removed_leaf_index
+    let committer_node = 2u32 * g.local_leaf_index
+
+    next_tree[removed_node.to_u64()] = TreeNode.Blank
+    for rp in direct_path(removed_node, n_leaves) {
+        next_tree[rp.to_u64()] = TreeNode.Blank
+    }
+    for i in 0..next_tree.len() {
+        match next_tree[i] {
+            .Parent { node_pub, parent_hash, unmerged_leaves } => {
+                if contains_u32(unmerged_leaves, removed_leaf_index) {
+                    next_tree[i] = TreeNode.Parent {
+                        node_pub,
+                        parent_hash,
+                        unmerged_leaves: remove_u32_from(unmerged_leaves, removed_leaf_index),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    next_tree[committer_node.to_u64()] = TreeNode.Leaf {
+        identity: clone_identity(g.local_identity),
+        leaf_pub: committer_new_leaf_pub,
+        joined_epoch: match next_tree[committer_node.to_u64()] {
+            .Leaf { joined_epoch, .. } => joined_epoch,
+            _ => 1u32,
+        },
+        key_package_sig: match next_tree[committer_node.to_u64()] {
+            .Leaf { key_package_sig, .. } => key_package_sig,
+            _ => [0u8; 64],
+        },
+    }
+
+    let path_res = build_direct_path_commit(
+        mut next_tree,
+        g.local_leaf_index,
+        new_committer_leaf_secret,
+        commit_seed,
+        new_epoch,
+        .None,
+    )?
+
+    let next_tree_hash = compute_tree_hash(next_tree)
+    let next_roster_hash = compute_roster_hash(next_members)
+    let next_transcript = compute_transcript_hash(
+        g.transcript_hash,
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        committer_new_leaf_pub,
+        next_tree_hash,
+        next_roster_hash,
+    )
+
+    let commit_secret = derive_commit_secret(
+        path_res.root_path_secret,
+        new_epoch,
+        next_tree_hash,
+        next_roster_hash,
+    )?
+    let joiner_secret = Crypto.hkdf_extract(g.init_secret, commit_secret)
+    let derived = derive_epoch_secrets(
+        joiner_secret,
+        new_epoch,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        next_members,
+        g.local_leaf_index,
+    )?
+
+    let c_tbs = commit_tbs(
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        committer_new_leaf_pub,
+        path_res.direct_path_pubs,
+        path_res.path_parent_hashes,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        path_res.boxes,
+    )
+    let commit_sig = Crypto.ed25519_sign(g.local_identity_secret, c_tbs)?
+
+    rotate_grace_window(mut g, now_ms, grace_window_ms)
+    prune_blank_node_secrets(mut g.node_secrets, next_tree)
+    upsert_node_secret(mut g.node_secrets, committer_node, new_committer_leaf_secret, committer_new_leaf_pub)
+    for ns in path_res.new_node_secrets {
+        upsert_node_secret(mut g.node_secrets, ns.node_index, ns.secret, ns.pub_key)
+    }
+
+    g.epoch = new_epoch
+    g.local_leaf_secret = new_committer_leaf_secret
+    g.members = next_members
+    g.tree = next_tree
+    g.tree_hash = next_tree_hash
+    g.roster_hash = next_roster_hash
+    g.transcript_hash = next_transcript
+    g.init_secret = derived.next_init_secret
+    g.epoch_secret = derived.epoch_secret
+    g.local_sender_slot = derived.local_sender_slot
+    g.current_senders = derived.sender_slots
+
+    Commit {
+        group_id: g.group_id.clone(),
+        epoch: new_epoch,
+        committer_leaf_index: g.local_leaf_index,
+        committer_new_leaf_pub,
+        action: CommitAction.Remove {
+            participant_id: target_participant_id.clone(),
+            leaf_index: removed_leaf_index,
+        },
+        direct_path_pubs: move path_res.direct_path_pubs,
+        path_parent_hashes: move path_res.path_parent_hashes,
+        encrypted_path_secrets: move path_res.boxes,
+        tree_hash: next_tree_hash,
+        roster_hash: next_roster_hash,
+        transcript_hash: next_transcript,
+        signature: commit_sig,
+    }
+}
+
+/// Commits rotating the committer's own leaf keypair and TreeKEM direct path,
+/// refreshing every member's per-leaf sender key for Post-Compromise Security.
+pub fn Group.commit_update(
+    mut g: Group,
+    commit_seed: [u8; 32],
+    new_committer_leaf_secret: [u8; 32],
+    now_ms: u64,
+    grace_window_ms: u64,
+) -> Commit needs { Crypto } fails { DaveError } {
+    let new_epoch = g.epoch + 1u32
+    let committer_new_leaf_pub = Crypto.x25519_base(new_committer_leaf_secret)?
+
+    let next_members: Vec<GroupMember> = Vec.with_capacity<GroupMember>(g.members.len())
+    for m in g.members {
+        if m.leaf_index == g.local_leaf_index {
+            next_members.push(GroupMember {
+                leaf_index: m.leaf_index,
+                identity: clone_identity(m.identity),
+                leaf_pub: committer_new_leaf_pub,
+                joined_epoch: m.joined_epoch,
+                key_package_sig: m.key_package_sig,
+            })
+        } else {
+            next_members.push(clone_member(m))
+        }
+    }
+
+    let next_tree = clone_tree(g.tree)
+    let committer_node = 2u32 * g.local_leaf_index
+    next_tree[committer_node.to_u64()] = TreeNode.Leaf {
+        identity: clone_identity(g.local_identity),
+        leaf_pub: committer_new_leaf_pub,
+        joined_epoch: match next_tree[committer_node.to_u64()] {
+            .Leaf { joined_epoch, .. } => joined_epoch,
+            _ => 1u32,
+        },
+        key_package_sig: match next_tree[committer_node.to_u64()] {
+            .Leaf { key_package_sig, .. } => key_package_sig,
+            _ => [0u8; 64],
+        },
+    }
+
+    let path_res = build_direct_path_commit(
+        mut next_tree,
+        g.local_leaf_index,
+        new_committer_leaf_secret,
+        commit_seed,
+        new_epoch,
+        .None,
+    )?
+
+    let next_tree_hash = compute_tree_hash(next_tree)
+    let next_roster_hash = compute_roster_hash(next_members)
+    let next_transcript = compute_transcript_hash(
+        g.transcript_hash,
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        committer_new_leaf_pub,
+        next_tree_hash,
+        next_roster_hash,
+    )
+
+    let commit_secret = derive_commit_secret(
+        path_res.root_path_secret,
+        new_epoch,
+        next_tree_hash,
+        next_roster_hash,
+    )?
+    let joiner_secret = Crypto.hkdf_extract(g.init_secret, commit_secret)
+    let derived = derive_epoch_secrets(
+        joiner_secret,
+        new_epoch,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        next_members,
+        g.local_leaf_index,
+    )?
+
+    let c_tbs = commit_tbs(
+        g.group_id,
+        new_epoch,
+        g.local_leaf_index,
+        committer_new_leaf_pub,
+        path_res.direct_path_pubs,
+        path_res.path_parent_hashes,
+        next_tree_hash,
+        next_roster_hash,
+        next_transcript,
+        path_res.boxes,
+    )
+    let commit_sig = Crypto.ed25519_sign(g.local_identity_secret, c_tbs)?
+
+    rotate_grace_window(mut g, now_ms, grace_window_ms)
+    upsert_node_secret(mut g.node_secrets, committer_node, new_committer_leaf_secret, committer_new_leaf_pub)
+    for ns in path_res.new_node_secrets {
+        upsert_node_secret(mut g.node_secrets, ns.node_index, ns.secret, ns.pub_key)
+    }
+
+    g.epoch = new_epoch
+    g.local_leaf_secret = new_committer_leaf_secret
+    g.members = next_members
+    g.tree = next_tree
+    g.tree_hash = next_tree_hash
+    g.roster_hash = next_roster_hash
+    g.transcript_hash = next_transcript
+    g.init_secret = derived.next_init_secret
+    g.epoch_secret = derived.epoch_secret
+    g.local_sender_slot = derived.local_sender_slot
+    g.current_senders = derived.sender_slots
+
+    Commit {
+        group_id: g.group_id.clone(),
+        epoch: new_epoch,
+        committer_leaf_index: g.local_leaf_index,
+        committer_new_leaf_pub,
+        action: CommitAction.Update,
+        direct_path_pubs: move path_res.direct_path_pubs,
+        path_parent_hashes: move path_res.path_parent_hashes,
+        encrypted_path_secrets: move path_res.boxes,
+        tree_hash: next_tree_hash,
+        roster_hash: next_roster_hash,
+        transcript_hash: next_transcript,
+        signature: commit_sig,
+    }
+}

@@ -1,0 +1,459 @@
+/// Security regression tests for disci red-team findings.
+namespace disci
+
+test "sanitize_path_part rejects dot and dotdot" {
+    let dotdot = sanitize_path_part("..")
+    assert dotdot != ".."
+    assert !std.text.contains(dotdot, "..")
+    let dot = sanitize_path_part(".")
+    assert dot != "."
+    let hidden = sanitize_path_part("..foo")
+    assert !std.text.contains(hidden, "..")
+    assert sanitize_path_part("build-macos.arm64") == "build-macos.arm64"
+}
+
+test "expand_matrix caps combinatorial explosion at 256" {
+    let mat = MatrixDef {
+        axes: [
+            MatrixAxis { name: "a", values: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"] }
+            MatrixAxis { name: "b", values: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"] }
+            MatrixAxis { name: "c", values: ["1", "2", "3", "4"] }
+        ]
+        include: []
+        exclude: []
+        fail_fast: true
+    }
+    let rows = expand_matrix(mat)
+    assert rows.len() <= 256
+    assert rows.len() == 256
+}
+
+test "resolve_dir blocks absolute paths and parent traversal" {
+    provide { std.sys.Host } {
+    let base = "/tmp/disci-ws"
+    let canon_base = std.sys.Fs.resolve(base)?
+    let abs = resolve_dir(base, "/etc/passwd")
+    assert abs != "/etc/passwd"
+    assert abs == base
+    let esc = resolve_dir(base, "../../etc/passwd")
+    assert !std.text.contains(esc, "..")
+    assert esc.starts_with(base)
+    assert (try resolve_dir_checked(base, "/etc/passwd")).is_err()
+    assert (try resolve_dir_checked(base, "sub/../../etc/passwd")).is_err()
+    assert (try resolve_dir_checked(base, "sub/dir")) == .Ok("$canon_base/sub/dir")
+    }
+}
+
+test "parse_key_val_lines validates env keys and supports heredoc multiline" {
+    let out: Vec<KeyVal> = []
+    let raw = "GOOD_VAR=hello\nLD_PRELOAD=/tmp/evil.so\nDYLD_INSERT_LIBRARIES=/tmp/evil.dylib\nBASH_ENV=/tmp/evil.sh\nBAD;KEY=1\nMULTI<<EOF\nline1\nline2\nEOF\n"
+    parse_key_val_lines(raw, mut out)
+    assert (kv_get(out, "GOOD_VAR") ?? "") == "hello"
+    assert (kv_get(out, "LD_PRELOAD") ?? "").is_empty()
+    assert (kv_get(out, "DYLD_INSERT_LIBRARIES") ?? "").is_empty()
+    assert (kv_get(out, "BASH_ENV") ?? "").is_empty()
+    assert (kv_get(out, "BAD;KEY") ?? "").is_empty()
+    assert (kv_get(out, "MULTI") ?? "") == "line1\nline2"
+}
+
+test "store_create_run does not mark first run in concurrency group as busy" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("disci-sec-group-")?
+    defer { let _ = (move tmp).close() ?? () }
+    init_store(tmp.path())?
+
+    let pj = PlannedJob {
+        id: "build"
+        job_key: "build"
+        name: "build"
+        runs_on: ["macos-latest"]
+        needs: []
+        cond: ""
+        shell: ""
+        working_directory: ""
+        env: []
+        outputs_def: []
+        matrix: []
+        steps: []
+    }
+    let req = CreateRunReq {
+        workflow_name: "ci"
+        workflow_file: "ci.yml"
+        repo: "https://example.com/repo.git"
+        sha: "deadbeef"
+        branch: "main"
+        bundle_id: ""
+        concurrency_group: "deploy-main"
+        cancel_in_progress: false
+        triggered_by: "test"
+        local_worker_id: "local-1"
+        local_worker_name: "mac"
+        local_job_ids: ["build"]
+        jobs: [pj]
+    }
+    let jobs = store_create_run(tmp.path(), "run-1", req)?
+    assert jobs.len() == 1
+    // First run in the group must NOT be blocked by itself!
+    assert jobs[0].status == "running"
+
+    // Wrong worker cannot update a claimed job.
+    let bad_upd = UpdateJobReq { status: "success", worker_id: "evil-worker", worker_name: "evil", exit_code: 0, outputs: [] }
+    assert (try store_update_job(tmp.path(), jobs[0].id, bad_upd)).is_err()
+
+    // Artifact recording is write-once.
+    let jid = jobs[0].id.clone()
+    store_record_artifact(tmp.path(), ArtifactInsert { run_id: "run-1", job_id: jid.clone(), name: "app.tar.gz", size_bytes: 12 })?
+    assert (try store_record_artifact(tmp.path(), ArtifactInsert { run_id: "run-1", job_id: jid.clone(), name: "app.tar.gz", size_bytes: 99 })).is_err()
+
+    // Invalid bundle_id with path traversal is rejected.
+    let bad_req = req.clone()
+    bad_req.bundle_id = "../evil"
+    assert (try store_create_run(tmp.path(), "run-2", bad_req)).is_err()
+    }
+}
+
+test "glob handles adversarial wildcard patterns quickly" {
+    // Pattern with many wildcards that fails at the very end.
+    let p = "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"
+    let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !disci.wire.glob(p, s)
+    assert disci.wire.glob("services/**/index.ts", "services/a/b/c/index.ts")
+    assert disci.wire.glob("**/index.ts", "index.ts")
+    assert !disci.wire.glob("services/*.ts", "services/a/index.ts")
+}
+
+test "hub auth fails closed, uses constant-time compare, and scopes worker token" {
+    let open_cfg = HubConfig {
+        port: 7700
+        bind_host: "0.0.0.0"
+        allow_insecure_loopback: false
+        data_dir: "/tmp"
+        token: ""
+        worker_token: ""
+        webhook_secret: ""
+        public_url: ""
+        ket_hub_url: ""
+        ket_hub_token: ""
+    }
+    // Fail closed when token is empty on 0.0.0.0.
+    assert !verify_bearer_token(open_cfg, .None, false)
+    assert !verify_bearer_token(open_cfg, .Some("anything"), true)
+
+    // Loopback with explicit opt-in allows unauth local dev.
+    let local_cfg = open_cfg.clone()
+    local_cfg.bind_host = "127.0.0.1"
+    local_cfg.allow_insecure_loopback = true
+    assert verify_bearer_token(local_cfg, .None, false)
+
+    // Scoped worker token works on worker routes but NOT admin routes.
+    let scoped = open_cfg.clone()
+    scoped.token = "admin-secret-123"
+    scoped.worker_token = "worker-secret-456"
+    assert verify_bearer_token(scoped, .Some("admin-secret-123"), false)
+    assert verify_bearer_token(scoped, .Some("admin-secret-123"), true)
+    assert !verify_bearer_token(scoped, .Some("worker-secret-456"), false)
+    assert verify_bearer_token(scoped, .Some("worker-secret-456"), true)
+    assert !verify_bearer_token(scoped, .Some("wrong-token"), true)
+}
+
+test "github webhook HMAC verification and public_url validation" {
+    let secret = "whsec_test_secret"
+    let body = std.bytes.of_str("{\"event\":\"push\"}")
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), body.view_of())
+    let sig = "sha256=${std.enc.hex_32(mac)}"
+    assert verify_github_hmac(secret, .Some(sig.clone()), body.view_of())
+    assert !verify_github_hmac(secret, .Some("sha256=0000000000000000000000000000000000000000000000000000000000000000"), body.view_of())
+    assert !verify_github_hmac(secret, .None, body.view_of())
+    assert !verify_github_hmac("", .Some(sig), body.view_of())
+
+    assert is_valid_public_url("")
+    assert is_valid_public_url("https://ci.example.com")
+    assert is_valid_public_url("http://127.0.0.1:7700")
+    assert !is_valid_public_url("https://ci.example.com'; rm -rf / #")
+    assert !is_valid_public_url("https://ci.example.com\nwhoami")
+    assert !is_valid_public_url("file:///etc/passwd")
+}
+
+test "install.blood validates control chars and escapes XML, PowerShell, and systemd" {
+    assert (try validate_service_spec(ServiceSpec { exe: "/usr/bin/disci", hub_url: "https://ci.example.com", token: "tok123", label_csv: "gpu", work_root: "/tmp/w" })).is_ok()
+    assert (try validate_service_spec(ServiceSpec { exe: "/usr/bin/disci", hub_url: "https://ci.example.com", token: "tok\nExecStart=/bin/sh", label_csv: "gpu", work_root: "/tmp/w" })).is_err()
+    assert (try validate_service_spec(ServiceSpec { exe: "/usr/bin/disci", hub_url: "file:///etc/passwd", token: "tok", label_csv: "gpu", work_root: "/tmp/w" })).is_err()
+
+    assert escape_xml("<a&b\"'c>") == "&lt;a&amp;b&quot;&apos;c&gt;"
+    assert escape_systemd_arg("a\"b\\c%d") == "\"a\\\"b\\\\c%%d\""
+}
+
+test "git repo allowlist, sha/ref validation, and tar entry checks" {
+    assert (try validate_git_repo_url("https://github.com/org/repo.git")).is_ok()
+    assert (try validate_git_repo_url("git@github.com:org/repo.git")).is_ok()
+    assert (try validate_git_repo_url("file:///etc/passwd")).is_err()
+    assert (try validate_git_repo_url("--upload-pack=sh")).is_err()
+    assert is_valid_git_sha("44089630a")
+    assert !is_valid_git_sha("--force")
+    assert is_valid_git_ref("main")
+    assert !is_valid_git_ref("-evil")
+    assert !is_valid_git_ref("a..b")
+
+    assert is_safe_tar_entry("src/main.blood")
+    assert !is_safe_tar_entry("/etc/passwd")
+    assert !is_safe_tar_entry("../escape")
+    assert !is_safe_tar_entry("a/../../escape")
+}
+
+test "r2: verify_tar_safe rejects symlink with arrow in name and all symlinks" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("disci-r2-tar-")?
+    defer { let _ = (move tmp).close() ?? () }
+    let src = std.path.join(tmp.path(), "src")
+    std.sys.Fs.make_dir_all(src)?
+    let arrow_link = std.path.join(src, "evil -> safe")
+    std.sys.Fs.symlink("/etc/passwd", arrow_link)?
+    let tar_path = std.path.join(tmp.path(), "evil.tar.gz")
+    let cmd = std.sys.command("tar")
+    for a in ["-czf", tar_path.clone(), "-C", src.clone(), "evil -> safe"] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+    assert (try verify_tar_safe(tar_path)).is_err()
+
+    // Valid tar.gz with regular file + subdir must still pass.
+    let good_dir = std.path.join(tmp.path(), "good")
+    std.sys.Fs.make_dir_all(std.path.join(good_dir, "sub"))?
+    std.sys.write_text(std.path.join(good_dir, "sub/hello.txt"), "hello world\n")?
+    let good_tar = std.path.join(tmp.path(), "good.tar.gz")
+    let gcmd = std.sys.command("tar")
+    for a in ["-czf", good_tar.clone(), "-C", good_dir.clone(), "."] { std.sys.arg(mut gcmd, a) }
+    let _ = std.sys.Process.run(gcmd)?
+    verify_tar_safe(good_tar)?
+    }
+}
+
+test "r2: resolve_dir_checked rejects real symlink escape" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("disci-r2-sym-")?
+    defer { let _ = (move tmp).close() ?? () }
+    let ws = std.path.join(tmp.path(), "ws")
+    let outside = std.path.join(tmp.path(), "outside")
+    std.sys.Fs.make_dir_all(ws)?
+    std.sys.Fs.make_dir_all(outside)?
+    std.sys.Fs.symlink(outside, std.path.join(ws, "escape"))?
+    assert (try resolve_dir_checked(ws, "escape")).is_err()
+    assert (try resolve_dir_checked(ws, "escape/sub")).is_err()
+    }
+}
+
+test "r2: curl_quote handles non-ASCII UTF-8 without slicing mid-codepoint" {
+    let q = curl_quote("hello — ✓ world")
+    assert q == "\"hello — ✓ world\""
+}
+
+test "r2: store_update_job rejects queued and terminal jobs and store_append_log rejects non-running" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("disci-r2-jobstate-")?
+    defer { let _ = (move tmp).close() ?? () }
+    init_store(tmp.path())?
+
+    let pj1 = PlannedJob {
+        id: "queued_job"
+        job_key: "queued_job"
+        name: "queued_job"
+        runs_on: ["linux"]
+        needs: []
+        cond: ""
+        shell: ""
+        working_directory: ""
+        env: []
+        outputs_def: []
+        matrix: []
+        steps: []
+    }
+    let pj2 = PlannedJob {
+        id: "running_job"
+        job_key: "running_job"
+        name: "running_job"
+        runs_on: ["macos"]
+        needs: []
+        cond: ""
+        shell: ""
+        working_directory: ""
+        env: []
+        outputs_def: []
+        matrix: []
+        steps: []
+    }
+    let req = CreateRunReq {
+        workflow_name: "ci"
+        workflow_file: "ci.yml"
+        repo: "https://example.com/repo.git"
+        sha: "deadbeef"
+        branch: "main"
+        bundle_id: ""
+        concurrency_group: ""
+        cancel_in_progress: false
+        triggered_by: "test"
+        local_worker_id: "w-1"
+        local_worker_name: "mac"
+        local_job_ids: ["running_job"]
+        jobs: [pj1, pj2]
+    }
+    let jobs = store_create_run(tmp.path(), "run-r2-1", req)?
+    let qid = jobs[0].id.clone()
+    let rid = jobs[1].id.clone()
+
+    // Cannot update a queued (unclaimed) job.
+    let fake_upd = UpdateJobReq { status: "success", worker_id: "w-evil", worker_name: "evil", exit_code: 0, outputs: [] }
+    assert (try store_update_job(tmp.path(), qid, fake_upd)).is_err()
+
+    // Cannot append logs to a queued job.
+    assert (try store_append_log(tmp.path(), LogInsert { job_id: qid, worker_name: "evil", text: "hi" })).is_err()
+
+    // Owner can finish a running job once, but cannot overwrite terminal status.
+    let ok_upd = UpdateJobReq { status: "success", worker_id: "w-1", worker_name: "mac", exit_code: 0, outputs: [] }
+    let _ = store_update_job(tmp.path(), rid, ok_upd)?
+    let overwrite_upd = UpdateJobReq { status: "failure", worker_id: "w-1", worker_name: "mac", exit_code: 1, outputs: [] }
+    assert (try store_update_job(tmp.path(), rid, overwrite_upd)).is_err()
+
+    // Cannot append logs to a terminal job.
+    assert (try store_append_log(tmp.path(), LogInsert { job_id: rid, worker_name: "mac", text: "late" })).is_err()
+    }
+}
+
+test "r2: trigger filters reject empty branch or empty changed_paths" {
+    let wf_branch = WorkflowDef {
+        name: "branch-filter"
+        file: "ci.yml"
+        events: ["push"]
+        trigger_rules: [TriggerRule { event: "push", paths: [], paths_ignore: [], tags: [], branches: ["main"] }]
+        concurrency: ConcurrencyDef { group: "", cancel_in_progress: false }
+        env: []
+        default_shell: ""
+        default_working_directory: ""
+        jobs: []
+    }
+    assert !evaluate_trigger(wf_branch, "push", "", "", []).triggered
+
+    let wf_paths = WorkflowDef {
+        name: "paths-filter"
+        file: "ci.yml"
+        events: ["push"]
+        trigger_rules: [TriggerRule { event: "push", paths: ["src/**"], paths_ignore: [], tags: [], branches: [] }]
+        concurrency: ConcurrencyDef { group: "", cancel_in_progress: false }
+        env: []
+        default_shell: ""
+        default_working_directory: ""
+        jobs: []
+    }
+    assert !evaluate_trigger(wf_paths, "push", "main", "", []).triggered
+}
+
+test "r2: eval_atom handles deep negation iteratively" {
+    let bangs = ""
+    for _ in 0..4000 {
+        bangs.push("!")
+    }
+    let ctx = ExprContext {
+        env: []
+        matrix: []
+        secrets: []
+        needs_outputs: []
+        steps_outputs: []
+        github_sha: ""
+        github_ref: ""
+        github_repo: ""
+        github_actor: ""
+        runner_os: "macOS"
+        runner_arch: "ARM64"
+        job_failed: false
+    }
+    assert eval_condition("${bangs}true", ctx)
+    assert !eval_condition("!${bangs}true", ctx)
+}
+
+test "r2: is_safe_segment rejects quotes, spaces, and leading dots" {
+    assert is_safe_segment("run-123_abc.tar")
+    assert !is_safe_segment("foo\"bar")
+    assert !is_safe_segment(".hidden")
+    assert !is_safe_segment("a b")
+    assert !is_safe_segment("a$$b")
+}
+
+test "r2: install.blood escapes systemd dollar and rejects quotes and smart quotes" {
+    assert escape_systemd_arg("$$HOME") == "\"$$$$HOME\""
+    assert (try validate_service_spec(ServiceSpec { exe: "/usr/bin/disci", hub_url: "https://ci.example.com", token: "a‘b", label_csv: "gpu", work_root: "/tmp/w" })).is_err()
+    assert (try validate_service_spec(ServiceSpec { exe: "/usr/bin/disci", hub_url: "https://ci.example.com", token: "a’b", label_csv: "gpu", work_root: "/tmp/w" })).is_err()
+    assert (try validate_service_spec(ServiceSpec { exe: "/usr/bin/disci", hub_url: "https://ci.example.com", token: "tok", label_csv: "gpu", work_root: "/tmp/\"evil" })).is_err()
+}
+
+test "r2: repo_mirror_key avoids collisions, validate_curl_field rejects control chars, and artifact target is verified" {
+    let k1 = repo_mirror_key("https://example.com/a/b.git")
+    let k2 = repo_mirror_key("https://example.com/a_b.git")
+    assert k1.len() == 64
+    assert k1 != k2
+
+    assert (try validate_curl_field("url", "https://ci.example.com")).is_ok()
+    assert (try validate_curl_field("token", "tok\nheader = evil")).is_err()
+    assert (try validate_curl_field("method", "GET\r")).is_err()
+
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("disci-r2-art-")?
+    defer { let _ = (move tmp).close() ?? () }
+    init_store(tmp.path())?
+    assert (try store_verify_artifact_target(tmp.path(), "no-such-run", "")).is_err()
+    let pj = PlannedJob {
+        id: "build"
+        job_key: "build"
+        name: "build"
+        runs_on: ["macos"]
+        needs: []
+        cond: ""
+        shell: ""
+        working_directory: ""
+        env: []
+        outputs_def: []
+        matrix: []
+        steps: []
+    }
+    let jobs = store_create_run(tmp.path(), "run-art-1", CreateRunReq {
+        workflow_name: "ci"
+        workflow_file: "ci.yml"
+        repo: "https://example.com/repo.git"
+        sha: "deadbeef"
+        branch: "main"
+        bundle_id: ""
+        concurrency_group: ""
+        cancel_in_progress: false
+        triggered_by: "test"
+        local_worker_id: "w-1"
+        local_worker_name: "mac"
+        local_job_ids: ["build"]
+        jobs: [pj]
+    })?
+    store_verify_artifact_target(tmp.path(), "run-art-1", jobs[0].id)?
+    assert (try store_verify_artifact_target(tmp.path(), "run-art-1", "wrong-job")).is_err()
+    }
+}
+
+test "ket.* expressions and KET_ENV/KET_OUTPUT blocklist" {
+    let ctx = ExprContext {
+        env: []
+        matrix: []
+        secrets: []
+        needs_outputs: []
+        steps_outputs: []
+        github_sha: "abc1234567890"
+        github_ref: "refs/heads/main"
+        github_repo: "builtbyfriends/buildwithfriends"
+        github_actor: "ada"
+        runner_os: "macOS"
+        runner_arch: "ARM64"
+        job_failed: false
+    }
+    assert eval_expr("ket.sha", ctx) == "abc1234567890"
+    assert eval_expr("ket.ref", ctx) == "refs/heads/main"
+    assert eval_expr("ket.repository", ctx) == "builtbyfriends/buildwithfriends"
+    assert eval_expr("ket.actor", ctx) == "ada"
+    assert eval_condition("ket.ref == 'refs/heads/main'", ctx)
+    assert !is_valid_env_key("KET_ENV")
+    assert !is_valid_env_key("KET_OUTPUT")
+    assert !is_valid_env_key("ket_env")
+    assert !is_valid_env_key("ket_output")
+    assert is_valid_env_key("KET_SHA")
+}

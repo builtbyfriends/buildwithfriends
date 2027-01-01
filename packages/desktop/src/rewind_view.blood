@@ -1,0 +1,125 @@
+/// What Replay draws over the app: what moved in the frame that shows, or the whole window of a capture in lines.
+namespace desktop
+
+/// A canvas holds 256 lines, which are 60 outlines.
+priv const IN_CANVAS: u64 = 60
+/// More outlines of what moved would hide each other, and so would more names.
+priv const OUTLINED: u64 = 40
+priv const NAMED: u64 = 6
+/// How many frames before and after the path of a part shows.
+priv const PATH: u64 = 60
+priv const PAD: f32 = 16.0
+
+/// The app stays as it is below this, and can be used.
+pub fn replay_layer(mut v: ui.View<Msg>, s: App) {
+    if !s.shows_tool(.Replay) { return }
+    let room = s.free(v.vp())
+    if s.capture.stage is .Open { return captured(mut v, s, s.capture.view, room) }
+    if !(s.rewind.stage is .Open) { return }
+    v.stack("rewind", ui.Box.fill()) { v => moves_of(mut v, s, s.rewind, room, 1.0) }
+    v.decorative()
+}
+
+/// Where everything is that moved in the frame, with the names of the ones that moved the most.
+priv fn moves_of(mut v: ui.View<Msg>, s: App, r: Rewind, size: ui.Size, scale: f32) {
+    let look = s.look.own
+    let moves = r.moves_at(r.scrub.at)
+    let shown = std.num.min(moves.len(), OUTLINED)
+    v.canvas_static("moved", size) { c =>
+        // The first ones moved the most, so they lie on top.
+        for i in 0..shown {
+            let m = moves[shown - 1 - i]
+            let ink = ink_of(look, r, m)
+            if m.before is .Some(was) && m.after is .Some(_) { box_lines(mut c, was.small(size, scale), ink.with_alpha(0.45), 1.0) }
+            if m.last_place() is .Some(now) { box_lines(mut c, now.small(size, scale), ink, 1.5) }
+        }
+    }
+    v.decorative()
+    let taken: Vec<ui.Rect> = []
+    for i in 0..std.num.min(moves.len(), NAMED) { name(mut v, s, r, moves[i], size, scale, mut taken) }
+    if r.path && r.scrub.picked is .Some(part) { path(mut v, look, r, part, size, scale) }
+}
+
+/// A place in the drawing, without what lies outside of it.
+priv fn Shot.small(x: Shot, size: ui.Size, scale: f32) -> Shot {
+    let (left, top) = (std.f32.clamp(x.x * scale, 0.0, size.w), std.f32.clamp(x.y * scale, 0.0, size.h))
+    let (right, bottom) = (std.f32.clamp((x.x + x.w) * scale, 0.0, size.w), std.f32.clamp((x.y + x.h) * scale, 0.0, size.h))
+    Shot { x: left, y: top, w: right - left, h: bottom - top, alpha: x.alpha }
+}
+
+/// A capture has no words and no pictures, so its window is only drawn in lines, in the place of the app.
+priv fn captured(mut v: ui.View<Msg>, s: App, c: CaptureView, room: ui.Size) {
+    let look = s.look.own
+    let r = c.r
+    let taken = r.tape.taken[r.scrub.at]
+    let scale = std.f32.min(std.f32.min((room.w - 2.0 * PAD) / taken.w, (room.h - 2.0 * PAD) / taken.h), 1.0)
+    let size = ui.Size { w: taken.w * scale, h: taken.h * scale }
+    v.stack("rewind", ui.Box { w: .Fixed(room.w), h: .Fixed(room.h) }) { v =>
+        v.col("room", ui.Box { style: v.style(ui.Style { bg: .Some(look.base.fill), blocks_input: true }), w: .Fixed(room.w), h: .Fixed(room.h), align: .Center, justify: .Center }) { v =>
+            v.stack("window", ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill), border_w: 1.0, border: .Some(look.page.strong_line) }), w: .Fixed(size.w), h: .Fixed(size.h) }) { v =>
+                let shots = [x ?? Shot { x: 0.0, y: 0.0, w: 0.0, h: 0.0, alpha: 0.0 } for x in r.scrub.state if x is .Some(_)]
+                for from in 0..(shots.len() + IN_CANVAS - 1) / IN_CANVAS {
+                    v.stack_at("still", from, ui.Box.fill()) { v =>
+                        v.canvas_static("lines", size) { ctx => for x in shots[from * IN_CANVAS..std.num.min((from + 1) * IN_CANVAS, shots.len())] { box_lines(mut ctx, x.small(size, scale), look.page.third.with_alpha(0.25 + 0.4 * x.alpha), 0.5) } }
+                        v.decorative()
+                    }
+                }
+                moves_of(mut v, s, r, size, scale)
+                if r.scrub.picked is .Some(part) && r.scrub.state[part.to_u64()] is .Some(x) {
+                    v.canvas_static("picked", size) { ctx => box_lines(mut ctx, x.small(size, scale), look.tone(.Accent).mark, 2.0) }
+                    v.decorative()
+                }
+            }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Send(.Rewind(.At { x: e.x / scale, y: e.y / scale }))
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+priv fn box_lines(mut c: ui.canvas.Ctx, x: Shot, ink: ui.Color, width: f32) {
+    let stroke = ui.canvas.StrokeStyle { width, ink }
+    let (right, bottom) = (x.x + x.w, x.y + x.h)
+    c.line(ui.canvas.Pt.new(x.x, x.y), ui.canvas.Pt.new(right, x.y), stroke)
+    c.line(ui.canvas.Pt.new(right, x.y), ui.canvas.Pt.new(right, bottom), stroke)
+    c.line(ui.canvas.Pt.new(right, bottom), ui.canvas.Pt.new(x.x, bottom), stroke)
+    c.line(ui.canvas.Pt.new(x.x, bottom), ui.canvas.Pt.new(x.x, x.y), stroke)
+}
+
+priv fn ink_of(look: seven.Look, r: Rewind, m: Move) -> ui.Color { look.tone(if r.is_jump(r.scrub.at, m.part) { .Red } else { .Yellow }).mark }
+
+/// What a part did, above it or, at the top of the window, below its edge, and further down when another name is there.
+priv fn name(mut v: ui.View<Msg>, s: App, r: Rewind, m: Move, size: ui.Size, scale: f32, mut taken: Vec<ui.Rect>) {
+    let look = s.look.own
+    let .Some(place) = m.last_place() else { return }
+    let at = place.small(size, scale)
+    let y = if at.y >= 24.0 { at.y - 22.0 } else { at.y + 4.0 }
+    let text = r.move_text(m, s.locale)
+    let wide = v.measure_text(text, seven.Type.Meta.font()) + 14.0
+    let chip = ui.Rect.new(std.f32.clamp(at.x, 4.0, std.f32.max(size.w - wide - 4.0, 4.0)), y, wide, 22.0)
+    while taken.any({ x => meets(x, chip) }) { chip.y += 22.0 }
+    if chip.y > size.h - 24.0 { return }
+    taken.push(chip)
+    v.stack_at("name", m.part.to_u64(), ui.Box { pad: insets(chip.x, chip.y, 0.0, 0.0) }) { v =>
+        v.row("chip", ui.Box { style: v.style(ui.Style { bg: .Some(look.card.fill), border_w: 1.0, border: .Some(ink_of(look, r, m)), radius: 6.0 }), w: .Hug, h: .Fixed(20.0), align: .Center, pad: sides(6.0, 6.0) }) { v =>
+            seven.words(mut v, "text", text, .Meta, look.card.ink)
+        }
+    }
+    v.decorative()
+}
+
+/// Where the middle of a part went, a dot for each frame.
+priv fn path(mut v: ui.View<Msg>, look: seven.Look, r: Rewind, part: u32, size: ui.Size, scale: f32) {
+    let (from, to) = r.selected()
+    let (first, last) = if to > from { (std.num.max(from, r.scrub.at - std.num.min(PATH, r.scrub.at)), std.num.min(to, r.scrub.at + PATH)) } else { (r.scrub.at - std.num.min(PATH, r.scrub.at), std.num.min(r.scrub.at + PATH, r.tape.taken.len() - 1)) }
+    let dots = r.path(part, first, last)
+    v.canvas_static("path", size) { c =>
+        for (at, shot) in dots {
+            let ink = if r.is_jump(at, part) { look.tone(.Red).mark } else { look.page.ink }
+            let radius: f32 = if at == r.scrub.at { 4.0 } else { 2.0 }
+            c.arc(ui.canvas.Pt.new((shot.x + shot.w / 2.0) * scale, (shot.y + shot.h / 2.0) * scale), radius / 2.0, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: radius, ink })
+        }
+    }
+    v.decorative()
+}

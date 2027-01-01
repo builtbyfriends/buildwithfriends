@@ -1,0 +1,117 @@
+/// Unit tests for disci YAML workflow parsing, matrix/DAG planning, expressions, and OS/label routing.
+namespace disci
+
+test "parse and plan multi-OS matrix workflow" {
+    let yml = "
+name: Cross-Platform Build
+on: [push, workflow_dispatch]
+env:
+  APP_NAME: disci
+jobs:
+  build:
+    runs-on: $${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        profile: [release]
+        exclude:
+          - os: ubuntu-latest
+            profile: debug
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build binary
+        run: echo building $${{ env.APP_NAME }} on $${{ matrix.os }}
+  package:
+    needs: build
+    runs-on: macos-arm64
+    steps:
+      - name: Bundle
+        run: echo packaging
+"
+    let wf = parse_workflow("ci.yml", yml)?
+    assert wf.name == "Cross-Platform Build"
+    assert wf.jobs.len() == 2
+    let planned = plan_workflow(wf)
+    assert planned.len() == 4
+    assert planned[0].runs_on == ["windows-latest"]
+    assert planned[1].runs_on == ["macos-latest"]
+    assert planned[2].runs_on == ["ubuntu-latest"]
+    // `package` depends on all 3 expanded matrix build jobs.
+    assert planned[3].needs.len() == 3
+}
+
+test "OS and custom label routing picks the right machine" {
+    let win_labels = expand_worker_labels("windows", "x64", ["gpu"])
+    let mac_labels = expand_worker_labels("macos", "arm64", ["builder-1"])
+    let linux_labels = expand_worker_labels("linux", "x64", ["sandbox"])
+
+    // Windows job picks Windows PC, not Mac or Linux.
+    assert labels_match(["windows-latest"], win_labels)
+    assert !labels_match(["windows-latest"], mac_labels)
+    assert !labels_match(["windows-latest"], linux_labels)
+
+    // Mac build picks Mac, not Windows or Linux.
+    assert labels_match(["macos-latest"], mac_labels)
+    assert labels_match(["macos-arm64"], mac_labels)
+    assert !labels_match(["macos-latest"], win_labels)
+    assert !labels_match(["macos-latest"], linux_labels)
+
+    // Linux sandbox matches ubuntu-latest + custom label.
+    assert labels_match(["ubuntu-latest"], linux_labels)
+    assert labels_match(["self-hosted", "linux", "sandbox"], linux_labels)
+    assert !labels_match(["windows", "gpu"], mac_labels)
+    assert labels_match(["windows", "gpu"], win_labels)
+}
+
+test "expressions and step conditions" {
+    let ctx = empty_expr_context()
+    kv_set(mut ctx.env, "MODE", "prod")
+    kv_set(mut ctx.matrix, "os", "windows-latest")
+    ctx.runner_os = "Windows"
+    ctx.job_failed = false
+
+    assert eval_template("os=$${{ matrix.os }} mode=$${{ env.MODE }}", ctx) == "os=windows-latest mode=prod"
+    assert eval_condition("success()", ctx)
+    assert !eval_condition("failure()", ctx)
+    assert eval_condition("always()", ctx)
+    assert eval_condition("$${{ runner.os == 'Windows' && env.MODE == 'prod' }}", ctx)
+    assert !eval_condition("$${{ runner.os == 'macOS' }}", ctx)
+
+    ctx.job_failed = true
+    assert !eval_condition("", ctx)
+    assert eval_condition("failure()", ctx)
+    assert eval_condition("always()", ctx)
+}
+
+test "trigger path filtering and concurrency parsing" {
+    let yml = "
+name: Deploy Services
+on:
+  push:
+    branches: [main]
+    paths:
+      - services/**
+      - '!services/qa-mailbox/**'
+concurrency:
+  group: deploy-services
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deploy
+"
+    let wf = parse_workflow("deploy-services.yml", yml)?
+    assert wf.concurrency.group == "deploy-services"
+    assert wf.concurrency.cancel_in_progress
+
+    let hit = evaluate_trigger(wf, "push", "main", "", ["services/api/src/index.ts"])
+    assert hit.triggered
+    assert hit.matched.len() == 1
+
+    let ignored = evaluate_trigger(wf, "push", "main", "", ["services/qa-mailbox/src/index.ts"])
+    assert !ignored.triggered
+
+    let miss = evaluate_trigger(wf, "push", "main", "", ["packages/desktop/src/main.blood"])
+    assert !miss.triggered
+}

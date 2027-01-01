@@ -1,0 +1,61 @@
+/// `app --check-storage`: does with a new database what the app does with its own, and says what doesn't work.
+/// The compiler can't see an SQL statement that the database refuses, and such an app opens no space.
+namespace desktop
+
+priv const CHECK_SCOPE: desktop.replica.Scope = desktop.replica.Scope { origin: "check", user: "usr_check", tenant: "ten_check", resource: "chn_check", query: "" }
+priv const CHECK_EPOCH: str = "00000000000000000000000000000000"
+
+/// 0 when everything works. The name of the step that fails goes to standard error.
+fn storage_check() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let name = std.sys.Random.bytes(8) ?? {
+        std.sys.Stdio.eprintln("storage: no random name for the database")
+        return 1
+    }
+    let path = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/bwf-storage-${std.text.to_hex(name)}.sqlite"
+    defer { for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("${path}${end}") } }
+    // The second time finds the tables of the first, as every start after the first does.
+    for turn in ["a new database", "the same database again"] {
+        let step = "open"
+        try {
+            let db = bsqlite.Database.open_rw(path)?
+            defer { bsqlite.Database.close(move db) }
+            step = "make the tables"
+            desktop.replica.setup(mut db)?
+            step = "keep messages"
+            let pic = desktop.replica.Attachment { id: "att_1", name: "photo.png", mimeType: "image/png", size: 42, kind: "image", url: "/social/media/att_1", width: 100, height: 100 }
+            let hello = desktop.replica.Message { id: "msg_1", channelID: CHECK_SCOPE.resource, tenantID: CHECK_SCOPE.tenant, createdAt: 1, author: desktop.replica.Author { userID: "usr_check", name: "Robin" }, body: "Buy flowers", attachments: [pic] }
+            let batch = desktop.replica.Batch { kind: "snapshot", epoch: CHECK_EPOCH, head: 1, userID: CHECK_SCOPE.user, tenantID: CHECK_SCOPE.tenant, channelID: CHECK_SCOPE.resource, messages: [hello.clone()] }
+            if desktop.replica.apply_chat_batch(mut db, CHECK_SCOPE, batch)? is .None { return storage_fails(turn, step, "refused") }
+            desktop.replica.commit(mut db, CHECK_SCOPE, desktop.replica.Window { position: "1", data: "{}" })?
+            step = "read messages"
+            let loaded = desktop.replica.load_chat(mut db, CHECK_SCOPE)?.0
+            if loaded.len() != 1 { return storage_fails(turn, step, "the message is not there") }
+            if loaded[0].attachments.len() != 1 || loaded[0].attachments[0].id != "att_1" { return storage_fails(turn, step, "the attachment was dropped") }
+            let tail = desktop.replica.load_chat_tail(mut db, CHECK_SCOPE, 10)?.0
+            if tail.len() != 1 { return storage_fails(turn, step, "the message is not in the newest ones") }
+            if tail[0].attachments.len() != 1 || tail[0].attachments[0].id != "att_1" { return storage_fails(turn, step, "the attachment was dropped from tail") }
+            step = "search messages"
+            for wanted in ["flow", "robin", "y f"] {
+                if desktop.replica.search_messages(mut db, desktop.replica.AccountScope { origin: CHECK_SCOPE.origin, user: CHECK_SCOPE.user, tenant: CHECK_SCOPE.tenant }, wanted, 10)?.len() != 1 { return storage_fails(turn, step, "nothing for “${wanted}”") }
+            }
+            step = "change a message"
+            let edited = hello.clone()
+            edited.body = "Buy bread"
+            desktop.replica.update_message(mut db, CHECK_SCOPE, edited)?
+            desktop.replica.apply_reaction(mut db, CHECK_SCOPE, "msg_1", "👍", "usr_check", true)?
+            if desktop.replica.search_messages(mut db, desktop.replica.AccountScope { origin: CHECK_SCOPE.origin, user: CHECK_SCOPE.user, tenant: CHECK_SCOPE.tenant }, "flowers", 10)?.len() != 0 { return storage_fails(turn, step, "search still has the old words") }
+            step = "delete"
+            desktop.replica.delete_message(mut db, CHECK_SCOPE, "msg_1")?
+            desktop.replica.retain(mut db, CHECK_SCOPE.origin, CHECK_SCOPE.user, CHECK_SCOPE.tenant, [])?
+            desktop.replica.forget(mut db, desktop.replica.ForgetScope { origin: CHECK_SCOPE.origin, user: CHECK_SCOPE.user })?
+        } catch {
+            error => return storage_fails(turn, step, "${error}")
+        }
+    }
+    0
+}
+
+priv fn storage_fails(turn: str, step: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("storage: can’t ${step} in ${turn}: ${why}")
+    1
+}

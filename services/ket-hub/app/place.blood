@@ -1,0 +1,43 @@
+/// Where in the hub someone is, and its address.
+namespace ket_hub.app
+
+@derive(Copy, Eq, Show)
+pub enum Page { Runs, Changes, Files, Agents, Lost }
+
+@derive(Eq)
+pub struct Place {
+    pub page: Page
+    /// The open run, change or repo.
+    pub id: str
+    /// The open file.
+    pub path: str
+}
+
+impl web.Route for Place {
+    fn parse(address: str) -> Option<Self> { .Some(Place.read(address)) }
+    fn href(p: Self) -> str { p.address() }
+}
+
+pub fn Place.of(page: Page, id: str) -> Place { Place { page, id: id.clone(), path: "" } }
+
+pub fn Place.read(address: str) -> Place {
+    let (path, query) = match try std.text.split_once(address, "?") {
+        .Ok(parts) => (parts.before.clone(), parts.after.clone())
+        .Err(_) => (address.clone(), "")
+    }
+    let parts = [web.percent_decode(part, false) for part in std.text.split(path, "/") if !part.is_empty()]
+    if parts.is_empty() { return Place.of(.Runs, "") }
+    let id = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let page: Page = match parts[0] { "runs" => .Runs, "changes" => .Changes, "code" => .Files, "agents" => .Agents, _ => .Lost }
+    Place { page, id, path: web.Form.from_urlencoded(query).get("path") ?? "" }
+}
+
+pub fn Place.address(p: Place) -> str {
+    let base = p.page.address()
+    let open = if p.id.is_empty() { base } else { "$base/${ket_hub.wire.percent_encode(p.id)}" }
+    if p.path.is_empty() { open } else { "$open?path=${ket_hub.wire.percent_encode(p.path)}" }
+}
+
+pub fn Page.address(p: Page) -> str { match p { .Runs | .Lost => "/runs", .Changes => "/changes", .Files => "/code", .Agents => "/agents" } }
+
+pub fn Page.name(p: Page) -> str { match p { .Runs => "Runs", .Changes => "Changes", .Files => "Files", .Agents => "Agents", .Lost => "Not found" } }

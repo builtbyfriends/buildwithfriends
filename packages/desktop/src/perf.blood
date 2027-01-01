@@ -1,0 +1,323 @@
+/// How long the frames of the app take and how much memory it uses, measured in the window's loop while the Performance tab shows.
+namespace desktop
+
+/// One picture at 60 a second.
+pub const FRAME_BUDGET: u64 = 16_666_667
+/// How far back the frames and their pace go.
+pub const FRAMES_KEPT: u64 = 30_000_000_000
+/// How often new figures show. Reading faster than that is hard.
+priv const REFRESH: u64 = 250_000_000
+/// How often it asks how much memory the app has, and how many of these answers it keeps.
+priv const SAMPLE: u64 = 1_000_000_000
+pub const SAMPLES_KEPT: u64 = 60
+/// Over how many of them it says how fast the memory grows, and how long that takes at first.
+priv const CLIMB_OVER: u64 = 15
+priv const CLIMB_AFTER: u64 = 5 * SAMPLE
+/// From here on the memory counts as growing: a quarter of a megabyte every second.
+pub const FAST_CLIMB: i64 = 262_144
+/// An event older than this has a clock of its own.
+priv const OLD_INPUT: u64 = 2_000_000_000
+/// A longer wait between two frames means that nothing moved.
+priv const LONG_WAIT: u64 = 60_000_000
+/// Fewer frames in a row, or none for this long, say nothing about a pace.
+priv const PACE_FRAMES: u64 = 4
+/// How far apart the points of the chart are.
+priv const PACE_EACH: u64 = 500_000_000
+priv const PACE_AGE: u64 = 500_000_000
+
+@derive(Copy, Eq)
+pub enum PerfRun { Live, Held }
+
+@derive(Copy, Eq)
+pub enum PerfAct {
+    Run(PerfRun)
+    /// Shows where the time of the frame that was done then went, or of all of them.
+    Pick(Option<u64>)
+    Clear
+    Copy
+    Export
+}
+
+/// What a frame spends its time on, in nanoseconds and in this order.
+@derive(std.Json, Copy, Eq)
+pub struct Stages {
+    /// Presses, answers of the bots, and what else changes the state.
+    update: u64 = 0
+    /// Building the tree. The part of the tools isn't in it.
+    view: u64 = 0
+    layout: u64 = 0
+    encode: u64 = 0
+    /// Handing the frame to the system, which can wait for the screen. So it doesn't count as work.
+    submit: u64 = 0
+}
+
+pub const STAGES: [str; 5] = ["Update", "View", "Layout", "Encode", "Submit"]
+pub const SUBMIT: u64 = 4
+
+pub fn stage_name(loc: i18n.Locale, i: u64) -> str {
+    match i {
+        0 => i18n.t(loc, .PerfStageUpdate)
+        1 => i18n.t(loc, .PerfStageView)
+        2 => i18n.t(loc, .PerfStageLayout)
+        3 => i18n.t(loc, .PerfStageEncode)
+        _ => i18n.t(loc, .PerfStageSubmit)
+    }
+}
+
+pub fn Stages.at(t: Stages, i: u64) -> u64 {
+    match i { 0 => t.update, 1 => t.view, 2 => t.layout, 3 => t.encode, _ => t.submit }
+}
+
+pub fn Stages.plus(a: Stages, b: Stages) -> Stages {
+    Stages { update: a.update + b.update, view: a.view + b.view, layout: a.layout + b.layout, encode: a.encode + b.encode, submit: a.submit + b.submit }
+}
+
+pub fn Stages.work(t: Stages) -> u64 { t.update + t.view + t.layout + t.encode }
+
+@derive(std.Json)
+pub struct PerfFrame {
+    /// When it was done, on the clock of `std.perf`.
+    at: u64
+    stages: Stages
+    /// From the event to the frame that shows what it did. Zero without one.
+    input: u64 = 0
+    allocs: u64 = 0
+    bytes: u64 = 0
+    nodes: u64 = 0
+}
+
+@derive(std.Json, Copy)
+pub struct MemorySample { at: u64, resident: u64 }
+
+@derive(std.Json, Copy)
+pub struct PaceSample { at: u64, pace: u64 }
+
+/// What the tab shows, made four times a second from what it keeps.
+@derive(std.Json)
+pub struct PerfReading {
+    frames: Vec<PerfFrame> = []
+    memory: Vec<MemorySample> = []
+    paces: Vec<PaceSample> = []
+    /// Frames a second while something moves, and zero at rest.
+    pace: u64 = 0
+    p50: u64 = 0
+    p95: u64 = 0
+    p995: u64 = 0
+    slowest: u64 = 0
+    over: u64 = 0
+    /// The usual wait after an event, or zero.
+    input: u64 = 0
+    average: Stages = Stages {}
+    worst: Stages = Stages {}
+    allocs: u64 = 0
+    bytes: u64 = 0
+    nodes: u64 = 0
+    resident: u64 = 0
+    peak: u64 = 0
+    /// How many bytes come on top each second.
+    climb: i64 = 0
+}
+
+pub struct Perf {
+    open: bool = false
+    run: PerfRun = .Live
+    picked: Option<u64> = .None
+    frames: Vec<PerfFrame> = []
+    memory: Vec<MemorySample> = []
+    reading: PerfReading = PerfReading {}
+    read_at: u64 = 0
+    sampled_at: u64 = 0
+    /// Something is new since the last reading.
+    fresh: bool = false
+}
+
+/// What the window's loop puts into the person's downloads next: a file, or a folder when there are several.
+pub struct Export { name: str, files: Vec<ExportFile> }
+pub struct ExportFile { name: str, bytes: Vec<u8> }
+
+pub fn Export.one(move name: str, text: str) -> Export { Export { name: name.clone(), files: [ExportFile { name: move name, bytes: std.bytes.of_str(text) }] } }
+
+@derive(std.Json)
+priv struct PerfExport { format: str, os: str, budget: u64, reading: PerfReading }
+
+/// Keeps a frame. The ones that only the tab asked for don't belong here.
+pub fn Perf.note(mut p: Perf, move frame: PerfFrame) {
+    if p.run is .Held { return }
+    // Without a tab that reads them, nobody else takes the old ones away.
+    if p.frames.len() > 0 && frame.at - p.frames[0].at >= 2 * FRAMES_KEPT {
+        let old = p.frames.find_index({ x => frame.at - x.at < FRAMES_KEPT }) ?? p.frames.len()
+        p.frames.drop_front(old)
+    }
+    p.frames.push(move frame)
+    p.fresh = true
+}
+
+/// Makes a new reading when it is time for one. True when there is something new to show.
+pub fn Perf.refresh(mut p: Perf, now: u64) -> bool {
+    if !p.open || p.run is .Held { return false }
+    p.sample(now)
+    if !p.fresh || now - p.read_at < REFRESH { return false }
+    p.read(now)
+    true
+}
+
+/// Asks once a second how much memory the app has.
+pub fn Perf.sample(mut p: Perf, now: u64) {
+    if p.sampled_at > 0 && now - p.sampled_at < SAMPLE { return }
+    p.sampled_at = now
+    if std.perf.rss_bytes() is .Some(resident) {
+        if p.memory.len() == SAMPLES_KEPT { p.memory.drop_front(1) }
+        p.memory.push(MemorySample { at: now, resident })
+        p.fresh = true
+    }
+}
+
+/// The value that so many of a thousand don't exceed.
+priv fn share_of(sorted: Vec<u64>, permille: u64) -> u64 {
+    if sorted.len() == 0 { 0 } else { sorted[std.num.min((sorted.len() * permille + 999) / 1000, sorted.len()) - 1] }
+}
+
+/// How many frames a second the newest ones came at, over at most a second if there are enough in it. Only the wait between two frames can end a row
+/// of them, so a slow frame counts and a pause doesn't.
+priv fn pace_of(frames: [PerfFrame], now: u64) -> u64 {
+    let n = frames.len()
+    if n < PACE_FRAMES { return 0 }
+    let last = frames[n - 1].at
+    if now - last > PACE_AGE { return 0 }
+    let count = 1u64
+    let first = last
+    while count < n {
+        let before = frames[n - 1 - count].at
+        let (at, stages) = (frames[n - count].at, frames[n - count].stages)
+        if at > before + stages.work() + stages.submit + LONG_WAIT || (count >= PACE_FRAMES && last - before > 1_000_000_000) { break }
+        first = before
+        count += 1
+    }
+    if count < PACE_FRAMES || last == first { 0 } else { ((count - 1) * 1_000_000_000 + (last - first) / 2) / (last - first) }
+}
+
+pub fn Perf.read(mut p: Perf, now: u64) {
+    p.read_at = now
+    p.fresh = false
+    let old = p.frames.find_index({ x => now - x.at < FRAMES_KEPT }) ?? p.frames.len()
+    p.frames.drop_front(old)
+    let next = PerfReading { frames: p.frames.clone(), memory: p.memory.clone() }
+    let works: Vec<u64> = []
+    let waits: Vec<u64> = []
+    let sum = Stages {}
+    for frame in p.frames {
+        let work = frame.stages.work()
+        works.push(work)
+        if frame.input > 0 { waits.push(frame.input) }
+        if work > FRAME_BUDGET { next.over += 1 }
+        if work >= next.worst.work() { next.worst = frame.stages }
+        sum = sum.plus(frame.stages)
+        next.allocs += frame.allocs
+        next.bytes += frame.bytes
+        next.nodes = frame.nodes
+    }
+    let n = works.len()
+    if n > 0 {
+        next.average = Stages { update: sum.update / n, view: sum.view / n, layout: sum.layout / n, encode: sum.encode / n, submit: sum.submit / n }
+        next.allocs = next.allocs / n
+        next.bytes = next.bytes / n
+    }
+    next.pace = pace_of(p.frames, now)
+    let until = 0u64
+    for i in 0..FRAMES_KEPT / PACE_EACH + 1 {
+        let back = FRAMES_KEPT - i * PACE_EACH
+        if back >= now { continue }
+        while until < p.frames.len() && p.frames[until].at <= now - back { until += 1 }
+        next.paces.push(PaceSample { at: now - back, pace: pace_of(p.frames[..until], now - back) })
+    }
+    works.sort()
+    waits.sort()
+    next.p50 = share_of(works, 500)
+    next.p95 = share_of(works, 950)
+    next.p995 = share_of(works, 995)
+    next.slowest = share_of(works, 1000)
+    next.input = share_of(waits, 500)
+    if p.memory.len() > 0 {
+        next.resident = p.memory[p.memory.len() - 1].resident
+        next.climb = climb_over(p.memory, CLIMB_OVER)
+    }
+    next.peak = std.perf.peak_rss_bytes() ?? 0
+    p.reading = move next
+}
+
+/// How many bytes a second the memory grew over this many of the newest samples, or over all when there are fewer.
+pub fn climb_over(samples: [MemorySample], over: u64) -> i64 {
+    if samples.len() == 0 { return 0 }
+    let last = samples[samples.len() - 1]
+    let first = samples[samples.len() - 1 - std.num.min(over, samples.len() - 1)]
+    // Opening the tab takes some memory itself, so the first seconds say nothing.
+    if last.at - first.at < CLIMB_AFTER { return 0 }
+    (last.resident.to_i64() - first.resident.to_i64()) * 1000 / ((last.at - first.at) / 1_000_000).to_i64()
+}
+
+/// Memory that grows in each part of a minute doesn't stop by itself.
+priv const PARTS: u64 = 4
+
+pub fn Perf.grows(p: Perf) -> bool {
+    if p.memory.len() < SAMPLES_KEPT { return false }
+    let part = (SAMPLES_KEPT - 1) / PARTS
+    for i in 0..PARTS {
+        let (from, to) = (p.memory[i * part], p.memory[(i + 1) * part])
+        if to.resident.to_i64() - from.resident.to_i64() < FAST_CLIMB * part.to_i64() { return false }
+    }
+    true
+}
+
+/// How long ago an event was, or zero when nothing can be said about it.
+pub fn since_input(event: u64, now: u64) -> u64 { if event > 0 && now > event && now - event < OLD_INPUT { now - event } else { 0 } }
+
+pub fn App.perf_act(mut s: App, mut cmds: ui.Cmds<Msg>, act: PerfAct) {
+    match act {
+        // Nothing was measured while it was held, so it starts again.
+        .Run(run) => if run is .Live { s.perf = Perf { open: true } } else { s.perf.run = run }
+        .Pick(at) => { s.perf.picked = at }
+        .Clear => s.perf = Perf { open: true }
+        .Copy => {
+            s.copied = "Pace: ${if s.perf.reading.pace > 0 { "${s.perf.reading.pace} fps" } else { "idle" }}\n${perf_text(s.perf.reading)}"
+            s.say(mut cmds, i18n.t(s.locale, .PerfNoticeCopied))
+        }
+        .Export => {
+            let report = PerfExport { format: "bwf.perf.v1", os: os_name(), budget: FRAME_BUDGET, reading: s.perf.reading.clone() }
+            s.exports.push(Export.one("buildwithfriends-performance-${s.now / 1000}.json", std.json.encode(report)))
+        }
+    }
+}
+
+pub fn os_name() -> str { match std.os.target() { .MacOs => "macos", .Linux => "linux", _ => "other" } }
+
+/// The reading in words, to paste into a chat or an issue.
+pub fn perf_text(r: PerfReading) -> str {
+    let lines: Vec<str> = [
+        "Performance of the last ${plural(r.frames.len(), "frame", "frames")}"
+        "Frame: p50 ${milliseconds(r.p50)}, p95 ${milliseconds(r.p95)}, p99.5 ${milliseconds(r.p995)}, max ${milliseconds(r.slowest)}, ${r.over} over ${milliseconds(FRAME_BUDGET)}"
+        "Input: ${milliseconds(r.input)}"
+    ]
+    for (name, stages) in [("Average", r.average), ("Slowest", r.worst)] {
+        let parts: Vec<str> = []
+        for i in 0..STAGES.len() { parts.push("${STAGES[i]} ${milliseconds(stages.at(i))}") }
+        lines.push("${name}: ${std.text.join(parts, ", ")}")
+    }
+    lines.push("Memory: ${megabytes(r.resident)}, peak ${megabytes(r.peak)}, ${climb_text(r.climb)} in the last ${CLIMB_OVER} s")
+    lines.push("Per frame: ${size_text(r.bytes)} in ${r.allocs} allocations, ${r.nodes} nodes")
+    std.text.join(lines, "\n")
+}
+
+/// One digit behind the point.
+priv fn tenths(value: u64, unit: u64) -> str {
+    let all = (value * 10 + unit / 2) / unit
+    "${all / 10}.${all % 10}"
+}
+
+pub fn milliseconds(ns: u64) -> str { "${tenths(ns, 1_000_000)} ms" }
+
+pub fn megabytes(bytes: u64) -> str { "${tenths(bytes, 1_048_576)} MB" }
+
+/// Kilobytes, and megabytes when there are many.
+pub fn size_text(bytes: u64) -> str { if bytes < 1_048_576 { "${tenths(bytes, 1024)} KB" } else { megabytes(bytes) } }
+
+pub fn climb_text(climb: i64) -> str { "${if climb < 0 { "−" } else { "+" }}${tenths(climb.abs().to_u64(), 1_048_576)} MB/s" }

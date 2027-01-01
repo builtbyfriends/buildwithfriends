@@ -1,0 +1,439 @@
+/// What the Activity and Data tabs know about the sync engine and its database, and what is done in them (development builds only).
+namespace desktop
+
+/// Whose activity shows: the parts of the engine on this computer, or one of `AXIOM_LOG_PRESETS`.
+@derive(Copy, Eq)
+pub enum ActivityPlace { Everything, Errors, Sockets, Reads, Database, Server(u64) }
+
+/// What the field above the rows of the database asks for. `Channels` has no field.
+@derive(Copy, Eq)
+pub enum SyncAsk { Channels, Sql, Search, Compare }
+
+pub enum SyncAct {
+    // Activity.
+    Place(ActivityPlace)
+    PlaceMenu(bool)
+    Search(ui.FieldChange)
+    Pick(Option<u64>)
+    CopyPicked
+    Pause
+    Clear
+    Network(NetworkMode)
+    /// Connects again, and reads everything again.
+    Again
+    /// Shows what the engine reads by the clock.
+    Timers
+    /// Reads one of `SYNC_TIMERS` now.
+    ReadNow(str)
+    CatchUp
+    LogsRun
+    /// Looks for the picked event in what the servers wrote.
+    LogsFind
+    LogsCopyCommand
+    Report
+    CopyPlace
+    // Data.
+    DataMenu(bool)
+    Channels
+    PickChannel(Option<str>)
+    BackBy(ui.FieldChange)
+    RollBack(str)
+    Open(str)
+    RowsOf(str)
+    SendAgain(str)
+    Drop(str)
+    Saved(u64)
+    Table(str)
+    EditSql(seven.LinesEdit)
+    EditWords(ui.FieldChange)
+    RunSql
+    /// Moves the columns to this place.
+    Slide(f32)
+    PickRow(Option<u64>)
+    CopyRow
+    /// Asks if the database is to be compacted.
+    Compact(bool)
+    VacuumDb
+    // Only the inspector asks for these alone.
+    Reconnect
+    ForceResync
+}
+
+/// The queries at the left of the database: name, what it asks, and the SQL of it. The ones without SQL are tools.
+pub const SYNC_QUERIES: [(str, SyncAsk, str); 6] = [
+    ("Recent messages", .Sql, "SELECT author_name, body,\n  datetime(created_at / 1000, 'unixepoch', 'localtime') AS at, channel, id\nFROM chat_messages ORDER BY created_at DESC LIMIT 100")
+    ("Largest documents", .Sql, "SELECT resource, query, length(data) AS bytes, position\nFROM documents ORDER BY bytes DESC LIMIT 25")
+    ("Tables and indexes", .Sql, "SELECT type, name, sql FROM sqlite_schema\nWHERE sql IS NOT NULL ORDER BY type = 'table' DESC, type, name")
+    ("Journal mode", .Sql, "PRAGMA journal_mode")
+    ("Try a search", .Search, "")
+    ("Compare with the daemon", .Compare, "")
+]
+
+/// How many events are kept, and how many while they are paused.
+priv const SYNC_EVENTS_KEPT: u64 = 500
+priv const SYNC_EVENTS_PAUSED: u64 = 5000
+
+priv const TOKEN_COMMAND: str = "bwf secret create --local --name AXIOM_API_TOKEN"
+
+pub struct SyncExplorer {
+    /// The last that the engine said about itself. Its events go to `events`.
+    engine: SyncEngineSnapshot = SyncEngineSnapshot {}
+    events: Vec<SyncEventRow> = []
+    seq: u64 = 0
+    /// What was cleared: up to here, and when that is paused, where it stopped.
+    cleared: u64 = 0
+    paused: Option<u64> = .None
+    network: NetworkMode = .Normal
+    place: ActivityPlace = .Everything
+    place_menu: bool = false
+    search: ui.TextField = ui.TextField {}
+    /// The event, or the place of the row in `logs_rows`.
+    picked: Option<u64> = .None
+    code: Option<seven.Code> = .None
+    timers: bool = false
+    /// How far the list is scrolled, how high it is, and the row at its top with where that began, which stays there when new ones come.
+    scrolled: f32 = 0.0
+    seen: f32 = 0.0
+    held: Option<(u64, f32)> = .None
+    to_top: bool = false
+    logs_loading: bool = false
+    logs_error: str = ""
+    logs_rows: Vec<AxiomLogRow> = []
+    logs_at: i64 = 0
+    logs_turn: u64 = 0
+    logs_asks: Vec<AxiomLogsAsk> = []
+
+    here: desktop.replica.Overview = desktop.replica.Overview {}
+    here_due: i64 = 0
+    /// It changed since `here` was read.
+    stale: bool = true
+    data_menu: bool = false
+    channel: Option<str> = .None
+    back_by: ui.TextField = ui.TextField { value: "10" }
+    ask: SyncAsk = .Sql
+    saved: Option<u64> = .Some(0)
+    table: str = ""
+    sql: ui.TextField = ui.TextField {}
+    words: ui.TextField = ui.TextField {}
+    result: desktop.replica.SqlResult = desktop.replica.SqlResult {}
+    /// What a search asks the index for.
+    matched: str = ""
+    runs: bool = false
+    slid: f32 = 0.0
+    row: Option<u64> = .None
+    /// The values of the picked row that are too long for a line, by column.
+    row_code: Vec<(u64, seven.Code)> = []
+    compacting: bool = false
+    second: i64 = 0
+}
+
+@derive(std.Json)
+priv struct SyncExportPayload {
+    format: str
+    link: str
+    engine: SyncEngineSnapshot
+    events: Vec<SyncEventRow>
+    replica: desktop.replica.Snapshot
+}
+
+pub fn sync_link_label(link: Link) -> str {
+    match link { .Live => "Live", .Connecting => "Connecting", .Lost => "Offline" }
+}
+
+pub fn App.network_is_off(s: App) -> bool { s.developing && s.sync_explorer.network is .Offline }
+
+/// Starts a sign-in with the network as it was put, and with an engine that says what it does.
+pub fn App.watch_sync(mut s: App) {
+    if !s.developing { return }
+    s.sync_explorer.engine = SyncEngineSnapshot {}
+    s.sync_explorer.stale = true
+    s.command("debug_sync", "1")
+    if !(s.sync_explorer.network is .Normal) { s.command("dev_network", s.sync_explorer.network.id()) }
+}
+
+/// Takes in what the engine says about itself.
+pub fn App.hear_sync(mut s: App, news: SyncEngineSnapshot) {
+    if !s.developing { return }
+    let heard = std.mem.replace(mut s.sync_explorer.engine, news.clone())
+    for row in std.mem.replace(mut s.sync_explorer.engine.events, []) {
+        if row.kind == "SQL" { s.sync_explorer.stale = true }
+        s.note_sync(row.clone())
+    }
+    if heard.heads != news.heads { s.sync_explorer.stale = true }
+}
+
+pub fn App.note_sync(mut s: App, move row: SyncEventRow) {
+    s.sync_explorer.seq += 1
+    row.seq = s.sync_explorer.seq
+    s.sync_explorer.events.push(move row)
+    let most = if s.sync_explorer.paused is .Some(_) { SYNC_EVENTS_PAUSED } else { SYNC_EVENTS_KEPT }
+    if s.sync_explorer.events.len() > most {
+        let first = s.sync_explorer.events[s.sync_explorer.events.len() - most].seq
+        s.sync_explorer.events.retain({ x => x.seq >= first })
+    }
+}
+
+/// Not counting `Server`, which has no events here.
+pub fn SyncEventRow.is_of(row: SyncEventRow, place: ActivityPlace) -> bool {
+    match place {
+        .Everything => true
+        .Errors => row.failed
+        .Sockets => row.kind == "WS" || row.kind == "SSE"
+        .Reads => row.source == "http"
+        .Database => row.source == "database"
+        .Server(_) => false
+    }
+}
+
+pub fn App.sync_faults(s: App) -> u64 {
+    let count = 0u64
+    for row in s.sync_explorer.events { if row.failed && row.seq > s.sync_explorer.cleared { count += 1 } }
+    count
+}
+
+/// How many came since the list was paused.
+pub fn App.sync_news(s: App) -> u64 { if s.sync_explorer.paused is .Some(at) { s.sync_explorer.seq - at } else { 0 } }
+
+/// How many messages wait to be sent, or are on their way.
+pub fn App.sync_waiting(s: App) -> u64 { s.multiplayer.outbox.len() }
+
+priv fn long_value(text: str) -> Option<seven.Code> {
+    if text.len() < 60 && !std.text.contains(text, "\n") { return .None }
+    let language = if text.starts_with(r"{") || text.starts_with("[") { "json" } else if text.starts_with("CREATE ") { "sql" } else { "" }
+    .Some(seven.Code.new(language, text.clone()))
+}
+
+priv fn App.run_sync_query(mut s: App) needs { std.sys.Fs, std.sys.Clock } {
+    s.sync_explorer.runs = false
+    s.sync_explorer.row = .None
+    s.sync_explorer.row_code = []
+    s.sync_explorer.matched = ""
+    s.sync_explorer.slid = 0.0
+    let path = s.multiplayer.view.db_path.clone()
+    s.sync_explorer.result = match s.sync_explorer.ask {
+        .Channels => return
+        .Sql => desktop.replica.run_readonly_sql(path, seven.lines_text(s.sync_explorer.sql), 100, 4000, s.inbox.zone)
+        .Search => {
+            if std.text.trim(s.sync_explorer.words.value).len() == 0 { desktop.replica.SqlResult {} } else {
+                let (found, ask) = desktop.replica.try_search(path, s.sync_explorer.words.value)
+                s.sync_explorer.matched = ask
+                found
+            }
+        }
+        .Compare => {
+            let names = [(c.id.clone(), c.name.clone()) for c in s.channels if c.kind is .Text]
+            if s.daemon.health is .Some(health) { desktop.replica.compare_with(path, health.db, s.active_space_id, names) } else { desktop.replica.SqlResult { ok: false, ran: true, error: "The daemon isn’t running on this computer, so there is nothing to compare with." } }
+        }
+    }
+}
+
+/// What the tools do between the frames. True when there is something new to draw.
+pub fn App.tend_sync(mut s: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !s.developing { return false }
+    s.send_held()
+    let changed = false
+    if s.sync_explorer.stale && s.now >= s.sync_explorer.here_due && (s.shows_tools() || s.tools.bar_open) && s.multiplayer.view.db_path.len() > 0 {
+        s.sync_explorer.stale = false
+        s.sync_explorer.here_due = s.now + 1000
+        let here = desktop.replica.overview(s.multiplayer.view.db_path)
+        if here != s.sync_explorer.here {
+            s.sync_explorer.here = move here
+            changed = true
+        }
+    }
+    if s.sync_explorer.runs && s.multiplayer.view.db_path.len() > 0 {
+        s.run_sync_query()
+        changed = true
+    }
+    // The times that count down.
+    if s.shows_tool(.Activity) && s.now / 1000 != s.sync_explorer.second {
+        s.sync_explorer.second = s.now / 1000
+        changed = true
+    }
+    changed
+}
+
+/// The tab with the payload is made once, when the row is picked.
+priv fn App.pick_activity(mut s: App, seq: Option<u64>) {
+    s.sync_explorer.picked = seq
+    s.sync_explorer.code = .None
+    let raw = if s.picked_activity() is .Some(row) { row.raw } else { "" }
+    if raw.len() > 0 { s.sync_explorer.code = .Some(seven.Code.new(if raw.starts_with(r"{") || raw.starts_with("[") { "json" } else { "" }, raw)) }
+}
+
+priv fn SyncExplorer.query(mut x: SyncExplorer, ask: SyncAsk, sql: str) {
+    x.data_menu = false
+    x.ask = ask
+    x.saved = .None
+    x.table = ""
+    if ask is .Sql { seven.set_lines(mut x.sql, sql) }
+    x.runs = !(ask is .Channels)
+}
+
+/// Where a channel or a project of the open space is.
+priv fn App.place_with(s: App, id: str) -> Option<str> {
+    if s.channels.any({ c => c.id == id }) { return .Some(channel_place(id)) }
+    if s.server_projects.any({ p => p.id == id }) { return .Some(project_place(id)) }
+    .None
+}
+
+pub fn App.sync_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: SyncAct) {
+    if !s.developing { return }
+    match move act {
+        .Place(place) => {
+            s.sync_explorer.place_menu = false
+            s.pick_activity(.None)
+            s.sync_explorer.to_top = true
+            if s.sync_explorer.place == place { return }
+            s.sync_explorer.place = place
+            if place is .Server(_) {
+                s.sync_explorer.logs_rows = []
+                s.run_axiom_logs()
+            }
+        }
+        .PlaceMenu(open) => { s.sync_explorer.place_menu = open }
+        .Search(change) => {
+            let _ = s.sync_explorer.search.apply_change(change)
+            s.sync_explorer.to_top = true
+        }
+        .Pick(seq) => s.pick_activity(if s.sync_explorer.picked == seq { .None } else { seq })
+        .CopyPicked => if s.picked_activity() is .Some(row) {
+            s.copied = if row.raw.len() > 0 { row.raw } else { "${row.source}: ${row.what}${if row.reason.len() > 0 { "\n${row.reason}" } else { "" }}" }
+            s.say(mut cmds, "Copied")
+        }
+        .Pause => {
+            s.sync_explorer.paused = if s.sync_explorer.paused is .Some(_) { .None } else { .Some(s.sync_explorer.seq) }
+        }
+        .Clear => {
+            s.sync_explorer.cleared = s.sync_explorer.seq
+            if s.sync_explorer.paused is .Some(_) { s.sync_explorer.paused = .Some(s.sync_explorer.seq) }
+            s.pick_activity(.None)
+        }
+        .Network(mode) => {
+            if s.sync_explorer.network == mode { return }
+            s.sync_explorer.network = mode
+            s.command("dev_network", mode.id())
+        }
+        .Again => if s.multiplayer.view.link is .Live { s.sync_act(mut cmds, .ForceResync) } else { s.sync_act(mut cmds, .Reconnect) }
+        .Reconnect => s.command("dev_reconnect", "")
+        .ForceResync => {
+            s.sync_explorer.stale = true
+            s.command("dev_force_resync", "")
+            s.refresh_daemon()
+        }
+        .Timers => { s.sync_explorer.timers = !s.sync_explorer.timers }
+        .ReadNow(which) => s.command("dev_due", which)
+        .CatchUp => {
+            s.daemon.syncing = true
+            s.daemon_asks.push(.Catchup { tenant_id: s.active_space_id.clone() })
+        }
+        .LogsRun => s.run_axiom_logs()
+        .LogsFind => if s.picked_activity() is .Some(row) {
+            // The verb and the space are not in what the servers write about a read.
+            let words = read_path(row.what).split(" ")
+            s.sync_explorer.search.set(words[words.len() - 1])
+            s.sync_explorer.place = .Everything
+            s.sync_act(mut cmds, .Place(.Server(0)))
+        }
+        .LogsCopyCommand => {
+            s.copied = TOKEN_COMMAND.clone()
+            s.say(mut cmds, "Copied")
+        }
+        .CopyPlace => {
+            s.copied = if s.multiplayer.view.place.len() > 0 { s.multiplayer.view.place.clone() } else { s.place.clone() }
+            s.say(mut cmds, "Copied")
+        }
+        .Report => {
+            s.copied = s.sync_report()
+            s.say(mut cmds, "Copied, without messages or names")
+        }
+        .DataMenu(open) => { s.sync_explorer.data_menu = open }
+        .Channels => {
+            s.sync_explorer.query(.Channels, "")
+            s.sync_explorer.stale = true
+        }
+        .PickChannel(id) => { s.sync_explorer.channel = if s.sync_explorer.channel == id { .None } else { move id } }
+        .BackBy(change) => { let _ = s.sync_explorer.back_by.apply_change(change) }
+        .RollBack(id) => {
+            let back = std.text.parse_u64(std.text.trim(s.sync_explorer.back_by.value)) ?? 0
+            if back > 0 { s.command("dev_rewind", "${back}", id) }
+        }
+        .Open(id) => if s.place_with(id) is .Some(place) { s.go(place) }
+        .RowsOf(id) => {
+            let quoted = std.text.replace(id, "'", "''")
+            s.sync_explorer.query(.Sql, if s.channels.any({ c => c.id == id && c.kind is .Text }) { "SELECT author_name, body,\n  datetime(created_at / 1000, 'unixepoch', 'localtime') AS at, id\nFROM chat_messages WHERE channel = '${quoted}'\nORDER BY created_at DESC LIMIT 100" } else { "SELECT query, length(data) AS bytes, position, substr(data, 1, 2000) AS data\nFROM documents WHERE resource = '${quoted}'" })
+        }
+        .SendAgain(id) => {
+            let .Some(at) = s.multiplayer.outbox.find_index({ item => item.id == id }) else { return }
+            s.multiplayer.outbox[at].failed = false
+            s.multiplayer.outbox[at].waiting = true
+            let parts = s.multiplayer.outbox[at].place.split("/")
+            // It goes out from the page that it was written on.
+            if s.multiplayer.outbox[at].place != s.place_of(s.main) && parts.len() > 2 && s.place_with(parts[2]) is .Some(place) { s.go(place) }
+        }
+        .Drop(id) => {
+            s.multiplayer.outbox.retain({ item => item.id != id })
+            s.command("dismiss", "", id)
+        }
+        .Saved(at) => {
+            let (_, ask, sql) = SYNC_QUERIES[at]
+            s.sync_explorer.query(ask, sql)
+            s.sync_explorer.saved = .Some(at)
+            if ask is .Compare { s.refresh_daemon() }
+            if ask is .Search { cmds.focus(s.words_field()) }
+        }
+        .Table(name) => {
+            s.sync_explorer.query(.Sql, "SELECT * FROM \"${std.text.replace(name, "\"", "\"\"")}\" LIMIT 100")
+            s.sync_explorer.table = move name
+        }
+        .EditSql(change) => {
+            if change is .Paste { s.pasting = true }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let before = s.sync_explorer.sql.value.clone()
+            let copied = seven.edit_lines(mut s.sync_explorer.sql, move change)
+            if copied.len() > 0 { s.copied = move copied }
+            if s.sync_explorer.sql.value != before { s.sync_explorer.saved = .None }
+        }
+        .EditWords(change) => { let _ = s.sync_explorer.words.apply_change(change) }
+        .RunSql => { s.sync_explorer.runs = true }
+        .Slide(to) => { s.sync_explorer.slid = to }
+        .PickRow(at) => {
+            s.sync_explorer.row = if s.sync_explorer.row == at { .None } else { at }
+            s.sync_explorer.row_code = []
+            if s.sync_explorer.row is .Some(row) && row < s.sync_explorer.result.rows.len() {
+                for i in 0..s.sync_explorer.result.rows[row].len() { if long_value(s.sync_explorer.result.rows[row][i]) is .Some(code) { s.sync_explorer.row_code.push((i, move code)) } }
+            }
+        }
+        .CopyRow => if s.sync_explorer.row is .Some(row) && row < s.sync_explorer.result.rows.len() {
+            let fields = ["${std.json.encode(s.sync_explorer.result.columns[i])}:${std.json.encode(s.sync_explorer.result.rows[row][i])}" for i in 0..s.sync_explorer.result.columns.len()]
+            s.copied = std.text.join([r"{", std.text.join(fields, ","), r"}"], "")
+            s.say(mut cmds, "Copied")
+        }
+        .Compact(ask) => { s.sync_explorer.compacting = ask }
+        .VacuumDb => {
+            s.sync_explorer.compacting = false
+            s.sync_explorer.stale = true
+            s.command("dev_vacuum", "")
+        }
+    }
+}
+
+priv fn hidden(text: str) -> str { if text.len() == 0 { "" } else { "<${text.len()} bytes>" } }
+
+/// All that these tools know, for a bug report: without what people wrote, their names or anything that signs in.
+priv fn App.sync_report(s: App) -> str {
+    let engine = s.sync_explorer.engine.clone()
+    for item in mut engine.pending { item.text = hidden(item.text) }
+    let events = [row.clone() for row in s.sync_explorer.events if row.seq > s.sync_explorer.cleared]
+    for row in mut events {
+        // What a socket said has the names of people in it.
+        if row.kind == "WS" && row.payload.len() > 0 { row.detail = if parsed(row.payload) is .Some(json) { text_at(json, ["type"]) } else { "" } }
+        // And what somebody looked for follows this in an address.
+        if row.detail.contains("?q=") { row.detail = "${row.detail.split("?q=")[0]}?q=…" }
+        row.payload = hidden(row.payload)
+    }
+    let here = s.sync_explorer.here
+    let replica = desktop.replica.Snapshot { db_bytes: here.db_bytes, wal_bytes: here.wal_bytes, message_count: here.messages, cursor_count: here.cursors.len(), cursors: here.cursors.clone() }
+    if here.tables.find_index({ t => t.name == "documents" }) is .Some(at) { replica.doc_count = here.tables[at].rows }
+    std.json.encode(SyncExportPayload { format: "bwf.sync.v2", link: sync_link_label(s.multiplayer.view.link), engine, events, replica })
+}

@@ -1,0 +1,279 @@
+/// The Replay tab: what moved in the last half minute, in this window or in a capture, and a note about it.
+namespace desktop
+
+priv const TIME_HIGH: f32 = 44.0
+priv const TIME_AXIS: f32 = 18.0
+/// A move this long is as high as the timeline.
+priv const TIME_FULL: f32 = 40.0
+/// And so is a frame that took this many milliseconds.
+priv const SLOWEST: f32 = 100.0
+/// A stretch without an event is drawn shorter when it is longer than this. Next to an event a bit of it keeps its length.
+priv const QUIET: u64 = 3_000_000_000
+priv const QUIET_EDGE: u64 = 300_000_000
+priv const QUIET_WIDE: f32 = 120.0
+/// So close to an event, that one is meant.
+priv const EVENT_NEAR: f32 = 5.0
+/// More events than these nobody reads.
+priv const EVENT_ROWS: u64 = 200
+
+pub fn replay_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    if s.capture.stage is .Open { replay(mut v, s, s.capture.view.r, room) } else { replay(mut v, s, s.rewind, room) }
+}
+
+priv fn replay(mut v: ui.View<Msg>, s: App, r: Rewind, room: ui.Size) {
+    let on = s.look.own.page
+    let narrow = is_narrow(room)
+    v.col("replay", ui.Box { h: .Fill }) { v =>
+        replay_bar(mut v, s, r, narrow)
+        across(mut v, "bar-line", on.line)
+        timeline(mut v, s, r, room.w - 2.0 * TOOL_PAD)
+        across(mut v, "time-line", on.line)
+        if narrow {
+            event_list(mut v, s, r, narrow)
+            across(mut v, "note-line", on.line)
+            replay_note(mut v, s, r, room.w)
+            return
+        }
+        v.row("body", ui.Box { h: .Fill }) { v =>
+            event_list(mut v, s, r, narrow)
+            down(mut v, "line", on.line)
+            v.scroll("side", ui.Box { w: .Fixed(tool_right(room)), h: .Fill }) { v => replay_note(mut v, s, r, tool_right(room)) }
+        }
+    }
+}
+
+/// `−9.4 s`, and without the tenths further back.
+priv fn time_ago(x: f32) -> str {
+    let tenths = std.f32.round(x.abs() * 10.0).to_u64()
+    if tenths == 0 { "0 s" } else if tenths < 100 { "−${tenths / 10}.${tenths % 10} s" } else { "−${(tenths + 5) / 10} s" }
+}
+
+priv fn hue_of(kind: EventKind) -> seven.Hue { match kind { .Moved => .Yellow, .Late => .Orange, .Jumped => .Red } }
+
+priv fn replay_bar(mut v: ui.View<Msg>, s: App, r: Rewind, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let file = s.capture.stage is .Open
+    let some = r.tape.events.len() > 0
+    v.row("bar", bar(40.0, 4.0, sides(TOOL_PAD, 8.0))) { v =>
+        if file {
+            seven.button(mut v, look, on, "close", i18n.t(loc, .CaptureActionClose), seven.Button { size: .Small }, .Some(.Capture(.Close)))
+        } else {
+            let runs = r.stage is .Recording
+            seven.button(mut v, look, on, "record", if runs { i18n.t(loc, .RewindActionStop) } else { i18n.t(loc, .RewindActionRecord) }, seven.Button { size: .Small }, .Some(.Rewind(.Record)))
+        }
+        v.spacer("apart", .Fixed(2.0), .Fixed(1.0))
+        seven.icon_button(mut v, look, on, "play", if r.playing { i18n.t(loc, .CaptureActionPause) } else { i18n.t(loc, .CaptureActionPlay) }, if r.playing { .Pause } else { .Play }, if some { .Some(.Rewind(.Play)) } else { .None }, .Ghost, .Small)
+        seven.icon_button(mut v, look, on, "before", i18n.t(loc, .RewindActionBefore), .ChevronLeft, if some { .Some(.Rewind(.Next(-1))) } else { .None }, .Ghost, .Small)
+        seven.icon_button(mut v, look, on, "after", i18n.t(loc, .RewindActionAfter), .ChevronRight, if some { .Some(.Rewind(.Next(1))) } else { .None }, .Ghost, .Small)
+        v.row("now", ui.Box { pad: sides(6.0, 8.0) }) { v => if !narrow { seven.cut_words(mut v, "text", now_text(s, r), .Body, on.second) } }
+        seven.words(mut v, "path-label", i18n.t(loc, .RewindActionPath), .Body, on.second)
+        seven.switch(mut v, look, on, "path", i18n.t(loc, .RewindActionPath), r.path, .Some(.Rewind(.Path)))
+        v.spacer("then", .Fixed(4.0), .Fixed(1.0))
+        seven.icon_button(mut v, look, on, "open", i18n.t(loc, .RewindActionOpenCapture), .Folder, .Some(.Capture(.Choose)), .Ghost, .Small)
+        if !file { seven.icon_button(mut v, look, on, "save", i18n.t(loc, .RewindActionSaveCapture), .Download, .Some(.Capture(.Take)), .Ghost, .Small) }
+    }
+}
+
+/// What shows now, in one line.
+priv fn now_text(s: App, r: Rewind) -> str {
+    if r.stage is .Recording { return i18n.t(s.locale, .RewindStatusRecording) }
+    let at = r.scrub.at
+    let what = if r.event_at(at) is .Some(x) { r.event_text(x, s.locale) } else { i18n.t(s.locale, .RewindStatusNothing) }
+    let all = "${time_ago(r.time(at))}, ${what}"
+    if s.capture.stage is .Open { "${s.capture.view.label}, ${all}" } else { all }
+}
+
+/// A part of the time as it lies on the timeline.
+@derive(Copy)
+priv struct Stretch { from: u64, to: u64, x: f32 = 0.0, w: f32 = 0.0, quiet: bool }
+
+/// The time in parts: where something happens each second is as wide as the others, and where nothing does it is short.
+priv fn Tape.stretches(t: Tape, width: f32) -> Vec<Stretch> {
+    let list: Vec<Stretch> = []
+    let n = t.taken.len()
+    if n == 0 { return list }
+    let (begin, end) = (t.taken[0].at, t.taken[n - 1].at)
+    let from = begin
+    let done = begin
+    for i in 0..t.events.len() + 1 {
+        let next = if i < t.events.len() { t.taken[t.events[i].from - t.gone].at } else { end }
+        if next > done + QUIET {
+            let (a, b) = (if done > begin || i > 0 { done + QUIET_EDGE } else { begin }, if i < t.events.len() { next - QUIET_EDGE } else { end })
+            if a > from { list.push(Stretch { from, to: a, quiet: false }) }
+            list.push(Stretch { from: a, to: b, quiet: true })
+            from = b
+        }
+        if i < t.events.len() { done = t.taken[t.events[i].to - t.gone].at }
+    }
+    if end > from { list.push(Stretch { from, to: end, quiet: false }) }
+    let (busy, quiet) = (0u64, 0u64)
+    for x in list { if x.quiet { quiet += 1 } else { busy += x.to - x.from } }
+    let short = if busy == 0 { width / std.num.max(quiet, 1).to_f32() } else { std.f32.min(QUIET_WIDE, width * 0.5 / std.num.max(quiet, 1).to_f32()) }
+    let rest = width - short * quiet.to_f32()
+    let x: f32 = 0.0
+    for i in 0..list.len() {
+        list[i].x = x
+        list[i].w = if list[i].quiet { short } else { rest * ((list[i].to - list[i].from).to_f64() / busy.to_f64()).to_f32() }
+        x += list[i].w
+    }
+    list
+}
+
+priv fn place_in(list: [Stretch], at: u64) -> f32 {
+    for x in list { if at <= x.to { return x.x + x.w * (std.num.max(at, x.from) - x.from).to_f32() / std.num.max(x.to - x.from, 1).to_f32() } }
+    if list.len() > 0 { list[list.len() - 1].x + list[list.len() - 1].w } else { 0.0 }
+}
+
+priv fn time_in(list: [Stretch], x: f32) -> u64 {
+    for y in list { if x < y.x + y.w { return y.from + ((y.to - y.from).to_f32() * std.f32.clamp((x - y.x) / std.f32.max(y.w, 1.0), 0.0, 1.0)).to_u64() } }
+    if list.len() > 0 { list[list.len() - 1].to } else { 0 }
+}
+
+/// What a point of the timeline stands for: the event next to it, or the frame of that time.
+priv fn meant(marks: [(f32, u64)], list: [Stretch], x: f32) -> RewindAct {
+    for (at, from) in marks { if (at - x).abs() <= EVENT_NEAR { return .Show(from) } }
+    .Seek(time_in(list, x))
+}
+
+priv fn timeline(mut v: ui.View<Msg>, s: App, r: Rewind, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let t = r.tape
+    let n = t.taken.len()
+    let list = t.stretches(width)
+    let open = r.stage is .Open
+    v.col("time", ui.Box { pad: insets(TOOL_PAD, 10.0, TOOL_PAD, 8.0) }) { v =>
+        v.stack("track", ui.Box { w: .Fixed(width), h: .Fixed(TIME_HIGH) }) { v =>
+            let clear = ui.Color.clear()
+            let marks: Vec<(f32, u64)> = []
+            for x in list { if x.quiet { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x.x, y: 0.0, w: x.w, h: TIME_HIGH }, fill: on.hover }) } }
+            for x in t.events {
+                let (a, b) = (place_in(list, t.taken[x.from - t.gone].at), place_in(list, t.taken[x.to - t.gone].at))
+                let peak = place_in(list, t.taken[x.peak - t.gone].at)
+                let part = std.f32.max(x.far / TIME_FULL, if x.kind is .Late { x.late / SLOWEST } else { 0.0 })
+                let tall = 6.0 + (TIME_HIGH - 10.0) * std.f32.sqrt(std.f32.min(part, 1.0))
+                let ink = look.tone(hue_of(x.kind)).mark
+                if b - a > 5.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: a, y: TIME_HIGH - 3.0, w: b - a, h: 3.0 }, fill: ink }) }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: std.f32.clamp(peak - 2.5, 0.0, width - 5.0), y: TIME_HIGH - tall, w: 5.0, h: tall }, fill: ink })
+                marks.push((peak, x.from))
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: TIME_HIGH - 1.0, w: width, h: 1.0 }, fill: on.line })
+            if open && n > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: std.f32.clamp(place_in(list, t.taken[r.scrub.at].at) - 1.0, 0.0, width - 2.0), y: 0.0, w: 2.0, h: TIME_HIGH }, fill: on.ink }) }
+            for i in 0..list.len() { if list[i].quiet && list[i].w >= 60.0 {
+                v.row_ix(i, ui.Box { h: .Fill, align: .Center, justify: .Center, w: .Fixed(list[i].x * 2.0 + list[i].w) }) { v => seven.words(mut v, "text", i18n.fmt(loc, .RewindTimelineQuiet, [("seconds", "${(list[i].to - list[i].from + 500_000_000) / 1_000_000_000}")]), .Meta, on.third) }
+                v.decorative()
+            } }
+            let quiet = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), color: .Some(clear), hover_color: .Some(clear), pressed_color: .Some(clear), radius: 4.0 })
+            if n > 0 {
+                v.button_box("press", "", .Fill, .Fill, quiet, .Rewind(.Step(0)))
+                v.describe_label(i18n.t(loc, .RewindTrackLabel))
+                v.describe(0u8, "${r.scrub.at + 1}")
+                v.on_drag({ e => .Some(.Rewind(meant(marks, list, e.ratio_x() * width))) })
+                for (key, by) in [(ui.KeyIn.Left, -1i64), (ui.KeyIn.Right, 1)] {
+                    v.on_key(key, ui.Mods {}, .Rewind(.Step(by)))
+                    v.on_key(key, ui.Mods { opt: true }, .Rewind(.Next(by)))
+                }
+                v.on_key(.Space, ui.Mods {}, .Rewind(.Play))
+                seven.ring(mut v, look, v.scope_id().child("press"), on.ink, 4.0, seven.RING_FIELD)
+            }
+        }
+        time_axis(mut v, s, r, list, width)
+        v.row("legend", ui.Box { h: .Fixed(20.0), gap: 14.0, align: .End }) { v =>
+            for (kind, text) in [(EventKind.Moved, i18n.t(loc, .RewindLegendMoved)), (.Jumped, i18n.t(loc, .RewindLegendJumped)), (.Late, i18n.t(loc, .RewindLegendLate))] {
+                v.row(text, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { v =>
+                    v.rect("mark", ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(hue_of(kind)).mark), radius: 2.0 }), w: .Fixed(8.0), h: .Fixed(8.0) })
+                    seven.words(mut v, "text", text, .Meta, on.second)
+                }
+            }
+        }
+    }
+}
+
+/// How long ago, at both ends and where the time is shortened.
+priv fn time_axis(mut v: ui.View<Msg>, s: App, r: Rewind, list: [Stretch], width: f32) {
+    let ink = s.look.own.page.third
+    let n = r.tape.taken.len()
+    v.stack("axis", ui.Box { w: .Fixed(width), h: .Fixed(TIME_AXIS) }) { v =>
+        if n == 0 { return }
+        let end = r.tape.taken[n - 1].at
+        let last = -100.0f32
+        let said = 0u64
+        for i in 0..2 * list.len() {
+            let x = list[i / 2]
+            if !x.quiet && i > 0 { continue }
+            let (at, left) = if i % 2 == 0 { (x.from, x.x) } else { (x.to, x.x + x.w) }
+            let back = (end - at + 500_000_000) / 1_000_000_000
+            if left - last < 64.0 || left > width - 64.0 || back == said || back == 0 { continue }
+            v.row_ix(i, ui.Box { h: .Fill, align: .Center, pad: sides(left, 0.0) }) { v => seven.words(mut v, "text", if i == 0 { i18n.fmt(s.locale, .PerfAxisAgo, [("seconds", "${back}")]) } else { "${back} s" }, .Meta, ink) }
+            last = left
+            said = back
+        }
+        v.row("now", ui.Box { h: .Fill, align: .Center, justify: .End }) { v => seven.words(mut v, "text", i18n.t(s.locale, .PerfAxisNow), .Meta, ink) }
+    }
+}
+
+/// The events, the newest on top.
+priv fn event_list(mut v: ui.View<Msg>, s: App, r: Rewind, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let all = r.tape.events
+    if all.len() == 0 { return tool_empty(mut v, look, if s.capture.stage is .Open && !s.capture.view.facts.recorded { i18n.t(loc, .CaptureNoFramesOff) } else { i18n.t(loc, .RewindEventsEmpty) }) }
+    let here = if r.stage is .Open { r.event_at(r.scrub.at) } else { Option<Event>.None }
+    v.scroll("events", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { pad: insets(0.0, 4.0, 0.0, 4.0) }) { v =>
+        for i in 0..std.num.min(all.len(), EVENT_ROWS) {
+            let x = all[all.len() - 1 - i]
+            let picked = here is .Some(y) && y.from == x.from
+            let text = r.event_text(x, loc)
+            v.row_at("event", x.from, ui.Box { h: .Fixed(28.0) }) { v =>
+                seven.press(mut v, look, "press", text, seven.Press { fill: if picked { on.pressed } else { ui.Color.clear() }, hover: if picked { on.pressed } else { on.hover }, pressed: on.pressed, radius: 0.0, ring: on.ink, out: -2.0 }, .Fill, .Fill, ui.Box { gap: 10.0, align: .Center, pad: sides(TOOL_PAD, TOOL_PAD) }, .Some(.Rewind(.Show(x.from)))) { v, _ =>
+                    v.row("time", ui.Box { w: .Fixed(44.0) }) { v => seven.words(mut v, "text", time_ago(r.time(x.peak - r.tape.gone)), .Figures, on.third) }
+                    v.rect("mark", ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(hue_of(x.kind)).mark), radius: 2.0 }), w: .Fixed(8.0), h: .Fixed(8.0) })
+                    v.row("what", ui.Box {}) { v => seven.cut_words(mut v, "text", text, .Body, on.ink) }
+                    if !narrow || !x.pressed { seven.words(mut v, "why", if x.pressed { i18n.t(loc, .RewindEventAfterYou) } else { i18n.t(loc, .RewindEventByItself) }, .Body, on.third) }
+                }
+                if picked { v.describe(ui.SELECTED, "") }
+            }
+        }
+    } }
+}
+
+/// What the person writes about it, and for a capture what it is of.
+priv fn replay_note(mut v: ui.View<Msg>, s: App, r: Rewind, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    v.col("note", ui.Box { w: .Fixed(wide), gap: 8.0, pad: ui.Insets.all(TOOL_PAD) }) { v =>
+        seven.words(mut v, "title", i18n.t(loc, .RewindNoteTitle), .BodyStrong, on.ink)
+        seven.text_field(mut v, look, on, "field", seven.Field { label: "", hint: i18n.t(loc, .RewindNoteHint) }, r.scrub.note, .Some(.Rewind(.Draft))) { move change => .Rewind(.Note(move change)) }
+        let to = s.draft_place()
+        v.row("draft", ui.Box {}) { v =>
+            seven.button(mut v, look, on, "button", if to.len() > 0 { i18n.fmt(loc, .RewindActionDraftIn, [("place", to)]) } else { i18n.t(loc, .RewindActionDraftInChat) }, seven.Button { kind: .Solid }, if r.stage is .Open { .Some(.Rewind(.Draft)) } else { .None })
+        }
+        seven.words(mut v, "about", i18n.t(loc, .RewindNoteAbout), .Body, on.third)
+        if s.capture.stage is .Open { capture_facts(mut v, look, s.capture.view) }
+    }
+}
+
+/// The channel that is open, where the draft goes.
+priv fn App.draft_place(s: App) -> str { if s.has_composer() && s.active_channel() is .Some(x) { "#${x.name}" } else { "" } }
+
+priv fn capture_facts(mut v: ui.View<Msg>, look: seven.Look, c: CaptureView) {
+    let on = look.page
+    let loc = look.locale
+    let f = c.facts
+    let taken = std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(f.at, 9_000_000_000_000).to_i64() * 1_000_000 })
+    v.col("facts", ui.Box { pad: insets(0.0, 10.0, 0.0, 0.0) }) { v =>
+        seven.words(mut v, "title", i18n.t(loc, .CaptureDialogTitle), .BodyStrong, on.ink)
+        tool_fact(mut v, look, i18n.t(loc, .CaptureFactTaken), "${taken[..10]} ${taken[11..16]} UTC")
+        tool_fact(mut v, look, i18n.t(loc, .CaptureFactApp), "${f.app}, ${f.os}")
+        tool_fact(mut v, look, i18n.t(loc, .CaptureFactWindow), "${std.f32.round(f.w).to_i64()} × ${std.f32.round(f.h).to_i64()}")
+        if f.scale > 0.0 { tool_fact(mut v, look, i18n.t(loc, .CaptureFactScreenScale), "${std.f32.round(f.scale * 100.0).to_i64()}%") }
+        tool_fact(mut v, look, i18n.t(loc, .CaptureFactTheme), if f.dark { i18n.t(loc, .MenuThemeDark) } else { i18n.t(loc, .MenuThemeLight) })
+        if f.cut > 0 { tool_fact(mut v, look, i18n.t(loc, .CaptureFactOlderLeftOut), "${f.cut}") }
+        tool_fact(mut v, look, i18n.t(loc, .CaptureNeverInCapture), std.text.join([x.1.clone() for x in left_out_labels(loc)], ", "))
+    }
+}

@@ -1,0 +1,324 @@
+namespace glorb.sim
+
+pub fn Score.drift(mut s: Score, now: f64, mood: Mood, clock: f64, dir: f64) {
+    let startled = mood == .Startled
+    let drowsy = mood == .Drowsy
+    let calm = mood == .Flow
+    let t = (now % DURATION + DURATION) % DURATION
+    let phase = TAU * t / DURATION
+    let (u, v, r, strain) = bead(t)
+    let x = u + 0.044 * sin(clock * 1.16)
+    let y = v + 0.018 * cos(clock * 0.9)
+    // One intent per take. The gaze, crest and lower reservoir take turns.
+    let find = hold(t, 1.45, 1.81, 3.95, 4.52)
+    let eye_find = hold(t, 1.24, 1.43, 4.05, 4.51)
+    let reach = hold(t, 1.82, 2.58, 2.68, 3.29)
+    let catch_it = hold(t, 3.11, 3.86, 4.13, 4.66)
+    let flinch = pulse(t, 1.84, 0.212)
+    let shrink = hold(t, 1.65, 1.99, 2.79, 4.13)
+    let recoil = hold(t, 1.483, 1.704, 2.59, 3.34)
+    let brace = hold(t, 3.52, 4.11, 4.41, 4.97)
+    let heavy = hold(t, 1.05, 2.7, 4.18, 4.67)
+    let late = pulse(t, 4.83, 0.32)
+    let hit = if drowsy { 4.5 } else if startled { 4.32 } else { 4.13 }
+    let impulse = pulse(t, hit + 0.15, 0.2)
+    let wash = pulse(t, hit + 0.51, 0.3)
+    let tail = pulse(t, hit + 0.86, 0.39)
+    let low = sin(clock * 0.924 - 0.44)
+    let roll = sin(clock * 1.46 + 0.62)
+    let slow = cos(clock * 1.73 - 0.76)
+    let active = on(!startled && !drowsy && !calm)
+    let dx = sin(clock + 0.21) * 0.048 - 0.031 * roll
+    let look = eye_find
+    let lean = 0.43 * x * find + 0.059 * reach - 0.068 * catch_it
+    let rise = 0.059 * reach + 0.047 * catch_it - 0.045 * pulse(t, 1.67, 0.18)
+    let gather = 0.045 * reach + 0.044 * catch_it
+    let flatten = 0.083 * impulse
+    let tilt = -0.51 * x * find - 0.112 * reach + 0.12 * catch_it
+    let open = 1.0 + 0.164 * eye_find
+    let joy = 0.91 * hold(t, 4.32, 4.63, 5.04, 5.78)
+    let blink = max_of([pulse(t, 1.34, 0.069), pulse(t, 4.23, 0.083), pulse(t, 6.73, 0.077)])
+    if calm {
+        // A quiet pass between reactions. Let the drop take a glance
+        // while an opposing current slides down through the lower half.
+        let current = hold(t, 0.24, 1.2, 5.54, 7.38)
+        lean = current * (-0.076 * low + 0.035 * roll)
+        rise = current * (0.043 * roll - 0.031 * find)
+        gather = 0.047 * low * current
+        flatten = 0.037 * impulse
+        look = hold(t, 1.76, 2.09, 3.69, 4.17) * 0.78
+        tilt = -0.243 * x * look + 0.11 * slow * current
+        blink = max(pulse(t, 4.09, 0.09), pulse(t, 6.91, 0.071))
+        open = 1.0 + 0.106 * look
+        joy = 0.22 * wash
+        let stream = hold(t, 0.17, 1.08, 5.46, 7.23)
+        s.blob(
+            15,
+            0.25 + 0.165 * sin(1.25 * clock),
+            -0.28 - 0.147 * cos(1.6 * clock),
+            0.218 * stream,
+            0.231 * stream,
+            0.195 * stream,
+            0.27 * roll,
+        )
+        s.blob(
+            6,
+            -0.32 - 0.074 * cos(1.12 * clock),
+            0.038 + 0.198 * sin(1.4 * clock),
+            0.176 * stream,
+            0.213 * stream,
+            0.163 * stream,
+            -0.33 * low,
+        )
+    } else if startled {
+        lean = -0.413 * recoil + 0.249 * brace + 0.055 * wash
+        rise = 0.141 * flinch + 0.153 * recoil - 0.019 * shrink - 0.085 * brace
+        gather = 0.11 * recoil - 0.03 * shrink - 0.126 * brace
+        flatten = -0.104 * recoil + 0.023 * shrink + 0.17 * brace + 0.063 * impulse
+        tilt = 0.361 * recoil - 0.325 * brace
+        look = hold(t, 1.52, 1.68, 3.97, 4.13) + 0.33 * hold(t, 4.71, 4.93, 5.32, 5.55)
+        open = 1.0 + 0.307 * look
+        blink = max(hold(t, 3.96, 4.073, 4.37, 4.67), pulse(t, 5.32, 0.078))
+        joy = 0.0
+    } else if drowsy {
+        lean = -0.171 * heavy - 0.077 * late
+        rise = -0.192 * heavy + 0.113 * late
+        gather = -0.203 * heavy + 0.148 * late
+        flatten = 0.228 * heavy + 0.055 * impulse
+        tilt = 0.082 * heavy + 0.32 * late - 0.059 * tail
+        open = 0.65 - 0.42 * heavy + 0.52 * late
+        joy = 0.43 * hold(t, 5.31, 5.82, 6.16, 6.76)
+        look = 0.75 * hold(t, 4.41, 4.65, 5.07, 5.92)
+        blink = max_of(
+            [hold(t, 2.76, 3.43, 4.48, 4.68), hold(t, 5.24, 5.52, 5.85, 6.6), pulse(t, 0.77, 0.12)],
+        )
+    }
+    // A thought has a beginning, a fixation and a consequence. Keep the
+    // stare uninterrupted through recoil. After the catch, check the source.
+    let wonder = active * hold(t, 1.58, 1.99, 2.54, 3.07)
+    let check = on(startled) * hold(t, 4.63, 4.82, 5.14, 5.7)
+    let fight = on(drowsy) * pulse(t, 1.751, 0.366)
+    let sigh = on(drowsy) * hold(t, 2.21, 3.33, 3.62, 4.59)
+    let sleepy = on(drowsy) * hold(t, 0.14, 1.46, 4.5, 4.78)
+    let track_drop = hold(t, 1.71, 2.21, 3.67, 4.21)
+    if startled {
+        lean += 0.112 * check
+        tilt -= 0.185 * check
+        rise += 0.077 * check
+        open -= 0.28 * check
+    }
+    if drowsy {
+        open += 0.33 * fight
+        rise += 0.167 * fight - 0.04 * sigh
+        gather += 0.096 * fight + 0.119 * sigh
+        flatten -= 0.089 * fight + 0.059 * sigh
+        tilt += 0.117 * fight - 0.277 * heavy - 0.211 * sigh
+    }
+    if calm {
+        // A glance ahead of a drifting bead. The rim follows a little later.
+        let peek = hold(t, 1.43, 1.66, 2.41, 2.65)
+        look += 0.32 * peek
+        lean += 0.058 * hold(t, 1.76, 2.16, 2.44, 2.94)
+        tilt -= 0.099 * peek
+        open -= 0.112 * hold(t, 3.16, 3.42, 3.73, 3.94)
+    }
+    open -= 0.285 * wonder
+    tilt -= 0.095 * wonder
+    // Hold the upper silhouette on the idea while the reservoir
+    // continues to pour underneath it.
+    let thought = 0.9 * (
+        if startled { hold(t, 1.87, 2.04, 2.52, 2.72) } else { active * hold(t, 2.21, 2.42, 2.81, 3.1) }
+    )
+    let hx = (1.0 - thought) * dx + lean - 0.037 * impulse + 0.043 * wash
+    let hy = 0.001 + (1.0 - thought) * 0.036 * slow + rise - 0.07 * impulse + 0.033 * wash
+    let heading = tilt + (1.0 - thought) * 0.061 * roll + 0.102 * impulse - 0.048 * wash
+    // A slender top can lean far beyond the center of buoyancy while
+    // the pool keeps flowing below. The returning impulse travels across it.
+    let pool_x = -0.091 * low +
+        0.127 * wash +
+        0.083 * tail +
+        0.045 * slow +
+        (if drowsy { 0.063 * heavy } else if startled { -0.048 * recoil } else { 0.0 })
+    let pool_y = -0.311 + 0.094 * roll - 0.06 * impulse - 0.114 * tail - 0.044 * reach * active
+    let neck = 0.37 * (hx - pool_x)
+    s.lens(
+        0,
+        hx,
+        hy,
+        0.408 + 0.53 * flatten - 0.057 * reach * active,
+        0.382 - 0.435 * flatten + 0.165 * gather,
+        0.367,
+        0.16 * roll + neck,
+        0.18,
+    )
+    s.lens(
+        1,
+        0.58 * hx + 0.42 * pool_x,
+        hy * 0.4 - 0.146,
+        0.374 + 0.84 * flatten,
+        0.366 + 0.245 * gather,
+        0.343,
+        0.98 * (hx - pool_x),
+        0.146,
+    )
+    s.lens(
+        2,
+        pool_x,
+        pool_y,
+        0.371 + 1.12 * flatten,
+        0.269 - 0.23 * flatten + 0.033 * slow,
+        0.273,
+        -0.34 * roll,
+        0.12,
+    )
+    s.lens(
+        3,
+        0.267 * sin(clock * 1.24 - 0.68) + 0.089 * low,
+        pool_y - 0.113 - 0.064 * cos(clock * 2.1) + flatten * 0.28,
+        0.21 + 0.027 * slow + 0.35 * flatten,
+        0.198 + 0.029 * low,
+        0.185,
+        0.25 * slow,
+        0.083,
+    )
+    // Lead the bead with a soft crest. Two low lips make a receiving hollow.
+    let top_x = hx + 0.086 * roll + 0.136 * reach * active - 0.045 * catch_it * active
+    s.lens(
+        5,
+        top_x,
+        hy + 0.194 + gather - 0.06 * impulse,
+        0.25 - 0.028 * reach * active,
+        0.226 + 0.035 * low - 0.29 * flatten,
+        0.201,
+        0.233 * roll + 0.28 * lean,
+        0.102,
+    )
+    let lip = catch_it * active
+    s.lens(
+        8,
+        hx - 0.223 - 0.084 * lip,
+        hy + 0.045 + 0.162 * lip - 0.143 * impulse,
+        0.198,
+        0.201 + 0.029 * lip,
+        0.163,
+        -0.23 - 0.15 * lip,
+        0.082,
+    )
+    s.lens(
+        9,
+        hx + 0.164 + 0.044 * slow,
+        hy + 0.029 + 0.083 * roll - 0.037 * flatten,
+        0.224,
+        0.244,
+        0.186,
+        0.25 * slow,
+        0.084,
+    )
+    s.lens(
+        10,
+        pool_x + 0.242 + 0.079 * wash,
+        pool_y + 0.045 + 0.182 * wash,
+        0.227 + 0.018 * slow,
+        0.226 - 0.055 * wash,
+        0.19,
+        -0.21 * roll,
+        0.092,
+    )
+    let root = hold(t, 0.42, 1.23, 1.39, 1.84)
+    let radius = 0.16 * root
+    s.lens(
+        14,
+        0.069 + 0.249 * root,
+        -0.126 + 0.349 * root,
+        0.117 + radius * 0.21,
+        0.135 + 0.16 * root,
+        0.111 + 0.016 * root,
+        0.38,
+        0.053,
+    )
+    if drowsy {
+        // The last warm pocket moves like a sleep bubble. It swells in
+        // place on an exhale and sinks back into the temple on the inhale.
+        let away = hold(t, 0.08, 1.25, 4.73, 6.35)
+        let snore = hold(t, 2.38, 3.31, 3.56, 4.51)
+        let air = hold(t, 1.48, 2.15, 4.13, 4.67)
+        let sx = x * (1.0 - away) + (hx + 0.163 * air + 0.244 + 0.079 * snore) * away
+        let sy = y * (1.0 - away) + (hy + 0.195 + 0.143 * air + 0.238 * snore) * away
+        let breath = (1.0 - away) * r + away * (0.148 - 0.077 * air + 0.103 * snore)
+        s.blob(13, sx, sy, breath, breath * (1.0 + 0.108 * roll * air), breath, 0.079 * slow)
+    } else {
+        s.lens(13, x, y, r / sqrt(strain), r * strain, r, 0.105 * cos(phase * 3.0), r * r * 2.22)
+    }
+    // Aim toward the next contact while the heavier glass finishes turning.
+    let ex = hx +
+        0.017 * roll +
+        (if drowsy { -0.069 } else { 0.166 * x }) * look +
+        0.06 * check +
+        0.024 * wonder
+    let ey = hy + 0.01 + 0.086 * look - 0.025 * impulse - 0.032 * sleepy
+    // A second, cooler fold keeps circulating while the gaze is held.
+    let side = sin(clock * 1.14 - 0.71)
+    let drift = 0.5 + 0.5 * sin(clock * 1.29 + 0.6)
+    s.lens(
+        17,
+        -0.264 + 0.128 * side,
+        -0.293 + 0.347 * drift - 0.14 * heavy * on(drowsy),
+        0.195 + 0.036 * low,
+        0.202 + 0.06 * drift,
+        0.187,
+        -0.26 * side,
+        0.068,
+    )
+    // The lower glass continues feeding a side while the next bead forms.
+    // Its path never reverses just because the upper current switches sides.
+    let rest = 1.0 - hold(t, 0.21, 1.41, 4.64, 6.47)
+    let turn = 1.0 + (dir - 1.0) * hold(t, 0.03, 1.03, 5.56, 7.44)
+    if turn != 1.0 {
+        for lane in 0..(s.values.len() / 7) {
+            let i = lane * 7
+            s.values[i] *= turn
+            s.values[i + 5] *= turn
+        }
+    }
+    let weight = 0.5 + 0.5 * cos(clock * 1.71 - 0.64)
+    let x_foot = 0.264 * sin(clock * 1.31 - 0.42) + 0.065 * low
+    s.values[21] += (x_foot - s.values[21]) * rest
+    s.values[22] -= 0.123 * rest * weight
+    s.values[23] *= 1.0 - 0.143 * rest
+    s.values[24] *= 1.0 + 0.091 * rest * weight
+    s.values[26] -= 0.31 * rest * cos(clock * 1.29)
+    let fold_x = 0.354 * cos(clock * 0.948 + 0.3)
+    s.lens(
+        16,
+        fold_x * rest,
+        -0.155 - 0.191 * rest + 0.114 * low,
+        0.205 * rest,
+        0.244 * rest,
+        0.203 * rest,
+        0.36 * roll,
+        0.083 * rest * rest,
+    )
+    let asym = 0.282 * wonder + 0.097 * check - 0.139 * fight + 0.067 * on(calm) * track_drop
+    s.lids(
+        -0.32 * wonder - 0.394 * check,
+        turn * asym,
+        -0.84 * sleepy - 0.36 * wonder - 0.26 * check,
+        -0.63 * sleepy + 0.35 * wonder,
+    )
+    // Counter-rotate the glint target for an elevated bead.
+    s.gaze[14] = if drowsy { 0.0 } else { unit(look) }
+    let aim_x = if drowsy { -0.7 * look } else { 1.47 * x * look + 0.79 * check }
+    let aim_y = 0.94 * look - 0.39 * sleepy
+    s.look_at(
+        ex * turn,
+        ey,
+        turn * heading,
+        max(0.055, open * (1.0 - 0.99 * blink)),
+        joy,
+        if startled { -0.115 * look } else { 0.0 },
+        turn * (cos(heading) * aim_x + sin(heading) * aim_y),
+        cos(heading) * aim_y - sin(heading) * aim_x,
+        impulse + 0.39 * wash,
+        0.45 * reach - 0.32 * heavy * on(drowsy),
+    )
+}

@@ -1,0 +1,448 @@
+/// What the app says to opencode and hears from it.
+/// Nothing in here knows a page or the state of the app, and nothing in here waits.
+namespace desktop
+
+/// Where the active space's remote `TenantOpenCodeDO` is reached via `services/api`.
+@derive(Eq)
+pub struct RemoteTarget {
+    gateway_url: str
+    auth_url: str
+    tenant_id: str
+    tokens: Tokens
+}
+
+/// Why there is no answer.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Trouble { None, NotRunning, NoModel, SignedOut, Lost, NotSent, Other }
+
+@derive(Copy, Eq, Show)
+pub enum Permit { Once, Always, Reject }
+
+@derive(std.Json, Eq)
+pub struct QuestionOption { label: str, description: str = "", value: str = "" }
+
+/// One question of a bot. It can ask several at once.
+@derive(std.Json, Eq)
+pub struct AskedField {
+    key: str
+    /// What its answer is: "string", "multiselect", "boolean", "number" or "integer".
+    kind: str = "string"
+    prompt: str
+    options: Vec<QuestionOption> = []
+    /// The person can say something else.
+    own: bool = true
+}
+
+@derive(std.Json, Eq)
+pub struct ModelItem {
+    id: str
+    provider_id: str
+    name: str
+    /// Newer ones of the same kind have the same, such as "claude-opus".
+    family: str = ""
+    /// Who made it, as `maker_of` tells. Empty when nobody knows.
+    company: str = ""
+    /// In milliseconds since 1970.
+    released: i64 = 0
+    enabled: bool = true
+    /// It isn't a test version, and it won't go away soon.
+    steady: bool = true
+    /// How long it can think, from the least to the most, and which of them it takes by itself.
+    efforts: Vec<str> = []
+    usual_effort: str = ""
+}
+
+/// What the app asks for from the space's remote `TenantOpenCodeDO`.
+@derive(Eq)
+pub enum Ask {
+    /// Without a session, a new one is made on the server. `about` tells the bot who it is.
+    /// Without `tools` it can only write, for a text that holds what others wrote.
+    /// `command` runs that one with `text` as its words, and `skill` is one that the bot reads first.
+    Say { turn: u64, session: str, title: str, about: str, text: str, model_provider: str = "", model_id: str = "", command: str = "", skill: str = "", tools: bool = true }
+    /// The person allowed something once, always, or rejected it.
+    Decide { session: str, request: str, permit: Permit }
+    /// What the person says to a question of the bot, as JSON.
+    AnswerQuestion { session: str, request: str, answer: str }
+    DismissQuestion { session: str, request: str }
+    Stop { session: str }
+    /// The bot goes on from a summary of what was said.
+    Compact { session: str }
+    /// This message of the person and all that came after it goes.
+    Undo { session: str, message: str }
+    /// What commands and skills the bots have.
+    Commands
+    /// The person deleted the chat, so nothing of it stays.
+    Forget { session: str }
+    /// What happened after this message, because the app wasn't listening.
+    CatchUp { session: str, message: str }
+    /// Connects the remote OpenCode worker to the active space's gateway endpoint.
+    Use { target: RemoteTarget }
+    /// What providers the space can sign in to, and where it is signed in.
+    Providers
+    /// What models are available across connected providers, and the space's default model.
+    Models
+    /// A key of the person, which the server keeps. `answers` are for its form, as JSON.
+    Key { provider: str, answers: str, key: str }
+    /// Starts a sign-in in the browser. The next three are about the one with this number.
+    Visit { provider: str, way: Way }
+    Look { provider: str, attempt: str }
+    Code { provider: str, attempt: str, code: str }
+    Leave { provider: str, attempt: str }
+    SignOut { account: str }
+    /// This account answers from now on, and not another one of the same provider.
+    UseAccount { account: str }
+}
+
+/// What came of a sign-in.
+@derive(Eq)
+pub enum SignNews {
+    /// The person goes on in the browser.
+    Page { visit: Visit }
+    In
+    No { why: str }
+}
+
+/// What the app hears from OpenCode and background workers. Session events carry a `session` id.
+@derive(Eq)
+pub enum Heard {
+    /// The app listens from now on, and may have missed something before.
+    Open
+    Shut
+    Engine(Engine)
+    Unauthorized(str)
+    Providers { all: Vec<Provider> }
+    Models { all: Vec<ModelItem>, default_model: Option<ModelItem> }
+    /// What the sources that are one of several accounts are called.
+    SourceNames { all: Vec<(str, str)> }
+    /// How the worker in the cloud is, or why it can’t be asked.
+    Worker { space: str, report: Option<WorkerReport>, why: str }
+    Commands { all: Vec<BotCommand> }
+    /// The summary that `Compact` asked for is there, or could not be written.
+    Compacted { session: str, ok: bool }
+    Signs { provider: str, news: SignNews }
+    /// What came of a press on the pages before the app.
+    Door { turn: u64, news: Welcome }
+    /// What came back from the Edge Gateway worker, with any refreshed tokens.
+    Gateway { turn: u64, tokens: Tokens, news: GatewayNews }
+    /// What came back from the local daemon IPC worker (`packages/daemon`).
+    Daemon { news: DaemonNews }
+    /// Status updates from the built-in outbound CLI proxy WebSocket tunnel (`cli_tunnel.blood`).
+    CliTunnel { news: CliTunnelNews }
+    /// What the program that carries the sound of a voice room said.
+    Call { turn: u64, news: CallNews }
+    /// What the local voice transcription helper said.
+    Dictation { turn: u64, news: DictationNews }
+    /// The session that a message went to, before anything comes from it.
+    Made { turn: u64, session: str }
+    Taken { turn: u64, message: str }
+    /// The bot reads this message now, so what follows is the answer to it.
+    Delivered { session: str, message: str }
+    Refused { turn: u64, trouble: Trouble, why: str }
+    /// Some of an answer. With `whole` it is all of this part, and takes the place of what came before.
+    Words { session: str, part: str, text: str, whole: bool }
+    /// A tool that the bot uses. The name comes first, and what it is used on a little later.
+    Step { session: str, call: str, tool: str, target: str }
+    Stepped { session: str, call: str, ok: bool }
+    /// The model didn’t answer, and opencode asks it again in a while.
+    AsksAgain { session: str, trouble: Trouble }
+    Asks { session: str, request: str, call: str, action: str, on: Vec<str> }
+    Decided { session: str, request: str }
+    QuestionAsked { session: str, request: str, fields: Vec<AskedField> }
+    QuestionSettled { session: str, request: str }
+    SubagentStarted { parent: str, session: str, title: str, agent: str }
+    Ended { session: str, end: End, trouble: Trouble, why: str }
+    /// opencode no longer has it.
+    Forgotten { session: str }
+    /// The answer to `CatchUp`.
+    Story { session: str, message: str, events: Vec<Heard> }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum End { Done, Stopped, Failed }
+
+/// The events that the app wants. opencode sends about a hundred kinds.
+pub const EVENTS: [str; 20] = [
+    "session.created", "session.text.delta", "session.text.ended", "session.tool.input.started", "session.tool.called", "session.tool.success", "session.tool.failed"
+    "session.inbox.delivered", "permission.asked", "permission.replied", "form.created", "form.replied", "form.cancelled"
+    "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.retry.scheduled", "location.shutdown"
+    "session.compaction.ended", "session.compaction.failed"
+]
+
+/// Builds the Edge Gateway path for a tenant's remote `TenantOpenCodeDO` (`/t/:tenantID/api/...`).
+pub fn opencode_path(tenant_id: str, path: str) -> str { "/t/${escaped(tenant_id)}${path}" }
+
+pub fn parsed(text: str) -> Option<std.json.Value> { try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None } }
+
+/// The text at the end of these names, or an empty one.
+pub fn text_at(v: std.json.Value, names: [str]) -> str {
+    if names.len() == 0 { return v.as_str() ?? "" }
+    match v.get_view(names[0]) {
+        .Some(next) => text_at(next, names[1..])
+        .None => ""
+    }
+}
+
+/// The list at the end of these names, or an empty one.
+pub fn list_at(v: std.json.Value, names: [str]) -> Vec<std.json.Value> {
+    if names.len() > 0 {
+        return match v.get_view(names[0]) {
+            .Some(next) => list_at(next, names[1..])
+            .None => []
+        }
+    }
+    let all: Vec<std.json.Value> = []
+    for i in 0..(if v.is_array() { v.len() } else { 0 }) { if v.at_view(i) is .Some(one) { all.push(one.to_owned()) } }
+    all
+}
+
+/// What a tool is used on: the command, the file, or what it looks for.
+priv fn target_of(input: std.json.Value) -> str {
+    for name in ["command", "path", "filePath", "pattern", "query", "url", "description", "prompt"] {
+        let text = text_at(input, [name.clone()])
+        if text.len() > 0 { return text }
+    }
+    ""
+}
+
+priv fn is_sign_in(kind: str, code: str, why: str) -> bool {
+    if kind == "provider.auth" || code == "authentication_error" { return true }
+    let low = std.text.lower(why)
+    ["authentication failed", "not signed in", "login required", "unauthorized"].any({ x => std.text.contains(low, x) })
+}
+
+/// A plan such as Codex answers through a runner of the space, and without a sign-in there is none that takes the message.
+pub fn has_no_runner(why: str) -> bool {
+    is_of_runner(why) && ["HTTP 401", "HTTP 403", "HTTP 404", "HTTP 503", "not connected", "not installed"].any({ x => std.text.contains(why, x) })
+}
+
+priv fn is_of_runner(why: str) -> bool { ["(Sub) rejected prompt", "(Worker)", "(Local)"].any({ x => std.text.contains(why, x) }) }
+
+/// The runner of a command line tool didn't answer. While the bot still tries, it can come back.
+pub fn has_lost_runner(why: str) -> bool { is_of_runner(why) && ["HTTP 502", "HTTP 504"].any({ x => std.text.contains(why, x) }) }
+
+/// What stopped the bot for good.
+pub fn last_trouble_in(from: std.json.Value) -> Trouble { if has_lost_runner(text_at(from, ["error", "message"])) { .NoModel } else { trouble_in(from) } }
+
+/// What the `error` in this means for the person.
+pub fn trouble_in(from: std.json.Value) -> Trouble {
+    let kind = text_at(from, ["error", "type"])
+    let code = text_at(from, ["error", "code"])
+    let why = text_at(from, ["error", "message"])
+    if is_sign_in(kind, code, why) { return .SignedOut }
+    if std.text.contains(kind, "model") || has_no_runner(why) { .NoModel } else { .Other }
+}
+
+priv fn question_options_in(items: Vec<std.json.Value>) -> Vec<QuestionOption> {
+    let out: Vec<QuestionOption> = []
+    for item in items {
+        let label = text_at(item, ["label"])
+        let value = text_at(item, ["value"])
+        let shown = if label.len() > 0 { label } else { value.clone() }
+        if shown.len() > 0 {
+            out.push(QuestionOption {
+                label: shown.clone()
+                description: text_at(item, ["description"])
+                value: if value.len() > 0 { value } else { shown }
+            })
+        }
+    }
+    out
+}
+
+/// What a form of opencode asks a person.
+pub fn question_of(form: std.json.Value) -> Option<Heard> {
+    let (session, request, title) = (text_at(form, ["sessionID"]), text_at(form, ["id"]), text_at(form, ["title"]))
+    if session.len() == 0 || request.len() == 0 { return .None }
+    let fields: Vec<AskedField> = []
+    for one in list_at(form, ["fields"]) {
+        let (key, kind) = (text_at(one, ["key"]), text_at(one, ["type"]))
+        if key.len() == 0 || flag_at(one, "hidden") { continue }
+        let options: Vec<QuestionOption> = if kind == "boolean" { [QuestionOption { label: i18n.t(.En, .CommonYes), value: "true" }, QuestionOption { label: i18n.t(.En, .CommonNo), value: "false" }] } else { question_options_in(list_at(one, ["options"])) }
+        let (name, about) = (text_at(one, ["title"]), text_at(one, ["description"]))
+        fields.push(AskedField {
+            key
+            kind
+            prompt: if about.len() > 0 { about } else if name.len() > 0 { name } else { title.clone() }
+            own: options.len() == 0 || flag_at(one, "custom")
+            options
+        })
+    }
+    if fields.len() == 0 { return .None }
+    .Some(.QuestionAsked { session, request, fields })
+}
+
+priv fn flag_at(value: std.json.Value, name: str) -> bool { if value.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+/// One event of the server, if it is one that the app has a use for.
+pub fn hear(text: str) -> Option<Heard> {
+    let event = parsed(text)?
+    let kind = text_at(event, ["type"])
+    if kind == "server.connected" { return .Some(.Open) }
+    if kind == "form.created" { return question_of(event.get_view("data")?.get_view("form")?) }
+    let session = text_at(event, ["data", "sessionID"])
+    if session.len() == 0 { return .None }
+    let call = text_at(event, ["data", "id"])
+    match kind {
+        "session.created" => {
+            let parent = text_at(event, ["data", "parentID"])
+            if parent.len() == 0 { return .None }
+            .Some(.SubagentStarted { parent, session, title: text_at(event, ["data", "title"]), agent: text_at(event, ["data", "agent"]) })
+        }
+        "session.text.delta" => .Some(.Words { session, part: part_of(event), text: text_at(event, ["data", "delta"]), whole: false })
+        "session.text.ended" => .Some(.Words { session, part: part_of(event), text: text_at(event, ["data", "text"]), whole: true })
+        "session.tool.input.started" => .Some(.Step { session, call, tool: text_at(event, ["data", "name"]), target: "" })
+        "session.tool.called" => {
+            let data = event.get_view("data")?
+            .Some(.Step { session, call, tool: "", target: if data.get_view("input") is .Some(input) { target_of(input) } else { "" } })
+        }
+        "session.tool.success" => .Some(.Stepped { session, call, ok: true })
+        "session.tool.failed" => .Some(.Stepped { session, call, ok: false })
+        "session.inbox.delivered" => .Some(.Delivered { session, message: text_at(event, ["data", "inboxID"]) })
+        "permission.asked" => {
+            let data = event.get_view("data")?
+            .Some(asks_of(data, move session))
+        }
+        "permission.replied" => .Some(.Decided { session, request: text_at(event, ["data", "requestID"]) })
+        "form.replied" | "form.cancelled" => {
+            let req = text_at(event, ["data", "requestID"])
+            if req.len() == 0 { req = text_at(event, ["data", "id"]) }
+            if req.len() == 0 { return .None }
+            .Some(.QuestionSettled { session, request: req })
+        }
+        "session.compaction.ended" => .Some(.Compacted { session, ok: true })
+        "session.compaction.failed" => .Some(.Compacted { session, ok: false })
+        "session.retry.scheduled" => .Some(.AsksAgain { session, trouble: trouble_in(event.get_view("data")?) })
+        "session.execution.succeeded" => .Some(.Ended { session, end: .Done, trouble: .None, why: "" })
+        "session.execution.failed" => .Some(.Ended { session, end: .Failed, trouble: last_trouble_in(event.get_view("data")?), why: text_at(event, ["data", "error", "message"]) })
+        "session.execution.interrupted" => {
+            let reason = text_at(event, ["data", "reason"])
+            // opencode goes on with this when it is back, and the app catches up then.
+            if reason == "shutdown" { return .None }
+            let by_person = reason == "user"
+            .Some(.Ended { session, end: if by_person { .Stopped } else { .Failed }, trouble: if by_person { .None } else { .Lost }, why: "" })
+        }
+        _ => .None
+    }
+}
+
+/// The name of one part of an answer. A message can have several, with tools between them.
+priv fn part_of(event: std.json.Value) -> str {
+    let at: u64 = 0
+    if event.get_view("data") is .Some(data) && data.get_view("ordinal") is .Some(n) { at = n.as_u64() ?? 0 }
+    "${text_at(event, ["data", "assistantMessageID"])}/${at}"
+}
+
+priv fn asks_of(request: std.json.Value, move session: str) -> Heard {
+    let on: Vec<str> = []
+    for x in list_at(request, ["resources"]) { on.push(x.as_str() ?? "") }
+    .Asks { session, request: text_at(request, ["id"]), call: text_at(request, ["source", "id"]), action: text_at(request, ["action"]), on }
+}
+
+/// What happened after `message`, from the server's list of messages with the oldest first. `running` is if the bot works now.
+pub fn story_of(session: str, message: str, messages: [std.json.Value], asked: std.json.Value, questions: std.json.Value, running: bool) -> Heard {
+    let events: Vec<Heard> = []
+    let after = false
+    let ended = false
+    for one in messages {
+        if text_at(one, ["id"]) == message {
+            after = true
+            continue
+        }
+        if !after || ended { continue }
+        match text_at(one, ["type"]) {
+            // The next message has an answer of its own.
+            "user" => {
+                events.push(.Ended { session: session.clone(), end: .Done, trouble: .None, why: "" })
+                ended = true
+            }
+            "assistant" => retell(mut events, session, one)
+            // What a restart interrupted goes on by itself.
+            "idle" => if !running || text_at(one, ["outcome"]) != "interrupted" {
+                let failed = text_at(one, ["outcome"]) == "failed"
+                let end: End = if failed { .Failed } else if text_at(one, ["outcome"]) == "interrupted" { .Stopped } else { .Done }
+                events.push(.Ended { session: session.clone(), end, trouble: if failed { last_trouble_in(one) } else { .None }, why: text_at(one, ["error", "message"]) })
+                ended = true
+            }
+            _ => ()
+        }
+    }
+    if !ended {
+        if running {
+            for request in list_at(asked, ["data"]) { events.push(asks_of(request, session.clone())) }
+            for form in list_at(questions, ["data"]) { if question_of(form) is .Some(question) { events.push(move question) } }
+        } else {
+            events.push(.Ended { session: session.clone(), end: .Failed, trouble: .Lost, why: "" })
+        }
+    }
+    .Story { session: session.clone(), message: message.clone(), events }
+}
+
+priv fn retell(mut events: Vec<Heard>, session: str, answer: std.json.Value) {
+    let id = text_at(answer, ["id"])
+    let texts: u64 = 0
+    for part in list_at(answer, ["content"]) {
+        match text_at(part, ["type"]) {
+            "text" => {
+                events.push(.Words { session: session.clone(), part: "${id}/${texts}", text: text_at(part, ["text"]), whole: true })
+                texts += 1
+            }
+            "tool" => {
+                let call = text_at(part, ["id"])
+                let target = if part.get_view("state") is .Some(state) && state.get_view("input") is .Some(input) { target_of(input) } else { "" }
+                events.push(.Step { session: session.clone(), call: call.clone(), tool: text_at(part, ["name"]), target })
+                let state = text_at(part, ["state", "status"])
+                if state == "completed" || state == "error" { events.push(.Stepped { session: session.clone(), call, ok: state == "completed" }) }
+            }
+            _ => ()
+        }
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct Rule { action: str, resource: str, effect: str }
+
+/// Preserves the server-configured permission rules for an agent session.
+pub fn rules_for(agent: std.json.Value) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for rule in list_at(agent, ["permissions"]) {
+        let effect = text_at(rule, ["effect"])
+        if effect == "allow" || effect == "ask" || effect == "deny" {
+            rules.push(Rule { action: text_at(rule, ["action"]), resource: text_at(rule, ["resource"]), effect })
+        }
+    }
+    rules
+}
+
+/// The agent that a new session gets, which is the first one that a person can talk to.
+pub fn agent_in(agents: std.json.Value) -> Option<std.json.Value> {
+    for agent in list_at(agents, ["data"]) {
+        let hidden = if agent.get_view("hidden") is .Some(x) { x.as_bool() ?? false } else { false }
+        if text_at(agent, ["mode"]) != "subagent" && !hidden { return .Some(agent.clone()) }
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct Place { directory: str }
+@derive(std.Json)
+pub struct NewSession { title: str, agent: str, location: Place, permissions: Vec<Rule> }
+@derive(std.Json)
+pub struct NewMessage { text: str }
+@derive(std.Json)
+pub struct Entry { value: str }
+@derive(std.Json)
+pub struct Decision { decision: str }
+
+/// Text for the end of an address.
+pub fn escaped(text: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if plain { out.push(std.text.from_utf8_lossy([b])) } else {
+            let (high, low) = ((b >> 4u8).to_u64(), (b & 15u8).to_u64())
+            out.push("%${digits[high..high + 1]}${digits[low..low + 1]}")
+        }
+    }
+    out
+}

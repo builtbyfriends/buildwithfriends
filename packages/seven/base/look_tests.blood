@@ -1,0 +1,126 @@
+namespace seven
+
+priv const HUES: [Hue; 9] = [Hue.Green, .Cyan, .Blue, .Purple, .Magenta, .Orange, .Red, .Accent, .Gray]
+
+/// How bright a color is to the eye, from 0 to 1. `ui` keeps colors as light.
+priv fn bright(color: ui.Color) -> f32 { 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (bright(a), bright(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+test "text can be read on every surface, in light and dark" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        for on in [look.page, look.card, look.tray, look.base, look.sidebar, look.solid] {
+            assert contrast(on.ink, on.fill) >= 7.0
+            assert contrast(on.second, on.fill) >= 4.5
+        }
+    }
+}
+
+test "words in a color can be read on a card" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 255.0)
+        for hue in HUES { assert contrast(look.tone(hue).text, look.card.fill) >= 3.0 }
+    }
+}
+
+test "code can be read in every theme, on a card and on the page" {
+    let shades: [Shade; 8] = [.Plain, .Quiet, .Comment, .Keyword, .Text, .Number, .Type, .Function]
+    for dark in [false, true] {
+        for theme in CODE_THEMES {
+            let look = Look { code: theme, ..Look.new(dark, 300.0) }
+            for shade in shades { assert contrast(shade.ink(look), look.card.fill) >= 3.0 && contrast(shade.ink(look), look.page.fill) >= 3.0 }
+        }
+    }
+}
+
+test "a panel stands out from its base" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        assert bright(look.card.fill) > bright(look.tray.fill)
+        assert bright(look.card.fill) > bright(look.base.fill)
+    }
+}
+
+/// What a person sees: `ui` mixes light, and macOS lays that over the desktop by color values.
+priv fn seen(layers: [ui.Color], desktop: f32) -> f32 {
+    let (light, alpha): (f32, f32) = (0.0, 0.0)
+    for x in layers {
+        light = x.r * x.a + light * (1.0 - x.a)
+        alpha = x.a + alpha * (1.0 - x.a)
+    }
+    color_value(light) + desktop * (1.0 - alpha)
+}
+
+test "what lies on glass looks as it does in the canvas" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        look.glaze()
+        let (sheet, veil): (f32, f32) = if dark { (0.022, 0.9) } else { (0.977, 0.3) }
+        for desktop in [0.15f32, 0.5, 0.9] {
+            let bare = seen([look.veil], desktop)
+            assert std.f32.abs(bare - (sheet * veil + desktop * (1.0 - veil))) < 0.01
+            // A row under the pointer is only a little different.
+            let step = seen([look.veil, look.sidebar.hover], desktop) - bare
+            assert if dark { step > 0.0 && step < 0.04 } else { step < 0.0 && step > -0.04 }
+        }
+    }
+}
+
+/// How bright `layers` come out in `ui` over something behind them, as a color value.
+priv fn value_over(behind: ui.Color, layers: [ui.Color]) -> f32 {
+    let light = behind.g
+    for x in layers { light = x.g * x.a + light * (1.0 - x.a) }
+    color_value(light)
+}
+
+test "a menu on glass lets as much through as in the canvas" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        look.glaze()
+        let base = color_value(look.base.fill.g)
+        let panel: f32 = if dark { 0.122 } else { 1.0 }
+        // An empty page, one full of words, and a picture in between. All are blurred.
+        for behind in if dark { [0.17f32, 0.27, 0.36] } else { [0.985f32, 0.9, 0.8] } {
+            let under = oklch(behind, 0.003, 258.0)
+            let on_base = base * 0.75 + color_value(under.g) * 0.25
+            assert std.f32.abs(value_over(under, [look.over.base]) - on_base) < 0.015
+            assert std.f32.abs(value_over(under, [look.over.base, look.over.panel]) - (panel * 0.6 + on_base * 0.4)) < 0.015
+        }
+    }
+}
+
+test "words on glass can be read over anything" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        look.glaze()
+        // The hardest one: all white behind a dark menu, and all black behind a light one.
+        let worst = if dark { ui.Color.from_rgb(0xffffffu32, 1.0) } else { ui.Color.from_rgb(0u32, 1.0) }
+        let under = light_of(value_over(worst, [look.over.base, look.over.panel, look.over.row]))
+        let ink = look.card.ink.g
+        assert (std.f32.max(ink, under) + 0.05) / (std.f32.min(ink, under) + 0.05) >= 4.5
+    }
+}
+
+test "without glass a menu is nearly solid" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        assert look.over.base.a > 0.9
+        assert look.over.panel.a == 1.0
+        assert look.over.row.a == 1.0
+    }
+}
+
+test "a composer looks the same with a menu open as it does over an empty page" {
+    for dark in [false, true] {
+        let look = Look.new(dark, 300.0)
+        look.glaze()
+        let base = laid(look.page.fill, look.over.base)
+        assert base.a == 1.0
+        assert std.f32.abs(value_over(look.page.fill, [look.over.base]) - color_value(base.g)) < 0.002
+        assert std.f32.abs(value_over(look.page.fill, [look.over.base, look.over.panel]) - color_value(laid(base, look.over.panel).g)) < 0.002
+    }
+}

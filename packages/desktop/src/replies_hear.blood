@@ -1,0 +1,458 @@
+/// Incoming bot reply event handling, session tracking, and display formatting.
+namespace desktop
+
+/// What came from opencode. It changes only the reply that the session works on now.
+pub fn App.hear(mut s: App, heard: Heard) {
+    if s.hear_guide(heard) { return }
+    match heard {
+        .Open => {
+            s.online = true
+            s.engine = .Connected
+            s.halting = []
+            s.asks.push(.Providers)
+            s.asks.push(.Models)
+            s.catch_up()
+            // After what waits to go out, because the requests run one after another.
+            s.asks.push(.Commands)
+        }
+        .Shut => {
+            s.online = false
+            if s.engine is .Connected { s.engine = .Connecting }
+        }
+        .Engine(engine) => s.engine = engine
+        .Unauthorized(access) => if access == s.multiplayer.tokens.access_token { s.command("refresh", "") }
+        .Providers { all } => {
+            s.providers = all.clone()
+            if s.account is .Some(a) { s.account = .Some(Profile { model: all.any({ x => x.accounts.len() > 0 }), ..a.clone() }) }
+        }
+        .Models { all, default_model } => s.hear_models(all, default_model)
+        .SourceNames { all } => s.source_names = all.clone()
+        .Worker { space, report, why } => s.hear_worker(space, report, why)
+        .Commands { all } => { s.bot_commands = all.clone() }
+        .Compacted { session, ok } => if s.sessions.any({ x => x.id == session && x.place == s.place }) {
+            s.say_later(if ok { i18n.t(s.locale, .RepliesCompactSuccess) } else { i18n.t(s.locale, .RepliesCompactFailed) })
+        }
+        .Signs { provider, news } => s.hear_sign(provider, news)
+        .Forgotten { session } => s.forgets.retain({ x => x != session })
+        .Door { turn, news } => s.hear_door(turn, news)
+        .Gateway { turn, tokens, news } => s.hear_gateway(turn, tokens, news)
+        .Daemon { news } => s.hear_daemon(news)
+        .CliTunnel { news } => s.hear_cli_tunnel(news)
+        .Call { turn, news } => s.hear_call(turn, news)
+        .Dictation { turn, news } => s.hear_dictation(turn, news)
+        .Made { turn, session } => {
+            if s.lost_turns.any({ x => x == turn }) {
+                s.lost_turns.retain({ x => x != turn })
+                s.forgets.push(session.clone())
+                s.asks.push(.Forget { session: session.clone() })
+                return
+            }
+            let .Some(at) = s.reply_at(turn) else { return }
+            let .Some(r) = s.sent[at].reply.clone() else { return }
+            let (place, bot) = (s.sent[at].place.clone(), r.bot.clone())
+            s.sessions.retain({ x => x.place != place || x.bot != bot })
+            s.sessions.push(BotSession { place, bot, id: session.clone() })
+            r.session = session.clone()
+            s.sent[at].reply = .Some(move r)
+            s.send_waiting()
+        }
+        .Taken { turn, message } => {
+            let .Some(at) = s.reply_at(turn) else { return }
+            let .Some(r) = s.sent[at].reply.clone() else { return }
+            // The person stopped it while it was on its way.
+            if r.stage is .Stopped && r.session.len() > 0 {
+                s.asks.push(.Stop { session: r.session.clone() })
+                if !has(s.halting, r.session) { s.halting.push(r.session.clone()) }
+            }
+            r.message = message.clone()
+            if r.stage is .Sending { r.stage = .Working }
+            let session = r.session.clone()
+            s.sent[at].reply = .Some(move r)
+            if s.read_early == message { s.go_on(session, message) }
+        }
+        .Delivered { session, message } => {
+            // From here on it is about this message, unless the person stopped that one too.
+            if !s.sent.any({ x => if x.reply is .Some(r) { r.message == message && r.stage is .Stopped } else { false } }) { s.halting.retain({ x => x != session }) }
+            s.read_early = message.clone()
+            s.go_on(session, message)
+        }
+        .Refused { turn, trouble, why } => if s.reply_at(turn) is .Some(at) && s.sent[at].reply is .Some(r) && r.is_open() { s.end(at, .Failed, trouble, why, true) }
+        .Story { session, message, events } => {
+            let .Some(at) = s.working_on_user_message(session, message) else { return }
+            let .Some(r) = s.sent[at].reply.clone() else { return }
+            r.parts = []
+            r.used = []
+            r.wishes = []
+            r.questions = []
+            r.subagents = []
+            r.stage = .Working
+            s.sent[at].reply = .Some(move r)
+            for event in events { if event is .QuestionAsked { .. } { s.hear(event) } else { s.follow(at, event) } }
+            s.read_again(at)
+        }
+        .SubagentStarted { parent, session, title, agent } => {
+            let label = if agent.len() > 0 { agent.clone() } else if title.len() > 0 { title.clone() } else { "Subagent" }
+            s.child_sessions.retain({ x => x.child != session })
+            s.child_sessions.push(ChildSession { child: session.clone(), parent: parent.clone(), label })
+            if s.working_on(parent) is .Some(at) && s.sent[at].reply is .Some(orig) {
+                let r = orig.clone()
+                let same = r.subagents.find_index({ x => x.session.len() == 0 && x.title == title })
+                let free = if same is .Some(_) { same } else { r.subagents.find_index({ x => x.session.len() == 0 }) }
+                if r.subagents.find_index({ x => x.session == session }) is .Some(i) {
+                    if agent.len() > 0 { r.subagents[i].agent = agent.clone() }
+                    if title.len() > 0 { r.subagents[i].title = title.clone() }
+                } else if free is .Some(i) {
+                    // The tool only starts it, and can be over before the session is there.
+                    r.subagents[i].session = session.clone()
+                    r.subagents[i].status = "running"
+                    if agent.len() > 0 { r.subagents[i].agent = agent.clone() }
+                    if title.len() > 0 && r.subagents[i].title.len() == 0 { r.subagents[i].title = title.clone() }
+                } else {
+                    r.subagents.push(Subagent { session: session.clone(), agent: agent.clone(), title: title.clone(), status: "running" })
+                }
+                s.sent[at].reply = .Some(move r)
+            }
+        }
+        .Words { session, part, .. } => {
+            if has(s.halting, session) { return }
+            s.go_on_after_helpers(session, { r => r.parts.any({ x => x.id == part }) })
+            if s.working_on(session) is .Some(at) {
+                s.follow(at, heard)
+                s.read_again(at)
+            }
+        }
+        .AsksAgain { session, trouble } => {
+            if has(s.halting, session) { return }
+            let at = s.working_on(session) ?? return
+            // Asking again doesn’t help before the person does something.
+            if trouble is .NoModel | .SignedOut {
+                s.halt(at)
+                return s.end(at, .Failed, trouble, "", true)
+            }
+            let .Some(r) = s.sent[at].reply.clone() else { return }
+            r.again = true
+            s.sent[at].reply = .Some(move r)
+        }
+        .Step { session, call, .. } | .Stepped { session, call, .. } => {
+            if has(s.halting, session) { return }
+            s.go_on_after_helpers(session, { r => r.used.any({ x => x.call == call }) })
+            if s.working_on_call(session, call) is .Some(at) {
+                s.follow(at, heard)
+                s.read_again(at)
+            }
+        }
+        .Asks { session, request, call, action, on } => {
+            let (target_session, sub_label) = s.resolve_parent(session)
+            if s.working_on_call(target_session, call) is .Some(at) && s.sent[at].reply is .Some(orig) {
+                let r = orig.clone()
+                if !r.wishes.any({ x => x.request == request }) {
+                    let wish = Wish {
+                        request: request.clone()
+                        call: call.clone()
+                        action: action.clone()
+                        on: on.clone()
+                        session: if sub_label.len() > 0 { session.clone() } else { "" }
+                        from_subagent: sub_label.clone()
+                    }
+                    s.notify_approval(s.reply_author(r).name, wish)
+                    r.wishes.push(move wish)
+                }
+                if sub_label.len() > 0 {
+                    for sub in mut r.subagents { if sub.session == session { sub.status = "needs" } }
+                }
+                r.stage = .Needs
+                s.sent[at].reply = .Some(move r)
+                s.read_again(at)
+            }
+        }
+        .Decided { session, request } => {
+            let (target_session, sub_label) = s.resolve_parent(session)
+            if s.working_on_request(target_session, request) is .Some(at) && s.sent[at].reply is .Some(orig) {
+                let r = orig.clone()
+                r.wishes.retain({ x => x.request != request })
+                if sub_label.len() > 0 {
+                    for sub in mut r.subagents { if sub.session == session && sub.status == "needs" { sub.status = "running" } }
+                }
+                if r.wishes.len() == 0 && r.questions.len() == 0 { r.stage = .Working }
+                s.sent[at].reply = .Some(move r)
+                s.read_again(at)
+            }
+        }
+        .QuestionAsked { session, request, fields } => {
+            let (target_session, sub_label) = s.resolve_parent(session)
+            if s.working_on(target_session) is .Some(at) && s.sent[at].reply is .Some(orig) {
+                let r = orig.clone()
+                if !r.questions.any({ x => x.request == request }) {
+                    r.questions.push(PromptQuestion { request: request.clone(), session: if sub_label.len() > 0 { session.clone() } else { "" }, fields: fields.clone(), from_subagent: sub_label.clone() })
+                }
+                if sub_label.len() > 0 {
+                    for sub in mut r.subagents { if sub.session == session { sub.status = "needs" } }
+                }
+                r.stage = .Needs
+                s.main.question_draft.set("")
+                s.sent[at].reply = .Some(move r)
+                s.read_again(at)
+            }
+        }
+        .QuestionSettled { session, request } => {
+            let (target_session, sub_label) = s.resolve_parent(session)
+            if s.working_on_request(target_session, request) is .Some(at) && s.sent[at].reply is .Some(orig) {
+                let r = orig.clone()
+                r.questions.retain({ x => x.request != request })
+                if sub_label.len() > 0 {
+                    for sub in mut r.subagents { if sub.session == session && sub.status == "needs" { sub.status = "running" } }
+                }
+                if r.wishes.len() == 0 && r.questions.len() == 0 { r.stage = .Working }
+                s.sent[at].reply = .Some(move r)
+                s.read_again(at)
+            }
+        }
+        .Ended { session, end, trouble, why } => {
+            if s.child_sessions.find_index({ x => x.child == session }) is .Some(ci) {
+                let parent = s.child_sessions[ci].parent.clone()
+                let next_status = if end is .Done { "done" } else { "failed" }
+                for i in 0..s.sent.len() {
+                    if s.sent[i].reply is .Some(orig) && orig.session == parent && orig.subagents.any({ x => x.session == session }) {
+                        let r = orig.clone()
+                        for sub in mut r.subagents { if sub.session == session { sub.status = next_status.clone() } }
+                        s.sent[i].reply = .Some(move r)
+                    }
+                }
+                return
+            }
+            // The reply that the person stopped has its end already.
+            if has(s.halting, session) { return s.halting.retain({ x => x != session }) }
+            let stage: Stage = match end { .Done => .Done, .Stopped => .Stopped, .Failed => .Failed }
+            if s.working_on(session) is .Some(at) {
+                s.end(at, stage, trouble, why, true)
+                s.read_again(at)
+            }
+            // opencode stops the whole session, also for messages that the bot hasn’t read yet.
+            if end is .Stopped {
+                while s.working_on(session) is .Some(at) && s.message_of(at).len() > 0 { s.end(at, .Stopped, .None, "") }
+            }
+        }
+    }
+}
+
+priv fn App.resolve_parent(s: App, session: str) -> (str, str) {
+    if s.child_sessions.find_index({ x => x.child == session }) is .Some(i) {
+        return (s.child_sessions[i].parent.clone(), s.child_sessions[i].label.clone())
+    }
+    (session.clone(), "")
+}
+
+priv fn App.working_on_user_message(s: App, session: str, message: str) -> Option<u64> {
+    for i in 0..s.sent.len() {
+        if s.sent[i].reply is .Some(r) && r.is_open() && r.session == session && r.message == message { return .Some(i) }
+    }
+    .None
+}
+
+priv fn App.working_on_call(s: App, session: str, call: str) -> Option<u64> {
+    if call.len() > 0 {
+        for i in 0..s.sent.len() {
+            if s.sent[i].reply is .Some(r) && r.is_open() && r.session == session && r.used.any({ u => u.call == call }) { return .Some(i) }
+        }
+    }
+    s.working_on(session)
+}
+
+priv fn App.working_on_request(s: App, session: str, request: str) -> Option<u64> {
+    if request.len() > 0 {
+        for i in 0..s.sent.len() {
+            if s.sent[i].reply is .Some(r) && r.is_open() && (r.wishes.any({ w => w.request == request }) || r.questions.any({ q => q.request == request })) {
+                return .Some(i)
+            }
+        }
+    }
+    s.working_on(session)
+}
+
+/// The open reply in this session whose message the bot read first. opencode's names for messages sort by time.
+priv fn App.working_on(s: App, session: str) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..s.sent.len() {
+        let .Some(r) = s.sent[i].reply else { continue }
+        if !r.is_open() || r.session != session { continue }
+        let known = if first is .Some(at) { s.message_of(at) } else { "" }
+        if first is .None || r.message.len() > 0 && (known.len() == 0 || r.message < known) { first = .Some(i) }
+    }
+    first
+}
+
+priv fn App.message_of(s: App, at: u64) -> str { if s.sent[at].reply is .Some(r) { r.message.clone() } else { "" } }
+
+/// The bot writes again when its helpers are done, without a new message of the person. That belongs to the same answer.
+/// `known` is if the answer already has what came now, which is then only late.
+priv fn App.go_on_after_helpers(mut s: App, session: str, known: |Reply| -> bool) {
+    if s.working_on(session) is .Some(_) { return }
+    let last: Option<u64> = .None
+    for i in 0..s.sent.len() { if s.sent[i].reply is .Some(r) && r.session == session { last = .Some(i) } }
+    let .Some(at) = last else { return }
+    let .Some(r) = s.sent[at].reply.clone() else { return }
+    if !(r.stage is .Done) || r.subagents.len() == 0 || known(r) { return }
+    r.stage = .Working
+    s.sent[at].reply = .Some(move r)
+}
+
+/// Ends the replies before the one to this message, because opencode doesn’t say so when the bot reads a new message
+/// while it works.
+priv fn App.go_on(mut s: App, session: str, message: str) {
+    if !s.sent.any({ x => if x.reply is .Some(r) { r.is_open() && r.session == session && r.message == message } else { false } }) { return }
+    while s.working_on(session) is .Some(at) && s.message_of(at) != message { s.end(at, .Done, .None, "") }
+}
+
+priv fn App.follow(mut s: App, at: u64, event: Heard) {
+    let .Some(r) = s.sent[at].reply.clone() else { return }
+    r.again = false
+    match event {
+        .Words { part, text, whole, .. } => {
+            if r.parts.find_index({ x => x.id == part }) is .Some(i) {
+                if whole { r.parts[i].text = text.clone() } else { r.parts[i].text.push(text) }
+            } else {
+                r.parts.push(Part { id: part.clone(), text: text.clone() })
+            }
+        }
+        .Step { call, tool, target, .. } => {
+            let tool_name = tool.clone()
+            if r.used.find_index({ x => x.call == call }) is .Some(i) {
+                if tool.len() > 0 { r.used[i].tool = tool.clone() }
+                if target.len() > 0 { r.used[i].target = target.clone() }
+                tool_name = r.used[i].tool.clone()
+            } else {
+                r.used.push(Used { call: call.clone(), tool: tool.clone(), target: target.clone() })
+            }
+            if tool_name == "subagent" || tool_name == "task" {
+                if r.subagents.find_index({ x => x.call == call }) is .Some(si) {
+                    if target.len() > 0 { r.subagents[si].title = target.clone() }
+                } else {
+                    r.subagents.push(Subagent { call: call.clone(), title: target.clone(), status: "running" })
+                }
+            }
+        }
+        .Stepped { call, ok, .. } => {
+            if r.used.find_index({ x => x.call == call }) is .Some(i) {
+                r.used[i].over = true
+                r.used[i].ok = ok
+            }
+            if r.subagents.find_index({ x => x.call == call }) is .Some(si) {
+                if r.subagents[si].session.len() == 0 {
+                    r.subagents[si].status = if ok { "done" } else { "failed" }
+                }
+            }
+        }
+        .Asks { request, call, action, on, .. } => {
+            if !r.wishes.any({ x => x.request == request }) { r.wishes.push(Wish { request: request.clone(), call: call.clone(), action: action.clone(), on: on.clone() }) }
+            r.stage = .Needs
+        }
+        .Decided { request, .. } => {
+            r.wishes.retain({ x => x.request != request })
+            if r.wishes.len() == 0 && r.questions.len() == 0 { r.stage = .Working }
+        }
+        .Ended { end, trouble, why, .. } => {
+            s.end(at, match end { .Done => .Done, .Stopped => .Stopped, .Failed => .Failed }, trouble, why)
+            return
+        }
+        _ => ()
+    }
+    s.sent[at].reply = .Some(move r)
+}
+
+/// Reads the Markdown of a reply again, if there is more of it.
+fn App.read_again(mut s: App, at: u64) {
+    let .Some(r) = s.sent[at].reply else { return }
+    let turn = r.turn
+    let text = r.text()
+    let known = s.shown.find_index({ x => x.turn == turn })
+    // A text that was replaced can be as long as before, so an answer that has ended is read once more.
+    if known is .Some(i) && s.shown[i].size == text.len() && r.is_open() { return }
+    let shown = Shown { turn, size: text.len(), blocks: seven.read_markdown(text, r.is_open()) }
+    if known is .Some(i) { s.shown[i] = move shown } else { s.shown.push(move shown) }
+}
+
+/// After a start, nobody knows what became of a message that was still on its way, so it isn't sent again by itself.
+/// What a bot works on is caught up with as soon as opencode is there.
+pub fn App.restore_replies(mut s: App) {
+    s.shown = []
+    for i in 0..s.sent.len() {
+        let .Some(r) = s.sent[i].reply.clone() else { continue }
+        s.turns = std.num.max(s.turns, r.turn)
+        if r.stage is .Waiting || (r.is_open() && r.message.len() == 0) {
+            r.stage = .Failed
+            r.trouble = .NotSent
+            s.sent[i].reply = .Some(r.clone())
+        }
+        // Nobody heard how those ended that worked when the app closed.
+        if !r.is_open() && r.subagents.any({ x => x.status == "running" }) {
+            for sub in mut r.subagents { if sub.status == "running" { sub.status = "done" } }
+            s.sent[i].reply = .Some(move r)
+        }
+        s.read_again(i)
+    }
+}
+
+/// What a tool does to its target, while it goes on and after that.
+pub fn step_words(used: Used, loc: i18n.Locale = .En) -> str {
+    if used.tool == "question" { return if !used.over { i18n.t(loc, .RepliesStepAskingYou) } else if !used.ok { i18n.t(loc, .RepliesStepSkippedQuestion) } else if used.target.len() > 0 { i18n.fmt(loc, .RepliesStepYouSaid, [("answer", first_line(used.target))]) } else { i18n.t(loc, .RepliesStepAskedYou) } }
+    let file = file_name(used.target)
+    let (now, then, what): (str, str, str) = match used.tool {
+        "shell" => (i18n.t(loc, .RepliesStepRunning), i18n.t(loc, .RepliesStepRan), first_line(used.target))
+        "read" => (i18n.t(loc, .RepliesStepReading), i18n.t(loc, .RepliesStepRead), file)
+        "edit" | "write" | "patch" => (i18n.t(loc, .RepliesStepEditing), i18n.t(loc, .RepliesStepEdited), file)
+        "glob" | "grep" => (i18n.t(loc, .RepliesStepLookingFor), i18n.t(loc, .RepliesStepLookedFor), first_line(used.target))
+        "webfetch" => (i18n.t(loc, .RepliesStepOpening), i18n.t(loc, .RepliesStepOpened), first_line(used.target))
+        "websearch" => (i18n.t(loc, .RepliesStepWebsearchNow), i18n.t(loc, .RepliesStepWebsearchDone), first_line(used.target))
+        _ => (i18n.t(loc, .RepliesStepUsing), i18n.t(loc, .RepliesStepUsed), if used.target.len() > 0 { "${used.tool}: ${first_line(used.target)}" } else { used.tool.clone() })
+    }
+    let words = if used.over {
+        if used.ok { "${then} ${what}" } else {
+            let lower_now = if now.len() > 0 && now.is_char_boundary(1) { "${std.text.lower(now[0..1])}${now[1..]}" } else { now.clone() }
+            i18n.fmt(loc, .RepliesStepDidntFinish, [("action", lower_now), ("what", what)])
+        }
+    } else { "${now} ${what}" }
+    std.text.trim(words)
+}
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn first_line(text: str) -> str {
+    let lines = std.text.trim(text).lines()
+    if lines.len() == 0 { "" } else if lines.len() == 1 { lines[0].clone() } else { "${lines[0]} …" }
+}
+
+/// What the bot wants to do, for the person who decides.
+pub fn wish_words(wish: Wish, loc: i18n.Locale = .En) -> str {
+    match wish.action {
+        "shell" => i18n.t(loc, .RepliesWishShell)
+        "edit" | "write" | "patch" => i18n.t(loc, .RepliesWishEdit)
+        "external_directory" => i18n.t(loc, .RepliesWishExternalDirectory)
+        "webfetch" => i18n.t(loc, .RepliesWishWebfetch)
+        "websearch" => i18n.t(loc, .RepliesWishWebsearch)
+        "read" => i18n.t(loc, .RepliesWishRead)
+        _ => i18n.fmt(loc, .RepliesWishOther, [("action", wish.action.clone())])
+    }
+}
+
+/// All of the command, and not what the bot says about it. For the rest it is what opencode names.
+pub fn wish_details(r: Reply, wish: Wish) -> str {
+    if wish.action == "shell" {
+        for used in r.used { if used.call == wish.call && used.target.len() > 0 { return used.target.clone() } }
+    }
+    std.text.join(wish.on, "\n")
+}
+
+/// What went wrong and what the person can do.
+pub fn trouble_words(r: Reply, loc: i18n.Locale = .En) -> str {
+    match r.trouble {
+        .NotRunning => i18n.t(loc, .RepliesTroubleNotRunning)
+        .NoModel => i18n.t(loc, .RepliesTroubleNoModel)
+        .SignedOut => if r.why.len() > 0 { i18n.fmt(loc, .RepliesTroubleSignedOutWhy, [("why", r.why.clone())]) } else { i18n.t(loc, .RepliesTroubleSignedOut) }
+        .Lost => i18n.t(loc, .RepliesTroubleLost)
+        .NotSent => i18n.t(loc, .RepliesTroubleNotSent)
+        .None | .Other => if r.why.len() > 0 { i18n.fmt(loc, .RepliesTroubleOtherWhy, [("why", r.why.clone())]) } else { i18n.t(loc, .RepliesTroubleOther) }
+    }
+}

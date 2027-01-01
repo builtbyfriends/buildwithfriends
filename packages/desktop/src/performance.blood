@@ -1,0 +1,319 @@
+/// The Performance tab: how long the frames of the last half minute took, where their time went, and the memory.
+namespace desktop
+
+/// The room at the right of a chart for its scale.
+priv const SCALE: f32 = 58.0
+/// How wide a bar of the frames is, with the gap to the next one.
+priv const BAR: f32 = 5.0
+/// What the height of the frames stands for: twice as long as a frame can take.
+priv const CHART_TOP: u64 = 2 * FRAME_BUDGET
+priv const FULL_PACE: u64 = 60
+/// Without a frame for this long nothing had to be drawn.
+priv const STILL_FOR: u64 = 1_000_000_000
+priv const AXIS: f32 = 18.0
+/// The stages as they are drawn, each with its color. Submit isn’t work.
+priv const STAGE_PARTS: [(u64, seven.Hue); 4] = [(1, .Blue), (2, .Orange), (0, .Purple), (3, .Green)]
+
+pub fn performance_tab(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let on = s.look.own.page
+    let narrow = is_narrow(room)
+    v.col("perf", ui.Box { h: .Fill }) { v =>
+        verdict(mut v, s, narrow)
+        across(mut v, "bar-line", on.line)
+        if narrow {
+            v.scroll("parts", ui.Box { h: .Fill }) { v => v.col("in", ui.Box {}) { v =>
+                charts(mut v, s, room.w, 110.0)
+                across(mut v, "one", on.line)
+                figures(mut v, s)
+                across(mut v, "two", on.line)
+                stage_part(mut v, s, room.w)
+                across(mut v, "three", on.line)
+                memory_part(mut v, s, room.w)
+            } }
+            return
+        }
+        let side = std.f32.round(std.f32.clamp(room.w * 0.19, 224.0, 300.0))
+        let wide = room.w - 2.0 * side - 2.0
+        v.row("parts", ui.Box { h: .Fill }) { v =>
+            v.scroll("charts", ui.Box { w: .Fixed(wide), h: .Fill }) { v => charts(mut v, s, wide, std.f32.max(room.h - 41.0 - 2.0 * TOOL_PAD - 24.0 - AXIS - 34.0 - 44.0, 56.0)) }
+            down(mut v, "one", on.line)
+            v.scroll("stages", ui.Box { w: .Fixed(side), h: .Fill }) { v => stage_part(mut v, s, side) }
+            down(mut v, "two", on.line)
+            v.scroll("memory", ui.Box { w: .Fixed(side), h: .Fill }) { v => memory_part(mut v, s, side) }
+        }
+    }
+}
+
+/// Whether it is fast enough, in words, and what can be done with that.
+priv fn verdict(mut v: ui.View<Msg>, s: App, narrow: bool) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let r = s.perf.reading
+    let held = s.perf.run is .Held
+    v.row("bar", bar(40.0, 4.0, sides(TOOL_PAD, 8.0))) { v =>
+        v.row("verdict", ui.Box { gap: 6.0, align: .Center }) { v =>
+            seven.words(mut v, "late", if r.frames.len() == 0 { i18n.t(loc, .PerfVerdictNothing) } else if r.over == 0 { i18n.t(loc, .PerfVerdictNone) } else { i18n.plural(loc, .PerfVerdictLate, r.over, []) }, .BodyStrong, if r.over > 0 { look.tone(.Orange).text } else { on.ink })
+            if r.frames.len() > 0 { seven.cut_words(mut v, "worst", i18n.fmt(loc, .PerfVerdictWorst, [("seconds", "${s.perf.seconds()}"), ("ms", milliseconds(r.slowest))]), .Body, on.second) }
+        }
+        if !narrow {
+            for (name, value) in s.short_figures() { v.row(name, ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: sides(0.0, 14.0) }) { v =>
+                seven.words(mut v, "name", name, .Body, on.second)
+                seven.words(mut v, "value", value, .Figures, on.ink)
+            } }
+        }
+        seven.icon_button(mut v, look, on, "run", if held { i18n.t(loc, .PerfActionResume) } else { i18n.t(loc, .PerfActionPause) }, if held { .Play } else { .Pause }, .Some(.Perf(.Run(if held { .Live } else { .Held }))), .Ghost, .Small, held)
+        seven.icon_button(mut v, look, on, "clear", i18n.t(loc, .PerfActionClear), .Trash, .Some(.Perf(.Clear)), .Ghost, .Small)
+        seven.icon_button(mut v, look, on, "copy", i18n.t(loc, .PerfActionCopyText), .Copy, .Some(.Perf(.Copy)), .Ghost, .Small)
+        seven.icon_button(mut v, look, on, "export", i18n.t(loc, .PerfActionExport), .Download, .Some(.Perf(.Export)), .Ghost, .Small)
+    }
+}
+
+/// For how long it was measured.
+priv fn Perf.seconds(p: Perf) -> u64 {
+    if p.memory.len() == 0 { return 0 }
+    std.num.clamp((p.read_at - std.num.min(p.memory[0].at, p.read_at)) / 1_000_000_000, 1, FRAMES_KEPT / 1_000_000_000)
+}
+
+priv fn App.short_figures(s: App) -> [(str, str); 3] {
+    let r = s.perf.reading
+    [
+        (i18n.t(s.locale, .PerfMetricTypical), if r.p50 > 0 { milliseconds(r.p50) } else { "–" })
+        (i18n.t(s.locale, .PerfMetricSlow), if r.p95 > 0 { milliseconds(r.p95) } else { "–" })
+        (i18n.t(s.locale, .PerfMetricInput), if r.input > 0 { milliseconds(r.input) } else { "–" })
+    ]
+}
+
+priv fn figures(mut v: ui.View<Msg>, s: App) {
+    let on = s.look.own.page
+    let short = s.short_figures()
+    let worst = (i18n.t(s.locale, .PerfMetricWorst), if s.perf.reading.slowest > 0 { milliseconds(s.perf.reading.slowest) } else { "–" })
+    v.row("figures", ui.Box { pad: ui.Insets.all(TOOL_PAD) }) { v => for (name, value) in [short[0].clone(), short[1].clone(), worst, short[2].clone()] {
+        v.col(name, ui.Box { gap: 3.0 }) { v =>
+            seven.words(mut v, "name", name, .Meta, on.second)
+            seven.words(mut v, "value", value, .Figures, on.ink)
+        }
+    } }
+}
+
+/// The slowest frame in one slice of the time, or nothing.
+priv struct Slices {
+    /// When the first one starts, and how long each is.
+    from: u64
+    long: u64
+    step: f32
+    slowest: Vec<Option<PerfFrame>>
+    /// From where to where nothing had to be drawn.
+    still: Vec<(u64, u64)>
+}
+
+priv fn Perf.slices(p: Perf, width: f32) -> Slices {
+    let count = std.num.max((width / BAR).to_u64(), 1)
+    let long = FRAMES_KEPT / count
+    // They start at round times, so that a frame stays in its slice while the chart moves.
+    let last = p.read_at / long
+    let first = if last >= count { last + 1 - count } else { 0 }
+    let slowest: Vec<Option<PerfFrame>> = [.None for _ in 0..count]
+    for frame in p.reading.frames {
+        let at = frame.at / long
+        if at < first || at > last { continue }
+        let i = at - first
+        if !(slowest[i] is .Some(x) && x.stages.work() >= frame.stages.work()) { slowest[i] = .Some(frame.clone()) }
+    }
+    let still: Vec<(u64, u64)> = []
+    // Before the first sample nothing was measured.
+    let begin = if p.memory.len() > 0 && p.memory[0].at / long > first { p.memory[0].at / long - first } else { 0 }
+    let from = begin
+    for i in begin..count + 1 {
+        if i < count && slowest[i] is .None { continue }
+        if (i - from) * long >= STILL_FOR { still.push((from, i)) }
+        from = i + 1
+    }
+    Slices { from: first * long, long, step: width / count.to_f32(), slowest, still }
+}
+
+/// Words at the right of a chart, with their middle at this height.
+priv fn scale(mut v: ui.View<Msg>, s: App, key: str, text: str, width: f32, y: f32) {
+    v.row(key, ui.Box { h: .Fixed(y + 8.0), align: .End, justify: .End, pad: insets(width, 0.0, 0.0, 0.0) }) { v => v.row("in", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center }) { v => seven.words(mut v, "text", text, .Meta, s.look.own.page.third) } }
+    v.decorative()
+}
+
+priv fn dashed(mut v: ui.View<Msg>, s: App, key: str, size: ui.Size, y: f32) {
+    v.canvas_static(key, size) { c => c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(size.w, y), ui.canvas.StrokeStyle { width: 1.0, ink: s.look.own.page.third, dash_period: 5.0, dash_duty: 0.5 }) }
+    v.decorative()
+}
+
+priv fn part_head(mut v: ui.View<Msg>, s: App, title: str, value: str, end: |mut ui.View<Msg>| -> ()) {
+    let on = s.look.own.page
+    v.row("head", bar(24.0, 8.0)) { v =>
+        seven.words(mut v, "title", title, .BodyStrong, on.ink)
+        seven.cut_words(mut v, "value", value, .Body, on.second)
+        end(mut v)
+    }
+}
+
+priv fn charts(mut v: ui.View<Msg>, s: App, room: f32, high: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let r = s.perf.reading
+    let width = std.f32.max(room - 2.0 * TOOL_PAD - SCALE, 60.0)
+    let all = s.perf.slices(width)
+    let limit = high * (1.0 - FRAME_BUDGET.to_f32() / CHART_TOP.to_f32())
+    v.col("charts", ui.Box { w: .Fixed(room), pad: insets(TOOL_PAD, TOOL_PAD - 4.0, TOOL_PAD, TOOL_PAD) }) { v =>
+        part_head(mut v, s, i18n.t(loc, .PerfFramesTitle), "") { _ => () }
+        v.stack("frames", ui.Box { h: .Fixed(high) }) { v =>
+            v.stack("bars", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { v =>
+                shade(mut v, s, all, high)
+                for i in 0..all.slowest.len() { if all.slowest[i] is .Some(frame) {
+                    let work = frame.stages.work()
+                    let picked = s.perf.picked is .Some(at) && at / all.long == all.from / all.long + i
+                    let x = i.to_f32() * all.step
+                    if picked { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 1.0, y: 0.0, w: all.step + 1.0, h: high }, fill: on.pressed }) }
+                    let tall = std.f32.max(high * std.num.min(work, CHART_TOP).to_f32() / CHART_TOP.to_f32(), 1.0)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: high - tall, w: all.step - 1.0, h: tall }, fill: if work > FRAME_BUDGET { look.tone(.Orange).mark } else if picked { on.ink } else { on.third } })
+                } }
+            }
+            dashed(mut v, s, "limit", ui.Size { w: width, h: high }, limit)
+            v.canvas_static("ground", ui.Size { w: width, h: high }) { c => c.line(ui.canvas.Pt.new(0.0, high - 0.5), ui.canvas.Pt.new(width, high - 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: on.line }) }
+            v.decorative()
+            scale(mut v, s, "top", "${CHART_TOP / 1_000_000} ms", width, 8.0)
+            scale(mut v, s, "middle", milliseconds(FRAME_BUDGET), width, limit)
+            scale(mut v, s, "zero", "0", width, high - 8.0)
+            v.stack("touch", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { _ => () }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => {
+                    // The nearest bar is meant, because each is only a few points wide.
+                    let at = (std.f32.max(e.x, 0.0) / all.step).to_u64()
+                    for off in 0..4u64 {
+                        if at + off < all.slowest.len() && all.slowest[at + off] is .Some(frame) { return .Send(.Perf(.Pick(.Some(frame.at)))) }
+                        if at >= off && at - off < all.slowest.len() && all.slowest[at - off] is .Some(frame) { return .Send(.Perf(.Pick(.Some(frame.at)))) }
+                    }
+                    .Send(.Perf(.Pick(.None)))
+                }
+                _ => .Pass
+            } }
+        }
+        axis(mut v, s, width, [i18n.fmt(loc, .PerfAxisAgo, [("seconds", "30")]), "20 s", "10 s", i18n.t(loc, .PerfAxisNow)])
+        v.spacer("apart", .Fixed(1.0), .Fixed(10.0))
+        let (sum, count) = (0u64, 0u64)
+        for x in r.paces { if x.pace > 0 {
+            sum += x.pace
+            count += 1
+        } }
+        v.row("pace-head", ui.Box { w: .Fixed(width) }) { v => part_head(mut v, s, i18n.t(loc, .PerfMetricFps), if count > 0 { i18n.fmt(loc, .PerfPaceMoved, [("fps", "${(sum + count / 2) / count}")]) } else { i18n.t(loc, .PerfMetricIdle) }) { v => if all.still.len() > 0 && width > 260.0 { seven.words(mut v, "shaded", i18n.t(loc, .PerfPaceShaded), .Body, on.third) } } }
+        pace_chart(mut v, s, all, width, 44.0)
+    }
+}
+
+/// Where nothing had to be drawn.
+priv fn shade(mut v: ui.View<Msg>, s: App, all: Slices, high: f32) {
+    for (from, to) in all.still { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: from.to_f32() * all.step, y: 0.0, w: (to - from).to_f32() * all.step - 1.0, h: high }, fill: s.look.own.page.hover }) }
+}
+
+/// The times below a chart. The first one starts at its left end, the last one ends at its right end, and the others have their middle where they belong.
+priv fn axis(mut v: ui.View<Msg>, s: App, width: f32, names: [str]) {
+    let on = s.look.own.page
+    v.stack("axis", ui.Box { w: .Fixed(width), h: .Fixed(AXIS) }) { v =>
+        for i in 0..names.len() {
+            let wide = std.f32.ceil(v.measure_text(names[i], seven.Type.Meta.font()))
+            let x = width * i.to_f32() / (names.len() - 1).to_f32() - if i == 0 { 0.0 } else if i == names.len() - 1 { wide } else { wide / 2.0 }
+            v.row_ix(i, ui.Box { h: .Fill, align: .End, pad: insets(x, 0.0, 0.0, 0.0) }) { v => seven.words(mut v, "text", names[i], .Meta, on.third) }
+        }
+    }
+}
+
+/// The frames a second. Where nothing had to be drawn there is no line.
+priv fn pace_chart(mut v: ui.View<Msg>, s: App, all: Slices, width: f32, high: f32) {
+    let look = s.look.own
+    let paces = s.perf.reading.paces
+    let top = FULL_PACE
+    for x in paces { top = std.num.max(top, x.pace) }
+    let most = top.to_f32() * 1.15
+    let size = ui.Size { w: width, h: high }
+    let points = [ui.canvas.Pt.new((x.at - std.num.min(all.from, x.at)).to_f32() / all.long.to_f32() * all.step, 1.0 + (high - 2.0) * (1.0 - x.pace.to_f32() / most)) for x in paces]
+    let full = 1.0 + (high - 2.0) * (1.0 - top.to_f32() / most)
+    v.stack("paces", ui.Box { h: .Fixed(high) }) { v =>
+        v.stack("shade", ui.Box { w: .Fixed(width), h: .Fixed(high) }) { v => shade(mut v, s, all, high) }
+        v.decorative()
+        dashed(mut v, s, "full", size, full)
+        v.canvas_static("line", size) { c =>
+            c.line(ui.canvas.Pt.new(0.0, high - 0.5), ui.canvas.Pt.new(width, high - 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: look.page.line })
+            for i in 1..paces.len() { if paces[i - 1].pace > 0 && paces[i].pace > 0 && points[i - 1].x > 0.0 { c.line(points[i - 1], points[i], ui.canvas.StrokeStyle { width: 2.0, ink: look.tone(.Blue).mark, caps: ui.CAP_ROUND }) } }
+        }
+        v.decorative()
+        scale(mut v, s, "top", "${top}", width, full)
+        scale(mut v, s, "zero", "0", width, high - 8.0)
+    }
+}
+
+/// What the time of a frame goes into: one bar for all that there is, and its parts below.
+priv fn stage_part(mut v: ui.View<Msg>, s: App, room: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let r = s.perf.reading
+    let one: Option<u64> = if s.perf.picked is .Some(at) { r.frames.find_index({ x => x.at == at }) } else { .None }
+    let stages = if one is .Some(at) { r.frames[at].stages } else { r.average }
+    let work = stages.work()
+    let width = room - 2.0 * TOOL_PAD
+    v.col("stages", ui.Box { w: .Fixed(room), pad: insets(TOOL_PAD, TOOL_PAD - 4.0, TOOL_PAD, TOOL_PAD) }) { v =>
+        part_head(mut v, s, if one is .Some(_) { i18n.t(loc, .PerfStagesThisFrame) } else { i18n.t(loc, .PerfStagesTitle) }, milliseconds(work)) { v => if one is .Some(_) { seven.button(mut v, look, on, "average", i18n.t(loc, .PerfStagesAverage), seven.Button { size: .Small }, .Some(.Perf(.Pick(.None)))) } }
+        let whole = std.num.max(work, FRAME_BUDGET)
+        v.stack("whole", ui.Box { w: .Fixed(width), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(on.hover), radius: 3.0, clip_children: true }) }) { v =>
+            let x: f32 = 0.0
+            for (stage, hue) in STAGE_PARTS {
+                let wide = width * stages.at(stage).to_f32() / whole.to_f32()
+                if wide >= 0.5 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 0.0, w: std.f32.max(wide - 2.0, 1.0), h: 12.0 }, fill: look.tone(hue).mark }) }
+                x += wide
+            }
+        }
+        v.row("share", bar(26.0, 0.0)) { v => seven.cut_words(mut v, "text", if work > FRAME_BUDGET { i18n.fmt(loc, .PerfStagesOver, [("over", milliseconds(work - FRAME_BUDGET)), ("ms", milliseconds(FRAME_BUDGET))]) } else { i18n.fmt(loc, .PerfStagesShare, [("percent", "${work * 100 / FRAME_BUDGET}"), ("ms", milliseconds(FRAME_BUDGET))]) }, .Body, if work > FRAME_BUDGET { look.tone(.Orange).text } else { on.third }) }
+        for (stage, hue) in STAGE_PARTS { v.row(STAGES[stage], bar(22.0, 8.0)) { v =>
+            v.rect("color", ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(hue).mark), radius: 2.0 }), w: .Fixed(8.0), h: .Fixed(8.0) })
+            seven.cut_words(mut v, "name", stage_name(loc, stage), .Body, on.second)
+            seven.words(mut v, "time", milliseconds(stages.at(stage)), .Figures, on.ink)
+        } }
+    }
+}
+
+priv fn memory_part(mut v: ui.View<Msg>, s: App, room: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let r = s.perf.reading
+    v.col("memory", ui.Box { w: .Fixed(room), pad: insets(TOOL_PAD, TOOL_PAD - 4.0, TOOL_PAD, TOOL_PAD) }) { v =>
+        let climbs = r.climb >= FAST_CLIMB
+        part_head(mut v, s, i18n.t(loc, .PerfMetricMemory), "${(r.resident + 524_288) / 1_048_576} MB") { v => seven.words(mut v, "climb", if climbs { climb_text(r.climb) } else { i18n.t(loc, .PerfMemorySteady) }, .Body, if climbs { look.tone(.Orange).text } else { on.third }) }
+        let width = std.f32.max(room - 2.0 * TOOL_PAD - SCALE, 60.0)
+        memory_chart(mut v, s, width, 74.0)
+        axis(mut v, s, width, [i18n.t(loc, .PerfAxisMinute), i18n.t(loc, .PerfAxisNow)])
+        if r.allocs > 0 { v.row("each", bar(28.0, 0.0)) { v => seven.cut_words(mut v, "text", i18n.plural(loc, .PerfMemoryAllocations, r.allocs, [("size", size_text(r.bytes)), ("many", grouped(r.allocs))]), .Body, on.third) } }
+    }
+}
+
+/// The memory of the last minute, between the least it was and the most.
+priv fn memory_chart(mut v: ui.View<Msg>, s: App, width: f32, high: f32) {
+    let look = s.look.own
+    let memory = s.perf.reading.memory
+    if memory.len() == 0 { return v.spacer("none", .Fixed(width), .Fixed(high)) }
+    let (least, most) = (memory[0].resident, memory[0].resident)
+    for x in memory {
+        least = std.num.min(least, x.resident)
+        most = std.num.max(most, x.resident)
+    }
+    // A few pages more or less are no hill, so the chart has at least 16 MB.
+    let low = (least - std.num.min(least, 4_194_304)) / 1_048_576
+    let top = std.num.max((most + 1_048_575) / 1_048_576 + 4, low + 16)
+    let newest = memory[memory.len() - 1].at
+    let points = [ui.canvas.Pt.new((width - 1.0) * (1.0 - std.f32.min((newest - x.at).to_f32() / 60_000_000_000.0, 1.0)), 1.0 + (high - 2.0) * (1.0 - (x.resident.to_f32() / 1_048_576.0 - low.to_f32()) / (top - low).to_f32())) for x in memory]
+    v.stack("chart", ui.Box { h: .Fixed(high) }) { v =>
+        v.canvas_static("line", ui.Size { w: width, h: high }) { c =>
+            c.line(ui.canvas.Pt.new(0.0, high - 0.5), ui.canvas.Pt.new(width, high - 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: look.page.line })
+            for i in 1..points.len() { c.line(points[i - 1], points[i], ui.canvas.StrokeStyle { width: 2.0, ink: look.tone(.Blue).mark, caps: ui.CAP_ROUND }) }
+        }
+        v.decorative()
+        scale(mut v, s, "top", "${top} MB", width, 8.0)
+        scale(mut v, s, "low", "${low} MB", width, high - 8.0)
+    }
+}

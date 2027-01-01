@@ -1,0 +1,158 @@
+/// The frame of every page of the settings, and how the app looks.
+namespace desktop
+
+/// The gap between the list of the pages and the open one, and the least width of that one next to a list with names.
+priv const NAV_GAP: f32 = 40.0
+priv const LEAST_PAGE: f32 = 440.0
+
+/// The list has names, and not only icons.
+priv fn has_nav_names(width: f32) -> bool { inner(width) >= seven.SETTINGS_NAV + NAV_GAP + LEAST_PAGE }
+
+/// The width of what is on a page of the settings.
+priv fn settings_width(width: f32) -> f32 {
+    let nav = if has_nav_names(width) { seven.SETTINGS_NAV + NAV_GAP } else { seven.SETTINGS_NAV_ICONS + 24.0 }
+    std.f32.min(576.0, inner(width) - nav)
+}
+
+/// What scrolls on such a page, below its title.
+@inline
+pub fn settings_scroll(mut v: ui.View<Msg>, gap: f32 = 20.0, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll("list", ui.Box { h: .Fill, gap, pad: insets(0.0, 0.0, 0.0, 24.0) }) { v => body(mut v) }
+}
+
+/// The page of one group of settings, with the list of all of them next to it.
+@inline
+pub fn settings_frame(mut v: ui.View<Msg>, s: App, width: f32, title: str, move back: Option<Msg> = .None, body: |mut ui.View<Msg>| -> ()) {
+    settings_frame_with(mut v, s, width, title, move back, { _ => () }) { v => body(mut v) }
+}
+
+/// The same, with something at the end of the line with the title.
+@inline
+pub fn settings_frame_with(mut v: ui.View<Msg>, s: App, width: f32, title: str, move back: Option<Msg>, end: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let look = s.look.own
+    v.col("main", ui.Box { w: .Fixed(width), h: .Fill, align: .Center, pad: insets(0.0, if s.sidebar_hidden { 0.0 } else { 40.0 }, 0.0, 0.0) }) { v =>
+        if s.sidebar_hidden { pane_bar(mut v, s, true, { _ => () }, { _ => () }) }
+        let names = has_nav_names(width)
+        v.row("both", ui.Box { w: .Hug, h: .Fill, gap: if names { NAV_GAP } else { 24.0 } }) { v =>
+            v.col("nav", ui.Box { w: .Fixed(if names { seven.SETTINGS_NAV } else { seven.SETTINGS_NAV_ICONS }), h: .Fill, gap: 24.0 }) { v => settings_nav(mut v, s, names) }
+            v.col("page", ui.Box { w: .Fixed(settings_width(width)), h: .Fill, gap: 24.0 }) { v =>
+                v.row("title", bar(32.0, 8.0)) { v =>
+                    if back is .Some(_) { seven.icon_button(mut v, look, look.page, "back", i18n.t(s.locale, .CommonBack), .ChevronLeft, move back) }
+                    seven.cut_words(mut v, "text", title, .PageTitle, look.page.ink)
+                    end(mut v)
+                }
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// The button that opens the themes for code.
+pub const CODE_PICK: ui.Id = OPEN_PAGE.child("main").child("both").child("page").child("list").child("settings").child("rows").child("code").child("in").child("pick").child("press")
+/// The button that opens the language selector.
+pub const LANG_PICK: ui.Id = OPEN_PAGE.child("main").child("both").child("page").child("list").child("settings").child("rows").child("language").child("in").child("pick").child("press")
+
+/// What the themes for code are tried on.
+priv const CODE_SAMPLE: str = "/// Everyone who still has to answer.\npub fn waiting(friends: [Friend], limit: u64) -> Vec<str> {\n    let names: Vec<str> = []\n    for x in friends {\n        if !x.answered && names.len() < limit { names.push(\"@$${x.name}\") }\n    }\n    names\n}"
+
+/// How high the sample of a chat is. The rest of it scrolls.
+priv const SAMPLE_HEIGHT: f32 = 248.0
+
+/// A short chat that looks as chats do now.
+priv fn sample_chat(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let text = width - 2.0 * SAMPLE_X
+    v.scroll("chat", ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill) }), w: .Fixed(width), h: .Fixed(SAMPLE_HEIGHT), gap: 24.0, pad: ui.Insets.all(SAMPLE_X) }) { v =>
+        seven.message(mut v, look, look.page, "question", seven.Author { name: s.me(), face: s.face(s.me()) }, "9:41 AM") { v =>
+            seven.paragraph(mut v, "text", i18n.t(s.locale, .SettingsAppearanceSampleQuestion), look.message_kind(), look.page.ink)
+        }
+        seven.message(mut v, look, look.page, "answer", s.own_model(), "9:42 AM") { v =>
+            answer_blocks(mut v, look, "text", s.chat_sample, text)
+        }
+    }
+}
+
+priv const SAMPLE_X: f32 = 12.0
+
+pub fn settings_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.card
+    let loc = s.locale
+    let themes = [Theme.Light, Theme.Dark, Theme.System]
+    let wide = settings_width(width) - 2.0 * seven.GAP
+    settings_frame(mut v, s, width, i18n.t(loc, .SettingsPageAppearance)) { v => settings_scroll(mut v) { v =>
+        seven.settings_list(mut v, look, "settings", "") { v =>
+            seven.setting(mut v, look, "language", seven.Setting { title: i18n.t(loc, .SettingsAppearanceLanguageTitle), first: true }) { v =>
+                seven.select_button(mut v, look, on, "pick", loc.label(), s.menu is .Languages, .Some(.Open(.Languages)))
+            }
+            seven.setting(mut v, look, "theme", seven.Setting { title: i18n.t(loc, .SettingsAppearanceThemeTitle) }) { v =>
+                let picked = themes.find_index({ x => x == s.theme }) ?? 0
+                seven.segmented(mut v, look, on, "pick", [seven.Segment { label: i18n.t(loc, .SettingsAppearanceThemeLight) }, seven.Segment { label: i18n.t(loc, .SettingsAppearanceThemeDark) }, seven.Segment { label: i18n.t(loc, .SettingsAppearanceThemeSystem) }], picked) { i => .Theme(themes[i]) }
+            }
+            seven.setting(mut v, look, "readable", seven.Setting { title: i18n.t(loc, .SettingsAppearanceReadableTitle), text: i18n.t(loc, .SettingsAppearanceReadableDescription) }) { v =>
+                seven.switch(mut v, look, on, "on", i18n.t(loc, .SettingsAppearanceReadableTitle), s.readable, .Some(.Readable))
+            }
+            seven.setting(mut v, look, "cursors", seven.Setting { title: i18n.t(loc, .SettingsAppearanceCursorsTitle), text: i18n.t(loc, .SettingsAppearanceCursorsDescription) }) { v =>
+                seven.switch(mut v, look, on, "on", i18n.t(loc, .SettingsAppearanceCursorsTitle), s.show_cursors, .Some(.ToggleCursors))
+            }
+            seven.setting_part(mut v, look, "sample chat", false) { v =>
+                // The edge of the card stays in sight.
+                v.row("in", ui.Box { pad: sides(1.0, 1.0) }) { v => sample_chat(mut v, s, wide - 2.0) }
+            }
+            seven.setting(mut v, look, "code", seven.Setting { title: i18n.t(loc, .SettingsAppearanceCodeTitle), text: i18n.t(loc, .SettingsAppearanceCodeDescription) }) { v =>
+                seven.select_button(mut v, look, on, "pick", s.code_theme.name(), s.menu is .CodeThemes, .Some(.Open(.CodeThemes)), .None, .None, .Some(s.code_theme))
+            }
+            seven.code_block(mut v, look, "sample", seven.Code.new("blood", CODE_SAMPLE.clone()), wide, .Bare) { move act => .Code(move act) }
+        }
+    } }
+}
+
+/// What is still being tried. Each one has its own switch, and is off until someone turns it on.
+pub fn experiments_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let wide = settings_width(width) - 2.0 * seven.GAP
+    settings_frame(mut v, s, width, i18n.t(loc, .SettingsPageExperiments)) { v => settings_scroll(mut v) { v =>
+        seven.paragraph(mut v, "about", i18n.t(loc, .SettingsExperimentsAbout), .Body, look.page.second)
+        seven.settings_list(mut v, look, "experiments", "") { v =>
+            seven.setting(mut v, look, "folded code", seven.Setting { title: i18n.t(loc, .SettingsExperimentsFoldedCodeTitle), text: i18n.t(loc, .SettingsExperimentsFoldedCodeDescription), first: true }) { v =>
+                seven.switch(mut v, look, look.card, "on", i18n.t(loc, .SettingsExperimentsFoldedCodeTitle), s.folded_code, .Some(.FoldedCode))
+            }
+            seven.code_block(mut v, look, "sample", seven.Code.new("blood", CODE_SAMPLE.clone()), wide, .Bare) { move act => .Code(move act) }
+            seven.setting(mut v, look, "worker", seven.Setting { title: i18n.t(loc, .SettingsExperimentsWorkerTitle), text: i18n.t(loc, .SettingsExperimentsWorkerDescription) }) { v =>
+                seven.switch(mut v, look, look.card, "on", i18n.t(loc, .SettingsExperimentsWorkerTitle), s.checks_worker, .Some(.CheckWorker))
+            }
+        }
+    } }
+}
+
+/// The tools that show how the app itself works.
+pub fn developer_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    settings_frame(mut v, s, width, i18n.t(loc, .SettingsPageDeveloper)) { v => settings_scroll(mut v) { v =>
+        seven.settings_list(mut v, look, "tools", "") { v =>
+            let tools = [tab_of(key) for key in dev_keys(s.developing)]
+            for i in 0..tools.len() {
+                let label = tools[i].label(loc)
+                seven.setting(mut v, look, tools[i].key(), seven.Setting { title: label, text: tools[i].about(loc), first: i == 0 }) { v =>
+                    seven.button(mut v, look, look.card, "open", i18n.t(loc, .SettingsDeveloperOpenTool), seven.Button { size: .Small }, .Some(.Dev(.Show(tools[i]))))
+                }
+            }
+            if s.developing {
+                seven.setting(mut v, look, "devbar", seven.Setting { title: "Developer bar", text: "Below the window: the tools with how each is doing, where you are, and which build runs." }) { v => // i18n-scan: ok
+                    seven.switch(mut v, look, look.card, "on", "Developer bar", s.tools.bar_open, .Some(.Dev(.Bar))) // i18n-scan: ok
+                }
+            }
+            if s.alarm.developing {
+                seven.setting(mut v, look, "alarm", seven.Setting { title: i18n.t(loc, .SettingsDeveloperWarningsTitle), text: i18n.t(loc, .SettingsDeveloperWarningsDescription) }) { v =>
+                    seven.switch(mut v, look, look.card, "on", i18n.t(loc, .SettingsDeveloperWarningsTitle), s.alarm.is_on(), .Some(.Alarm(.Switch)))
+                }
+            }
+            seven.setting(mut v, look, "logs", seven.Setting { title: i18n.t(loc, .SettingsDeveloperLogsTitle), text: i18n.t(loc, .SettingsDeveloperLogsDescription) }) { v =>
+                seven.button(mut v, look, look.card, "export", i18n.t(loc, .SettingsDeveloperLogsExport), seven.Button { size: .Small }, if s.packing { .None } else { .Some(.ExportLogs) })
+            }
+        }
+        bot_connections(mut v, s)
+    } }
+}

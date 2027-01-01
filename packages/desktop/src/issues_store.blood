@@ -1,0 +1,475 @@
+/// The issues of the open space, in one place for every page that shows them. What the person changes shows at once: `base` is
+/// what the server said last, `queue` is what goes there next, and `all` is the one with the other on top.
+namespace desktop
+
+pub struct IssuesStore {
+    /// The space that this is about.
+    tenant: str = ""
+    loaded: bool = false
+    trouble: str = ""
+    head: u64 = 0
+    base: Vec<Issue> = []
+    queue: Vec<IssueOp> = []
+    /// The first of the queue is on its way, as this ask.
+    asked: u64 = 0
+    all: Vec<Issue> = []
+    /// How many letters the longest key has, so that a list has room for every one of them.
+    longest_key: u64 = 0
+    labels: Vec<IssueLabel> = []
+    groups: Vec<LabelGroup> = []
+    stats: Vec<ProjectStats> = []
+    /// The issue whose page is open, as the server gives it with its comments.
+    detail_of: str = ""
+    comments: Vec<IssueComment> = []
+    detail_loaded: bool = false
+    /// Grows when something that shows is another. What is computed from this can tell by it if it is still right.
+    rev: u64 = 1
+    made: u64 = 0
+    /// What takes back the last changes, the latest last.
+    past: Vec<IssueUndo> = []
+    /// Issues that someone else just changed, and until when that shows.
+    touched: Vec<(str, i64)> = []
+}
+
+pub enum IssueUndo {
+    Change(Vec<IssueChange>)
+    Made(str)
+}
+
+/// How long a row shows that someone else changed it.
+priv const TOUCHED: i64 = 2600
+priv const MOST_PAST: u64 = 50
+
+pub fn IssuesStore.find(store: IssuesStore, id: str) -> Option<u64> { store.all.find_index({ x => x.id == id }) }
+
+pub fn IssuesStore.issue(store: IssuesStore, id: str) -> Option<Issue> { if store.find(id) is .Some(at) { .Some(store.all[at].clone()) } else { .None } }
+
+pub fn IssuesStore.label(store: IssuesStore, id: str) -> Option<IssueLabel> { if store.labels.find_index({ x => x.id == id }) is .Some(at) { .Some(store.labels[at].clone()) } else { .None } }
+
+pub fn IssuesStore.group(store: IssuesStore, id: str) -> Option<LabelGroup> { if store.groups.find_index({ x => x.id == id }) is .Some(at) { .Some(store.groups[at].clone()) } else { .None } }
+
+/// The open issues under this one, in the order that people gave them.
+pub fn IssuesStore.children(store: IssuesStore, id: str) -> Vec<Issue> {
+    let all = [x.clone() for x in store.all if x.parent_id == id && !(x.status is .Canceled) && x.archived_at == 0]
+    all.sort_by({ a, b => by_hand(a, b) })
+    all
+}
+
+/// How far a project is. The server counts it, and what the person just changed is counted here until the server knows it.
+pub fn IssuesStore.tally(store: IssuesStore, project_id: str) -> Tally {
+    if store.loaded && (store.queue.len() > 0 || !store.stats.any({ x => x.project_id == project_id })) {
+        let mine = [x.status for x in store.all if x.project_id == project_id && !(x.status is .Canceled) && x.archived_at == 0]
+        return Tally { total: mine.len(), done: [true for x in mine if x is .Done].len() }
+    }
+    if store.stats.find_index({ x => x.project_id == project_id }) is .Some(at) { store.stats[at].tally } else { Tally {} }
+}
+
+/// First by hand, and by id where two have the same place, as on the server.
+pub fn by_hand(a: Issue, b: Issue) -> std.Ordering {
+    let first = a.sort_order.cmp(b.sort_order)
+    if first is .Equal { a.id.cmp(b.id) } else { first }
+}
+
+/// Other open work of the project that changes the same files, with those files.
+pub fn IssuesStore.overlaps(store: IssuesStore, issue: Issue) -> Vec<(str, str)> {
+    if issue.touched_scopes.len() == 0 || issue.status.is_over() { return [] }
+    let out: Vec<(str, str)> = []
+    for other in store.all {
+        if other.id == issue.id || other.project_id != issue.project_id || !(other.status is .Working | .NeedsYou) || other.archived_at > 0 { continue }
+        let same = [a.clone() for a in other.touched_scopes if issue.touched_scopes.any({ b => scopes_overlap(a, b) })]
+        if same.len() > 0 { out.push((other.key.clone(), std.text.join(same, ", "))) }
+    }
+    out
+}
+
+/// Paths where one is the other, or holds it.
+pub fn scopes_overlap(a: str, b: str) -> bool { a == b || a.starts_with("${b}/") || b.starts_with("${a}/") }
+
+pub fn Issue.with(issue: Issue, change: IssueChange) -> Issue {
+    let next = issue.clone()
+    if change.title is .Some(x) { next.title = x.clone() }
+    if change.description is .Some(x) { next.description = x.clone() }
+    if change.status is .Some(x) { next.status = x }
+    if change.priority is .Some(x) { next.priority = x }
+    if change.assignee_id is .Some(x) { next.assignee_id = x.clone() }
+    if change.label_ids is .Some(x) { next.label_ids = x.clone() }
+    if change.project_id is .Some(x) { next.project_id = x.clone() }
+    if change.parent_id is .Some(x) { next.parent_id = x.clone() }
+    if change.sort_order is .Some(x) { next.sort_order = x.clone() }
+    if change.archived_at is .Some(x) { next.archived_at = x }
+    next
+}
+
+/// What of this change makes a difference, and what takes it back.
+priv fn Issue.compare(issue: Issue, change: IssueChange) -> Option<(IssueChange, IssueChange)> {
+    let (next, back) = (IssueChange { id: issue.id.clone(), expected: issue.version }, IssueChange { id: issue.id.clone() })
+    let any = false
+    if change.title is .Some(x) && x != issue.title { next.title = .Some(x.clone()); back.title = .Some(issue.title.clone()); any = true }
+    if change.description is .Some(x) && x != issue.description { next.description = .Some(x.clone()); back.description = .Some(issue.description.clone()); any = true }
+    if change.status is .Some(x) && x != issue.status { next.status = .Some(x); back.status = .Some(issue.status); any = true }
+    if change.priority is .Some(x) && x != issue.priority { next.priority = .Some(x); back.priority = .Some(issue.priority); any = true }
+    if change.assignee_id is .Some(x) && x != issue.assignee_id { next.assignee_id = .Some(x.clone()); back.assignee_id = .Some(issue.assignee_id.clone()); any = true }
+    if change.label_ids is .Some(x) && x != issue.label_ids { next.label_ids = .Some(x.clone()); back.label_ids = .Some(issue.label_ids.clone()); any = true }
+    if change.project_id is .Some(x) && x != issue.project_id { next.project_id = .Some(x.clone()); back.project_id = .Some(issue.project_id.clone()); any = true }
+    if change.parent_id is .Some(x) && x != issue.parent_id { next.parent_id = .Some(x.clone()); back.parent_id = .Some(issue.parent_id.clone()); any = true }
+    if change.sort_order is .Some(x) && x != issue.sort_order { next.sort_order = .Some(x.clone()); back.sort_order = .Some(issue.sort_order.clone()); any = true }
+    if change.archived_at is .Some(x) && x != issue.archived_at { next.archived_at = .Some(x); back.archived_at = .Some(issue.archived_at); any = true }
+    if any { .Some((next, back)) } else { .None }
+}
+
+/// Puts what waits on top of what the server said.
+priv fn IssuesStore.settle(mut store: IssuesStore) {
+    let all = store.base.clone()
+    for op in store.queue {
+        match op {
+            .Make { issue, .. } => if !all.any({ x => x.id == issue.id }) { all.push(issue.clone()) }
+            .Change { items } => for item in items {
+                if all.find_index({ x => x.id == item.id }) is .Some(at) { all[at] = all[at].with(item) }
+            }
+            .Delete { id, .. } => all.retain({ x => x.id != id })
+            _ => ()
+        }
+    }
+    let longest: u64 = 0
+    for x in all { longest = std.num.max(longest, x.key.len()) }
+    store.longest_key = longest
+    store.all = move all
+    store.rev += 1
+}
+
+priv fn IssuesStore.push(mut store: IssuesStore, move op: IssueOp) {
+    store.queue.push(move op)
+    store.settle()
+}
+
+/// An id for something until the server gives it one.
+priv fn IssuesStore.new_id(mut store: IssuesStore) -> str {
+    store.made += 1
+    "${UNSENT}${store.made}"
+}
+
+/// Changes issues at once, and says how many. It can be taken back, unless it is `quiet`.
+pub fn IssuesStore.change(mut store: IssuesStore, changes: Vec<IssueChange>, now: i64, quiet: bool = false) -> u64 {
+    let items: Vec<IssueChange> = []
+    let back: Vec<IssueChange> = []
+    for change in changes {
+        let .Some(at) = store.find(change.id) else { continue }
+        if store.all[at].compare(change) is .Some((next, undo)) {
+            // What this issue gets from the server first is the version that the change is made on.
+            if store.base.find_index({ x => x.id == change.id }) is .Some(i) { next.expected = store.base[i].version }
+            items.push(next)
+            back.push(undo)
+        }
+    }
+    let count = items.len()
+    if count == 0 { return 0 }
+    if !quiet { store.remember(.Change(back)) }
+    for item in items {
+        if store.base.find_index({ x => x.id == item.id }) is .Some(i) { store.base[i].updated_at = now.to_u64() }
+    }
+    // Words that a person goes on writing replace those that still wait.
+    let last = store.queue.len()
+    if quiet && count == 1 && last > 0 && (last > 1 || store.asked == 0) && store.queue[last - 1] is .Change { items: waiting } && waiting.len() == 1 && waiting[0].id == items[0].id {
+        let both = waiting[0].plus(items[0])
+        store.queue[last - 1] = .Change { items: [both] }
+        store.settle()
+    } else { store.push(.Change { items }) }
+    count
+}
+
+/// Both changes of one issue, the later one on top.
+priv fn IssueChange.plus(change: IssueChange, later: IssueChange) -> IssueChange {
+    let both = change.clone()
+    if later.title is .Some(_) { both.title = later.title.clone() }
+    if later.description is .Some(_) { both.description = later.description.clone() }
+    if later.status is .Some(_) { both.status = later.status }
+    if later.priority is .Some(_) { both.priority = later.priority }
+    if later.assignee_id is .Some(_) { both.assignee_id = later.assignee_id.clone() }
+    if later.label_ids is .Some(_) { both.label_ids = later.label_ids.clone() }
+    if later.project_id is .Some(_) { both.project_id = later.project_id.clone() }
+    if later.parent_id is .Some(_) { both.parent_id = later.parent_id.clone() }
+    if later.sort_order is .Some(_) { both.sort_order = later.sort_order.clone() }
+    if later.archived_at is .Some(_) { both.archived_at = later.archived_at }
+    both
+}
+
+priv fn IssuesStore.remember(mut store: IssuesStore, move undo: IssueUndo) {
+    if store.past.len() == MOST_PAST { let _ = store.past.remove(0) ?? return }
+    store.past.push(move undo)
+}
+
+/// Makes an issue before all others, and gives back its id for now.
+pub fn IssuesStore.create(mut store: IssuesStore, move issue: Issue, prefix: str, now: i64) -> str {
+    let id = store.new_id()
+    let first: Option<str> = .None
+    for x in store.all { if first is .Some(key) && !(x.sort_order.cmp(key) is .Less) { continue } else { first = .Some(x.sort_order.clone()) } }
+    issue.id = id.clone()
+    issue.sort_order = key_between(.None, first)
+    issue.created_at = now.to_u64()
+    issue.updated_at = now.to_u64()
+    store.remember(.Made(id.clone()))
+    store.push(.Make { issue: move issue, prefix: prefix.clone() })
+    id
+}
+
+/// Takes it away for good.
+pub fn IssuesStore.delete(mut store: IssuesStore, id: str) {
+    let expected = if store.base.find_index({ x => x.id == id }) is .Some(at) { store.base[at].version } else { 0 }
+    store.push(.Delete { id: id.clone(), expected })
+}
+
+/// Takes back the last change. False when there is none.
+pub fn IssuesStore.undo(mut store: IssuesStore, now: i64) -> bool {
+    let last = store.past.pop() ?? return false
+    match last {
+        .Change(back) => { let _ = store.change(back, now, true) }
+        .Made(id) => store.delete(id)
+    }
+    true
+}
+
+pub fn IssuesStore.create_label(mut store: IssuesStore, name: str, color: str) -> str {
+    let label = IssueLabel { id: store.new_id(), name: name.clone(), color: color.clone() }
+    let id = label.id.clone()
+    store.labels.push(label.clone())
+    store.push(.MakeLabel { label })
+    id
+}
+
+pub fn IssuesStore.say(mut store: IssuesStore, issue_id: str, author_id: str, body: str, now: i64) {
+    let comment = IssueComment { id: store.new_id(), issue_id: issue_id.clone(), author_id: author_id.clone(), body: body.clone(), created_at: now.to_u64(), updated_at: now.to_u64() }
+    if store.detail_of == issue_id { store.comments.push(comment.clone()) }
+    store.push(.Say { comment })
+}
+
+pub fn IssuesStore.edit_comment(mut store: IssuesStore, id: str, body: str) {
+    let .Some(at) = store.comments.find_index({ x => x.id == id }) else { return }
+    if store.comments[at].body == body { return }
+    store.comments[at].body = body.clone()
+    let issue_id = store.comments[at].issue_id.clone()
+    store.push(.EditComment { issue_id, id: id.clone(), body: body.clone() })
+}
+
+pub fn IssuesStore.delete_comment(mut store: IssuesStore, id: str) {
+    let .Some(at) = store.comments.find_index({ x => x.id == id }) else { return }
+    let issue_id = store.comments[at].issue_id.clone()
+    let _ = store.comments.remove(at) ?? return
+    store.push(.DeleteComment { issue_id, id: id.clone() })
+}
+
+/// What the server knows now. Rows that it sends replace older ones only, because answers and live news cross on the way.
+pub fn IssuesStore.hear(mut store: IssuesStore, news: IssuesNews, me: str, now: i64) {
+    if news.full {
+        // A read that began before a change came back doesn't know it.
+        let newer = [x.clone() for x in store.base if x.sync_seq > news.head]
+        store.base = news.issues.clone()
+        for x in newer { store.take(x) }
+    } else {
+        for x in news.issues {
+            let known = store.base.find_index({ y => y.id == x.id })
+            let changed = if known is .Some(at) { store.base[at].version < x.version } else { true }
+            // Own changes come back this way too, and those that are on their way aren't someone else's.
+            let own = store.queue.any({ op => op.is_about(x.id) }) || x.id.len() == 0 || me.len() == 0
+            if changed && store.loaded && !own { store.touch(x.id, now) }
+            store.take(x)
+        }
+        store.base.retain({ x => !has(news.deleted, x.id) })
+    }
+    if news.head > store.head { store.head = news.head }
+    let own_labels = [x.clone() for x in store.labels if x.id.starts_with(UNSENT)]
+    store.labels = news.labels.clone()
+    for x in own_labels { store.labels.push(x.clone()) }
+    store.groups = news.groups.clone()
+    store.loaded = true
+    store.trouble = ""
+    store.settle()
+}
+
+/// Shows for a moment that someone else changed it.
+priv fn IssuesStore.touch(mut store: IssuesStore, id: str, now: i64) {
+    store.touched.retain({ x => x.1 > now && x.0 != id })
+    store.touched.push((id.clone(), now + TOUCHED))
+}
+
+pub fn IssuesStore.is_touched(store: IssuesStore, id: str, now: i64) -> bool { store.touched.any({ x => x.0 == id && x.1 > now }) }
+
+priv fn IssuesStore.take(mut store: IssuesStore, issue: Issue) {
+    if store.base.find_index({ x => x.id == issue.id }) is .Some(at) {
+        if store.base[at].version <= issue.version { store.base[at] = issue.clone() }
+    } else { store.base.push(issue.clone()) }
+}
+
+priv fn IssueOp.is_about(op: IssueOp, id: str) -> bool {
+    match op {
+        .Change { items } => items.any({ x => x.id == id })
+        .Delete { id: other, .. } => other == id
+        _ => false
+    }
+}
+
+pub fn IssuesStore.hear_detail(mut store: IssuesStore, news: IssueDetail) {
+    if news.issue.id != store.detail_of { return }
+    store.detail_loaded = true
+    store.take(news.issue)
+    for x in news.children { store.take(x) }
+    let comments = news.comments.clone()
+    for op in store.queue {
+        match op {
+            .Say { comment } => if comment.issue_id == news.issue.id { comments.push(comment.clone()) }
+            .EditComment { id, body, .. } => if comments.find_index({ x => x.id == id }) is .Some(at) { comments[at].body = body.clone() }
+            .DeleteComment { id, .. } => comments.retain({ x => x.id != id })
+            _ => ()
+        }
+    }
+    store.comments = move comments
+    store.settle()
+}
+
+/// Everything that names the id that this had for now names the real one.
+priv fn IssuesStore.rename(mut store: IssuesStore, old: str, new: str) {
+    store.queue = [op.renamed(old, new) for op in store.queue]
+    store.past = [match undo { .Change(back) => IssueUndo.Change([x.renamed(old, new) for x in back]), .Made(id) => .Made(renamed(id, old, new)) } for undo in store.past]
+    store.detail_of = renamed(store.detail_of, old, new)
+}
+
+pub fn renamed(id: str, old: str, new: str) -> str { if id == old { new.clone() } else { id.clone() } }
+
+priv fn IssueChange.renamed(change: IssueChange, old: str, new: str) -> IssueChange {
+    let next = change.clone()
+    next.id = renamed(change.id, old, new)
+    if change.parent_id is .Some(x) { next.parent_id = .Some(renamed(x, old, new)) }
+    if change.label_ids is .Some(ids) { next.label_ids = .Some([renamed(x, old, new) for x in ids]) }
+    next
+}
+
+priv fn IssueOp.renamed(op: IssueOp, old: str, new: str) -> IssueOp {
+    match op {
+        .Make { issue, prefix } => .Make { issue: Issue { parent_id: renamed(issue.parent_id, old, new), label_ids: [renamed(x, old, new) for x in issue.label_ids], ..issue.clone() }, prefix: prefix.clone() }
+        .Change { items } => .Change { items: [x.renamed(old, new) for x in items] }
+        .Delete { id, expected } => .Delete { id: renamed(id, old, new), expected }
+        .Say { comment } => .Say { comment: IssueComment { issue_id: renamed(comment.issue_id, old, new), ..comment.clone() } }
+        _ => op.clone()
+    }
+}
+
+/// Later changes that the person made on the version before an own change are made on the one after it.
+priv fn IssuesStore.moved_on(mut store: IssuesStore, id: str, from: u64, to: u64) {
+    store.queue = [match op {
+        .Change { items } => IssueOp.Change { items: [if x.id == id && x.expected <= from { IssueChange { expected: to, ..x.clone() } } else { x.clone() } for x in items] }
+        .Delete { id: other, expected } => .Delete { id: other.clone(), expected: if other == id && expected <= from { to } else { expected } }
+        _ => op.clone()
+    } for op in store.queue]
+}
+
+/// What the person has to know about an answer.
+pub enum IssueWord {
+    None
+    /// The issue that was made has its real id now.
+    Made { old: str, new: str }
+    LabelMade { old: str, new: str }
+    /// Someone was first, and what the person did was taken back.
+    Taken { key: str, lost: Vec<IssueChange> }
+    Failed(GatewayError)
+}
+
+/// The first of the queue came back.
+pub fn IssuesStore.answered(mut store: IssuesStore, answer: IssueAnswer) -> IssueWord {
+    store.asked = 0
+    if store.queue.len() == 0 { return .None }
+    let op = store.queue.remove(0) ?? return .None
+    let word: IssueWord = match answer {
+        .Made(issue) => {
+            store.take(issue)
+            let old = if op is .Make { issue: asked, .. } { asked.id.clone() } else { "" }
+            store.rename(old, issue.id)
+            store.moved_on(issue.id, issue.version, issue.version)
+            .Made { old, new: issue.id.clone() }
+        }
+        .Changed(issues) => {
+            for issue in issues {
+                let from = if op is .Change { items } && items.find_index({ x => x.id == issue.id }) is .Some(at) { items[at].expected } else { 0 }
+                store.take(issue)
+                store.moved_on(issue.id, from, issue.version)
+            }
+            .None
+        }
+        .Deleted => {
+            if op is .Delete { id, .. } { store.base.retain({ x => x.id != id }) }
+            .None
+        }
+        .Said(comment) => {
+            let was = match op { .Say { comment: asked } => asked.id.clone(), _ => comment.id.clone() }
+            store.comments.retain({ x => x.id != comment.id || x.id == was })
+            if store.comments.find_index({ x => x.id == was }) is .Some(at) { store.comments[at] = comment.clone() }
+            .None
+        }
+        .Labeled(label) => {
+            let old = if op is .MakeLabel { label: asked } { asked.id.clone() } else { label.id.clone() }
+            store.labels.retain({ x => x.id != label.id || x.id == old })
+            if store.labels.find_index({ x => x.id == old }) is .Some(at) { store.labels[at] = label.clone() } else { store.labels.push(label.clone()) }
+            store.rename(old, label.id)
+            .LabelMade { old, new: label.id.clone() }
+        }
+        .Grouped(group) => {
+            store.groups.retain({ x => x.id != group.id })
+            store.groups.push(group.clone())
+            .None
+        }
+        .Conflict(latest) => {
+            let key = ""
+            if latest is .Some(issue) {
+                store.take(issue)
+                key = issue.key.clone()
+                // What waits behind it was made on the same old version, and goes with it.
+                store.drop_stale(issue.id, issue.version)
+            }
+            let lost = if op is .Change { items } { items.clone() } else { [] }
+            .Taken { key, lost }
+        }
+        .Refused(error) => {
+            // Nothing can follow something that was never made.
+            if op is .Make { issue, .. } { store.forget(issue.id) }
+            if op is .MakeLabel { label } { store.forget_label(label.id) }
+            if op is .Say { comment } { store.comments.retain({ x => x.id != comment.id }) }
+            .Failed(error.clone())
+        }
+    }
+    store.settle()
+    word
+}
+
+priv fn IssuesStore.drop_stale(mut store: IssuesStore, id: str, version: u64) {
+    let kept: Vec<IssueOp> = []
+    for op in store.queue {
+        match op {
+            .Change { items } => {
+                let left = [x.clone() for x in items if x.id != id || x.expected >= version]
+                if left.len() > 0 { kept.push(.Change { items: left }) }
+            }
+            .Delete { id: other, expected } => if other != id || expected >= version { kept.push(op.clone()) }
+            _ => kept.push(op.clone())
+        }
+    }
+    store.queue = move kept
+}
+
+priv fn IssuesStore.forget(mut store: IssuesStore, id: str) {
+    store.queue.retain({ op => !op.is_about(id) && !(op is .Say { comment } && comment.issue_id == id) })
+}
+
+priv fn IssuesStore.forget_label(mut store: IssuesStore, id: str) {
+    store.labels.retain({ x => x.id != id })
+    store.queue = [match op {
+        .Change { items } => IssueOp.Change { items: [if x.label_ids is .Some(ids) { IssueChange { label_ids: .Some([y.clone() for y in ids if y != id]), ..x.clone() } } else { x.clone() } for x in items] }
+        .Make { issue, prefix } => .Make { issue: Issue { label_ids: [y.clone() for y in issue.label_ids if y != id], ..issue.clone() }, prefix: prefix.clone() }
+        _ => op.clone()
+    } for op in store.queue]
+}
+
+/// A label of an exclusive group takes the place of the one from the same group.
+pub fn IssuesStore.with_label(store: IssuesStore, labels: Vec<str>, id: str) -> Vec<str> {
+    let group = if store.label(id) is .Some(x) && store.group(x.group_id) is .Some(g) && g.exclusive { g.id } else { "" }
+    let kept = [x.clone() for x in labels if x != id && !(group.len() > 0 && store.label(x) is .Some(other) && other.group_id == group)]
+    kept.push(id.clone())
+    kept
+}

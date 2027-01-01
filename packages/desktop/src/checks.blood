@@ -1,0 +1,694 @@
+/// What the app has to do, as a program: `blood test` needs minutes to build them.
+/// `checks N` runs one of them.
+namespace desktop.checks
+
+/// Higher than the window, so that nothing is scrolled out of sight.
+priv const TALL: f32 = 2400.0
+/// How high a line of a message is in the field.
+priv const FIELD_LINE: f32 = 22.0
+
+/// The app as it starts on a new computer.
+priv fn stranger() -> desktop.App {
+    desktop.App.new(.Light, desktop.Pictures { servers: [ui.ImageId { raw: 90u32 }] })
+}
+
+/// The app of someone who just signed up.
+priv fn fresh() -> desktop.App {
+    let s = stranger()
+    s.add_account(desktop.Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+    s.spaces = [own_space()]
+    s.active_space_id = "ten_robin"
+    s.server_projects = [desktop.ProjectInfo { id: "prj_habit", tenant_id: "ten_robin", slug: "habit-tracker", name: "Habit tracker" }]
+    s.place = "project/prj_habit"
+    s
+}
+
+priv fn open(s: desktop.App) -> ui.Scene<desktop.Msg> {
+    let w = ui.Scene.open<desktop.Msg>(4096, desktop.WIDTH, TALL)
+    // Time stands still here, so nothing may take time to arrive.
+    w.prefer(.Instant)
+    show(mut w, s)
+    w
+}
+
+priv fn show(mut w: ui.Scene<desktop.Msg>, s: desktop.App) {
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, desktop.draw)
+}
+
+priv fn does(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, input: ui.Input) {
+    s.look.own.live.hear(input)
+    w.input_with(mut s, input, desktop.draw, desktop.on)
+    // The app's loop does these too.
+    if s.follow_focus(w) { w.invalidate() }
+    if s.follow_profile() { w.invalidate() }
+    show(mut w, s)
+}
+
+/// The first thing on the screen that `label` fits: all of it, or else a part of it. `within` is where to look.
+/// This reads what a screen reader gets.
+priv fn find(w: ui.Scene<desktop.Msg>, label: str, within: Option<ui.Id>, whole: bool) -> Option<ui.engine.A11yNode> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let area = if within is .Some(id) { w.rect_of(id) } else { Option.Some(ui.Rect { x: 0.0, y: 0.0, w: TALL, h: TALL }) }
+    let .Some(area) = area else { return .None }
+    for node in nodes {
+        // All of it is for a press, and nobody presses plain text.
+        if whole && node.role == ui.engine.Role.Label.raw() { continue }
+        let .Some(at) = w.rect_of(ui.Id { bits: node.id }) else { continue }
+        if at.x < area.x || at.y < area.y || at.x >= area.x + area.w || at.y >= area.y + area.h { continue }
+        if says(bytes, node.label_at, node.label_len, label, whole) || (!whole && says(bytes, node.value_at, node.value_len, label, false)) { return .Some(node) }
+    }
+    .None
+}
+
+priv fn says(bytes: Vec<u8>, at: u32, len: u32, label: str, whole: bool) -> bool {
+    let text = std.text.from_utf8_lossy(bytes.view_of()[at.to_u64()..(at + len).to_u64()])
+    if whole { text == label } else { std.text.contains(text, label) }
+}
+
+priv fn sees(w: ui.Scene<desktop.Msg>, label: str) -> bool { find(w, label, .None, false) is .Some(_) }
+
+priv fn disabled(w: ui.Scene<desktop.Msg>, label: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    // What can't be pressed is no button for `ui`, so the library gives its name as a description.
+    nodes.any({ node => (node.flags & ui.DISABLED) != 0u8 && says(bytes, node.value_at, node.value_len, label, true) })
+}
+
+priv fn menu_at(key: str) -> Option<ui.Id> { .Some(ui.key("window").child("menus").child(key).child("menu")) }
+
+/// A click in the middle of what is called `label`.
+priv fn tap(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, label: str, within: Option<ui.Id> = .None) {
+    let .Some(node) = find(w, label, within, true) else {
+        assert label == "something on the screen"
+        return
+    }
+    let at = w.rect_of(ui.Id { bits: node.id }) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+    does(mut w, mut s, .Move { x, y })
+    does(mut w, mut s, .Down { x, y })
+    does(mut w, mut s, .Up { x, y })
+    // Only the keyboard brings a ring.
+    assert s.look.own.live.focus.is_none()
+}
+
+/// Replaces what is in a field.
+priv fn write(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, field: str, text: str) {
+    tap(mut w, mut s, field)
+    does(mut w, mut s, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } })
+    does(mut w, mut s, .Commit { text: text.clone() })
+}
+
+/// A signed-in app opened on a new private chat (for composer and OpenCode checks).
+priv fn fresh_chat() -> desktop.App {
+    let s = fresh()
+    s.place = desktop.NEW_CHAT
+    s
+}
+
+priv const CHAT_FIELD: str = "Ask anything, or type / for commands"
+
+/// A message that was sent shows, and the field is empty again.
+priv fn check_1() {
+    let s = fresh_chat()
+    let w = open(s)
+    write(mut w, mut s, CHAT_FIELD, "Ship it Thursday")
+    tap(mut w, mut s, "Send")
+    assert sees(w, "Ship it Thursday")
+    assert s.main.draft.value == ""
+    // The bot answers now, so there is something to stop.
+    assert sees(w, "Stop")
+}
+
+/// The accent is a part of the profile, which the service sent.
+priv fn with_profile(mut s: desktop.App) {
+    s.multiplayer.view.user_id = "usr_robin"
+    let _ = s.follow_profile()
+    s.hear_profile(s.profiles.turn, desktop.ProfileInfo { base: desktop.ProfileLook { name: "Robin" } })
+}
+
+/// The settings change the theme and the accent.
+priv fn check_2() {
+    let s = fresh()
+    with_profile(mut s)
+    let w = open(s)
+    tap(mut w, mut s, "Settings")
+    tap(mut w, mut s, "Dark")
+    assert s.theme is .Dark && s.look.own.dark
+    let accent = s.accent
+    tap(mut w, mut s, "Profiles")
+    tap(mut w, mut s, "Shuffle")
+    assert s.accent != accent
+}
+
+/// The sidebar hides and comes back.
+priv fn check_3() {
+    let s = fresh()
+    let w = open(s)
+    tap(mut w, mut s, "Hide sidebar")
+    assert !sees(w, "Robin’s space")
+    tap(mut w, mut s, "Show sidebar")
+    assert sees(w, "Robin’s space")
+}
+
+/// Search finds a page and opens it.
+priv fn check_4() {
+    let s = fresh()
+    let w = open(s)
+    tap(mut w, mut s, "Search")
+    does(mut w, mut s, .Commit { text: "sett" })
+    tap(mut w, mut s, "Settings", .Some(ui.key("window").child("search").child("place").child("window")))
+    assert s.place == "Settings" && !s.searching
+    // The arrows go around, and the list follows.
+    key(mut w, mut s, .Char { ch: 107u32 }, ui.Mods { cmd: true })
+    key(mut w, mut s, .Up)
+    assert s.chosen + 1 == s.found().len() && s.to_found
+    show(mut w, s)
+    desktop.scroll_found(mut w, mut s)
+    show(mut w, s)
+    assert near(seven.search_turn(w, desktop.SEARCH, s.chosen), 0.0, 1.0)
+    key(mut w, mut s, .Escape)
+    assert !s.searching
+}
+
+/// The account menu changes the theme.
+priv fn check_5() {
+    let s = fresh()
+    let w = open(s)
+    tap(mut w, mut s, "Robin")
+    tap(mut w, mut s, "Theme", menu_at("account"))
+    tap(mut w, mut s, "Dark", menu_at("themes"))
+    assert s.look.own.dark
+    tap(mut w, mut s, "Robin")
+    tap(mut w, mut s, "Settings", menu_at("account"))
+    tap(mut w, mut s, "Light")
+    assert !s.look.own.dark
+}
+
+/// What was open, written and changed is there again after the window closes. What was only open for a moment isn't.
+priv fn check_6() {
+    let s = fresh_chat()
+    with_profile(mut s)
+    let w = open(s)
+    tap(mut w, mut s, "Settings")
+    tap(mut w, mut s, "Dark")
+    tap(mut w, mut s, "Profiles")
+    tap(mut w, mut s, "Shuffle")
+    tap(mut w, mut s, "Back")
+    write(mut w, mut s, CHAT_FIELD, "half a message")
+    tap(mut w, mut s, "Search")
+    let text = std.json.encode(s.saved())
+    let again = fresh()
+    again.restore(std.json.decode<desktop.Saved>(text) ?? desktop.Saved {})
+    assert again.theme is .Dark && again.look.own.dark
+    assert again.accent == s.accent
+    assert again.place == s.place && again.main.draft.value == s.main.draft.value
+    assert !again.searching
+    assert std.json.encode(again.saved()) == text
+}
+
+/// A file from an older version, or one that is broken, doesn't stop the app. What the app kept under its first
+/// name comes along once, and what it keeps now is never replaced by it.
+priv fn check_7() needs { std.sys.Env, std.sys.Fs } {
+    let older = std.json.decode<desktop.Saved>("{\"place\":\"Settings\",\"gone\":1}") ?? desktop.Saved {}
+    assert older.place == "Settings" && older.accent == desktop.Saved {}.accent
+    let broken = std.json.decode<desktop.Saved>("{\"place\":") ?? desktop.Saved {}
+    assert broken.place == ""
+    let tried = try { std.test.with_temp_dir("bwf-state") { state =>
+        let old = "${state}/seven-years/state.json"
+        std.sys.Fs.make_dir_all("${state}/seven-years")?
+        desktop.write_saved(old, "{\"place\":\"Library\"}")
+        let path = desktop.saved_path_in(state) ?? ""
+        assert path == "${state}/buildwithfriends/state.json"
+        assert desktop.load_saved(path).place == "Library"
+        desktop.write_saved(path, "{\"place\":\"Bots\"}")
+        assert desktop.saved_path_in(state) == .Some(path.clone())
+        assert desktop.load_saved(path).place == "Bots" && desktop.load_saved(old).place == "Library"
+        true
+    }? } catch { std.sys.IoError { .. } => false }
+    assert tried
+}
+
+/// A sent message is in sight, also in a small window.
+priv fn check_8() {
+    let s = fresh_chat()
+    let w = ui.Scene.open<desktop.Msg>(4096, desktop.WIDTH, 600.0)
+    show(mut w, s)
+    write(mut w, mut s, CHAT_FIELD, "the newest one")
+    tap(mut w, mut s, "Send")
+    assert s.main.to_end
+    s.scroll_to_end(mut w)
+    show(mut w, s)
+    let .Some(node) = find(w, "the newest one", .None, false) else {
+        assert s.place == "with the message in it"
+        return
+    }
+    let at = w.rect_of(ui.Id { bits: node.id }) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert at.y > 40.0 && at.y + at.h < 600.0 - 60.0
+}
+
+/// System follows the computer, Light and Dark don't.
+priv fn check_9() {
+    let s = fresh()
+    for (theme, dark) in [(desktop.Theme.System, false), (desktop.Theme.Light, false), (desktop.Theme.Dark, true)] {
+        s.theme = theme
+        s.computer_dark = false
+        s.recolor()
+        assert s.look.own.dark == dark
+    }
+    s.theme = .System
+    s.computer_dark = true
+    s.recolor()
+    assert s.look.own.dark
+}
+
+/// Every menu is at the button that opened it, in windows of any size.
+priv fn check_10() {
+    let seen = 0u64
+    let sizes: Vec<(f32, f32)> = [(1000.0, 640.0), (1344.0, 812.0), (1900.0, 1100.0)]
+    for (wide, high) in sizes {
+        for place in ["", "chat/1", "Settings"] {
+            for (label, key) in [("More", "more"), ("Robin", "account")] {
+                for hidden in [false, true] {
+                    let s = fresh()
+                    s.chats.push(desktop.Chat { id: 1, title: "Rivers" })
+                    s.go(place.clone())
+                    s.sidebar_hidden = hidden
+                    let w = ui.Scene.open<desktop.Msg>(4096, wide, high)
+                    show(mut w, s)
+                    let .Some(node) = find(w, label, .None, true) else { continue }
+                    let b = w.rect_of(ui.Id { bits: node.id }) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                    tap(mut w, mut s, label)
+                    let m = w.rect_of(menu_at(key) ?? ui.Id.none()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                    // The account menu is above its button, and More hangs from the right edge.
+                    let there = if key == "account" { near(m.x, b.x, 1.0) && near(m.y + m.h, b.y - 4.0, 1.0) } else { near(m.x + m.w, b.x + b.w, 1.0) && near(m.y, b.y + b.h, 8.0) }
+                    assert there
+                    seen += 1
+                }
+            }
+        }
+    }
+    // The account menu in three places, and More of a chat with the sidebar and without.
+    assert seen == 15
+}
+
+priv fn near(a: f32, b: f32, most: f32) -> bool { a - b <= most && b - a <= most }
+
+priv fn key(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { does(mut w, mut s, .Key { key, mods }) }
+
+priv fn draft_is(s: desktop.App, text: str) -> bool { seven.lines_text(s.main.draft) == text }
+
+/// Shift and Enter start a new line, the arrows go through the lines, and Enter sends all of them.
+priv fn check_11() {
+    let s = fresh_chat()
+    let w = open(s)
+    let shift = ui.Mods { shift: true }
+    let chord = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    write(mut w, mut s, CHAT_FIELD, "one")
+    key(mut w, mut s, .Enter, shift)
+    does(mut w, mut s, .Commit { text: "second" })
+    key(mut w, mut s, .Enter, shift)
+    does(mut w, mut s, .Commit { text: "three" })
+    assert draft_is(s, "one\nsecond\nthree")
+    key(mut w, mut s, .Up)
+    does(mut w, mut s, .Commit { text: "X" })
+    assert std.text.starts_with(seven.lines_text(s.main.draft), "one\nsecon") && std.text.contains(seven.lines_text(s.main.draft), "X")
+    key(mut w, mut s, .Char { ch: 8u32 })
+    assert draft_is(s, "one\nsecond\nthree")
+    key(mut w, mut s, .Home)
+    does(mut w, mut s, .Commit { text: "a " })
+    key(mut w, mut s, .End)
+    does(mut w, mut s, .Commit { text: "!" })
+    assert draft_is(s, "one\na second!\nthree")
+    key(mut w, mut s, .Up)
+    key(mut w, mut s, .Home)
+    does(mut w, mut s, .Commit { text: "1 " })
+    assert draft_is(s, "1 one\na second!\nthree")
+    key(mut w, mut s, .Left)
+    key(mut w, mut s, .Down, shift)
+    key(mut w, mut s, .Char { ch: 'c' }, chord)
+    assert std.text.contains(s.copied, "\n")
+    key(mut w, mut s, .Char { ch: 'x' }, chord)
+    assert !std.text.contains(seven.lines_text(s.main.draft), "1 one\na")
+    key(mut w, mut s, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert draft_is(s, "1 one\na second!\nthree")
+    key(mut w, mut s, .Enter)
+    assert s.sent.len() == 1 && s.sent[0].text == "1 one\na second!\nthree"
+    assert draft_is(s, "") && sees(w, "a second!")
+}
+
+/// The message box grows with the text, up to eight lines, and a click puts the caret where it is.
+priv fn check_12() {
+    let s = fresh_chat()
+    let w = open(s)
+    let label = CHAT_FIELD
+    tap(mut w, mut s, label)
+    let id = w.focused()
+    let one = (w.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }).h
+    let long = ""
+    for _ in 0..30 { long = "${long}several words " }
+    does(mut w, mut s, .Commit { text: long.clone() })
+    let at = w.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert at.h > one + 2.0 * FIELD_LINE - 1.0
+    let (x, y) = (at.x + 2.0, at.y + FIELD_LINE * 1.5)
+    does(mut w, mut s, .Move { x, y })
+    does(mut w, mut s, .Down { x, y })
+    does(mut w, mut s, .Up { x, y })
+    assert s.main.draft.selection.caret > 0 && s.main.draft.selection.caret < 200
+    assert w.focused() == id
+    does(mut w, mut s, .Commit { text: "HERE" })
+    let found = std.text.find(seven.lines_text(s.main.draft), "HERE") ?? 0
+    assert found > 0 && found < 200
+    let ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"
+    let _ = desktop.on(mut s, .Type(.Put(ten.clone())), ui.Cmds.new<desktop.Msg>())
+    w.invalidate()
+    show(mut w, s)
+    assert std.text.contains(seven.lines_text(s.main.draft), ten)
+    let tall = w.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    // A word ends where its line does.
+    key(mut w, mut s, .Char { ch: 8u32 }, ui.Mods { opt: true })
+    assert std.text.contains(seven.lines_text(s.main.draft), "8\n9\n") && !std.text.contains(seven.lines_text(s.main.draft), "9\n10")
+    assert near(tall.h, 8.0 * FIELD_LINE, 0.5)
+}
+
+/// A click leaves no ring on what it presses, and Tab brings one.
+priv fn check_13() {
+    let s = fresh()
+    let w = open(s)
+    for label in ["New chat", "Habit tracker", "Settings", "Models"] {
+        tap(mut w, mut s, label)
+        assert s.look.own.live.focus.is_none()
+    }
+    key(mut w, mut s, .Tab)
+    assert !s.look.own.live.focus.is_none()
+}
+
+/// The settings can be found by name.
+priv fn check_14() {
+    let s = fresh()
+    let w = open(s)
+    tap(mut w, mut s, "Settings")
+    write(mut w, mut s, "Search settings", "mod")
+    assert sees(w, "Model providers") && !sees(w, "Notifications")
+    tap(mut w, mut s, "Model providers")
+    assert s.setting == "Models"
+}
+
+priv const TALK: str = "ses_1"
+
+/// Writes a message in the private chat and sends it.
+priv fn ask(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, text: str) {
+    write(mut w, mut s, CHAT_FIELD, text)
+    tap(mut w, mut s, "Send")
+}
+
+/// Takes what the app asks opencode for.
+/// What the app asks for. It asks for the providers now and then, which is no news here.
+priv fn asked(mut s: desktop.App) -> Vec<desktop.Ask> {
+    let asks = std.mem.replace(mut s.asks, [])
+    asks.retain({ x => !(x is .Providers | .Models | .Commands) })
+    asks
+}
+
+/// An app whose opencode runs.
+priv fn there() -> desktop.App {
+    let s = fresh_chat()
+    s.online = true
+    s.engine = .Connected
+    s
+}
+
+priv fn hears(mut w: ui.Scene<desktop.Msg>, mut s: desktop.App, events: Vec<desktop.Heard>) {
+    for event in events { s.hear(event) }
+    w.invalidate()
+    show(mut w, s)
+}
+
+/// opencode took the message of this turn.
+priv fn taken(turn: u64, session: str = TALK) -> Vec<desktop.Heard> { [.Made { turn, session: session.clone() }, .Taken { turn, message: "msg_${turn}" }] }
+
+priv fn stage(s: desktop.App, at: u64) -> desktop.Stage { if s.sent[at].reply is .Some(r) { r.stage } else { .Waiting } }
+
+priv const DONE: desktop.Heard = desktop.Heard.Ended { session: TALK, end: .Done, trouble: .None, why: "" }
+priv const COMMAND: str = "git push --force && rm -rf build"
+
+/// Events of opencode 2.6.7, as it sends them.
+priv fn check_15() {
+    let start = "{\"id\":\"evt_1\",\"created\":1,\"type\":"
+    assert desktop.hear("${start}\"server.connected\",\"data\":{\"stream\":\"x\"}}") == .Some(.Open)
+    let words = desktop.hear("${start}\"session.text.delta\",\"data\":{\"sessionID\":\"ses_1\",\"assistantMessageID\":\"msg_2\",\"ordinal\":1,\"delta\":\"Done. \"}}")
+    assert words == .Some(.Words { session: "ses_1", part: "msg_2/1", text: "Done. ", whole: false })
+    let step = desktop.hear("${start}\"session.tool.called\",\"data\":{\"sessionID\":\"ses_1\",\"id\":\"call_1\",\"input\":{\"command\":\"ls\",\"description\":\"Nothing bad\"}}}")
+    assert step == .Some(.Step { session: "ses_1", call: "call_1", tool: "", target: "ls" })
+    let wish = desktop.hear("${start}\"permission.asked\",\"data\":{\"id\":\"per_1\",\"sessionID\":\"ses_1\",\"action\":\"external_directory\",\"resources\":[\"/etc/*\"],\"source\":{\"type\":\"tool\",\"messageID\":\"msg_2\",\"id\":\"call_1\"}}}")
+    assert wish == .Some(.Asks { session: "ses_1", request: "per_1", call: "call_1", action: "external_directory", on: ["/etc/*"] })
+    let bad = desktop.hear("${start}\"session.execution.failed\",\"data\":{\"sessionID\":\"ses_1\",\"error\":{\"type\":\"provider.auth\",\"message\":\"Invalid API key\"}}}")
+    assert bad == .Some(.Ended { session: "ses_1", end: .Failed, trouble: .SignedOut, why: "Invalid API key" })
+    // It goes on after a restart.
+    assert desktop.hear("${start}\"session.execution.interrupted\",\"data\":{\"sessionID\":\"ses_1\",\"reason\":\"shutdown\"}}") is .None
+    assert desktop.hear("${start}\"project.updated\",\"data\":{}}") is .None && desktop.hear("no") is .None
+}
+
+/// Remote OpenCode path formatting.
+priv fn check_16() {
+    assert desktop.opencode_path("ten_abc", "/api/event") == "/t/ten_abc/api/event"
+    assert desktop.opencode_path("ten_abc", "/api/session") == "/t/ten_abc/api/session"
+}
+
+/// What the last rule that fits says.
+priv fn last_rule(rules: Vec<desktop.Rule>, action: str, resource: str) -> str {
+    let effect = ""
+    for rule in rules { if (rule.action == "*" || rule.action == action) && (rule.resource == "*" || rule.resource == resource) { effect = rule.effect.clone() } }
+    effect
+}
+
+/// Server-configured permission rules are preserved verbatim without downgrading allow or denying subagent/question.
+priv fn check_17() {
+    let agent = desktop.parsed("{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"shell\",\"resource\":\"rm *\",\"effect\":\"deny\"},{\"action\":\"read\",\"resource\":\"*.env\",\"effect\":\"ask\"}]}") ?? .Null
+    let rules = desktop.rules_for(agent)
+    assert last_rule(rules, "shell", "ls") == "allow" && last_rule(rules, "edit", "a.md") == "allow" && last_rule(rules, "external_directory", "/etc/*") == "allow"
+    assert last_rule(rules, "read", "a.md") == "allow"
+    assert last_rule(rules, "shell", "rm *") == "deny" && last_rule(rules, "read", "*.env") == "ask"
+    assert last_rule(rules, "subagent", "x") == "allow" && last_rule(rules, "question", "x") == "allow"
+}
+
+/// A message in a chat goes to opencode as written, without stripping mentions.
+priv fn check_18() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "@Scout what is left?")
+    let asks = asked(mut s)
+    assert asks.len() == 1
+    if asks[0] is .Say { text, session, title, .. } { assert text == "@Scout what is left?" && session == "" && title == "@Scout what is left?" } else { assert false }
+}
+
+/// An answer grows while it is written, and the steps fold when it is done.
+priv fn check_19() {
+    let s = there()
+    let w = open(s)
+    s.now = 1000
+    ask(mut w, mut s, "What is left?")
+    let _ = asked(mut s)
+    hears(mut w, mut s, [.Open])
+    hears(mut w, mut s, taken(1))
+    hears(mut w, mut s, [.Step { session: TALK, call: "c", tool: "read", target: "" }, .Step { session: TALK, call: "c", tool: "", target: "docs/plan.md" }])
+    assert stage(s, 0) is .Working && sees(w, "Reading plan.md")
+    hears(mut w, mut s, [.Stepped { session: TALK, call: "c", ok: true }, .Words { session: TALK, part: "p", text: "Two thi", whole: false }])
+    assert sees(w, "Two")
+    s.now = 9000
+    hears(mut w, mut s, [.Words { session: TALK, part: "p", text: "Two things are left", whole: true }, DONE.clone()])
+    assert stage(s, 0) is .Done && sees(w, "Two things are left") && !sees(w, "plan.md")
+    assert if s.sent[0].reply is .Some(r) { r.took == 8 } else { false }
+    // Nothing that comes later, or for another session, changes it.
+    hears(mut w, mut s, [.Words { session: TALK, part: "p", text: "Oh", whole: true }])
+    assert !sees(w, "Oh")
+}
+
+/// What a bot wants to do waits for the person, who sees the whole command. Only their press sends an answer.
+priv fn check_20() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "Push it")
+    let _ = asked(mut s)
+    hears(mut w, mut s, [.Open])
+    hears(mut w, mut s, taken(1))
+    hears(mut w, mut s, [.Step { session: TALK, call: "c", tool: "shell", target: COMMAND }, .Asks { session: TALK, request: "per_1", call: "c", action: "shell", on: ["git push --force", "rm -rf build"] }])
+    assert stage(s, 0) is .Needs && sees(w, "AI wants to run a command") && sees(w, COMMAND)
+    assert asked(mut s).len() == 0
+    // Enter in the message field is no answer either.
+    key(mut w, mut s, .Enter)
+    assert asked(mut s).len() == 0
+    hears(mut w, mut s, [.Shut])
+    assert !sees(w, "Allow once")
+    hears(mut w, mut s, [.Open])
+    assert asked(mut s) == [.CatchUp { session: TALK, message: "msg_1" }]
+    tap(mut w, mut s, "Allow once")
+    assert asked(mut s) == [.Decide { session: TALK, request: "per_1", permit: .Once }]
+    hears(mut w, mut s, [.Decided { session: TALK, request: "per_1" }])
+    assert stage(s, 0) is .Working && !sees(w, "Allow once")
+    hears(mut w, mut s, [.Asks { session: TALK, request: "per_2", call: "d", action: "edit", on: ["a.md"] }])
+    assert sees(w, "AI wants to change a file") && sees(w, "a.md")
+    tap(mut w, mut s, "Don’t allow")
+    assert asked(mut s) == [.Decide { session: TALK, request: "per_2", permit: .Reject }]
+}
+
+/// Rapid messages in a brand-new room share one session, and the follow-up fires immediately on `.Made` to steer the active turn.
+priv fn check_21() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "One")
+    ask(mut w, mut s, "Two")
+    assert asked(mut s).len() == 1 && stage(s, 1) is .Waiting
+    hears(mut w, mut s, taken(1))
+    let next = asked(mut s)
+    assert next.len() == 1
+    if next[0] is .Say { turn, session, .. } { assert turn == 2 && session == TALK } else { assert false }
+    hears(mut w, mut s, [DONE.clone()])
+    assert asked(mut s).len() == 0
+}
+
+/// When the remote runtime goes away the app says so, and the message can be sent again.
+priv fn check_22() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "Hello")
+    let first = asked(mut s)
+    hears(mut w, mut s, [.Refused { turn: 1, trouble: .NotRunning, why: "" }])
+    assert stage(s, 0) is .Failed && sees(w, "Couldn’t reach this space’s agent runtime.")
+    tap(mut w, mut s, "Try again")
+    assert asked(mut s) == first && stage(s, 0) is .Sending
+}
+
+/// With nothing written, the button stops the bot. Without opencode the app stops by itself.
+priv fn check_23() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "Hello")
+    let _ = asked(mut s)
+    hears(mut w, mut s, [.Open])
+    hears(mut w, mut s, taken(1))
+    // Enter sends, and never stops.
+    key(mut w, mut s, .Enter)
+    assert asked(mut s).len() == 0 && stage(s, 0) is .Working
+    tap(mut w, mut s, "Stop")
+    assert asked(mut s) == [.Stop { session: TALK }]
+    hears(mut w, mut s, [.Ended { session: TALK, end: .Stopped, trouble: .None, why: "" }])
+    assert stage(s, 0) is .Stopped && sees(w, "Stopped.")
+    ask(mut w, mut s, "Again")
+    let _ = asked(mut s)
+    hears(mut w, mut s, taken(2))
+    hears(mut w, mut s, [.Shut])
+    assert sees(w, "Connecting to bots…")
+    tap(mut w, mut s, "Stop")
+    assert stage(s, 1) is .Stopped && asked(mut s).len() == 0
+}
+
+/// After a start the app catches up with what runs, and doesn't send by itself what never went out.
+priv fn check_24() {
+    let s = there()
+    let w = open(s)
+    ask(mut w, mut s, "One")
+    ask(mut w, mut s, "Two")
+    hears(mut w, mut s, taken(1))
+    let text = std.json.encode(s.saved())
+    assert !std.text.contains(text, "password")
+    let again = fresh()
+    let kept = try { std.json.decode<desktop.Saved>(text)? } catch { _ => return assert false }
+    again.restore(move kept)
+    w = open(again)
+    assert stage(again, 0) is .Working && stage(again, 1) is .Failed && sees(w, "Message wasn’t sent before the app closed.")
+    assert asked(mut again).len() == 0
+    hears(mut w, mut again, [.Open])
+    assert asked(mut again) == [.CatchUp { session: TALK, message: "msg_1" }]
+    let messages = desktop.list_at(desktop.parsed("[{\"id\":\"msg_1\",\"type\":\"user\"},{\"id\":\"msg_9\",\"type\":\"assistant\",\"content\":[{\"type\":\"tool\",\"id\":\"c\",\"name\":\"shell\",\"state\":{\"status\":\"running\",\"input\":{\"command\":\"make all\"}}},{\"type\":\"text\",\"text\":\"I will build it\"}]}]") ?? .Null, [])
+    let requests = desktop.parsed("{\"data\":[{\"id\":\"per_1\",\"action\":\"shell\",\"resources\":[\"make all\"],\"source\":{\"id\":\"c\"}}]}") ?? .Null
+    hears(mut w, mut again, [desktop.story_of(TALK, "msg_1", messages, requests, .Null, true)])
+    assert stage(again, 0) is .Needs && sees(w, "I will build it") && sees(w, "make all")
+    // It stopped while nobody listened.
+    hears(mut w, mut again, [desktop.story_of(TALK, "msg_1", messages, .Null, .Null, false)])
+    assert stage(again, 0) is .Failed && sees(w, "The response was interrupted.")
+}
+
+/// Settings shows remote agent runtime connection status.
+priv fn check_26() {
+    let s = fresh()
+    let w = open(s)
+    tap(mut w, mut s, "Settings")
+    tap(mut w, mut s, "Developer")
+    tap(mut w, mut s, "Reconnect")
+    assert s.remote_dirty && sees(w, "Connecting")
+    hears(mut w, mut s, [.Open])
+    assert sees(w, "Connected")
+}
+
+/// Remote runtime reconnects cleanly when offline.
+priv fn check_27() {
+    let s = fresh_chat()
+    let w = open(s)
+    ask(mut w, mut s, "Hello")
+    assert stage(s, 0) is .Waiting && asked(mut s).len() == 0
+    hears(mut w, mut s, [.Engine(.Failed { why: .Offline })])
+    assert sees(w, "Check your connection")
+    tap(mut w, mut s, "Reconnect")
+    assert s.remote_dirty && asked(mut s).len() == 0
+    hears(mut w, mut s, [.Engine(.Connecting), .Open])
+    let asks = asked(mut s)
+    assert asks.len() == 1 && stage(s, 0) is .Sending
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    match if args.len() > 0 { args[0] } else { "" } {
+        "1" => check_1()
+        "2" => check_2()
+        "3" => check_3()
+        "4" => check_4()
+        "5" => check_5()
+        "6" => check_6()
+        "7" => check_7()
+        "8" => check_8()
+        "9" => check_9()
+        "10" => check_10()
+        "11" => check_11()
+        "12" => check_12()
+        "13" => check_13()
+        "14" => check_14()
+        "15" => check_15()
+        "16" => check_16()
+        "17" => check_17()
+        "18" => check_18()
+        "19" => check_19()
+        "20" => check_20()
+        "21" => check_21()
+        "22" => check_22()
+        "23" => check_23()
+        "24" => check_24()
+        "26" => check_26()
+        "27" => check_27()
+        "28" => check_28()
+        "29" => check_29()
+        "30" => check_30()
+        "31" => check_31()
+        "32" => check_32()
+        "33" => check_33()
+        "34" => check_34()
+        "35" => check_35()
+        "36" => check_36()
+        "37" => check_37()
+        "38" => check_38()
+        "39" => check_39()
+        "40" => check_40()
+        "41" => check_41()
+        "42" => check_42()
+        "43" => check_43()
+        "44" => check_44()
+        "live" => provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_live_gateway() }
+        _ => return 2
+    }
+    0
+}

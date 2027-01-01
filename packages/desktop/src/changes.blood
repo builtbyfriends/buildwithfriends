@@ -1,0 +1,605 @@
+/// What happens in the repositories of the open space: what is proposed, what was merged, and what the checks say.
+/// Everyone in the space can look at it. Nothing here changes a repository.
+namespace desktop
+
+pub const CHANGES: str = "changes"
+
+/// How long a list stays, in milliseconds, and how long while the person connects GitHub in the browser.
+priv const LIST_STAYS: i64 = 30_000
+priv const LIST_SOON: i64 = 5_000
+/// Nobody waits for one that failed so long ago.
+priv const WAITS: i64 = 7 * 24 * 60 * 60_000
+/// How much of the code above a comment is seen with it.
+priv const SOME_LINES: f32 = 120.0
+
+/// A change in a list (`Change.Summary`).
+@derive(Eq)
+pub struct ChangeInfo {
+    id: str
+    repo: str
+    title: str
+    status: seven.ChangeStatus
+    author: str
+    branch: str = ""
+    /// When it was merged, or last changed while it is open. In milliseconds.
+    updated_at: i64
+    added: u64 = 0
+    removed: u64 = 0
+    files: u64 = 0
+    /// What Ket ran once it was on the main branch, by its id.
+    run: str = ""
+    /// The change that took it back out of the main branch, by its id.
+    undone_by: str = ""
+    /// The first picture that shows that it works.
+    picture: Option<ChangeProof> = .None
+    /// None for what landed without one.
+    entry: Option<ChangeEntry> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum MainStatus { Healthy, Broken, Checking, Unknown }
+
+/// How the main branch of a repository is (`Change.Main`). It is `Checking` once what broke it was taken out, until a run says that it works.
+@derive(Eq)
+pub struct MainInfo {
+    repo: str
+    status: MainStatus
+    /// In milliseconds, or 0.
+    since: i64
+    /// The change that broke it, by its id.
+    broken_by: str
+}
+
+/// What `GET /api/tenants/:tenantID/changes` answers (`Change.List`).
+@derive(Eq)
+pub struct ChangeList { connected: bool, repos: Vec<str>, changes: Vec<ChangeInfo>, main: Vec<MainInfo> = [] }
+
+/// A Ket Hub server connected to this space (`Ket.Connection`).
+@derive(Eq)
+pub struct KetSourceInfo {
+    url: str
+    gate_url: str = ""
+    gate_repo: str = ""
+    repos: Vec<str> = []
+}
+
+pub struct KetForm {
+    open: bool = false
+    show_gate: bool = false
+    url: ui.TextField = ui.TextField {}
+    key: ui.TextField = ui.TextField {}
+    gate_url: ui.TextField = ui.TextField {}
+    gate_key: ui.TextField = ui.TextField {}
+    gate_repo: ui.TextField = ui.TextField {}
+    saving: bool = false
+    disconnecting: bool = false
+    error: str = ""
+}
+
+pub enum KetAct {
+    Open
+    Cancel
+    ToggleGate
+    WriteUrl(ui.FieldChange)
+    WriteKey(ui.FieldChange)
+    WriteGateUrl(ui.FieldChange)
+    WriteGateKey(ui.FieldChange)
+    WriteGateRepo(ui.FieldChange)
+    Submit
+    Disconnect
+}
+
+@derive(Eq)
+pub struct ChangeCommit { sha: str, title: str, created_at: i64 }
+
+@derive(Eq)
+pub struct ChangeCheck { name: str, command: str, passed: bool, took: i64, log: str }
+
+/// Without a `patch` the file is too long to show, or it isn't text.
+@derive(Eq)
+pub struct ChangeFile { path: str, added: u64, removed: u64, created: bool, patch: str }
+
+/// A part of a guide, which is the order to read a change in. In the text, `[[words|path]]` leads to a file.
+@derive(std.Json, Eq)
+pub struct GuideChapter { title: str, text: str, files: Vec<str> }
+
+@derive(Eq)
+pub struct ChangeComment { author: str, text: str, created_at: i64 }
+
+/// What was said about a line of the new file, or about the whole change without a path.
+/// With a title it is a problem that a review found, and the first comment explains it.
+@derive(Eq)
+pub struct Discussion { id: str, path: str, line: u64, title: str, priority: str, resolved: bool, comments: Vec<ChangeComment> }
+
+/// Something that shows that a change works, such as a picture.
+@derive(Eq)
+pub struct ChangeProof { label: str, url: str }
+
+/// What the author said when they landed it (`Change.Landing`). Its checks ran on their computer.
+@derive(Eq)
+pub struct ChangeLanding { reason: str, agent: str, landed_at: i64, checks: Vec<ChangeCheck> }
+
+/// Why it failed on the main branch (`Change.Failure`).
+@derive(Eq)
+pub struct ChangeFailure { check: str, error: str, issue: str, issue_url: str }
+
+/// What `GET /api/tenants/:tenantID/changes/:changeID` answers (`Change.Detail`).
+/// The last files of a very long change are missing.
+@derive(Eq)
+pub struct ChangeDetail {
+    info: ChangeInfo
+    sha: str
+    description: str
+    commits: Vec<ChangeCommit>
+    checks: Vec<ChangeCheck>
+    files: Vec<ChangeFile>
+    guide: Vec<GuideChapter>
+    discussions: Vec<Discussion>
+    proof: Vec<ChangeProof>
+    /// Empty when nobody kept it.
+    conversation: str
+    /// The page where it was made with an agent, or nothing.
+    session: str
+    /// Its functions and types, file by file. Empty when nobody looked.
+    parts: Vec<ChangePart> = []
+    /// None when it didn't come through `bwf land`, or nobody knows.
+    landing: Option<ChangeLanding> = .None
+    failure: Option<ChangeFailure> = .None
+}
+
+/// A change that is ready to draw.
+pub struct OpenChange {
+    /// What it was made from, which a guide is written from too.
+    source: ChangeDetail
+    /// Why it was made, and then the rest of what was written about it.
+    reason: Vec<seven.Block>
+    more: Vec<seven.Block>
+    logs: Vec<seven.Code>
+    pieces: Vec<CodePiece>
+    /// The comments of each discussion, in the same order.
+    said: Vec<Vec<Vec<seven.Block>>>
+    /// The conversation behind it.
+    talk: Vec<Told>
+}
+
+/// One message of a conversation that was kept as plain text. Without a `by` nobody knows who wrote it.
+pub struct Told { by: Teller, text: Vec<seven.Block> }
+
+@derive(Copy, Eq, Show)
+pub enum Teller { Nobody, Author, Agent }
+
+/// `Talk` has no tab, because a link leads there.
+@derive(Copy, Eq)
+pub enum ChangeTab { Summary, Code, Checks, Talk }
+
+/// What shows when no change is open.
+@derive(Copy, Eq)
+pub enum ChangesPage { Log, Main, Run }
+
+pub struct Changes {
+    list: Option<ChangeList> = .None
+    /// The number of the request for the list that is on its way, and when the last one went.
+    turn: u64 = 0
+    asked: i64 = 0
+    trouble: str = ""
+    /// Words with the title of a change to open once the list has it.
+    wanted: str = ""
+    /// The change that is open, by its id.
+    open: str = ""
+    detail: Option<OpenChange> = .None
+    /// The summary that `detail` was asked for, so that it is read again when that changes.
+    read: Option<ChangeInfo> = .None
+    detail_trouble: str = ""
+    tab: ChangeTab = .Summary
+    page: ChangesPage = .Log
+    log: ChangeLog = ChangeLog {}
+    guide: Option<OpenGuide> = .None
+    /// The parts of the code in the order to read them, and the one that is open.
+    groups: Vec<PieceGroup> = []
+    piece: Option<u64> = .None
+    /// In a narrow window the list of the parts has the page for itself until one is picked.
+    picked: bool = false
+    /// The large picture.
+    picture: u64 = 0
+    /// The line of the table of checks whose log shows, or none for the one that says the most.
+    check: str = ""
+    /// The row of the open part to bring to the top once it is drawn.
+    seek: Option<u64> = .None
+    /// The parts of the open change that aren't as they were at the start.
+    turned: Vec<str> = []
+    connecting: bool = false
+    /// The page of GitHub that is open in the browser, until the space is connected.
+    visit: str = ""
+    /// Per-space Ket source connection and connect form.
+    ket: Option<KetSourceInfo> = .None
+    ket_loaded: bool = false
+    ket_form: KetForm = KetForm {}
+    /// What Ket runs.
+    runs: LiveRuns = LiveRuns {}
+}
+
+pub enum ChangesAct {
+    Open(str)
+    /// Opens it at one of its tabs.
+    Look(str, ChangeTab)
+    Close
+    /// Opens the part of the code that is so many rows on.
+    Step(i64)
+    /// Shows how the main branch is, or goes back to the log.
+    Page(ChangesPage)
+    Log(LogAct)
+    /// Opens or closes a part of the open change.
+    Turn(str)
+    Tab(ChangeTab)
+    /// Opens a part of the code, by its place in the change.
+    Piece(u64)
+    /// Shows more of its lines.
+    More
+    /// Marks it as read and goes to the next one, or takes the mark away.
+    Read
+    /// Back to the list of the parts, in a narrow window.
+    Parts
+    /// Goes to the first part of a file, by its path.
+    See(str)
+    /// Goes to the line of a discussion.
+    SeeSaid(u64)
+    Picture(u64)
+    /// Shows the log of a line in the table of checks.
+    Check(str)
+    WriteGuide
+    StopGuide
+    /// Writes the guide with this model, which the person uses from then on.
+    GuideWith(ModelItem)
+    Retry
+    Connect
+    Ket(KetAct)
+    Runs(RunsAct)
+}
+
+pub fn App.has_changes(s: App) -> bool { s.active_space_id.len() > 0 && s.tokens().access_token.len() > 0 }
+
+/// The window's loop calls this on every turn.
+pub fn App.follow_changes(mut s: App) {
+    if s.place != CHANGES || !s.has_changes() || s.account is .None { return }
+    let wait = if s.changes.list is .Some(list) && list.repos.len() == 0 { LIST_SOON } else { LIST_STAYS }
+    if s.now - s.changes.asked >= wait {
+        s.changes.asked = s.now
+        s.command("changes_refresh", "")
+    }
+    let .Some(info) = s.open_info() else { return }
+    if s.changes.read != .Some(info.clone()) {
+        s.changes.read = .Some(info)
+        s.changes.detail_trouble = ""
+        s.command("change_open", s.changes.open.clone())
+    }
+}
+
+/// Someone has to do something about it: it wants to land, agents couldn't repair it, or it failed and nothing made up for that yet.
+pub fn ChangeList.waits(list: ChangeList, info: ChangeInfo, now: i64) -> bool {
+    match info.status {
+        .Blocked | .Ready => true
+        .Failed => {
+            if now - info.updated_at > WAITS { return false }
+            // The list has the newest one first.
+            let at = list.changes.find_index({ x => x.id == info.id }) ?? 0
+            for later in list.changes[..at] {
+                if later.repo != info.repo { continue }
+                // It came again, and that one tells how it is now.
+                if later.title == info.title { return false }
+                if !(later.status is .Passed) { continue }
+                // One that was taken out needs to come again. Otherwise it's enough that main works.
+                if info.undone_by.len() == 0 && !later.title.starts_with("revert(") { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Another change took it back, and that is told where the first one is.
+pub fn ChangeList.is_undo(list: ChangeList, info: ChangeInfo) -> bool { list.changes.any({ x => x.undone_by == info.id }) }
+
+/// How many changes wait for someone.
+pub fn App.changes_waiting(s: App) -> u64 { if s.changes.list is .Some(list) { list.changes.filter({ x => list.waits(x, s.now) }).len() } else { 0 } }
+
+/// What the list says about the change that is open.
+fn App.open_info(s: App) -> Option<ChangeInfo> {
+    let .Some(list) = s.changes.list else { return .None }
+    let at = list.changes.find_index({ x => x.id == s.changes.open })?
+    .Some(list.changes[at].clone())
+}
+
+/// Goes to the page, and opens the change that these words name.
+pub fn App.go_to_change(mut s: App, move words: str) {
+    s.go(CHANGES.clone())
+    s.changes.wanted = move words
+    s.open_wanted()
+}
+
+priv fn App.open_wanted(mut s: App) {
+    if s.changes.wanted.len() == 0 { return }
+    let .Some(list) = s.changes.list else { return }
+    // One title can be in another, and the longer one says more.
+    let best: Option<(u64, str)> = .None
+    for x in list.changes {
+        let title = change_title(x.title)
+        if title.len() > 0 && std.text.contains(s.changes.wanted, title) && (if best is .Some(b) { title.len() > b.0 } else { true }) { best = .Some((title.len(), x.id.clone())) }
+    }
+    let .Some((_, id)) = best else { return }
+    s.close_change()
+    s.changes.open = id
+    s.changes.wanted = ""
+}
+
+pub fn App.hear_changes(mut s: App, list: ChangeList) {
+    s.changes.trouble = ""
+    s.changes.list = .Some(list.clone())
+    s.settle_changes()
+    if list.connected { s.changes.visit = "" }
+    if s.changes.open.len() > 0 && s.open_info() is .None { s.close_change() }
+    s.open_wanted()
+    s.ask_log()
+}
+
+pub fn App.hear_change(mut s: App, change: ChangeDetail) {
+    if change.info.id != s.changes.open { return }
+    if s.changes.detail is .Some(before) && before.source == change { return }
+    let pieces = pieces_of(change)
+    // It was read again, and the person keeps what they opened.
+    if s.changes.detail is .Some(before) && before.pieces.len() == pieces.len() { for i in 0..pieces.len() { pieces[i].shown = before.pieces[i].shown } }
+    let blocks = seven.read_markdown(change.description)
+    let why = if change.landing is .Some(landing) { landing.reason.clone() } else { "" }
+    // The first words say why. The rest is for who wants to know more.
+    let reason: Vec<seven.Block> = if why.len() > 0 { seven.read_markdown(why) } else { [] }
+    let more: Vec<seven.Block> = []
+    if why.len() == 0 { for block in move blocks { if reason.len() == 0 { reason.push(move block) } else { more.push(move block) } } }
+    s.changes.detail_trouble = ""
+    s.changes.detail = .Some(OpenChange {
+        source: change.clone()
+        reason
+        more
+        logs: [seven.Code.new("", if x.log.len() > 0 { x.log.clone() } else { i18n.t(s.locale, .ChangesLogEmpty) }).copies(x.log.clone()) for x in change.checks]
+        pieces
+        said: [[seven.read_markdown(y.text) for y in x.comments] for x in change.discussions]
+        talk: [Told { by: x.0, text: seven.read_markdown(x.1) } for x in read_talk(change.conversation)]
+    })
+    for i in 0..change.proof.len() { if change.proof[i].kind() == "image" { s.request_media(MediaRef { id: proof_id(change.info.id, i), name: change.proof[i].label.clone(), url: change.proof[i].url.clone(), kind: "image" }, false) } }
+    s.open_guide()
+}
+
+pub fn ChangeProof.kind(proof: ChangeProof) -> str {
+    let name = file_basename(proof.url)
+    kind_of_mime(mime_of_path(name), name)
+}
+
+/// What a proof is called where the app keeps pictures.
+pub fn proof_id(change: str, at: u64) -> str { "proof-${change}-${at}" }
+
+/// The messages of a conversation in plain text, where each one starts with who wrote it, such as "user: ".
+pub fn read_talk(text: str) -> Vec<(Teller, str)> {
+    let all: Vec<(Teller, str)> = []
+    for line in text.lines() {
+        let (by, rest) = teller_of(line)
+        if !(by is .Nobody) || all.len() == 0 { all.push((by, rest)) } else {
+            let last = all.len() - 1
+            all[last].1.push("\n${line}")
+        }
+    }
+    all.retain({ x => std.text.trim(x.1).len() > 0 })
+    all
+}
+
+priv fn teller_of(line: str) -> (Teller, str) {
+    for (name, by) in [("user:", Teller.Author), ("human:", .Author), ("assistant:", .Agent), ("agent:", .Agent)] {
+        if line.len() >= name.len() && line.is_char_boundary(name.len()) && std.text.lower(line[..name.len()]) == name { return (by, std.text.trim(line[name.len()..]).clone()) }
+    }
+    (.Nobody, line.clone())
+}
+
+/// The proof of a change can be many large pictures, so only those of the open one stay.
+pub fn App.keeps_picture(s: App, id: str) -> bool { !id.starts_with("proof-") && !id.starts_with("log-") || id.starts_with("log-") && s.place == CHANGES || s.changes.open.len() > 0 && id.starts_with("proof-${s.changes.open}-") }
+
+fn App.show_change(mut s: App, id: str) {
+    s.close_change()
+    // Going back from it leads to the runs, because a single run has nothing left to show then.
+    if s.changes.page is .Run { s.changes.page = .Main }
+    s.changes.open = id.clone()
+    s.multiplayer.hydrate_local = true
+    s.command("change_open", id)
+    s.take_stage()
+}
+
+fn App.close_change(mut s: App) {
+    s.changes.open = ""
+    s.changes.detail = .None
+    s.changes.read = .None
+    s.changes.detail_trouble = ""
+    s.changes.tab = .Summary
+    s.changes.guide = .None
+    s.changes.groups = []
+    s.changes.piece = .None
+    s.changes.picked = false
+    s.changes.picture = 0
+    s.changes.check = ""
+    s.changes.seek = .None
+    s.changes.turned = []
+    let kept: Vec<LoadedImage> = []
+    for x in move std.mem.replace(mut s.media.images, []) {
+        if s.keeps_picture(x.id) { kept.push(x) } else {
+            s.media.gone.push(x.image)
+            if x.glow is .Some(glow) { s.media.gone.push(glow) }
+        }
+    }
+    s.media.images = kept
+    s.leave_run()
+}
+
+/// Opens a part of the code as far as this row of it, and goes there.
+priv fn App.see_piece(mut s: App, at: u64, row: u64) {
+    let .Some(change) = std.mem.replace(mut s.changes.detail, .None) else { return }
+    let next = change
+    if at < next.pieces.len() {
+        next.pieces[at].shown = std.num.max(next.pieces[at].shown, row + 1)
+        s.changes.tab = .Code
+        s.changes.piece = .Some(at)
+        s.changes.picked = true
+        s.changes.seek = if row > 0 { .Some(row) } else { .None }
+    }
+    s.changes.detail = .Some(move next)
+}
+
+/// After a layout: brings what was asked for to the top. True when it has to be laid out again.
+pub fn App.seek_change(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    let .Some(row) = s.changes.seek else { return false }
+    if s.place != CHANGES { return false }
+    let page = OPEN_PAGE.child("changes").child("open").child(s.change_scroll())
+    let .Some(seen) = scene.rect_of(page) else { return false }
+    let .Some(at) = scene.rect_of(page.child("piece").child("code").child("lines").index(row)) else { return false }
+    s.changes.seek = .None
+    let dy = std.f32.max(at.y - seen.y - SOME_LINES, -scene.scroll_of(page))
+    if dy.abs() < 0.5 { return false }
+    let _ = scene.eph.scroll_by(page, dy, scene.scroll_of(page) + dy, scene.now_ns)
+    scene.invalidate()
+    true
+}
+
+pub fn App.changes_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ChangesAct) {
+    s.changes.wanted = ""
+    match move act {
+        .Open(id) => if id != s.changes.open { s.show_change(id) }
+        .Look(id, tab) => {
+            s.show_change(id)
+            s.changes.tab = tab
+        }
+        .Close => {
+            s.close_change()
+            s.command("change_open", "")
+        }
+        .Page(page) => {
+            if s.changes.open.len() > 0 {
+                s.close_change()
+                s.command("change_open", "")
+            }
+            s.leave_run()
+            s.changes.page = page
+        }
+        .Step(by) => s.step_piece(by)
+        .Log(log_act) => s.log_act(mut cmds, move log_act)
+        .Turn(part) => if has(s.changes.turned, part) { s.changes.turned.retain({ x => x != part }) } else { s.changes.turned.push(part) }
+        .More => if std.mem.replace(mut s.changes.detail, .None) is .Some(change) {
+            let next = change
+            if s.changes.piece is .Some(at) && at < next.pieces.len() { next.pieces[at].shown += PAGE_LINES }
+            s.changes.detail = .Some(move next)
+        }
+        .Tab(tab) => if tab != s.changes.tab {
+            s.changes.tab = tab
+            s.changes.picked = false
+            s.changes.seek = .None
+        }
+        .Piece(at) => s.see_piece(at, 0)
+        .Read => s.read_piece()
+        .Parts => s.changes.picked = false
+        .See(path) => if s.changes.detail is .Some(change) && change.pieces.find_index({ x => change.source.files[x.file].path == path }) is .Some(at) { s.see_piece(at, 0) }
+        .SeeSaid(said) => {
+            let .Some(change) = s.changes.detail else { return }
+            let talk = "talk/${change.source.discussions[said].id}"
+            if change.source.discussions[said].resolved && !has(s.changes.turned, talk) { s.changes.turned.push(talk) }
+            let found: Option<(u64, u64)> = .None
+            for i in 0..change.pieces.len() { if change.pieces[i].notes.find_index({ x => x.1 == said }) is .Some(n) { found = .Some((i, change.pieces[i].notes[n].0)) } }
+            if found is .Some((at, row)) { s.see_piece(at, row) }
+        }
+        .Picture(at) => s.changes.picture = at
+        .Check(key) => {
+            s.changes.check = key.clone()
+            s.pick_check(key)
+        }
+        .WriteGuide => s.write_guide()
+        .GuideWith(model) => {
+            s.model = .Some(move model)
+            s.write_guide()
+        }
+        .StopGuide => s.stop_guide()
+        .Retry => {
+            s.changes.asked = s.now
+            s.changes.trouble = ""
+            s.changes.read = .None
+            s.changes.detail_trouble = ""
+            s.command("changes_refresh", "")
+            if s.changes.open.len() > 0 { s.command("change_open", s.changes.open.clone()) }
+        }
+        .Runs(runs_act) => s.runs_act(move runs_act)
+        .Connect => {
+            if s.changes.connecting || !s.has_changes() { return }
+            s.changes.connecting = true
+            s.gateway_turn += 1
+            s.gateway_asks.push(.ConnectGitHub { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+        }
+        .Ket(ket_act) => s.ket_act(move ket_act)
+    }
+}
+
+pub fn App.refresh_ket(mut s: App) {
+    if !s.has_changes() { return }
+    s.gateway_turn += 1
+    s.gateway_asks.push(.GetKetSource { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+}
+
+priv fn App.ket_act(mut s: App, move act: KetAct) {
+    match move act {
+        .Open => {
+            s.changes.ket_form.open = !s.changes.ket_form.open
+            s.changes.ket_form.error = ""
+        }
+        .Cancel => {
+            s.changes.ket_form.open = false
+            s.changes.ket_form.error = ""
+        }
+        .ToggleGate => s.changes.ket_form.show_gate = !s.changes.ket_form.show_gate
+        .WriteUrl(change) => {
+            let _ = s.changes.ket_form.url.apply_change(change)
+            s.changes.ket_form.error = ""
+        }
+        .WriteKey(change) => {
+            let _ = s.changes.ket_form.key.apply_change(change)
+            s.changes.ket_form.error = ""
+        }
+        .WriteGateUrl(change) => {
+            let _ = s.changes.ket_form.gate_url.apply_change(change)
+            s.changes.ket_form.error = ""
+        }
+        .WriteGateKey(change) => {
+            let _ = s.changes.ket_form.gate_key.apply_change(change)
+            s.changes.ket_form.error = ""
+        }
+        .WriteGateRepo(change) => {
+            let _ = s.changes.ket_form.gate_repo.apply_change(change)
+            s.changes.ket_form.error = ""
+        }
+        .Submit => {
+            if s.changes.ket_form.saving || !s.has_changes() { return }
+            let url = std.text.trim(s.changes.ket_form.url.value)
+            let key = std.text.trim(s.changes.ket_form.key.value)
+            if url.len() == 0 || key.len() == 0 { return }
+            s.changes.ket_form.saving = true
+            s.changes.ket_form.error = ""
+            s.gateway_turn += 1
+            s.gateway_asks.push(.ConnectKet {
+                turn: s.gateway_turn
+                tokens: s.tokens()
+                tenant_id: s.active_space_id.clone()
+                url
+                key
+                gate_url: std.text.trim(s.changes.ket_form.gate_url.value)
+                gate_key: std.text.trim(s.changes.ket_form.gate_key.value)
+                gate_repo: std.text.trim(s.changes.ket_form.gate_repo.value)
+            })
+        }
+        .Disconnect => {
+            if s.changes.ket_form.disconnecting || !s.has_changes() { return }
+            s.changes.ket_form.disconnecting = true
+            s.changes.ket_form.error = ""
+            s.gateway_turn += 1
+            s.gateway_asks.push(.DisconnectKet { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+        }
+    }
+}

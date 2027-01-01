@@ -1,0 +1,416 @@
+/// The inbox with a few things in it, which all work: answer, put off, hand over, undo.
+namespace seven.gallery
+
+/// As high as most windows have room for.
+pub const INBOX_HEIGHT: f32 = 720.0
+
+priv const PARTS: [str; 4] = ["Needs you", "In progress", "Later", "Done"]
+priv const PART_ICONS: [seven.Icon; 4] = [.Inbox, .StatusQueued, .Clock, .StatusDone]
+priv const KINDS: [str; 4] = ["Everything", "Bots", "People", "Apps"]
+priv const KIND_ICONS: [seven.Icon; 4] = [.Inbox, .Bot, .Person, .Globe]
+priv const LATER: [str; 3] = ["In an hour", "Tomorrow", "Next week"]
+priv const LATER_NOTES: [str; 3] = ["3:20 PM", "9:00 AM", "Monday"]
+priv const FREEDOM: [str; 3] = ["Check with me first", "Act, then tell me", "Don’t tell me"]
+priv const MENU_WIDTH: f32 = 220.0
+
+@derive(Copy, Eq)
+pub enum Who { Scout, Pixel, Juno, Ledger, Maya, Sam, Code, Mail }
+
+/// One thing that came in.
+pub struct Mail {
+    key: str
+    who: Who
+    name: str
+    place: str
+    title: str
+    text: str
+    time: str
+    part: u64 = 0
+    unread: bool = false
+    urgent: bool = false
+    maya: bool = false
+    steps: Vec<seven.Helper> = []
+    prompt: str = ""
+    answers: Vec<seven.Answer> = []
+    /// What a bot wrote for the person to send.
+    draft: str = ""
+    freedom: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum InboxMenu { None, Parts, Kinds, More, Later, RowLater }
+
+pub enum InboxMsg { Row(str, seven.InboxAct), Letter(seven.InboxLetterAct), Ask(seven.QuickAct), Menu(InboxMenu), Part(u64), Kind(u64), Until(u64), Urgent, Hold, Freedom(u64), Write(seven.LinesEdit), Send, Undo, Go(ui.Id) }
+
+pub struct Inbox {
+    mails: Vec<Mail>
+    part: u64 = 0
+    kind: u64 = 0
+    open: str = "scout"
+    steps_open: bool = false
+    menu: InboxMenu = .None
+    /// The row that is put off, and the place of what opened the menu.
+    row: str = ""
+    anchor: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// The row that the pointer carries, and where it was.
+    carried: str = ""
+    carried_from: u64 = 0
+    area: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 860.0, h: INBOX_HEIGHT }
+    own: ui.TextField = ui.TextField {}
+    reply: ui.TextField = ui.TextField {}
+    /// What was just done, with where the mail was.
+    said: str = ""
+    undo: Option<(str, u64)> = .None
+    left: f64 = 0.0
+}
+
+priv fn step(move text: str, status: seven.Status) -> seven.Helper { seven.Helper { text, status } }
+
+priv fn choice(move title: str, move text: str) -> seven.Answer { seven.Answer { title, text } }
+
+pub fn Inbox.new() -> Inbox {
+    Inbox { mails: [
+        Mail {
+            key: "scout", who: .Scout, name: "Scout", place: "Launch Pad", title: "Ship the deep link fix today?", time: "2m", urgent: true
+            text: "Links from the reminder opened the wrong habit on old phones. The fix is ready and all checks pass. The next release leaves at 4 PM, and after that it waits until Monday."
+            steps: [step("Found the crash in the log", .Done), step("Wrote the fix", .Done), step("Tried it on an old phone", .Done), step("Ship it", .Needs)]
+            prompt: "How should I go on?", answers: [choice("Ship it today", "It goes out at 4 PM"), choice("Wait for Monday", "More time to try it"), choice("Let me look first", "Opens the change")]
+        }
+        Mail {
+            key: "maya", who: .Maya, name: "Maya", place: "design", title: "Can you check the reminder text?", time: "14m", unread: true
+            text: "I went with “Your streak is waiting” because it’s short. Does it sound too pushy? Sam wants to put it in tonight.", draft: "Sounds good to me. Maybe “Your streak is still here”, so it feels a little calmer?"
+        }
+        Mail {
+            key: "pixel", who: .Pixel, name: "Pixel", place: "Launch Pad", title: "Pick an empty state for the board", time: "1h"
+            text: "I drew three. The one with the bots explains the board best, but it takes the most room on a small window."
+            steps: [step("Looked at how the board is used", .Done), step("Drew three empty states", .Done), step("Build the one you pick", .Queued)]
+            prompt: "Which one should I build?", answers: [choice("Quiet", "One line of text"), choice("Waving bots", "The first thread is already typed"), choice("Checklist", "Three first steps")]
+        }
+        Mail {
+            key: "review", who: .Code, name: "GitHub", place: "habit-app", title: "Sam asks for your review", time: "2h", maya: true
+            text: "Import habits from a CSV. 6 files changed. The checks pass, and one comment is still open."
+            prompt: "What do you think of it?", answers: [choice("Approve", ""), choice("Ask for changes", ""), choice("Open the change", "")]
+        }
+        Mail { key: "ledger", who: .Ledger, name: "Ledger", place: "Launch Pad", title: "Two habits have the same name", time: "Yesterday", text: "The import has “Read” twice, once from March and once from June. I can put them together or keep both.", prompt: "What should I do with them?", answers: [choice("Put them together", "Keeps the days of both"), choice("Keep both", "")] }
+        Mail { key: "press", who: .Mail, name: "Elena at The Daily", place: "Mail", title: "A question for an article", time: "Yesterday", text: "Hi Nora, I’m writing about small teams that work with bots. Do you have fifteen minutes this week?", draft: "Hi Elena, happy to. Does Thursday at 2 PM work for you?" }
+        Mail { key: "juno", who: .Juno, name: "Juno", place: "Launch Pad", title: "Builds the 8 PM reminder", time: "20m", part: 1, text: "I’m on the last part. You’ll hear from me when it’s ready to try.", steps: [step("Set the time", .Done), step("Write the text", .Done), step("Send it to one phone", .Working)] }
+        Mail { key: "sam", who: .Sam, name: "Sam", place: "general", title: "Plan the next release", time: "Mon", part: 2, text: "Let’s do this on Monday, when everyone is back." }
+        Mail { key: "done", who: .Scout, name: "Scout", place: "Launch Pad", title: "Weekly summary", time: "Fri", part: 3, text: "Thirteen threads, eight of them done. Nothing waits for you." }
+    ] }
+}
+
+fn Who.kind(who: Who) -> u64 { match who { .Scout | .Pixel | .Juno | .Ledger => 1, .Maya | .Sam => 2, .Code | .Mail => 3 } }
+
+fn face_of(s: App, who: Who) -> Option<seven.Face> {
+    match who {
+        .Scout => .Some(s.cast.scout)
+        .Pixel => .Some(s.cast.pixel)
+        .Juno => .Some(s.cast.juno)
+        .Ledger => .Some(s.cast.ledger)
+        .Maya => .Some(seven.Face.person("Maya", .Cyan))
+        .Sam => .Some(seven.Face.person("Sam", .Red))
+        .Code | .Mail => .None
+    }
+}
+
+fn Inbox.shown(inbox: Inbox) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..inbox.mails.len() { if inbox.mails[i].part == inbox.part && (inbox.kind == 0 || inbox.mails[i].who.kind() == inbox.kind) { out.push(i) } }
+    out
+}
+
+fn Inbox.at(inbox: Inbox, key: str) -> Option<u64> { inbox.mails.find_index({ x => x.key == key }) }
+
+fn Inbox.waiting(inbox: Inbox, part: u64) -> u64 {
+    let n = 0u64
+    for x in inbox.mails { if x.part == part { n += 1 } }
+    n
+}
+
+pub fn inbox_page(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    let inbox = s.inbox
+    let rows = inbox.shown()
+    v.stack("border", ui.Box { h: .Fixed(INBOX_HEIGHT), pad: ui.Insets.all(1.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(look.page.line) }) }) { v =>
+        v.row("frame", ui.Box.fill()) { v =>
+            v.stack("left", ui.Box { w: .Fixed(seven.INBOX_LIST_WIDTH), h: .Fill }) { v =>
+                seven.inbox_list(mut v) { v =>
+                    for i in rows {
+                        let x = inbox.mails[i]
+                        let shape = seven.InboxItem {
+                            title: x.title.clone(), from: x.name.clone(), text: x.text.clone(), time: x.time.clone(), face: face_of(s, x.who), icon: if x.who is .Code { .PullRequest } else { .Globe }
+                            unread: x.unread, urgent: x.urgent, holder: if x.maya { face_of(s, .Maya) } else { .None }, open: x.key == inbox.open, away: x.part > 1, held: inbox.menu is .RowLater && x.key == inbox.row, carried: x.key == inbox.carried
+                        }
+                        seven.inbox_item(mut v, look, x.key, shape) { act => .Inbox(.Row(x.key.clone(), act)) }
+                    }
+                }
+                let behind: seven.Behind = if inbox.menu is .None { .Words } else { .Covered }
+                seven.inbox_head(mut v, look, PARTS[inbox.part], rows.len(), if inbox.kind > 0 { rows.len() } else { 0 }, .Inbox(.Menu(.Parts)), .Inbox(.Menu(.Kinds)), 0.0, behind) { _ => () }
+            }
+            v.rect("line", ui.Box { w: .Fixed(seven.HAIRLINE), h: .Fill, style: v.style(ui.Style { bg: .Some(look.page.strong_line) }) })
+            let width = inbox.area.w - seven.INBOX_LIST_WIDTH - seven.HAIRLINE
+            match inbox.at(inbox.open) {
+                .Some(i) => one_mail(mut v, s, inbox.mails[i], width)
+                .None => seven.inbox_empty(mut v, look, "empty", if rows.len() > 0 { "Nothing is open" } else if inbox.part == 0 { "You’re all caught up" } else { "Nothing here" })
+            }
+        }
+    }
+}
+
+priv fn one_mail(mut v: ui.View<Msg>, s: App, x: Mail, width: f32) {
+    let look = s.look
+    let inbox = s.inbox
+    let kind = x.who.kind()
+    let sign: seven.Icon = if x.who is .Code { .PullRequest } else if kind == 1 { .Board } else if kind == 2 { .Channel } else { .Globe }
+    let shape = seven.InboxLetter { from: x.name.clone(), face: face_of(s, x.who), icon: sign, time: x.time.clone(), title: x.title.clone(), text: x.text.clone(), steps: x.steps, steps_open: inbox.steps_open, place: x.place.clone(), place_icon: sign, away: x.part > 1 }
+    let asks = x.answers.len() > 0 && x.part == 0
+    let behind: seven.Behind = if inbox.menu is .None { .Words } else { .Covered }
+    seven.inbox_letter(mut v, look, "letter", shape, width, 0.0, behind, { _ => () }, { act => .Inbox(.Letter(act)) }, { v, _ =>
+        if x.maya {
+            v.row("held", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { v =>
+                seven.avatar(mut v, look, look.page, "maya", seven.Face.person("Maya", .Cyan), 16.0)
+                seven.words(mut v, "text", "Maya is on it", .Body, look.page.second)
+                seven.button(mut v, look, look.page, "take", "Take over", seven.Button { kind: .Ghost, size: .Small }, .Some(.Inbox(.Hold)))
+            }
+        } else if asks {
+            seven.quick_ask(mut v, look, "ask", seven.QuickAsk { prompt: x.prompt.clone(), answers: x.answers, picked: [], hint: "Something else", skips: false }, inbox.own) { move act => .Inbox(.Ask(move act)) }
+        }
+    }) { v, room =>
+        if !asks && x.part < 2 {
+            if x.draft.len() > 0 && inbox.reply.value == x.draft {
+                v.row("draft", ui.Box { pad: ui.Insets { left: 12.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { v => seven.words(mut v, "text", "Scout wrote a reply for you. Change it, or send it.", .Meta, look.page.third) }
+            }
+            let send: Option<Msg> = if inbox.reply.value.len() > 0 { .Some(.Inbox(.Send)) } else { .None }
+            let text = seven.composer_room(mut v, look, inbox.reply, room, 0.0, false)
+            seven.composer(mut v, look, "reply", seven.Composer { text, adds: false }, .None, send.clone(), { _ => () }, { _ => () }) { v =>
+                seven.composer_field(mut v, look, "Reply to ${x.name}", inbox.reply, text.width, send.clone()) { move change => .Inbox(.Write(move change)) }
+            }
+        }
+    }
+}
+
+/// The menus and the notice, over the window.
+pub fn inbox_over(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    let inbox = s.inbox
+    if inbox.said.len() > 0 {
+        seven.notice(mut v, look, "said", inbox.said, inbox.area.x, seven.INBOX_LIST_WIDTH, inbox.area.y + inbox.area.h, if inbox.undo is .Some(_) { .Some(.Inbox(.Undo)) } else { .None })
+    }
+    if inbox.menu is .None { return }
+    let near = inbox.anchor
+    let x = if inbox.menu is .Parts { near.x } else { near.x + near.w - MENU_WIDTH }
+    seven.float_over(mut v, "menu", x, near.y + near.h + seven.GAP, .Inbox(.Menu(.None))) { v =>
+        seven.base(mut v, look, "base", MENU_WIDTH) { v =>
+            let panel = v.scope_id().child("panel")
+            match inbox.menu {
+                .Parts => {
+                    seven.menu_panel(mut v, look, "panel") { v => for i in 0..4 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", PARTS[i], seven.MenuItem { icon: .Some(PART_ICONS[i]), count: inbox.waiting(i), checked: i == inbox.part }, .Some(.Inbox(.Part(i)))) } } }
+                    seven.menu_keys(mut v, look, rows_of(panel, 4), inbox.part) { id => .Inbox(.Go(id)) }
+                }
+                .Kinds => {
+                    seven.menu_panel(mut v, look, "panel") { v => for i in 0..4 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", KINDS[i], seven.MenuItem { icon: .Some(KIND_ICONS[i]), checked: i == inbox.kind }, .Some(.Inbox(.Kind(i)))) } } }
+                    seven.menu_keys(mut v, look, rows_of(panel, 4), inbox.kind) { id => .Inbox(.Go(id)) }
+                }
+                .Later | .RowLater => {
+                    seven.menu_panel(mut v, look, "panel") { v => for i in 0..3 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", LATER[i], seven.MenuItem { note: LATER_NOTES[i].clone() }, .Some(.Inbox(.Until(i)))) } } }
+                    seven.menu_keys(mut v, look, rows_of(panel, 3), 0) { id => .Inbox(.Go(id)) }
+                }
+                .More => if inbox.at(inbox.open) is .Some(at) {
+                    let mail = inbox.mails[at]
+                    seven.menu_panel(mut v, look, "panel") { v =>
+                        seven.menu_item(mut v, look, "hold", if mail.maya { "Take over" } else { "Hand to Maya" }, seven.MenuItem { icon: .Some(.Person) }, .Some(.Inbox(.Hold)))
+                        seven.menu_item(mut v, look, "urgent", if mail.urgent { "Not urgent" } else { "Mark as urgent" }, seven.MenuItem { icon: .Some(.Warning) }, .Some(.Inbox(.Urgent)))
+                    }
+                    if mail.who.kind() == 1 {
+                        seven.menu_label(mut v, look, "Things like this")
+                        seven.menu_panel(mut v, look, "freedom") { v => for i in 0..3 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", FREEDOM[i], seven.MenuItem { checked: i == mail.freedom }, .Some(.Inbox(.Freedom(i)))) } } }
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn rows_of(panel: ui.Id, n: u64) -> Vec<ui.Id> {
+    let out: Vec<ui.Id> = []
+    for i in 0..n { out.push(panel.index(i).child("row").child("press")) }
+    out
+}
+
+pub fn inbox_frame() -> ui.Id { ui.key("all").child("window").child("at").child("panel").child("page").child("in").child("border").child("frame") }
+
+/// What the open menu hangs from.
+pub fn Inbox.anchor_id(inbox: Inbox) -> Option<ui.Id> {
+    let frame = inbox_frame()
+    let head = frame.child("letter").child("body").child("head").child("in")
+    match inbox.menu {
+        .None => .None
+        .Parts => .Some(frame.child("left").child("head").child("in").child("parts"))
+        .Kinds => .Some(frame.child("left").child("head").child("in").child("filter"))
+        .Later => .Some(head.child("later"))
+        .More => .Some(head.child("more"))
+        .RowLater => .Some(frame.child("left").child("list").child("rows").child(inbox.row).child("tools").child("later"))
+    }
+}
+
+/// Keeps the place of the page and of what opened the menu. It says whether one of them changed.
+pub fn Inbox.follow(mut inbox: Inbox, scene: ui.Scene<Msg>) -> bool {
+    let area = scene.rect_of(inbox_frame()) ?? inbox.area
+    let anchor = if inbox.anchor_id() is .Some(id) { scene.rect_of(id) ?? inbox.anchor } else { inbox.anchor }
+    let moved = area != inbox.area || anchor != inbox.anchor
+    inbox.area = area
+    inbox.anchor = anchor
+    moved
+}
+
+pub fn Inbox.advance(mut inbox: Inbox, seconds: f64) {
+    if inbox.said.len() == 0 { return }
+    inbox.left -= seconds
+    if inbox.left <= 0.0 { inbox.said = "" }
+}
+
+fn Inbox.say(mut inbox: Inbox, move text: str, move undo: Option<(str, u64)>) {
+    inbox.said = move text
+    inbox.undo = undo
+    inbox.left = seven.NOTICE_STAY.to_f64() / 1000.0
+}
+
+/// Shows this one, with the reply that a bot wrote for it.
+fn Inbox.show(mut inbox: Inbox, key: str) {
+    inbox.open = key.clone()
+    inbox.steps_open = false
+    inbox.own.set("")
+    inbox.reply.set("")
+    let .Some(at) = inbox.at(key) else { return }
+    inbox.mails[at].unread = false
+    seven.set_lines(mut inbox.reply, inbox.mails[at].draft)
+}
+
+/// Moves one to another part, and opens the one that takes its place in the list.
+fn Inbox.put(mut inbox: Inbox, key: str, part: u64, move said: str) {
+    let .Some(at) = inbox.at(key) else { return }
+    let place = inbox.shown().find_index({ i => i == at }) ?? 0
+    inbox.say(move said, .Some((key.clone(), inbox.mails[at].part)))
+    inbox.mails[at].part = part
+    if inbox.open != key { return }
+    let left = inbox.shown()
+    if left.len() == 0 { inbox.open = "" } else {
+        let next = inbox.mails[left[std.num.min(place, left.len() - 1)]].key.clone()
+        inbox.show(next)
+    }
+}
+
+pub fn Inbox.take(mut inbox: Inbox, move msg: InboxMsg, mut cmds: ui.Cmds<Msg>) {
+    let list = inbox_frame().child("left")
+    let opener = inbox.anchor_id()
+    match move msg {
+        .Row(key, act) => match act {
+            .Open => inbox.show(key)
+            .Done | .Return => {
+                // The keyboard goes on from the row that takes the place of this one.
+                if act is .Done { inbox.put(key, 3, "Moved to Done") } else { inbox.put(key, 0, "Moved to Needs you") }
+                cmds.focus(seven.inbox_item_id(list, inbox.open))
+            }
+            .Later => {
+                inbox.row = move key
+                inbox.menu = .RowLater
+            }
+            .Step(by) => {
+                let rows = inbox.shown()
+                let at = rows.find_index({ i => inbox.mails[i].key == key }) ?? 0
+                let to = std.num.clamp(at.to_i64() + by, 0, rows.len().to_i64() - 1).to_u64()
+                let next = inbox.mails[rows[to]].key.clone()
+                inbox.show(next)
+                cmds.focus(seven.inbox_item_id(list, next))
+            }
+            .Carry(by) => {
+                let rows = inbox.shown()
+                let at = rows.find_index({ i => inbox.mails[i].key == key }) ?? return
+                if inbox.carried != key { inbox.carried_from = at }
+                inbox.carried = move key
+                let to = std.num.clamp(inbox.carried_from.to_i64() + by, 0, rows.len().to_i64() - 1).to_u64()
+                if to != at {
+                    let mail = inbox.mails.remove(rows[at]) ?? return
+                    inbox.mails.insert(rows[to], move mail) ?? return
+                }
+            }
+            .Drop | .Let => inbox.carried = ""
+        }
+        .Letter(act) => {
+            let key = inbox.open.clone()
+            match act {
+                .Done => inbox.put(key, 3, "Moved to Done")
+                .Return => inbox.put(key, 0, "Moved to Needs you")
+                .Later => inbox.menu = .Later
+                .More => inbox.menu = .More
+                .Steps => inbox.steps_open = !inbox.steps_open
+                .Place | .Back => ()
+            }
+        }
+        .Ask(act) => {
+            let key = inbox.open.clone()
+            let name = if inbox.at(key) is .Some(at) { inbox.mails[at].name.clone() } else { "" }
+            match move act {
+                .Choose(_) | .Send => inbox.put(key, 1, "${name} goes on")
+                .Go(id) => cmds.focus(id)
+                .Write(change) => { let _ = inbox.own.apply_change(change) }
+                .Back | .Skip => ()
+            }
+        }
+        .Menu(menu) => {
+            inbox.menu = menu
+            if menu is .None { if opener is .Some(id) { cmds.focus(id.child("press")) } }
+        }
+        .Part(part) => {
+            inbox.part = part
+            inbox.menu = .None
+            inbox.first()
+        }
+        .Kind(kind) => {
+            inbox.kind = kind
+            inbox.menu = .None
+            inbox.first()
+        }
+        .Until(at) => {
+            let key = if inbox.menu is .RowLater { inbox.row.clone() } else { inbox.open.clone() }
+            inbox.menu = .None
+            inbox.put(key, 2, match at { 0 => "Back in an hour", 1 => "Back tomorrow", _ => "Back next week" })
+        }
+        .Urgent => {
+            inbox.menu = .None
+            if inbox.at(inbox.open) is .Some(at) { inbox.mails[at].urgent = !inbox.mails[at].urgent }
+        }
+        .Hold => {
+            inbox.menu = .None
+            if inbox.at(inbox.open) is .Some(at) {
+                inbox.mails[at].maya = !inbox.mails[at].maya
+                inbox.say(if inbox.mails[at].maya { "Handed to Maya" } else { "You’re on it" }, .None)
+            }
+        }
+        .Freedom(freedom) => {
+            inbox.menu = .None
+            if inbox.at(inbox.open) is .Some(at) { inbox.mails[at].freedom = freedom }
+        }
+        .Write(change) => {
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let _ = seven.edit_lines(mut inbox.reply, move change)
+        }
+        .Send => inbox.put(inbox.open.clone(), 3, "Reply sent")
+        .Undo => {
+            inbox.said = ""
+            if std.mem.replace(mut inbox.undo, .None) is .Some((key, part)) {
+                if inbox.at(key) is .Some(at) { inbox.mails[at].part = part }
+                inbox.part = part
+                inbox.show(key)
+            }
+        }
+        .Go(id) => cmds.focus(id)
+    }
+}
+
+/// Opens the first one that shows, or none.
+priv fn Inbox.first(mut inbox: Inbox) {
+    let rows = inbox.shown()
+    if rows.len() == 0 { inbox.open = "" } else { inbox.show(inbox.mails[rows[0]].key.clone()) }
+}

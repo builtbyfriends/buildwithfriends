@@ -1,0 +1,170 @@
+/// Issues in a list: a tray for each group, with a row for each issue.
+namespace seven
+
+/// The heights of a list. They are fixed, so that an app knows where a row is without drawing it.
+pub const ISSUE_HEAD: f32 = 36.0
+pub const ISSUE_ROW: f32 = 36.0
+pub const ISSUE_FOOT: f32 = 4.0
+/// Between two groups.
+pub const ISSUE_GAP: f32 = 8.0
+
+/// Below this width a row leaves out where the issue belongs, and below the second one its labels too.
+const ROW_FACTS: f32 = 760.0
+const ROW_LABELS: f32 = 560.0
+
+/// What an issue shows, in a row and on a card. What is empty takes no room.
+pub struct IssueFace {
+    id: str = ""
+    /// How many letters the longest id of the list has, so that the titles stand in line.
+    id_room: u64 = 0
+    title: str
+    sign: Option<IssueSign> = .None
+    level: Option<Priority> = .None
+    /// Who has it, or nobody. Without it that isn't shown.
+    owner: Option<Option<Face>> = .None
+    owner_name: str = ""
+    /// The issue that it is under.
+    parent: str = ""
+    labels: Vec<LabelMark> = []
+    /// How many issues are under it, and how many of them are done.
+    done: u64 = 0
+    total: u64 = 0
+    branch: str = ""
+    pull: str = ""
+    /// It has a thread that can be opened.
+    thread: bool = false
+    project: str = ""
+    project_icon: Icon = .Board
+    hue: Hue = .Gray
+    /// Which other work changes the same files.
+    clash: str = ""
+    date: str = ""
+    over: bool = false
+}
+
+/// How an issue stands among the others.
+@derive(Copy, Eq)
+pub struct IssueStand {
+    /// The keyboard is on it.
+    here: bool = false
+    picked: bool = false
+    /// Something is picked, so every row shows its box.
+    picking: bool = false
+    /// Someone else just changed it.
+    touched: bool = false
+    first: bool = false
+    last: bool = false
+    /// It can't be picked, as in the page of an issue.
+    fixed: bool = false
+}
+
+/// What was pressed in a row or on a card.
+@derive(Copy, Eq)
+pub enum IssuePart { Whole, Box, Key, Status, Priority, Owner, Labels, Thread, More }
+
+/// The head of a group: its sign, its name and how many there are. `fold` folds it.
+@inline
+pub fn issue_head<Msg>(mut v: ui.View<Msg>, look: Look, key: str, sign: PickSign, name: str, count: u64, tally: Option<(u64, u64)>, open: Option<bool>, move fold: Option<Msg>, end: |mut ui.View<Msg>| -> ()) {
+    let on = look.tray
+    v.row(key, bar(ISSUE_HEAD, 0.0, sides(6.0, 6.0))) { v =>
+        let inside = ui.Box { gap: 8.0, align: .Center, pad: sides(6.0, 6.0) }
+        if fold is .Some(_) {
+            press(mut v, look, "fold", "${name}, ${count}", Press { radius: 8.0, ring: on.ink }, .Hug, .Fixed(26.0), inside, move fold) { v, _ => head_words(mut v, look, sign, name, count, tally, open) }
+            v.describe(if open is .Some(true) { ui.EXPANDED } else { 0u8 }, "")
+        } else { v.row("fold", ui.Box { w: .Hug, h: .Fixed(26.0), ..inside }) { v => head_words(mut v, look, sign, name, count, tally, open) } }
+        push(mut v, "rest")
+        end(mut v)
+    }
+}
+
+fn head_words<Msg>(mut v: ui.View<Msg>, look: Look, sign: PickSign, name: str, count: u64, tally: Option<(u64, u64)>, open: Option<bool>) {
+    let on = look.tray
+    pick_sign(mut v, look, on, sign, on.second)
+    words(mut v, "name", name, .BodyStrong, on.ink)
+    words(mut v, "count", "${count}", .Figures, on.third)
+    if tally is .Some((done, total)) { progress_line(mut v, look, on, "tally", done, total) }
+    if open is .Some(yes) && count > 0 { icon(mut v, "chevron", if yes { .ChevronDown } else { .ChevronRight }, on.third, 12.0) }
+}
+
+/// The frame of a group, as high as its head and `rows` rows. Rows that are out of sight are left out: `first` is the first one drawn.
+@inline
+pub fn issue_group<Msg>(mut v: ui.View<Msg>, look: Look, key: str, rows: u64, first: u64, head: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(look.tray.fill), radius: look.round(BASE_RADIUS), border_w: HAIRLINE, border: .Some(look.tray_line) })
+    v.col(key, ui.Box { style, h: .Fixed(group_height(rows)) }) { v =>
+        head(mut v)
+        if rows == 0 { return }
+        v.col("sides", ui.Box { pad: sides(4.0, 4.0) }) { v =>
+            v.col("card", ui.Box { style: v.style(raised(look, PANEL_RADIUS)), h: .Fixed(rows.to_f32() * ISSUE_ROW) }) { v =>
+                if first > 0 { v.spacer("before", .Fill, .Fixed(first.to_f32() * ISSUE_ROW)) }
+                body(mut v)
+            }
+        }
+    }
+}
+
+pub fn group_height(rows: u64) -> f32 { ISSUE_HEAD + if rows > 0 { rows.to_f32() * ISSUE_ROW + ISSUE_FOOT } else { 0.0 } }
+
+/// A small button that shows a property and changes it.
+@inline
+fn part_button<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, wide: ui.Sizing, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.card
+    press(mut v, look, key, label, Press { hover: on.pressed, pressed: on.pressed, ring: on.ink, radius: 6.0 }, wide, .Fixed(24.0), ui.Box { align: .Center, justify: .Center, pad: sides(3.0, 3.0) }, .Some(move msg)) { v, _ => body(mut v) }
+}
+
+/// The surface of a row or a card.
+priv fn issue_ground(look: Look, stand: IssueStand) -> ui.Color {
+    let on = look.card
+    if stand.touched { look.wash(on, .Blue, 0.16) } else if stand.picked { ui.Color.over_srgb(on.fill, look.tone(.Blue).mark, if stand.here { 0.2 } else { 0.13 }) } else if stand.here { on.hover } else { ui.Color.clear() }
+}
+
+/// An issue in one line. `width` is that of the list, and says what has room.
+pub fn issue_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: IssueFace, stand: IssueStand, width: f32, act: |IssuePart| -> Msg) {
+    let on = look.card
+    let ground = issue_ground(look, stand)
+    let (top, bottom): (f32, f32) = (if stand.first { PANEL_RADIUS } else { 0.0 }, if stand.last { PANEL_RADIUS } else { 0.0 })
+    let shape = Press { fill: ground, hover: if ground.a > 0.0 { ground } else { on.hover }, pressed: on.pressed, ring: ui.Color.clear(), radius: 0.0, radii: .Some(ui.CornerRadii { tl: top, tr: top, br: bottom, bl: bottom }) }
+    v.stack(key, ui.Box { h: .Fixed(ISSUE_ROW) }) { v =>
+        let whole = v.scope_id()
+        press_flat(mut v, look, "${face.id} ${face.title}", shape, .Some(act(.Whole)))
+        v.describe(if stand.picked || stand.here { ui.SELECTED } else { 0u8 }, "")
+        if !stand.first { v.row("above", ui.Box { h: .Fixed(HAIRLINE), pad: sides(HAIRLINE, HAIRLINE) }) { v => across(mut v, "line", on.line) } }
+        if stand.here { v.col("mark", ui.Box { h: .Fill, w: .Fixed(2.0), pad: insets(0.0, 9.0, 0.0, 9.0) }) { v => v.rect("bar", ui.Box { style: v.style(ui.Style { bg: .Some(look.tone(.Blue).mark), radius: 1.0 }), h: .Fill }) } }
+        let over = v.hover_within(whole)
+        v.row("in", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: sides(6.0, 10.0) }) { v =>
+            if !stand.fixed { v.row("pick", ui.Box { w: .Fixed(22.0) }) { v =>
+                if over || stand.here || stand.picking || stand.picked { part_button(mut v, look, "box", if stand.picked { i18n.fmt(look.locale, .UiIssuesDeselectItem, [("id", face.id.clone())]) } else { i18n.fmt(look.locale, .UiIssuesSelectItem, [("id", face.id.clone())]) }, .Fixed(22.0), act(.Box)) { v => pick_box(mut v, look, if stand.picked { .On } else { .Off }) } }
+            } }
+            if face.level is .Some(level) { part_button(mut v, look, "level", i18n.t(look.locale, .UiIssuesPriority), .Fixed(22.0), act(.Priority)) { v => priority(mut v, look, on, "sign", level) } }
+            if face.id.len() > 0 { v.row("id", ui.Box { w: .Fixed(std.f32.clamp(8.0 + 8.8 * face.id_room.to_f32(), 66.0, 124.0)), align: .Center }) { v => part_button(mut v, look, "copy", i18n.fmt(look.locale, .UiActionCopyItem, [("name", face.id.clone())]), .Hug, act(.Key)) { v => words(mut v, "text", face.id, .Figures, on.third) } } }
+            if face.sign is .Some(sign) { part_button(mut v, look, "sign", i18n.t(look.locale, .UiIssuesStatus), .Fixed(22.0), act(.Status)) { v => issue_sign(mut v, look, on, "sign", sign) } }
+            v.row("words", ui.Box { gap: 6.0, align: .Center, pad: sides(2.0, 4.0) }) { v =>
+                let ink = if face.over { on.second } else { on.ink }
+                if face.parent.len() > 0 && width >= ROW_LABELS {
+                    words(mut v, "title", face.title, .Body, ink)
+                    cut_words(mut v, "parent", "› ${face.parent}", .Meta, on.third)
+                } else { cut_words(mut v, "title", face.title, .Body, ink) }
+            }
+            if face.total > 0 { issue_fact(mut v, on, "subs", .Subtask, on.third, "${face.done}/${face.total}") }
+            v.row("facts", tight(24.0, 6.0)) { v =>
+                if face.clash.len() > 0 {
+                    icon(mut v, "clash", .Warning, look.tone(.Yellow).mark)
+                    v.describe(0u8, face.clash)
+                }
+                if width >= ROW_LABELS { v.row("labels", tight(24.0, 4.0)) { v => label_chips(mut v, look, face.labels, .Some(act(.Labels))) } }
+                issue_links(mut v, look, face, width >= ROW_FACTS, act)
+                if face.project.len() > 0 && width >= ROW_FACTS { issue_fact(mut v, on, "project", face.project_icon, look.tone(face.hue).mark, face.project) }
+            }
+            if face.owner is .Some(who) { part_button(mut v, look, "owner", if face.owner_name.len() > 0 { face.owner_name } else { i18n.t(look.locale, .UiIssuesNoAssignee) }, .Fixed(24.0), act(.Owner)) { v => pick_sign(mut v, look, on, .Person(who), on.third) } }
+            v.row("end", ui.Box { w: .Fixed(if face.date.len() > 0 { 48.0 } else { 26.0 }), h: .Fill, justify: .End, align: .Center }) { v =>
+                if over { icon_button(mut v, look, on, "more", i18n.t(look.locale, .UiActionMore), .More, .Some(act(.More)), .Ghost, .Small) } else if face.date.len() > 0 { words(mut v, "date", face.date, .Figures, on.third) }
+            }
+        }
+    }
+}
+
+/// Where the work on it is: its branch or its pull request, and its thread.
+fn issue_links<Msg>(mut v: ui.View<Msg>, look: Look, face: IssueFace, named: bool, act: |IssuePart| -> Msg) {
+    let on = look.card
+    if face.pull.len() > 0 { issue_fact(mut v, on, "pull", .PullRequest, look.tone(.Green).mark, face.pull) } else if face.branch.len() > 0 { issue_fact(mut v, on, "branch", .Branch, on.third, if named { face.branch } else { "" }, true) }
+    if face.thread { part_button(mut v, look, "thread", i18n.t(look.locale, .UiIssuesOpenThread), .Fixed(22.0), act(.Thread)) { v => icon(mut v, "sign", .Message, on.third) } }
+}

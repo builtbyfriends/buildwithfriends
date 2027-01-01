@@ -1,0 +1,361 @@
+namespace voice.client.turn_client
+
+// ============================================================================
+// Client Transport Mode, Stall-Triggered TURN Fallback & PMTU Enforcement
+// ============================================================================
+
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = voice.proto.MAX_UDP_DATAGRAM_BYTES
+/// Reserves 8 B (4 B TURN ChannelData header + up to 3 B TLS 4-byte stream alignment padding)
+/// so every client media datagram remains <= 1200 B across DirectUdp, TurnUdp443, and TurnTls443.
+pub const MAX_CLIENT_MEDIA_DATAGRAM_BYTES: u64 = MAX_UDP_DATAGRAM_BYTES - 8u64
+
+pub const TURN_TYPE_ALLOCATE_REQUEST: u16 = 0x0003u16
+pub const TURN_TYPE_ALLOCATE_SUCCESS: u16 = 0x0103u16
+pub const TURN_TYPE_ALLOCATE_ERROR: u16 = 0x0113u16
+pub const TURN_TYPE_CREATE_PERMISSION_REQUEST: u16 = 0x0008u16
+pub const TURN_TYPE_CREATE_PERMISSION_SUCCESS: u16 = 0x0108u16
+pub const TURN_TYPE_CHANNEL_BIND_REQUEST: u16 = 0x0009u16
+pub const TURN_TYPE_CHANNEL_BIND_SUCCESS: u16 = 0x0109u16
+pub const TURN_TYPE_SEND_INDICATION: u16 = 0x0016u16
+pub const TURN_TYPE_DATA_INDICATION: u16 = 0x0017u16
+
+pub const ATTR_USERNAME: u16 = 0x0006u16
+pub const ATTR_ERROR_CODE: u16 = 0x0009u16
+pub const ATTR_CHANNEL_NUMBER: u16 = 0x000Cu16
+pub const ATTR_LIFETIME: u16 = 0x000Du16
+pub const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012u16
+pub const ATTR_DATA: u16 = 0x0013u16
+pub const ATTR_REALM: u16 = 0x0014u16
+pub const ATTR_NONCE: u16 = 0x0015u16
+pub const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016u16
+pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019u16
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020u16
+
+pub const TURN_TRANSPORT_UDP: u8 = 17u8
+pub const CHANNEL_NUM_MIN: u16 = 0x4000u16
+pub const CHANNEL_NUM_MAX: u16 = 0x7FFEu16
+
+@derive(Copy, Eq, Show)
+pub enum TransportMode {
+    DirectUdp
+    TurnUdp443
+    TurnTls443
+}
+
+@derive(Eq, Show)
+pub enum TurnClientError {
+    PacketTooLarge { len: u64, max: u64 }
+    InvalidChannel { got: u16 }
+    Truncated { need: u64, have: u64 }
+    InvalidMagic { got: u32 }
+    Io(std.sys.IoError)
+}
+
+@derive(Eq, Show)
+pub struct TurnConfig {
+    pub stun_timeout_ms: u64 = 1000u64
+    pub stall_fallback_ms: u64 = 1500u64
+    pub turn_udp_endpoint: str = ""
+    pub turn_tls_endpoint: str = ""
+    pub username: str = ""
+    pub realm: str = ""
+    pub nonce: str = ""
+    pub channel_number: u16 = 0x4000u16
+}
+
+pub struct TurnFallbackState {
+    pub config: TurnConfig
+    pub mode: TransportMode
+    pub stun_started_ms: u64
+    pub stun_bound: bool
+    pub last_rx_ms: u64
+    pub fallbacks_triggered: u64
+    pub packets_sent_direct: u64
+    pub packets_sent_turn_udp: u64
+    pub packets_sent_turn_tls: u64
+    pub pmtu_rejections: u64
+}
+
+pub fn TurnFallbackState.new(move config: TurnConfig, now_ms: u64) -> TurnFallbackState {
+    TurnFallbackState {
+        config,
+        mode: .DirectUdp,
+        stun_started_ms: now_ms,
+        stun_bound: false,
+        last_rx_ms: now_ms,
+        fallbacks_triggered: 0u64,
+        packets_sent_direct: 0u64,
+        packets_sent_turn_udp: 0u64,
+        packets_sent_turn_tls: 0u64,
+        pmtu_rejections: 0u64,
+    }
+}
+
+pub fn TurnFallbackState.on_stun_success(mut st: TurnFallbackState, now_ms: u64) {
+    st.stun_bound = true
+    st.last_rx_ms = now_ms
+}
+
+pub fn TurnFallbackState.on_media_rx(mut st: TurnFallbackState, now_ms: u64) {
+    st.last_rx_ms = now_ms
+}
+
+/// Evaluates STUN timeout / media stall triggers and transitions
+/// `DirectUdp -> TurnUdp443 -> TurnTls443` when active connectivity stalls.
+pub fn TurnFallbackState.tick(mut st: TurnFallbackState, now_ms: u64) -> Option<TransportMode> {
+    match st.mode {
+        .DirectUdp => {
+            let stun_timed_out = !st.stun_bound
+                && now_ms >= st.stun_started_ms
+                && (now_ms - st.stun_started_ms) >= st.config.stun_timeout_ms
+            let media_stalled = st.stun_bound
+                && now_ms >= st.last_rx_ms
+                && (now_ms - st.last_rx_ms) >= st.config.stall_fallback_ms
+            if stun_timed_out || media_stalled {
+                let next_mode = if !st.config.turn_udp_endpoint.is_empty() {
+                    TransportMode.TurnUdp443
+                } else {
+                    TransportMode.TurnTls443
+                }
+                st.mode = next_mode
+                st.last_rx_ms = now_ms
+                st.stun_started_ms = now_ms
+                st.stun_bound = false
+                st.fallbacks_triggered = st.fallbacks_triggered + 1u64
+                return .Some(next_mode)
+            }
+            .None
+        }
+        .TurnUdp443 => {
+            let turn_stalled = now_ms >= st.last_rx_ms
+                && (now_ms - st.last_rx_ms) >= st.config.stall_fallback_ms
+            if turn_stalled && !st.config.turn_tls_endpoint.is_empty() {
+                st.mode = .TurnTls443
+                st.last_rx_ms = now_ms
+                st.stun_started_ms = now_ms
+                st.stun_bound = false
+                st.fallbacks_triggered = st.fallbacks_triggered + 1u64
+                return .Some(.TurnTls443)
+            }
+            .None
+        }
+        .TurnTls443 => .None,
+    }
+}
+
+priv fn push_stun_attr(mut out: std.bytes.Bytes, attr_type: u16, val: [u8]) {
+    out.push_u16_be(attr_type)
+    out.push_u16_be(val.len().to_u16())
+    out.push_bytes(val)
+    let pad = (4u64 - (val.len() % 4u64)) % 4u64
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn encode_xor_ipv4(addr: voice.proto.Ipv4Addr) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    out[1] = 0x01u8
+    let xport = addr.port ^ ((voice.proto.STUN_MAGIC_COOKIE >> 16u32).to_u16())
+    out[2] = ((xport >> 8u16) & 0xFFu16).to_u8()
+    out[3] = (xport & 0xFFu16).to_u8()
+    let ip_u32 =
+        (addr.a.to_u32() << 24u32)
+        | (addr.b.to_u32() << 16u32)
+        | (addr.c.to_u32() << 8u32)
+        | addr.d.to_u32()
+    let xip = ip_u32 ^ voice.proto.STUN_MAGIC_COOKIE
+    out[4] = ((xip >> 24u32) & 0xFFu32).to_u8()
+    out[5] = ((xip >> 16u32) & 0xFFu32).to_u8()
+    out[6] = ((xip >> 8u32) & 0xFFu32).to_u8()
+    out[7] = (xip & 0xFFu32).to_u8()
+    out
+}
+
+priv fn build_turn_packet(msg_type: u16, tx_id: [u8; 12], attrs: [u8]) -> Vec<u8> fails { TurnClientError } {
+    let total_len = 20u64 + attrs.len()
+    if total_len > MAX_UDP_DATAGRAM_BYTES {
+        fail TurnClientError.PacketTooLarge { len: total_len, max: MAX_UDP_DATAGRAM_BYTES }
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u16_be(msg_type)
+    out.push_u16_be(attrs.len().to_u16())
+    out.push_u32_be(voice.proto.STUN_MAGIC_COOKIE)
+    out.push_bytes(tx_id)
+    out.push_bytes(attrs)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_allocate_request(tx_id: [u8; 12], lifetime_secs: u32) -> Vec<u8> fails { TurnClientError } {
+    let attrs = std.bytes.Bytes.with_capacity(32u64)
+    let req_tr: [u8; 4] = [TURN_TRANSPORT_UDP, 0u8, 0u8, 0u8]
+    push_stun_attr(mut attrs, ATTR_REQUESTED_TRANSPORT, req_tr)
+    if lifetime_secs > 0u32 {
+        let lt: [u8; 4] = [
+            ((lifetime_secs >> 24u32) & 0xFFu32).to_u8(),
+            ((lifetime_secs >> 16u32) & 0xFFu32).to_u8(),
+            ((lifetime_secs >> 8u32) & 0xFFu32).to_u8(),
+            (lifetime_secs & 0xFFu32).to_u8(),
+        ]
+        push_stun_attr(mut attrs, ATTR_LIFETIME, lt)
+    }
+    build_turn_packet(TURN_TYPE_ALLOCATE_REQUEST, tx_id, attrs.view_of())?
+}
+
+pub fn encode_create_permission_request(
+    tx_id: [u8; 12],
+    peer: voice.proto.Ipv4Addr,
+) -> Vec<u8> fails { TurnClientError } {
+    let attrs = std.bytes.Bytes.with_capacity(24u64)
+    push_stun_attr(mut attrs, ATTR_XOR_PEER_ADDRESS, encode_xor_ipv4(peer))
+    build_turn_packet(TURN_TYPE_CREATE_PERMISSION_REQUEST, tx_id, attrs.view_of())?
+}
+
+pub fn encode_channel_bind_request(
+    tx_id: [u8; 12],
+    channel_number: u16,
+    peer: voice.proto.Ipv4Addr,
+) -> Vec<u8> fails { TurnClientError } {
+    if channel_number < CHANNEL_NUM_MIN || channel_number > CHANNEL_NUM_MAX {
+        fail TurnClientError.InvalidChannel { got: channel_number }
+    }
+    let attrs = std.bytes.Bytes.with_capacity(32u64)
+    let ch: [u8; 4] = [
+        ((channel_number >> 8u16) & 0xFFu16).to_u8(),
+        (channel_number & 0xFFu16).to_u8(),
+        0u8,
+        0u8,
+    ]
+    push_stun_attr(mut attrs, ATTR_CHANNEL_NUMBER, ch)
+    push_stun_attr(mut attrs, ATTR_XOR_PEER_ADDRESS, encode_xor_ipv4(peer))
+    build_turn_packet(TURN_TYPE_CHANNEL_BIND_REQUEST, tx_id, attrs.view_of())?
+}
+
+pub fn encode_send_indication(
+    tx_id: [u8; 12],
+    peer: voice.proto.Ipv4Addr,
+    data: [u8],
+) -> Vec<u8> fails { TurnClientError } {
+    let attrs = std.bytes.Bytes.with_capacity(24u64 + data.len())
+    push_stun_attr(mut attrs, ATTR_XOR_PEER_ADDRESS, encode_xor_ipv4(peer))
+    push_stun_attr(mut attrs, ATTR_DATA, data)
+    build_turn_packet(TURN_TYPE_SEND_INDICATION, tx_id, attrs.view_of())?
+}
+
+pub fn encode_channel_data(
+    channel_number: u16,
+    payload: [u8],
+    pad_to_4_for_stream: bool,
+) -> Vec<u8> fails { TurnClientError } {
+    if channel_number < CHANNEL_NUM_MIN || channel_number > CHANNEL_NUM_MAX {
+        fail TurnClientError.InvalidChannel { got: channel_number }
+    }
+    let pad = if pad_to_4_for_stream { (4u64 - (payload.len() % 4u64)) % 4u64 } else { 0u64 }
+    let total = 4u64 + payload.len() + pad
+    if total > MAX_UDP_DATAGRAM_BYTES {
+        fail TurnClientError.PacketTooLarge { len: total, max: MAX_UDP_DATAGRAM_BYTES }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_be(channel_number)
+    out.push_u16_be(payload.len().to_u16())
+    out.push_bytes(payload)
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Eq, Show)
+pub struct DecodedChannelData {
+    pub channel_number: u16
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+pub fn decode_channel_data(buf: [u8], stream_padded: bool) -> DecodedChannelData fails { TurnClientError } {
+    if buf.len() < 4u64 {
+        fail TurnClientError.Truncated { need: 4u64, have: buf.len() }
+    }
+    let ch = (buf[0].to_u16() << 8u16) | buf[1].to_u16()
+    if ch < CHANNEL_NUM_MIN || ch > CHANNEL_NUM_MAX {
+        fail TurnClientError.InvalidChannel { got: ch }
+    }
+    let plen = ((buf[2].to_u16() << 8u16) | buf[3].to_u16()).to_u64()
+    let pad = if stream_padded { (4u64 - (plen % 4u64)) % 4u64 } else { 0u64 }
+    let need = 4u64 + plen + pad
+    if buf.len() < need {
+        fail TurnClientError.Truncated { need, have: buf.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(plen)
+    out.push_bytes(buf[4u64..(4u64 + plen)])
+    DecodedChannelData {
+        channel_number: ch,
+        payload: std.bytes.Bytes.into_vec(move out),
+        consumed: need,
+    }
+}
+
+/// Sends a media datagram over UDP enforcing `<= 1200 B` PMTU and wrapping in TURN
+/// `ChannelData` when `st.mode` is `TurnUdp443` or `TurnTls443`.
+pub fn send_media_udp_pmtu(
+    mut st: TurnFallbackState,
+    fd: std.os.Fd,
+    dest: std.sys.SocketAddr,
+    media_datagram: [u8],
+) -> u64 needs { std.sys.Net } fails { TurnClientError } {
+    let wire = match st.mode {
+        .DirectUdp => {
+            if media_datagram.len() > MAX_UDP_DATAGRAM_BYTES {
+                st.pmtu_rejections = st.pmtu_rejections + 1u64
+                fail TurnClientError.PacketTooLarge {
+                    len: media_datagram.len(),
+                    max: MAX_UDP_DATAGRAM_BYTES,
+                }
+            }
+            let buf = std.bytes.Bytes.with_capacity(media_datagram.len())
+            buf.push_bytes(media_datagram)
+            st.packets_sent_direct = st.packets_sent_direct + 1u64
+            std.bytes.Bytes.into_vec(move buf)
+        }
+        .TurnUdp443 => {
+            let wrapped = try {
+                encode_channel_data(st.config.channel_number, media_datagram, false)?
+            } catch {
+                TurnClientError.PacketTooLarge { len, max } => {
+                    st.pmtu_rejections = st.pmtu_rejections + 1u64
+                    fail TurnClientError.PacketTooLarge { len, max }
+                }
+                err => fail err,
+            }
+            st.packets_sent_turn_udp = st.packets_sent_turn_udp + 1u64
+            move wrapped
+        }
+        .TurnTls443 => {
+            let wrapped = try {
+                encode_channel_data(st.config.channel_number, media_datagram, true)?
+            } catch {
+                TurnClientError.PacketTooLarge { len, max } => {
+                    st.pmtu_rejections = st.pmtu_rejections + 1u64
+                    fail TurnClientError.PacketTooLarge { len, max }
+                }
+                err => fail err,
+            }
+            st.packets_sent_turn_tls = st.packets_sent_turn_tls + 1u64
+            move wrapped
+        }
+    }
+
+    if wire.len() > MAX_UDP_DATAGRAM_BYTES {
+        st.pmtu_rejections = st.pmtu_rejections + 1u64
+        fail TurnClientError.PacketTooLarge {
+            len: wire.len(),
+            max: MAX_UDP_DATAGRAM_BYTES,
+        }
+    }
+    let sent = try {
+        std.sys.Net.send_to(fd, dest, wire)?
+    } catch {
+        e => fail TurnClientError.Io(e),
+    }
+    sent
+}

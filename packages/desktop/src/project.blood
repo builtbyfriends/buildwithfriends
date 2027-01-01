@@ -1,0 +1,582 @@
+/// What a project holds next to its chat, and what a person does with it,
+/// wired to `services/chat` routes via `gateway_worker`.
+namespace desktop
+
+/// Active inline control on a thread card.
+@derive(Copy, Eq)
+pub enum ThreadActionKind { None, Steer, SideQuery }
+
+/// What a person does in the tabs of a project.
+pub enum ProjectAct {
+    Tab(ProjectTab)
+    Refresh
+    AskDelete { id: str, name: str }
+    /// Threads
+    FindThreads(ui.FieldChange)
+    /// Shows the field that searches them, or puts it away.
+    SearchThreads
+    /// Opens what is below a line of the list, or closes it.
+    ShowThread(str)
+    /// Goes from the open thread back to the list.
+    CloseThread
+    /// Moves the line with this id to the resolved ones, or back.
+    Resolve(str, bool)
+    OpenSteer(str)
+    OpenSideQuery(str)
+    CancelThreadAction
+    EditThreadInput(ui.FieldChange)
+    SubmitThreadAction
+    StopThread(str)
+    /// Decisions
+    AnswerDecision(str, str)
+    /// Memory
+    SelectMemory(str)
+    CloseMemory
+    OpenMemoryEditor
+    EditMemory(seven.LinesEdit)
+    SaveMemory
+    RevertMemory
+    ResolveMemoryConflict
+    StartNewMemory
+    CancelNewMemory
+    EditNewMemoryPath(ui.FieldChange)
+    CreateMemoryFile
+    /// What comes from Linear
+    OpenDocument(str)
+    CloseDocument
+    ReadDocumentAgain
+    AllDocuments(bool)
+}
+
+/// Live server-backed state for the active project's panes.
+pub struct ProjectWorkspace {
+    loaded_project_id: str = ""
+    loading: bool = false
+    /// Those of this project. They come with the project first, and from the store of the space once that is there.
+    issues: Vec<Issue> = []
+    refresh: str = ""
+    threads: Vec<ProjectThread> = []
+    decisions: Vec<ProjectDecision> = []
+    /// What the coordinator says about how the project goes.
+    summary: str = ""
+    memory: Vec<MemoryFile> = []
+    /// What the list of threads is searched for, and the line in it that shows more.
+    thread_query: ui.TextField = ui.TextField {}
+    finding_threads: bool = false
+    open_thread: str = ""
+    /// A question without a field for the person's own words draws this one.
+    no_words: ui.TextField = ui.TextField {}
+    active_thread_session: str = ""
+    thread_action: ThreadActionKind = .None
+    thread_input: ui.TextField = ui.TextField {}
+    /// The caret goes there once it is in sight, because a field out of sight can't take it.
+    to_words: bool = false
+    thread_action_turn: u64 = 0
+    stopping: str = ""
+    side_answers: Vec<SideQueryAnswer> = []
+    /// Decisions.
+    decision_busy_id: str = ""
+    choice: str = ""
+    /// Memory editor + CAS conflict state.
+    selected_memory_path: str = ""
+    memory_editor: ui.TextField = ui.TextField {}
+    memory_dirty: bool = false
+    memory_editing: bool = false
+    /// It was just made, and the person still has to write it.
+    memory_new: bool = false
+    memory_base: u64 = 0
+    memory_saving: bool = false
+    memory_conflict_path: str = ""
+    memory_conflict_current: Option<MemoryFile> = .None
+    creating_memory: bool = false
+    new_memory_path: ui.TextField = ui.TextField {}
+    /// What comes from Linear. The one that is open takes the place of the list.
+    documents: Vec<LinearDocument> = []
+    all_documents: bool = false
+    open_document: str = ""
+    document_text: Option<str> = .None
+    /// The request that brings its text, or 0.
+    document_turn: u64 = 0
+}
+
+/// Clears cached project pane state when switching to a different project or space.
+pub fn ProjectWorkspace.reset_for_project(mut w: ProjectWorkspace, project_id: str) {
+    w = ProjectWorkspace { loaded_project_id: project_id.clone(), loading: true }
+}
+
+pub fn App.sync_project_data(mut s: App) {
+    if is_project_place(s.place) { s.command("refresh", "") }
+}
+
+pub fn App.confirm_project(mut s: App, turn: u64) {
+    s.workspace.refresh = "project/${turn}"
+    s.command("refresh", "", s.workspace.refresh)
+}
+
+pub fn App.project_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ProjectAct) {
+    if !s.main.view.writable && (act is .Resolve(_, _) | .SubmitThreadAction | .StopThread(_) | .AnswerDecision(_, _) | .SaveMemory | .CreateMemoryFile) {
+        s.say_later(i18n.t(s.locale, .ProjectNoticeReadOnly))
+        return
+    }
+    // What opens above the messages of the open thread takes room from them.
+    s.side.reel.grew = true
+    let tokens = s.tokens()
+    let tenant_id = s.active_space_id.clone()
+    let project_id = if s.active_project() is .Some(p) { p.id.clone() } else { "" }
+    match move act {
+        .Tab(tab) => {
+            s.panes.open(tab.key())
+            if project_id.len() > 0 && s.workspace.loaded_project_id != project_id {
+                s.sync_project_data()
+            }
+        }
+        .Refresh => s.sync_project_data()
+        .AskDelete { id, name } => s.ask_about(mut cmds, .Project { id, name })
+        .FindThreads(change) => { let _ = s.workspace.thread_query.apply_change(change) }
+        .SearchThreads => {
+            s.workspace.thread_query.set("")
+            s.workspace.finding_threads = !s.workspace.finding_threads
+            if s.workspace.finding_threads { cmds.focus(s.panes.body(PANES, "threads").child("scroll").child("center").child("pane").child("find").child("query").child("box").child("press")) }
+        }
+        .ShowThread(id) => {
+            s.leave_thread_words()
+            s.workspace.active_thread_session = ""
+            s.workspace.thread_action = .None
+            // For a thread this closes what it answered, so that doesn't come back with the next question.
+            if s.workspace.threads.find_index({ x => x.thread_id == id }) is .Some(at) {
+                let session = s.workspace.threads[at].session_id.clone()
+                s.workspace.side_answers.retain({ x => x.session_id != session })
+            }
+            s.workspace.open_thread = if s.workspace.open_thread == id { "" } else { move id }
+        }
+        .CloseThread => s.close_thread()
+        .Resolve(id, done) => {
+            let entries = s.workspace.entries()
+            let .Some(at) = entries.find_index({ x => x.id == id }) else { return }
+            let status: IssueStatus = if done { .Done } else { .Queued }
+            if entries[at].issue is .Some(issue) { return s.change_issues([IssueChange { id: issue.id.clone(), status: .Some(status) }]) }
+            // The state of a thread is on its issue, so one without gets it here.
+            let _ = s.create_issue(Issue { id: "", title: entries[at].title.clone(), status, project_id, linked_thread_id: entries[at].id.clone() })
+        }
+        .OpenSteer(session_id) => {
+            if s.workspace.thread_action_turn != 0 { return }
+            if s.entry_of(session_id) is .Some(entry) { s.workspace.open_thread = entry.id }
+            s.workspace.active_thread_session = move session_id
+            s.workspace.thread_action = .Steer
+            s.workspace.thread_input.set("")
+            s.workspace.thread_action_turn = 0
+            s.to_thread_words()
+        }
+        .OpenSideQuery(session_id) => {
+            if s.workspace.thread_action_turn != 0 { return }
+            if s.entry_of(session_id) is .Some(entry) { s.workspace.open_thread = entry.id }
+            s.workspace.active_thread_session = move session_id
+            s.workspace.thread_action = .SideQuery
+            s.workspace.thread_input.set("")
+            s.workspace.thread_action_turn = 0
+            s.to_thread_words()
+        }
+        .CancelThreadAction => {
+            s.leave_thread_words()
+            s.workspace.active_thread_session = ""
+            s.workspace.thread_action = .None
+            s.workspace.thread_input.set("")
+            s.workspace.thread_action_turn = 0
+        }
+        .EditThreadInput(change) => { let _ = s.workspace.thread_input.apply_change(change) }
+        .SubmitThreadAction => {
+            if s.workspace.thread_action_turn != 0 || project_id.len() == 0 || tokens.access_token.len() == 0 { return }
+            let text = std.text.trim(s.workspace.thread_input.value)
+            let session_id = s.workspace.active_thread_session.clone()
+            if text.len() == 0 || session_id.len() == 0 { return }
+            s.gateway_turn += 1
+            s.workspace.thread_action_turn = s.gateway_turn
+            match s.workspace.thread_action {
+                .Steer => s.gateway_asks.push(.SteerThread { turn: s.gateway_turn, tokens, tenant_id, project_id, session_id, note: text })
+                .SideQuery => s.gateway_asks.push(.SideQueryThread { turn: s.gateway_turn, tokens, tenant_id, project_id, session_id, question: text })
+                .None => { s.workspace.thread_action_turn = 0 }
+            }
+        }
+        .StopThread(session_id) => {
+            if project_id.len() == 0 || tokens.access_token.len() == 0 || session_id.len() == 0 || s.workspace.stopping.len() > 0 { return }
+            s.workspace.stopping = session_id.clone()
+            s.gateway_turn += 1
+            s.gateway_asks.push(.StopThread { turn: s.gateway_turn, tokens, tenant_id, project_id, session_id })
+        }
+        .AnswerDecision(decision_id, option_id) => {
+            if s.workspace.decision_busy_id.len() > 0 || project_id.len() == 0 || tokens.access_token.len() == 0 { return }
+            s.main.to_field = true
+            s.workspace.decision_busy_id = decision_id.clone()
+            s.workspace.choice = option_id.clone()
+            s.gateway_turn += 1
+            s.gateway_asks.push(.AnswerDecision { turn: s.gateway_turn, tokens, tenant_id, project_id, decision_id, option_id })
+        }
+        .SelectMemory(path) => {
+            if s.workspace.memory_saving || path == s.workspace.selected_memory_path { return }
+            if s.workspace.memory_dirty { return s.say_later(i18n.t(s.locale, .ProjectNoticeUnsavedMemory)) }
+            s.workspace.memory_editing = false
+            s.workspace.select_memory_file(path)
+        }
+        .CloseMemory => {
+            if s.workspace.memory_dirty || s.workspace.memory_saving { return s.say_later(i18n.t(s.locale, .ProjectNoticeUnsavedMemory)) }
+            s.workspace.close_memory()
+        }
+        .OpenMemoryEditor => {
+            s.workspace.memory_editing = true
+            cmds.focus(s.memory_field())
+        }
+        .EditMemory(change) => {
+            if change is .Paste { s.pasting = true }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let before = seven.lines_text(s.workspace.memory_editor)
+            let copied = seven.edit_lines(mut s.workspace.memory_editor, move change)
+            if copied.len() > 0 { s.copied = move copied }
+            if before == seven.lines_text(s.workspace.memory_editor) { return }
+            if !s.workspace.memory_dirty {
+                s.workspace.memory_base = if s.workspace.selected_memory() is .Some(file) { file.version } else { 0 }
+            }
+            s.workspace.memory_dirty = true
+        }
+        .SaveMemory => {
+            if s.workspace.memory_saving || project_id.len() == 0 || tokens.access_token.len() == 0 { return }
+            let path = s.workspace.selected_memory_path.clone()
+            if path.len() == 0 { return }
+            let (expected_version, memory_type) = match s.workspace.selected_memory() {
+                .Some(f) => (if s.workspace.memory_dirty { s.workspace.memory_base } else { f.version }, f.memory_type)
+                .None => (s.workspace.memory_base, MemoryType.Project)
+            }
+            s.workspace.memory_saving = true
+            s.workspace.memory_conflict_path = ""
+            s.workspace.memory_conflict_current = .None
+            s.gateway_turn += 1
+            s.gateway_asks.push(.SaveMemory {
+                turn: s.gateway_turn
+                tokens
+                tenant_id
+                project_id
+                input: UpdateMemoryInput {
+                    path
+                    content: seven.lines_text(s.workspace.memory_editor)
+                    memory_type
+                    expected_version
+                }
+            })
+        }
+        .RevertMemory => {
+            if s.workspace.memory_saving { return }
+            if s.workspace.selected_memory() is .Some(f) {
+                seven.set_lines(mut s.workspace.memory_editor, f.content)
+            }
+            s.workspace.memory_dirty = false
+            s.workspace.memory_editing = false
+            s.workspace.memory_new = false
+            s.workspace.memory_conflict_path = ""
+            s.workspace.memory_conflict_current = .None
+        }
+        .ResolveMemoryConflict => {
+            let latest_opt = s.workspace.memory_conflict_current.clone()
+            if latest_opt is .Some(latest) {
+                let path = latest.path.clone()
+                if !s.workspace.memory.any({ f => f.path == path && f.version >= latest.version }) {
+                    s.workspace.upsert_memory_local(move latest)
+                }
+                s.workspace.select_memory_file(path)
+            } else {
+                s.workspace.memory_conflict_path = ""
+                s.workspace.memory_conflict_current = .None
+                s.sync_project_data()
+            }
+        }
+        .StartNewMemory => {
+            if s.workspace.memory_saving { return }
+            s.workspace.creating_memory = true
+            s.workspace.new_memory_path.set("")
+            cmds.focus(s.context_pane().child("files").child("new").child("path").child("box").child("press"))
+        }
+        .CancelNewMemory => {
+            s.workspace.creating_memory = false
+            s.workspace.new_memory_path.set("")
+        }
+        .EditNewMemoryPath(change) => { let _ = s.workspace.new_memory_path.apply_change(change) }
+        .OpenDocument(id) => {
+            s.workspace.open_document = move id
+            s.workspace.document_text = .None
+            s.read_document()
+        }
+        .CloseDocument => s.workspace.open_document = ""
+        .ReadDocumentAgain => s.read_document()
+        .AllDocuments(all) => s.workspace.all_documents = all
+        .CreateMemoryFile => {
+            if s.workspace.memory_saving || project_id.len() == 0 || tokens.access_token.len() == 0 { return }
+            let path = std.text.trim(s.workspace.new_memory_path.value)
+            if path.len() == 0 { return }
+            s.workspace.creating_memory = false
+            s.workspace.new_memory_path.set("")
+            s.workspace.selected_memory_path = path.clone()
+            s.workspace.memory_base = 0
+            s.workspace.memory_dirty = true
+            s.workspace.memory_editing = true
+            s.workspace.memory_new = true
+            seven.set_lines(mut s.workspace.memory_editor, "# ${path}\n\n")
+            cmds.focus(s.memory_field())
+            s.workspace.memory_saving = true
+            s.gateway_turn += 1
+            s.gateway_asks.push(.SaveMemory {
+                turn: s.gateway_turn
+                tokens
+                tenant_id
+                project_id
+                input: UpdateMemoryInput {
+                    path
+                    content: "# ${path}\n\n"
+                    memory_type: .Project
+                    expected_version: 0
+                }
+            })
+        }
+    }
+}
+
+/// Asks for the text of the document that is open. The text from before stays until the new one is here.
+priv fn App.read_document(mut s: App) {
+    let .Some(project) = s.active_project() else { return }
+    s.gateway_turn += 1
+    s.workspace.document_turn = s.gateway_turn
+    s.gateway_asks.push(.ReadDocument { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), project_id: project.id.clone(), id: s.workspace.open_document.clone() })
+}
+
+/// Takes the list from Linear. The document that is open is read again when it changed there, and closes when it is gone.
+pub fn App.hear_documents(mut s: App, move documents: Vec<LinearDocument>) {
+    if s.workspace.documents == documents { return }
+    let before = s.workspace.document()
+    s.workspace.documents = move documents
+    let .Some(old) = before else { return }
+    let .Some(new) = s.workspace.document() else {
+        s.workspace.open_document = ""
+        return s.say_later("This document is no longer here.")
+    }
+    if new.updated_at != old.updated_at { s.read_document() }
+}
+
+pub fn ProjectWorkspace.document(w: ProjectWorkspace) -> Option<LinearDocument> {
+    if w.documents.find_index({ x => x.id == w.open_document }) is .Some(at) { .Some(w.documents[at].clone()) } else { .None }
+}
+
+/// Selects a memory file into the editor buffer.
+pub fn ProjectWorkspace.select_memory_file(mut w: ProjectWorkspace, path: str) {
+    w.selected_memory_path = path.clone()
+    w.memory_base = 0
+    w.memory_dirty = false
+    w.memory_conflict_path = ""
+    w.memory_conflict_current = .None
+    if w.memory.find_index({ f => f.path == path }) is .Some(i) {
+        w.memory_base = w.memory[i].version
+        seven.set_lines(mut w.memory_editor, w.memory[i].content)
+    } else {
+        seven.set_lines(mut w.memory_editor, "")
+    }
+}
+
+/// Inserts or replaces a memory file in local workspace state.
+pub fn ProjectWorkspace.upsert_memory_local(mut w: ProjectWorkspace, move file: MemoryFile) {
+    if w.memory.find_index({ f => f.path == file.path }) is .Some(i) {
+        w.memory[i] = move file
+    } else {
+        w.memory.push(move file)
+    }
+}
+
+pub fn ProjectWorkspace.selected_memory(w: ProjectWorkspace) -> Option<MemoryFile> {
+    if w.memory.find_index({ f => f.path == w.selected_memory_path }) is .Some(i) {
+        return .Some(w.memory[i].clone())
+    }
+    .None
+}
+
+/// Goes back to the list of files.
+pub fn ProjectWorkspace.close_memory(mut w: ProjectWorkspace) {
+    w.memory_editing = false
+    w.memory_new = false
+    w.select_memory_file("")
+}
+
+/// After a load, the file that is open shows what is in it now.
+pub fn ProjectWorkspace.read_memory_again(mut w: ProjectWorkspace) {
+    if w.selected_memory_path.len() == 0 { return }
+    if w.selected_memory() is .Some(file) { seven.set_lines(mut w.memory_editor, file.content) } else { w.close_memory() }
+}
+
+/// Clickable and copyable live sandbox preview pill (`<channel>-<space>.bwf.software`) in header bars.
+pub fn preview_pill(mut v: ui.View<Msg>, s: App, url: str, compact: bool = false) {
+    if url.len() == 0 || !s.main.view.worked { return }
+    let look = s.look.own
+    let loc = s.locale
+    let label = if compact { i18n.t(loc, .ProjectPreviewLabel) } else { preview_host(url) }
+    v.row("preview-pill", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { v =>
+        seven.button(mut v, look, look.page, "open-preview", label, seven.Button { kind: .Raised, size: .Small, icon: .Some(.Globe) }, .Some(.OpenUrl(url.clone())))
+        seven.icon_button(mut v, look, look.page, "copy-preview", i18n.t(loc, .ProjectPreviewCopyUrl), .Copy, .Some(.Copy(url.clone())), .Ghost, .Small)
+    }
+}
+
+/// Top-level page for a server-backed project (`project/<id>`): its chat, with tabs in panes around it.
+pub fn project_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let .Some(project) = s.active_project() else { return first_chat(mut v, s, width) }
+    if s.deleting is .Nothing && !s.searching { pane_keys(mut v) }
+    let area = s.page_area(v.vp())
+    seven.panes(mut v, s.look.own, "panes", s.panes, area, { key => s.tab_face(key) }, { move act => .Panes(move act) }, { v, wide, _ => project_chat(mut v, s, project, wide) }) { v, move key, wide, _ =>
+        tab_body(mut v, s, project, key, wide)
+    }
+}
+
+priv fn project_chat(mut v: ui.View<Msg>, s: App, project: ProjectInfo, width: f32) {
+    let look = s.look.own
+    talk_pane(mut v, s, "chat", width, true, { v => title(mut v, look.page, project.name) }, { v =>
+        preview_pill(mut v, s, s.active_preview_url(), true)
+        if !s.panes.is_open(.Side) { seven.side_button(mut v, look, false, .Panes(.ToggleSide)) }
+    }) { v =>
+        conversation(mut v, s, width) { v =>
+            first_steps(mut v, s, s.readable(width))
+            shared_content(mut v, s, s.main, s.readable(width))
+            open_questions(mut v, s, s.readable(width))
+        }
+    }
+}
+
+/// What every bot in the project works from: how it goes, what they were told, and the files where they keep what they learn.
+pub fn context_pane(mut v: ui.View<Msg>, s: App, project: ProjectInfo, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let w = s.workspace
+    if w.summary.len() > 0 { context_part(mut v, on, "goes", i18n.t(loc, .ProjectContextSummary)) { v => answer_blocks(mut v, look, "text", seven.read_markdown(w.summary), width) } }
+    if project.instructions.len() > 0 { context_part(mut v, on, "told", i18n.t(loc, .ProjectContextInstructions)) { v => answer_blocks(mut v, look, "text", seven.read_markdown(project.instructions), width) } }
+    if project.repo.len() > 0 {
+        context_part(mut v, on, "code", i18n.t(loc, .ProjectContextCode)) { v =>
+            seven.button(mut v, look, on, "repo", project.repo, seven.Button { size: .Small, icon: .Some(.Code) }, .Some(.OpenUrl("https://github.com/${project.repo}")))
+        }
+    }
+    if w.documents.len() > 0 { linear_part(mut v, s) }
+    v.col("files", ui.Box { gap: 1.0 }) { v =>
+        v.row("head", bar(28.0, 4.0)) { v =>
+            seven.words(mut v, "title", i18n.t(loc, .ProjectContextFiles), .MetaStrong, on.second)
+            push(mut v, "rest")
+            if s.main.view.writable { seven.icon_button(mut v, look, on, "add", i18n.t(loc, .ProjectContextNewFile), .Add, .Some(.Project(.StartNewMemory))) }
+        }
+        if w.creating_memory { new_file(mut v, s) }
+        if w.memory.len() == 0 && !w.creating_memory {
+            seven.paragraph(mut v, "none", if w.loading { "" } else { i18n.t(loc, .ProjectContextEmpty) }, .Meta, on.third)
+        }
+        for f in w.memory { seven.file_line(mut v, look, "file ${f.path}", .File, f.path, "", false, .Project(.SelectMemory(f.path.clone()))) }
+    }
+}
+
+/// So many are in sight at first.
+const SOME_DOCUMENTS: u64 = 8
+
+/// What the team wrote about the project in Linear, and the links it keeps there.
+priv fn linear_part(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let w = s.workspace
+    let folds = w.documents.len() > SOME_DOCUMENTS + 1
+    let shown = if folds && !w.all_documents { SOME_DOCUMENTS } else { w.documents.len() }
+    v.col("linear", ui.Box { gap: 1.0 }) { v =>
+        v.row("head", bar(28.0, 4.0)) { v => seven.words(mut v, "title", i18n.t(s.locale, .SettingsPageLinear), .MetaStrong, look.page.second) }
+        for at in 0..shown {
+            let one = w.documents[at]
+            let (mark, msg) = match one.kind {
+                .Link => (seven.Icon.Link, Msg.OpenUrl(one.url.clone()))
+                .Overview | .Updates | .Document => (seven.Icon.File, Msg.Project(.OpenDocument(one.id.clone())))
+            }
+            seven.file_line(mut v, look, "document ${one.id}", mark, one.title, one.issue_key, false, msg)
+        }
+        if folds {
+            v.row("more", bar(32.0, 0.0)) { v =>
+                seven.button(mut v, look, look.page, "all", if w.all_documents { "Show fewer" } else { "Show all ${w.documents.len()}" }, seven.Button { kind: .Ghost, size: .Small }, .Some(.Project(.AllDocuments(!w.all_documents))))
+            }
+        }
+    }
+}
+
+/// A document from Linear, in the place of the list. It is changed only in Linear.
+pub fn document_page(mut v: ui.View<Msg>, s: App, one: LinearDocument, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let w = s.workspace
+    v.col("document", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.key(.Escape, ui.Mods {}, .Project(.CloseDocument))
+        v.row("bar", bar(40.0, 4.0, sides(8.0, 12.0))) { v =>
+            seven.icon_button(mut v, look, on, "back", i18n.t(s.locale, .ProjectLinearBackToContext), .ChevronLeft, .Some(.Project(.CloseDocument)))
+            v.col("title", ui.Box {}) { v => seven.cut_words(mut v, "text", one.title, .Body, on.second) }
+            if one.issue_key.len() > 0 { seven.words(mut v, "issue", one.issue_key, .Meta, on.third) }
+            seven.button(mut v, look, on, "linear", i18n.t(s.locale, .IssuesSideOpenInLinear), seven.Button { kind: .Ghost, size: .Small }, .Some(.OpenUrl(one.url.clone())))
+        }
+        v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+            v.col("in", ui.Box { gap: 8.0, pad: insets(16.0, 8.0, 16.0, 32.0) }) { v =>
+                if w.document_text is .Some(text) { return answer_blocks(mut v, look, "text", seven.read_markdown(text), width - 32.0) }
+                if w.document_turn != 0 { return seven.spinner(mut v, look, "wait", on.third) }
+                seven.words(mut v, "failed", i18n.t(s.locale, .ProjectLinearLoadFailed), .Body, on.second)
+                seven.button(mut v, look, on, "again", i18n.t(s.locale, .UiActionTryAgain), seven.Button { size: .Small }, .Some(.Project(.ReadDocumentAgain)))
+            }
+        }
+    }
+}
+
+@inline
+priv fn context_part(mut v: ui.View<Msg>, on: seven.Ground, key: str, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 6.0 }) { v =>
+        seven.words(mut v, "title", name, .MetaStrong, on.second)
+        body(mut v)
+    }
+}
+
+priv fn new_file(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    v.col("new", ui.Box { gap: 8.0, pad: insets(0.0, 2.0, 0.0, 8.0) }) { v =>
+        v.key(.Escape, ui.Mods {}, .Project(.CancelNewMemory))
+        seven.text_field(mut v, look, look.page, "path", seven.Field { label: "", hint: i18n.t(loc, .ProjectContextNewFileHint), icon: .Some(.File) }, s.workspace.new_memory_path, .Some(.Project(.CreateMemoryFile))) { move c => .Project(.EditNewMemoryPath(move c)) }
+        v.row("does", ui.Box { gap: 4.0 }) { v =>
+            seven.button(mut v, look, look.page, "create", i18n.t(loc, .CommonCreate), seven.Button { kind: .Solid, size: .Small }, if is_blank(s.workspace.new_memory_path) { .None } else { .Some(.Project(.CreateMemoryFile)) })
+            seven.button(mut v, look, look.page, "cancel", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost, size: .Small }, .Some(.Project(.CancelNewMemory)))
+        }
+    }
+}
+
+/// The file that is open, in the place of the list. Its text can be changed there, also when someone else did that meanwhile.
+pub fn file_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let w = s.workspace
+    let path = w.selected_memory_path
+    let clash = w.memory_conflict_path == path
+    v.col("file", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        if !w.memory_dirty { v.key(.Escape, ui.Mods {}, .Project(.CloseMemory)) }
+        v.row("bar", bar(40.0, 4.0, sides(8.0, 12.0))) { v =>
+            seven.icon_button(mut v, look, on, "back", i18n.t(loc, .ProjectFileAllFiles), .ChevronLeft, .Some(.Project(.CloseMemory)))
+            v.col("title", ui.Box {}) { v => seven.cut_words(mut v, "text", path, .Body, on.second) }
+            if w.memory_editing {
+                seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost, size: .Small }, if w.memory_saving { .None } else { .Some(.Project(.RevertMemory)) })
+                if !clash && (w.memory_dirty || w.memory_saving) { seven.button(mut v, look, on, "save", i18n.t(loc, .CommonSave), seven.Button { kind: .Solid, size: .Small, loading: w.memory_saving }, if s.main.view.writable && w.memory_dirty { .Some(.Project(.SaveMemory)) } else { .None }) }
+            } else if s.main.view.writable { seven.icon_button(mut v, look, on, "edit", i18n.t(loc, .CommonEdit), .Edit, .Some(.Project(.OpenMemoryEditor))) }
+        }
+        v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+            let wide = width - 32.0
+            v.col("in", ui.Box { gap: 8.0, pad: insets(16.0, 8.0, 16.0, 32.0) }) { v =>
+                if clash {
+                    seven.tinted(mut v, look, on, "clash", .Orange, i18n.t(loc, .ProjectFileConflictTitle), i18n.t(loc, .ProjectFileConflictBody))
+                    v.row("does", ui.Box { gap: 4.0 }) { v => seven.button(mut v, look, on, "load", i18n.t(loc, .ProjectFileLoadNew), seven.Button { kind: .Solid, size: .Small }, .Some(.Project(.ResolveMemoryConflict))) }
+                }
+                if !w.memory_editing {
+                    let text = if w.selected_memory() is .Some(file) { file.content } else { "" }
+                    if std.text.trim(text).len() == 0 { return seven.words(mut v, "none", i18n.t(loc, .ProjectFileEmpty), .Body, on.third) }
+                    return answer_blocks(mut v, look, "text", seven.read_markdown(text), wide)
+                }
+                let room = wide - 18.0
+                seven.text_area(mut v, look, on, "content", "", false, std.f32.max(seven.lines_height(mut v, w.memory_editor, .Body, room) + 16.0, 120.0)) { v =>
+                    seven.lines_field(mut v, look, look.card, "text", i18n.t(loc, .ProjectFilePlaceholder), w.memory_editor, .Body, room, .Some(.Project(.EditMemory(.Put("\n")))), { move e => .Project(.EditMemory(move e)) }, [], seven.MOST_LINES, [], true)
+                }
+            }
+        }
+    }
+}

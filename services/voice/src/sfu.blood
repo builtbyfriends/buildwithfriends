@@ -1,0 +1,363 @@
+namespace voice_gateway.sfu
+
+// ============================================================================
+// Configuration, Constants & Observability Metrics
+// ============================================================================
+
+pub const MAX_PACKET_BYTES: u64 = 2048u64
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = voice.proto.MAX_UDP_DATAGRAM_BYTES
+pub const PACKET_POOL_SLOTS: u64 = 1024u64
+pub const NACK_RING_SLOTS: u64 = 32u64
+pub const NACK_MAX_AGE_NS: u64 = 650000000u64
+pub const SPEAKER_ACTIVE_WINDOW_NS: u64 = 1000000000u64
+/// A peer silent for this long has left. Clients send a STUN request every few seconds.
+pub const PEER_TIMEOUT_NS: u64 = 30000000000u64
+pub const TWCC_FEEDBACK_EVERY: u64 = 16u64
+pub const SFU_SENDER_SSRC: u32 = 0x53465501u32
+pub const RTP_EXT_ONE_BYTE_PROFILE: u16 = 0xBEDEu16
+
+@derive(Eq, Show)
+pub struct Config {
+    pub node_id: str = "sfu-edge-1"
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 50000u16
+    pub admin_port: u16 = 50080u16
+    pub workers: u64 = 1u64
+    pub top_n: u64 = 4u64
+    pub dtx_enabled: bool = true
+    pub dtx_keepalive_every: u64 = 20u64
+    pub relay_target: str = ""
+    /// The gateway's token secret. Empty lets anyone in, for local tests with plain `<room>:<ssrc>` names.
+    pub secret: str = ""
+    pub rcvbuf_bytes: u64 = 4194304u64
+    pub sndbuf_bytes: u64 = 4194304u64
+    pub shm_path: str = ""
+    pub shm_mode: str = "file"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Metrics {
+    pub node_id: str
+    pub udp_port: u16
+    pub workers: u64
+    pub top_n: u64
+    pub dtx_enabled: bool
+    pub active_rooms: u64
+    pub active_peers: u64
+    pub stun_requests: u64
+    pub stun_responses: u64
+    pub nat_rebinds: u64
+    pub rtp_packets_in: u64
+    pub rtp_packets_forwarded: u64
+    pub rtp_bytes_in: u64
+    pub rtp_bytes_forwarded: u64
+    pub dtx_frames_in: u64
+    pub dtx_frames_skipped: u64
+    pub top_n_suppressed: u64
+    pub nack_requests: u64
+    pub nack_retransmits: u64
+    pub twcc_feedbacks_sent: u64
+    pub relay_packets_sent: u64
+    pub relay_packets_fanned_out: u64
+    pub pmtu_oversize_dropped: u64
+    pub shm_enabled: bool
+    pub shm_total_pushed: u64
+    pub shm_dropped_oldest: u64
+    pub packet_pool_slots: u64
+    pub hot_loop_heap_allocs: u64
+}
+
+pub fn Metrics.empty(config: Config, bound_port: u16) -> Metrics {
+    Metrics {
+        node_id: config.node_id.clone(),
+        udp_port: bound_port,
+        workers: config.workers,
+        top_n: config.top_n,
+        dtx_enabled: config.dtx_enabled,
+        active_rooms: 0u64,
+        active_peers: 0u64,
+        stun_requests: 0u64,
+        stun_responses: 0u64,
+        nat_rebinds: 0u64,
+        rtp_packets_in: 0u64,
+        rtp_packets_forwarded: 0u64,
+        rtp_bytes_in: 0u64,
+        rtp_bytes_forwarded: 0u64,
+        dtx_frames_in: 0u64,
+        dtx_frames_skipped: 0u64,
+        top_n_suppressed: 0u64,
+        nack_requests: 0u64,
+        nack_retransmits: 0u64,
+        twcc_feedbacks_sent: 0u64,
+        relay_packets_sent: 0u64,
+        relay_packets_fanned_out: 0u64,
+        pmtu_oversize_dropped: 0u64,
+        shm_enabled: !config.shm_path.is_empty(),
+        shm_total_pushed: 0u64,
+        shm_dropped_oldest: 0u64,
+        packet_pool_slots: PACKET_POOL_SLOTS,
+        hot_loop_heap_allocs: 0u64,
+    }
+}
+
+// ============================================================================
+// Pre-allocated Fixed-Size Packet Pool (Zero Heap Churn in Hot Loop)
+// ============================================================================
+
+pub struct PacketPool {
+    slots: Vec<std.bytes.Bytes>
+    cursor: u64
+}
+
+pub fn PacketPool.new(slot_count: u64) -> PacketPool {
+    let count = if slot_count == 0u64 { 1u64 } else { slot_count }
+    let slots: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(count)
+    for _i in 0..count {
+        slots.push(std.bytes.Bytes.with_capacity(MAX_PACKET_BYTES))
+    }
+    PacketPool {
+        slots,
+        cursor: 0u64,
+    }
+}
+
+pub fn PacketPool.slot_count(pool: PacketPool) -> u64 {
+    pool.slots.len()
+}
+
+pub fn PacketPool.next_slot_index(mut pool: PacketPool) -> u64 {
+    let idx = pool.cursor
+    pool.cursor = (pool.cursor + 1u64) % pool.slots.len()
+    idx
+}
+
+// ============================================================================
+// Peer & Room SSRC Routing State
+// ============================================================================
+
+priv struct PeerState {
+    ssrc: u32
+    addr: std.sys.SocketAddr
+    is_relay_source: bool
+    last_seen_ns: u64
+    last_speech_ns: u64
+    audio_level: u8
+    consecutive_dtx: u64
+    relay_announced: bool
+    nack_ring: NackRing
+    twcc: TwccTracker
+}
+
+priv struct RoomState {
+    room_id: str
+    peers: Vec<PeerState>
+}
+
+@derive(Copy)
+priv struct ParsedRtpFast {
+    seq: u16
+    timestamp: u32
+    ssrc: u32
+    header_len: u64
+    payload_len: u64
+    has_audio_level: bool
+    audio_level: u8
+    has_turn_vad: bool
+    turn_vad_active: bool
+}
+
+/// Zero-copy, zero-allocation fast RTP header inspector for the hot forwarding path.
+/// Parses version, sequence number, timestamp, SSRC, CSRC list, and optional RFC 5285 audio level & turn meta extensions.
+priv fn inspect_rtp_fast(pkt: [u8]) -> Option<ParsedRtpFast> {
+    if pkt.len() < 12u64 {
+        return .None
+    }
+    let b0 = pkt[0]
+    let ver = (b0 >> 6u8) & 0x03u8
+    if ver != voice.proto.RTP_VERSION {
+        return .None
+    }
+    let cc = (b0 & 0x0Fu8).to_u64()
+    let has_ext = (b0 & 0x10u8) != 0u8
+    let seq = (pkt[2].to_u16() << 8u16) | pkt[3].to_u16()
+    let timestamp =
+        (pkt[4].to_u32() << 24u32) |
+        (pkt[5].to_u32() << 16u32) |
+        (pkt[6].to_u32() << 8u32) |
+        pkt[7].to_u32()
+    let ssrc =
+        (pkt[8].to_u32() << 24u32) |
+        (pkt[9].to_u32() << 16u32) |
+        (pkt[10].to_u32() << 8u32) |
+        pkt[11].to_u32()
+
+    let hdr_len = 12u64 + cc * 4u64
+    if pkt.len() < hdr_len {
+        return .None
+    }
+
+    let has_audio_level = false
+    let audio_level: u8 = 0u8
+    let has_turn_vad = false
+    let turn_vad_active = true
+
+    if has_ext {
+        if pkt.len() < hdr_len + 4u64 {
+            return .None
+        }
+        let ext_profile = (pkt[hdr_len].to_u16() << 8u16) | pkt[hdr_len + 1u64].to_u16()
+        let ext_words = ((pkt[hdr_len + 2u64].to_u16() << 8u16) | pkt[hdr_len + 3u64].to_u16()).to_u64()
+        let ext_bytes = ext_words * 4u64
+        let ext_start = hdr_len + 4u64
+        if pkt.len() < ext_start + ext_bytes {
+            return .None
+        }
+        // RFC 5285 1-byte header extension (0xBEDE):
+        //   ext_id = 1 -> RFC 6464 audio level (1 byte)
+        //   ext_id = 2 -> BWF turn metadata (9 bytes: turn_id u32 + vad u8 + addressee u32)
+        if ext_profile == RTP_EXT_ONE_BYTE_PROFILE && ext_bytes >= 2u64 {
+            let ext_end = ext_start + ext_bytes
+            let pos = ext_start
+            while pos < ext_end {
+                let id_len = pkt[pos]
+                if id_len == 0u8 {
+                    pos = pos + 1u64
+                    continue
+                }
+                let ext_id = (id_len >> 4u8) & 0x0Fu8
+                let elem_len = ((id_len & 0x0Fu8).to_u64()) + 1u64
+                if ext_id == 15u8 || pos + 1u64 + elem_len > ext_end {
+                    break
+                }
+                if ext_id == 1u8 && elem_len == 1u64 {
+                    // RFC 6464: lower dBov means louder (0 = loudest, 127 = silence).
+                    // Invert so higher audio_level = louder for Top-N ranking.
+                    let dbov = pkt[pos + 1u64] & 0x7Fu8
+                    audio_level = 127u8 - dbov
+                    has_audio_level = true
+                } else if ext_id == 2u8 && elem_len == 9u64 {
+                    has_turn_vad = true
+                    turn_vad_active = pkt[pos + 5u64] != 0u8
+                }
+                pos = pos + 1u64 + elem_len
+            }
+        }
+        hdr_len = ext_start + ext_bytes
+    }
+
+    let payload_len = pkt.len() - hdr_len
+    .Some(ParsedRtpFast {
+        seq,
+        timestamp,
+        ssrc,
+        header_len: hdr_len,
+        payload_len,
+        has_audio_level,
+        audio_level,
+        has_turn_vad,
+        turn_vad_active,
+    })
+}
+
+priv fn is_stun_packet(pkt: [u8]) -> bool {
+    if pkt.len() < 20u64 {
+        return false
+    }
+    if pkt[0] >= 4u8 {
+        return false
+    }
+    pkt[4] == 0x21u8 && pkt[5] == 0x12u8 && pkt[6] == 0xA4u8 && pkt[7] == 0x42u8
+}
+
+priv fn is_rtcp_packet(pkt: [u8]) -> bool {
+    if pkt.len() < 8u64 {
+        return false
+    }
+    let ver = (pkt[0] >> 6u8) & 0x03u8
+    if ver != voice.proto.RTP_VERSION {
+        return false
+    }
+    let pt = pkt[1]
+    pt >= 200u8 && pt <= 210u8
+}
+
+priv fn socket_addr_to_proto_ipv4(addr: std.sys.SocketAddr) -> Option<voice.proto.Ipv4Addr> {
+    match addr {
+        .V4 { ip, port } => {
+            let oct = ip.octets()
+            .Some(voice.proto.Ipv4Addr {
+                a: oct[0],
+                b: oct[1],
+                c: oct[2],
+                d: oct[3],
+                port,
+            })
+        },
+        .V6 { .. } => .None,
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+/// Parses an `ip:port` string into a `std.sys.SocketAddr`.
+pub fn parse_socket_addr_v4(s: str) -> Option<std.sys.SocketAddr> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let colon = try {
+        trimmed.find(":")?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let ip_str = trimmed[0..colon].clone()
+    let port_str = trimmed[(colon + 1u64)..trimmed.len()].clone()
+    let ip = try {
+        std.sys.Ipv4Addr.parse(ip_str)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let .Some(port_u64) = parse_u64_strict(port_str) else {
+        return .None
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    .Some(std.sys.SocketAddr.V4 { ip, port: port_u64.to_u16() })
+}
+
+priv struct ParsedUsername {
+    room_id: str
+    ssrc: u32
+    is_relay_source: bool
+}
+
+/// Parses ICE-Lite STUN `USERNAME` binding metadata:
+/// - `<room_id>:<ssrc>` -> standard room peer
+/// - `<room_id>:<ssrc>:relay` -> upstream origin SFU cascaded source
+priv fn parse_stun_username(u: str) -> Option<ParsedUsername> {
+    let parts = u.split(":")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let room_id = parts[0].clone()
+    if room_id.is_empty() {
+        return .None
+    }
+    let .Some(ssrc_u64) = parse_u64_strict(parts[1]) else {
+        return .None
+    }
+    let is_relay_source = parts.len() >= 3u64 && parts[2] == "relay"
+    .Some(ParsedUsername {
+        room_id,
+        ssrc: ssrc_u64.to_u32(),
+        is_relay_source,
+    })
+}

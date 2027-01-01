@@ -1,0 +1,116 @@
+namespace voice_gateway.sfu_main
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_bool_or(s: str, fallback: bool) -> bool {
+    if s == "true" || s == "1" || s == "yes" {
+        return true
+    }
+    if s == "false" || s == "0" || s == "no" {
+        return false
+    }
+    fallback
+}
+
+priv fn parse_sfu_config() -> voice_gateway.sfu.Config
+needs { std.sys.Env } {
+    let host = std.sys.Env.var("BWF_SFU_HOST") ?? "127.0.0.1"
+    let port_str = std.sys.Env.var("BWF_SFU_PORT") ?? "50000"
+    let port = parse_u64_or(port_str, 50000u64).to_u16()
+    let admin_str = std.sys.Env.var("BWF_SFU_ADMIN_PORT") ?? "50080"
+    let admin_port = parse_u64_or(admin_str, 50080u64).to_u16()
+    let node_id = std.sys.Env.var("BWF_SFU_NODE_ID") ?? "sfu-edge-1"
+    let workers = parse_u64_or(std.sys.Env.var("BWF_SFU_WORKERS") ?? "1", 1u64)
+    let top_n = parse_u64_or(std.sys.Env.var("BWF_SFU_TOP_N") ?? "4", 4u64)
+    let dtx_enabled = parse_bool_or(std.sys.Env.var("BWF_SFU_DTX") ?? "true", true)
+    let dtx_keepalive_every = parse_u64_or(std.sys.Env.var("BWF_SFU_DTX_KEEPALIVE") ?? "20", 20u64)
+    let secret = std.sys.Env.var("BWF_VOICE_TOKEN_SECRET") ?? ""
+    let relay_target = std.sys.Env.var("BWF_SFU_RELAY_TARGET") ?? ""
+    let rcvbuf_bytes = parse_u64_or(std.sys.Env.var("BWF_SFU_RCVBUF") ?? "4194304", 4194304u64)
+    let sndbuf_bytes = parse_u64_or(std.sys.Env.var("BWF_SFU_SNDBUF") ?? "4194304", 4194304u64)
+    let shm_path = std.sys.Env.var("BWF_VOICE_SHM_PATH") ?? ""
+    let shm_mode = std.sys.Env.var("BWF_VOICE_SHM_MODE") ?? "file"
+
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            port = parse_u64_or(args[i + 1u64], 50000u64).to_u16()
+            i = i + 2u64
+        } else if a == "--admin-port" && i + 1u64 < args.len() {
+            admin_port = parse_u64_or(args[i + 1u64], 50080u64).to_u16()
+            i = i + 2u64
+        } else if a == "--node-id" && i + 1u64 < args.len() {
+            node_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--workers" && i + 1u64 < args.len() {
+            workers = parse_u64_or(args[i + 1u64], 1u64)
+            i = i + 2u64
+        } else if a == "--top-n" && i + 1u64 < args.len() {
+            top_n = parse_u64_or(args[i + 1u64], 4u64)
+            i = i + 2u64
+        } else if a == "--dtx-enabled" && i + 1u64 < args.len() {
+            dtx_enabled = parse_bool_or(args[i + 1u64], true)
+            i = i + 2u64
+        } else if a == "--dtx-keepalive" && i + 1u64 < args.len() {
+            dtx_keepalive_every = parse_u64_or(args[i + 1u64], 20u64)
+            i = i + 2u64
+        } else if a == "--relay-target" && i + 1u64 < args.len() {
+            relay_target = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--rcvbuf" && i + 1u64 < args.len() {
+            rcvbuf_bytes = parse_u64_or(args[i + 1u64], 4194304u64)
+            i = i + 2u64
+        } else if a == "--sndbuf" && i + 1u64 < args.len() {
+            sndbuf_bytes = parse_u64_or(args[i + 1u64], 4194304u64)
+            i = i + 2u64
+        } else if a == "--shm-path" && i + 1u64 < args.len() {
+            shm_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--shm-mode" && i + 1u64 < args.len() {
+            shm_mode = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    voice_gateway.sfu.Config {
+        node_id,
+        host,
+        port,
+        admin_port,
+        workers,
+        top_n,
+        dtx_enabled,
+        dtx_keepalive_every,
+        relay_target,
+        secret,
+        rcvbuf_bytes,
+        sndbuf_bytes,
+        shm_path,
+        shm_mode,
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks, voice_gateway.shm_ring.ShmRingFfi } {
+        let cfg = parse_sfu_config()
+        if cfg.secret.is_empty() {
+            std.sys.Stdio.eprintln("voice-sfu: BWF_VOICE_TOKEN_SECRET must be set")
+            fail std.Malformed { at: 0u64 }
+        }
+        voice_gateway.sfu.run_sfu_server(move cfg)?
+    }
+}

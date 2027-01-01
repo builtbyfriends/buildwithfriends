@@ -1,0 +1,289 @@
+/// What each screen shows. `pages.blood` has the ones that open on top of these.
+namespace seven.examples.phone
+
+pub const SCREENS: [str; 17] = ["Chat", "Sheet", "Board", "Bots", "Sidebar", "Inbox", "Direct", "Library", "Schedules", "Schedule", "Settings", "Card", "Bot", "MakeBot", "Call", "Asks", "InboxFilter"]
+
+pub const WIDTH: f32 = 390.0
+pub const HEIGHT: f32 = 844.0
+
+/// How wide a card of threads is.
+priv const BOARD: f32 = 350.0
+
+/// Between the text of a chat and the sides of the screen.
+priv const TEXT: f32 = 32.0
+const ROOM: f32 = 326.0
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let look = s.look
+    let screen = s.screen
+    v.stack("phone", ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill) }), ..ui.Box.fill() }) { v =>
+        match screen {
+            0 => project_chat(mut v, s)
+            2 => project_board(mut v, s)
+            3 => bot_page(mut v, s)
+            4 => places(mut v, s, false)
+            5 | 16 => places(mut v, s, true)
+            7 => library(mut v, s)
+            8 => schedules(mut v, s)
+            9 => schedule(mut v, s)
+            10 => appearance(mut v, s)
+            11 => thread_card(mut v, s)
+            12 => one_bot(mut v, s)
+            13 => bot_draft(mut v, s)
+            14 => standup(mut v, s)
+            15 => asks(mut v, s)
+            _ => direct(mut v, s, screen == 1)
+        }
+        if screen == 1 { sheet(mut v, look) }
+        if s.filters {
+            seven.float_over(mut v, "filters", 8.0, 51.0, .Filters(false)) { v => seven.filter_menu(mut v, look, "menu", filter_groups(s), s.unread, .None, HEIGHT - 76.0, { act => .Filter(act) }, WIDTH - 16.0) }
+        }
+    }
+}
+
+fn project_bar(mut v: ui.View<Msg>, look: seven.Look, picked: u64) {
+    let views = [
+        seven.Segment { label: "Coordinator", icon: .Some(.Message) }
+        seven.Segment { label: "Threads", icon: .Some(.List), unread: .Some(.Orange) }
+        seven.Segment { label: "Library", icon: .Some(.File) }
+    ]
+    seven.phone_bar(mut v, "bar") { v =>
+        seven.bar_button(mut v, look, "places", "Open the sidebar", .Sidebar, .Some(.Open(4)))
+        seven.tabs(mut v, look, look.page, "project", [seven.Tab { label: "Launch Pad", icon: .Some(.Board), hue: .Some(.Blue) }], 0) { _ => .Nothing }
+        v.spacer("rest", .Fill, .Fill)
+        seven.segmented(mut v, look, look.page, "views", views, picked, .Some(142.0)) { i => if i == 0 { .Open(0) } else if i == 1 { .Open(2) } else { .Open(7) } }
+        seven.bar_button(mut v, look, "more", "More", .More, .Some(.Nothing), true)
+    }
+}
+
+/// The messages scroll under the composer.
+fn talk(mut v: ui.View<Msg>, s: App, hint: str, list: |mut ui.View<Msg>| -> ()) {
+    let look = s.look
+    let faces = [seven.Face.person("Maya", .Cyan), seven.Face.person("Sam", .Red), seven.Face.person("Nora", .Accent)]
+    let behind: seven.Behind = if s.screen == 1 { .Covered } else { .Words }
+    let lines = [seven.Line { name: "Maya", text: "Streaks can ship Friday." }]
+    let text = seven.composer_room(mut v, look, s.fields.message, WIDTH - 48.0)
+    let height = seven.call_height(seven.composer_height(look, text), if s.transcript { lines.len() } else { 0 })
+    v.stack("talk", ui.Box { h: .Fill }) { v =>
+        v.scroll("chat", ui.Box { h: .Fill }) { v =>
+            v.col("list", ui.Box { gap: seven.PHONE_MESSAGE_GAP, pad: ui.Insets { left: TEXT, top: 24.0, right: TEXT, bottom: height + 64.0 } }) { v => list(mut v) }
+        }
+        v.col("dock", ui.Box { h: .Fill, justify: .End }) { v =>
+            v.col("write", ui.Box { pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0 } }) { v =>
+                seven.call_tray(mut v, look, "call", seven.Call { name: "Standup", time: "12:04", faces, hearing: s.hearing, transcript: s.transcript, behind }, lines, { act => .Call(act) }) { v =>
+                    writer(mut v, look, hint, s.fields.message, behind)
+                }
+            }
+            seven.composer_edge(mut v, look, "edge", 16.0)
+        }
+    }
+}
+
+priv fn writer(mut v: ui.View<Msg>, look: seven.Look, hint: str, text: ui.TextField, behind: seven.Behind) {
+    let room = seven.composer_room(mut v, look, text, WIDTH - 48.0)
+    let send: Option<Msg> = if text.value.len() > 0 { .Some(.Send) } else { .None }
+    seven.composer(mut v, look, "field", seven.Composer { place: .InTray, text: room, behind }, .Some(.Nothing), send.clone(), { _ => () }, { _ => () }) { v =>
+        seven.composer_field(mut v, look, hint, text, room.width, send.clone()) { move change => .Write(move change) }
+    }
+}
+
+/// What a bot asks, in a chat and in what came while the person was away.
+priv fn asks(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    let page = look.page
+    let answers = [seven.Answer { title: "Quiet", text: "One line of text" }, seven.Answer { title: "Waving bots", text: "The first thread is already typed" }, seven.Answer { title: "Something else", text: "Say it in your own words" }]
+    let pixel = seven.CatchUpItem { face: s.cast.pixel, title: [seven.strong("Pixel"), seven.plain("needs you to pick one")], status: .Needs, detail: "LP-9 Pick an empty state for the board", action: "Close" }
+    v.col("page", ui.Box { h: .Fill }) { v =>
+        project_bar(mut v, look, 0)
+        talk(mut v, s, "Ask Launch Pad") { v =>
+            seven.question(mut v, look, "ask", seven.Asked { answers, picked: s.answer, hint: "Tell Pixel what to draw" }, s.fields.own, { move act => .Asked(move act) }) { v, i => sketch(mut v, s, i) }
+            seven.catch_up(mut v, look, page, "away", "2h 14m") { v =>
+                seven.catch_up_open(mut v, look, "pixel", pixel, .Nothing) { v =>
+                    seven.question(mut v, look, "ask", seven.Asked { answers, picked: s.answer, hint: "Tell Pixel what to draw", on_card: true }, s.fields.own, { move act => .Asked(move act) }) { v, i => sketch(mut v, s, i) }
+                }
+            }
+        }
+    }
+}
+
+priv fn sketch(mut v: ui.View<Msg>, s: App, at: u64) {
+    if at == 2 { return }
+    let face: Option<seven.Face> = if at == 1 { .Some(s.cast.pixel) } else { .None }
+    seven.answer_picture(mut v, s.look, 1, face)
+}
+
+priv fn project_chat(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    let page = look.page
+    let crew = [s.cast.scout, s.cast.pixel, s.cast.juno, s.cast.ledger]
+    v.col("page", ui.Box { h: .Fill }) { v =>
+        project_bar(mut v, look, 0)
+        talk(mut v, s, "Ask Launch Pad") { v =>
+            seven.own_message(mut v, look, page, "mine", [seven.plain("Where are we on streaks? I want it out this week.")], ROOM, .Sent, .None)
+            seven.answer(mut v, look, page, "answer", seven.Author { name: "Launch Pad", face: s.cast.pad, bot: true }, seven.Work { time: "2h 20m", going: true, open: !s.open }, .Fold) { v =>
+                seven.crew_row(mut v, look, crew, "2 of 4 done", .Nothing)
+                seven.prose(mut v, look, page, "text", [seven.plain("Streaks are 8 of 13 threads in. If you pick an empty state by this afternoon, the rest can land Friday.")], .Message, page.ink, ROOM)
+            }
+            seven.catch_up(mut v, look, page, "away", "2h 14m") { v =>
+                seven.catch_up_item(mut v, look, "a", seven.CatchUpItem { face: s.cast.scout, title: [seven.strong("Scout"), seven.plain("needs your approval")], status: .Needs, detail: "LP-14 Merge the deep link fix into main", action: "Review" }, .Nothing)
+                seven.catch_up_item(mut v, look, "b", seven.CatchUpItem { face: s.cast.pixel, title: [seven.strong("Pixel"), seven.plain("needs you to pick one")], status: .Needs, detail: "LP-9 Pick an empty state for the board", action: "Pick" }, .Nothing)
+                seven.catch_up_done(mut v, look, "done", [seven.strong("PR Steward"), seven.plain("landed #208 Streak counter")], .Nothing)
+            }
+        }
+    }
+}
+
+priv fn direct(mut v: ui.View<Msg>, s: App, held: bool) {
+    let look = s.look
+    let page = look.page
+    let maya = seven.Face.person("Maya", .Cyan)
+    v.col("page", ui.Box { h: .Fill }) { v =>
+        seven.phone_bar(mut v, "bar") { v =>
+            seven.bar_button(mut v, look, "places", "Open the sidebar", .Sidebar, .Some(.Open(4)))
+            seven.bar_title(mut v, look, "Maya", .Some(maya))
+            seven.bar_button(mut v, look, "call", "Call", .Voice, .Some(.Nothing), true)
+            seven.bar_button(mut v, look, "more", "More", .More, .Some(.Open(1)), true)
+        }
+        talk(mut v, s, "Message Maya") { v =>
+            seven.message(mut v, look, page, "first", seven.Author { name: "Maya", face: maya }, "2:10 PM") { v =>
+                seven.prose(mut v, look, page, "text", [seven.plain("I put three empty states for the board in #design. Can you pick one today so Juno can finish the reminder?")], .Message, page.ink, ROOM)
+            }
+            seven.own_message(mut v, look, page, "mine", [seven.plain("The second one. Make the illustration smaller.")], ROOM, .Sent, .None, held)
+            seven.message(mut v, look, page, "second", seven.Author { name: "Maya", face: maya }, "2:14 PM") { v =>
+                seven.prose(mut v, look, page, "text", [seven.plain("Done. Pixel is updating it now and I gave LP-15 to Juno.")], .Message, page.ink, ROOM)
+            }
+        }
+    }
+}
+
+priv fn sheet(mut v: ui.View<Msg>, look: seven.Look) {
+    seven.message_sheet(mut v, look, "sheet", .Open(6)) { v =>
+        seven.sheet_faces(mut v, look, ["👍", "❤️", "🎉", "👀", "😂", "✅"]) { _ => .Open(6) }
+        seven.sheet_panel(mut v, look, "do") { v =>
+            seven.sheet_item(mut v, look, "reply", "Reply in a thread", .Reply, .Some(.Open(6)))
+            seven.sheet_item(mut v, look, "copy", "Copy text", .Copy, .Some(.Open(6)))
+            seven.sheet_item(mut v, look, "thread", "New thread from this", .Add, .Some(.Open(6)))
+        }
+        seven.sheet_panel(mut v, look, "change") { v =>
+            seven.sheet_item(mut v, look, "edit", "Edit", .Edit, .Some(.Open(6)))
+            seven.sheet_item(mut v, look, "delete", "Delete", .Trash, .Some(.Open(6)), true)
+        }
+    }
+}
+
+priv fn project_board(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    v.col("page", ui.Box { h: .Fill }) { v =>
+        project_bar(mut v, look, 1)
+        v.scroll("board", ui.Box { h: .Fill }) { v =>
+            v.col("groups", ui.Box { gap: 8.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0 } }) { v =>
+                seven.thread_group(mut v, look, "needs", .Needs, 2, true, .Nothing, .None) { v =>
+                    seven.board_row(mut v, look, "14", seven.BoardRow { thread: seven.Thread { id: "LP-14", title: "Merge the deep link fix into main", status: .Needs }, face: s.cast.scout, who: "Scout · PR #219", first: true, width: BOARD, end: seven.diff_chip_width(mut v, 24, 5) }, .Open(11)) { v => seven.diff_chip(mut v, look, "lines", 24, 5) }
+                    seven.board_row(mut v, look, "9", seven.BoardRow { thread: seven.Thread { id: "LP-9", title: "Pick an empty state for the board", status: .Needs }, face: s.cast.pixel, who: "Pixel", width: BOARD, end: seven.chip_width(mut v, "3 options") }, .Open(11)) { v => seven.chip(mut v, look, "options", "3 options") }
+                }
+                seven.thread_group(mut v, look, "working", .Working, 3, s.open, .Fold, .None) { v =>
+                    seven.board_row(mut v, look, "1", seven.BoardRow { thread: seven.Thread { id: "LP-1", title: "Ship the habit streaks", status: .Working }, face: s.cast.pad, who: "Launch Pad", first: true, width: BOARD, end: seven.chip_width(mut v, "8 of 13") }, .Open(11)) { v => seven.chip(mut v, look, "part", "8 of 13") }
+                    seven.board_row(mut v, look, "12", seven.BoardRow { thread: seven.Thread { id: "LP-12", title: "Keep threads open after reload", status: .Working }, face: s.cast.scout, who: "Scout · PR #214", width: BOARD }, .Open(11)) { _ => () }
+                    seven.board_row(mut v, look, "15", seven.BoardRow { thread: seven.Thread { id: "LP-15", title: "Streak reminder at 8 PM", status: .Working }, face: s.cast.juno, who: "Juno", width: BOARD }, .Open(11)) { _ => () }
+                }
+                seven.thread_group(mut v, look, "queued", .Queued, 2, true, .Nothing, .None) { v =>
+                    seven.board_row(mut v, look, "7", seven.BoardRow { thread: seven.Thread { id: "LP-7", title: "Import habits from a CSV", status: .Queued }, face: s.cast.ledger, who: "Ledger", first: true, width: BOARD }, .Open(11)) { _ => () }
+                    seven.board_row(mut v, look, "11", seven.BoardRow { thread: seven.Thread { id: "LP-11", title: "Board keyboard shortcuts", status: .Queued }, face: s.cast.scout, who: "Scout", width: BOARD }, .Open(11)) { _ => () }
+                }
+                seven.thread_group(mut v, look, "done", .Done, 9, false, .Nothing, .None) { _ => () }
+            }
+        }
+    }
+}
+
+priv fn bot_page(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    let cast = s.cast
+    let rows = [
+        seven.BotRow { name: "Scout", about: "fixes bugs and opens pull requests", face: cast.scout, time: "now", state: "Needs you", hue: .Some(.Orange), detail: "LP-14 Merge the deep link fix into main" }
+        seven.BotRow { name: "Pixel", about: "designs screens and empty states", face: cast.pixel, time: "now", state: "Replying", hue: .Some(.Blue), detail: "Maya in #design" }
+        seven.BotRow { name: "Juno", about: "handles reminders and emails", face: cast.juno, time: "now", state: "Working", works: true, detail: "LP-15 Streak reminder at 8 PM" }
+        seven.BotRow { name: "PR Steward", about: "lands pull requests on main", face: cast.ledger, time: "2m", state: "Reviewing", hue: .Some(.Blue), detail: "#214 Keep threads open" }
+        seven.BotRow { name: "Echo", about: "answers questions about the docs", face: cast.ledger, time: "18m", state: "Done", detail: "Answered Sam in #help" }
+        seven.BotRow { name: "Conflict Mediator", about: "settles merge conflicts", face: cast.ledger, time: "2h", state: "Done", detail: "Resolved #211" }
+        seven.BotRow { name: "Ledger", about: "writes summaries", face: cast.ledger, time: "Mon", state: "Idle", detail: "Next run Fri 9 AM" }
+        seven.BotRow { name: "Atlas", about: "sorts new threads", face: cast.atlas, time: "3d", state: "Idle" }
+    ]
+    v.col("page", ui.Box { h: .Fill }) { v =>
+        seven.phone_bar(mut v, "bar") { v =>
+            seven.bar_button(mut v, look, "places", "Open the sidebar", .Sidebar, .Some(.Open(4)), true)
+            seven.bar_title(mut v, look, "Bots")
+            seven.bar_button(mut v, look, "filter", "Filter", .Filter, .Some(.Nothing), true)
+            seven.bar_button(mut v, look, "add", "New bot", .Add, .Some(.Open(13)))
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { v =>
+            v.col("trays", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0 } }) { v =>
+                usage(mut v, look, "usage", 358.0)
+                seven.tray(mut v, look, "bots") { v =>
+                    seven.tray_label(mut v, look, "8 bots", .None) { _ => () }
+                    seven.item_list(mut v, look, "list") { v => for i in 0..rows.len() { v.col_ix(i, ui.Box {}) { v => seven.bot_row(mut v, look, "bot", rows[i], .Open(12)) } } }
+                }
+            }
+        }
+    }
+}
+
+/// The sidebar with a server or the inbox open.
+priv fn places(mut v: ui.View<Msg>, s: App, inbox: bool) {
+    let look = s.look
+    let marks = s.cast.servers
+    seven.phone_sidebar(mut v, look, "places", { v =>
+        seven.strip_icon(mut v, look, "messages", "Direct messages", .Message, false, .Some(.Gray), .Open(6))
+        seven.strip_icon(mut v, look, "inbox", "Inbox", .Inbox, inbox, .Some(.Orange), .Open(5))
+        seven.strip_line(mut v, look, "line")
+        seven.strip_face(mut v, look, "acme", "Acme Studio", .Picture { image: marks[0] }, !inbox, .None, .Open(4))
+        seven.strip_face(mut v, look, "side", "Side Door", .Picture { image: marks[1] }, false, .Some(.Gray), .Nothing)
+        seven.strip_face(mut v, look, "third", "Greenhouse", .Picture { image: marks[2] }, false, .None, .Nothing)
+        seven.strip_icon(mut v, look, "add", "Add a server", .Add, false, .None, .Nothing)
+        v.spacer("rest", .Fill, .Fill)
+        seven.strip_icon(mut v, look, "settings", "Settings", .Settings, false, .None, .Open(10))
+        seven.strip_face(mut v, look, "me", "Nora", seven.Face.person("Nora", .Purple), false, .None, .Nothing)
+    }, { v =>
+        seven.sidebar_head(mut v, look, "head") { v =>
+            if inbox {
+                seven.sidebar_title(mut v, look, "Inbox")
+                seven.sidebar_tool(mut v, look, "read", "Mark all as read", .Check, .Nothing)
+                seven.sidebar_tool(mut v, look, "filter", "Filter", .Filter, .Filters(!s.filters), seven.filters_on(filter_groups(s), s.unread))
+                seven.sidebar_tool(mut v, look, "search", "Search", .Search, .Nothing)
+            } else {
+                seven.sidebar_switcher(mut v, look, "server", "Acme Studio", .Picture { image: marks[0] }, .Nothing)
+                seven.sidebar_tool(mut v, look, "search", "Search", .Search, .Nothing)
+                seven.sidebar_tool(mut v, look, "new", "New chat", .NewChat, .Nothing)
+            }
+        }
+    }, { v => if inbox { inbox_rows(mut v, s) } else { server_rows(mut v, look, s.open) } }) { v => seven.alert_card(mut v, look, "alert", "Main is failing", "API cards, since 11:02 AM", .Nothing) }
+}
+
+priv fn server_rows(mut v: ui.View<Msg>, look: seven.Look, open: bool) {
+    seven.sidebar_row(mut v, look, "changes", "Changes", seven.SidebarRow { icon: .PullRequest }, .Nothing)
+    seven.sidebar_row(mut v, look, "bots", "Bots", seven.SidebarRow { icon: .Bot }, .Open(3))
+    seven.sidebar_row(mut v, look, "schedules", "Schedules", seven.SidebarRow { icon: .Clock }, .Open(8))
+    seven.sidebar_section(mut v, look, "projects", "Projects", seven.SidebarSection { open: open }, .Fold, .None)
+    if open {
+        seven.sidebar_row(mut v, look, "pad", "Launch Pad", seven.SidebarRow { icon: .Board, hue: .Some(.Blue), expanded: true }, .Open(0))
+        seven.sidebar_row(mut v, look, "threads", "Threads", seven.SidebarRow { icon: .List, nested: true, unread: .Some(.Orange) }, .Open(2))
+        seven.sidebar_row(mut v, look, "library", "Library", seven.SidebarRow { icon: .File, nested: true }, .Open(7))
+        seven.sidebar_row(mut v, look, "habit", "Habit tracker", seven.SidebarRow { icon: .Board }, .Nothing)
+        seven.sidebar_row(mut v, look, "site", "Site refresh", seven.SidebarRow { icon: .Board }, .Nothing)
+    }
+    seven.sidebar_section(mut v, look, "channels", "Channels", seven.SidebarSection {}, .Nothing, .None)
+    seven.sidebar_row(mut v, look, "general", "general", seven.SidebarRow { unread: .Some(.Gray) }, .Nothing)
+    seven.sidebar_row(mut v, look, "design", "design", seven.SidebarRow {}, .Nothing)
+    seven.sidebar_row(mut v, look, "standup", "Standup", seven.SidebarRow { icon: .Voice, note: "In call" }, .Open(14))
+}
+
+priv fn usage(mut v: ui.View<Msg>, look: seven.Look, key: str, width: f32) {
+    let shares = [
+        seven.Share { name: "Pixel", amount: "$25.31", percent: "37%", days: [2.81f32, 4.22, 2.11, 1.41, 4.92, 5.62, 4.22] }
+        seven.Share { name: "Scout", amount: "$18.40", percent: "27%", days: [2.04f32, 3.07, 1.53, 1.02, 3.58, 4.09, 3.07] }
+        seven.Share { name: "Juno", amount: "$14.36", percent: "21%", days: [1.6f32, 2.39, 1.2, 0.8, 2.79, 3.19, 2.39] }
+        seven.Share { name: "Others", amount: "$10.33", percent: "15%", days: [1.15f32, 1.72, 0.86, 0.57, 2.01, 2.3, 1.72] }
+    ]
+    let all = seven.Usage { title: "All bots", total: "$68.40", note: "of $84 this week", hue: .Green, budget: 12.0, budget_name: "Budget $12.00" }
+    seven.usage_summary(mut v, look, key, all, shares, width)
+}

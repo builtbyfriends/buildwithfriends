@@ -1,0 +1,212 @@
+/// Lists of things, and trays that fold.
+namespace seven
+
+/// Rows that round off when the pointer is on them, in one card.
+@inline
+pub fn item_list<Msg>(mut v: ui.View<Msg>, look: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    card(mut v, look, key) { v => v.col("rows", ui.Box { gap: 1.0, pad: ui.Insets.all(GAP) }) { v => body(mut v) } }
+}
+
+pub struct Item {
+    icon: Icon
+    /// The color of the icon, when it says something.
+    hue: Option<Hue> = .None
+    title: str
+    text: str
+    /// Someone, in place of the icon.
+    face: Option<Face> = .None
+    bot: bool = false
+}
+
+/// A document, a link or a file, in an `item_list`.
+pub fn item<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: Item, move msg: Msg) {
+    let on = look.card
+    row_of(mut v, look, key, shape.title, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, out: RING_IN }, 48.0, ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        item_sign(mut v, look, shape, sign_plate(look, CONTROL_RADIUS))
+        v.col("words", ui.Box {}) { v =>
+            cut_words(mut v, "title", shape.title, look.kind(.Body), on.second)
+            cut_words(mut v, "text", shape.text, .Meta, on.third)
+        }
+    }
+}
+
+/// The same in a card of its own, 4 apart from the next one. Put these in a `side_tray`. Without a message it only says what it is.
+pub fn item_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: Item, move msg: Option<Msg>) {
+    let on = look.card
+    v.stack(key, ui.Box { style: v.style(raised(look, PANEL_RADIUS)), h: .Fixed(look.fit(44.0, 48.0)) }) { v =>
+        if msg is .Some(go) { press_flat(mut v, look, shape.title, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: PANEL_RADIUS }, .Some(go)) }
+        v.row("in", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }) { v =>
+            if shape.face is .Some(face) { avatar(mut v, look, on, "face", face, 30.0) } else { item_sign(mut v, look, shape, sign_plate(look, CONTROL_RADIUS)) }
+            v.col("words", ui.Box {}) { v =>
+                v.row("first", bar(20.0, 6.0)) { v =>
+                    words(mut v, "title", shape.title, look.kind(.Body), on.second)
+                    if shape.bot { tag(mut v, on, i18n.t(look.locale, .UiBadgeBot)) }
+                }
+                cut_words(mut v, "text", shape.text, .Meta, on.third)
+            }
+        }
+        ring(mut v, look, v.scope_id().child("press"), on.ink, PANEL_RADIUS, RING_OUT)
+    }
+}
+
+/// How one part of something goes, such as the checks of a pull request. It lies in a `card`, with a line above every
+/// one but the first. The body draws what follows the title.
+@inline
+pub fn part<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: Item, first: bool, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.card
+    v.stack(key, ui.Box { h: .Fixed(look.fit(44.0, 48.0)) }) { v =>
+        if !first { v.row("above", ui.Box { pad: sides(HAIRLINE, HAIRLINE) }) { v => across(mut v, "line", on.strong_line) } }
+        v.row("in", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }) { v =>
+            item_sign(mut v, look, shape, ui.Style { bg: .Some(on.hover), radius: look.round(CONTROL_RADIUS) })
+            v.col("words", ui.Box {}) { v =>
+                v.row("first", bar(20.0, 6.0)) { v =>
+                    words(mut v, "title", shape.title, .Body, on.second)
+                    body(mut v)
+                }
+                cut_words(mut v, "text", shape.text, .Meta, on.third)
+            }
+        }
+    }
+}
+
+/// Under an icon that lies on a card, where the edge of a card itself wouldn't show in the dark.
+fn sign_plate(look: Look, radius: f32) -> ui.Style { ui.Style { border: .Some(look.card_line), ..raised(look, radius) } }
+
+fn item_sign<Msg>(mut v: ui.View<Msg>, look: Look, shape: Item, move plate: ui.Style) {
+    let ink = if shape.hue is .Some(hue) { look.tone(hue).mark } else { look.card.second }
+    v.row("sign", ui.Box { style: v.style(plate), w: .Fixed(30.0), h: .Fixed(30.0), ..middle() }) { v => icon(mut v, "icon", shape.icon, ink) }
+}
+
+/// A picture with its name below. The picture is three quarters as high as `width`, and empty while it loads.
+pub fn image_item<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, image: Option<ui.ImageId>, width: f32) {
+    let on = look.card
+    let high = width * 0.75
+    v.col(key, ui.Box { w: .Fixed(width), gap: 4.0 }) { v =>
+        let style = v.style(ui.Style { bg: .Some(on.hover), radius: look.round(CONTROL_RADIUS), border_w: HAIRLINE, border: .Some(on.strong_line), clip_children: true })
+        v.stack("picture", ui.Box { style, h: .Fixed(high) }) { v =>
+            if image is .Some(id) { v.image("image", ui.Size { w: width, h: high }, id) }
+        }
+        cut_words(mut v, "name", name, .Meta, on.second)
+    }
+}
+
+/// How wide each of `count` pictures next to each other is, in an `item_list` that is `width` wide. Their row has 8 around and between them.
+pub fn image_width(width: f32, count: u64) -> f32 { (width - 2.0 * GAP - 8.0 * (count.to_f32() + 1.0)) / count.to_f32() }
+
+pub struct ImageCard {
+    /// Below the picture. An empty name leaves only the picture.
+    name: str = ""
+    image: Option<ui.ImageId> = .None
+    /// The person took this one, or a bot did for them.
+    picked: bool = false
+    width: f32 = 176.0
+}
+
+/// A picture that someone sent, or one of a few to pick from. It is empty while it loads. Draw several in a row, 8 apart.
+pub fn image_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: ImageCard, move msg: Option<Msg>) {
+    let on = look.card
+    let size = ui.Size { w: shape.width - 12.0, h: (shape.width - 12.0) * 0.625 }
+    let named = shape.name.len() > 0
+    let high = size.h + 12.0 + if named { 24.0 } else { 0.0 }
+    let can = msg is .Some(_)
+    // What is picked lies higher than the others.
+    let shadow = if shape.picked { Shadow { alpha: look.menu_shadow.alpha * 0.7, ..look.menu_shadow } } else { look.card_shadow }
+    let plate = Press { fill: on.fill, hover: on.fill, pressed: on.hover, line: look.card_edge, line_width: HAIRLINE, shadow, radius: PANEL_RADIUS, ring: on.ink }
+    v.stack(key, ui.Box { w: .Fixed(shape.width), h: .Fixed(high) }) { v =>
+        if can {
+            press_flat(mut v, look, shape.name, plate, move msg)
+            v.describe(if shape.picked { ui.SELECTED } else { 0u8 }, "")
+        } else {
+            v.rect("plate", ui.Box { style: v.style(raised(look, PANEL_RADIUS)), h: .Fill })
+        }
+        v.col("in", ui.Box { gap: 6.0, pad: ui.Insets.all(6.0) }) { v =>
+            let style = v.style(ui.Style { bg: .Some(look.inset.fill), radius: 6.0, clip_children: true })
+            v.stack("picture", ui.Box { style, h: .Fixed(size.h) }) { v => if shape.image is .Some(id) { v.image("image", size, id) } }
+            if named { v.row("name", ui.Box { pad: sides(4.0, 4.0) }) { v => cut_words(mut v, "text", shape.name, .MetaStrong, on.ink) } }
+        }
+        if shape.picked {
+            v.row("picked", ui.Box { justify: .End, pad: insets(0.0, 10.0, 10.0, 0.0) }) { v =>
+                v.stack("mark", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { v =>
+                    disc(mut v, "disc", on.ink, 16.0)
+                    v.row("check", ui.Box { h: .Fill, ..middle() }) { v => icon(mut v, "icon", .Check, on.fill, 12.0) }
+                }
+            }
+        }
+        if can { ring(mut v, look, v.scope_id().child("press"), on.ink, PANEL_RADIUS, RING_OUT) }
+    }
+}
+
+/// A tray whose head opens and folds what is in it.
+@inline
+pub fn fold_tray<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, count: u64, open: bool, move toggle: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.tray
+    tray(mut v, look, key) { v =>
+        press(mut v, look, "head", "${name}, ${count}", Press { ring: on.ink, out: RING_IN, radius: PANEL_RADIUS }, .Fill, .Fixed(28.0), ui.Box { gap: 8.0, align: .Center, pad: sides(6.0, 8.0) }, .Some(move toggle)) { v, over =>
+            icon(mut v, "chevron", if open { .ChevronDown } else { .ChevronRight }, if over { on.ink } else { on.second })
+            v.row("name", tight(16.0, 0.0, sides(2.0, 0.0))) { v => words(mut v, "text", name.upper(), .Label, if over { on.ink } else { on.second }) }
+            words(mut v, "count", "${count}", .Code, on.third)
+        }
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        if open { body(mut v) }
+    }
+}
+
+/// An inline image attachment in a message, preserving aspect ratio within `max_w` × `max_h`.
+pub fn media_image<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, image: Option<ui.ImageId>, natural_w: u64, natural_h: u64, max_w: f32, max_h: f32, move msg: Option<Msg>) {
+    let on = look.card
+    let draw_w = std.f32.min(max_w, 320.0)
+    let draw_h = 180.0
+    if natural_w > 0 && natural_h > 0 {
+        let nw = natural_w.to_f32()
+        let nh = natural_h.to_f32()
+        let scale = std.f32.min(1.0, std.f32.min(max_w / nw, max_h / nh))
+        draw_w = std.f32.max(64.0, std.f32.round(nw * scale))
+        draw_h = std.f32.max(48.0, std.f32.round(nh * scale))
+    }
+    let plate = Press { fill: on.fill, hover: on.hover, pressed: on.pressed, line: look.card_edge, line_width: HAIRLINE, shadow: look.card_shadow, radius: PANEL_RADIUS, ring: on.ink }
+    v.stack(key, ui.Box { w: .Fixed(draw_w), h: .Fixed(draw_h) }) { v =>
+        if msg is .Some(go) {
+            press_flat(mut v, look, i18n.fmt(look.locale, .UiActionOpenItem, [("name", name.clone())]), plate, .Some(go))
+        } else {
+            v.rect("plate", ui.Box { style: v.style(raised(look, PANEL_RADIUS)), h: .Fill })
+        }
+        let frame = v.style(ui.Style { bg: .Some(look.inset.fill), radius: PANEL_RADIUS, border_w: HAIRLINE, border: .Some(look.card_edge), clip_children: true })
+        v.stack("picture", ui.Box { style: frame, w: .Fixed(draw_w), h: .Fixed(draw_h) }) { v =>
+            if image is .Some(id) {
+                v.image("img", ui.Size { w: draw_w, h: draw_h }, id)
+            } else {
+                v.row("loading", ui.Box { h: .Fill, gap: 6.0, ..middle() }) { v =>
+                    icon(mut v, "icon", .Image, on.third)
+                    cut_words(mut v, "name", name, .Meta, on.third)
+                }
+            }
+        }
+        ring(mut v, look, v.scope_id().child("press"), on.ink, PANEL_RADIUS, RING_OUT)
+    }
+}
+
+/// A compact attachment card for video, audio, or document files inside a message.
+pub fn media_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, icon_kind: Icon, hue: Option<Hue>, name: str, detail: str, width: f32, move msg: Option<Msg>) {
+    let on = look.card
+    let card_w = std.f32.min(width, 320.0)
+    let plate = Press { fill: on.fill, hover: on.hover, pressed: on.pressed, line: look.card_edge, line_width: HAIRLINE, shadow: look.card_shadow, radius: PANEL_RADIUS, ring: on.ink }
+    v.stack(key, ui.Box { w: .Fixed(card_w), h: .Fixed(52.0) }) { v =>
+        if msg is .Some(go) {
+            press_flat(mut v, look, i18n.fmt(look.locale, .UiActionOpenItem, [("name", name.clone())]), plate, .Some(go))
+        } else {
+            v.rect("plate", ui.Box { style: v.style(raised(look, PANEL_RADIUS)), h: .Fill })
+        }
+        v.row("in", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: sides(10.0, 12.0) }) { v =>
+            let ink = if hue is .Some(h) { look.tone(h).mark } else { on.second }
+            v.row("sign", ui.Box { style: v.style(sign_plate(look, CONTROL_RADIUS)), w: .Fixed(32.0), h: .Fixed(32.0), ..middle() }) { v =>
+                icon(mut v, "icon", icon_kind, ink)
+            }
+            v.col("words", ui.Box { gap: 1.0 }) { v =>
+                cut_words(mut v, "title", name, .BodyStrong, on.ink)
+                cut_words(mut v, "detail", detail, .Meta, on.third)
+            }
+            icon(mut v, "open", .Download, on.third)
+        }
+        ring(mut v, look, v.scope_id().child("press"), on.ink, PANEL_RADIUS, RING_OUT)
+    }
+}

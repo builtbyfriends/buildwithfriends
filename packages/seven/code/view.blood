@@ -1,0 +1,377 @@
+/// Draws code: its ground, its numbers, what is picked and its words, all painted on a few boxes, so that long code costs little.
+namespace seven
+
+/// How code looks in its place. It is the same for every line.
+@derive(Copy)
+struct CodeShape {
+    kind: Type
+    /// How wide a letter is. All of them are the same.
+    one: f32
+    line: f32
+    /// The room for the numbers, or 0 without them.
+    numbers: f32
+    /// Where the words start.
+    left: f32
+    /// The room for the words, and for all of it.
+    room: f32
+    width: f32
+    most: u64
+}
+
+/// How wide a letter of code is. A long file measures only this one: `ui` keeps the widths of about a thousand texts, and guesses the others.
+priv fn letter_of<Msg>(mut v: ui.View<Msg>, kind: Type) -> f32 { v.measure_text("0000000000", kind.font()) / 10.0 }
+
+const CODE_X: f32 = 12.0
+const CODE_Y: f32 = 8.0
+/// Before the words, for the arrow that folds them. Most of it lies in the room that code has anyway.
+priv const FOLD_ROOM: f32 = 5.0
+priv const ARROW: f32 = 15.0
+/// The bar at the side of a line that changed.
+priv const BAR: f32 = 3.0
+/// Code with numbers gets no narrower than this many letters, and moves sideways instead. A message has no numbers, and fits always.
+const LEAST_LETTERS: u64 = 48
+/// Two sides next to each other get by with less, so that they fit in a window of the usual size.
+const LEAST_LETTERS_SPLIT: u64 = 40
+/// Deep code keeps this much of it for its words, so that it isn't cut into scraps.
+const LEAST_AFTER: u64 = 36
+/// The button that copies what is picked.
+priv const COPY_HIGH: f32 = 24.0
+/// So many lines are one box, which costs nothing while it is out of sight.
+priv const CHUNK: u64 = 32
+
+fn CodeShape.of<Msg>(mut v: ui.View<Msg>, kind: Type, width: f32, rows: [CodeRow], folds: bool, least: u64) -> CodeShape {
+    let one = letter_of(mut v, kind)
+    let highest = 0u64
+    for row in rows { if row is .Line(line) { highest = std.num.max(highest, std.num.max(line.old, line.new)) } }
+    // Two letters before the number and one after it, and never less than three figures.
+    let numbers = if highest == 0 { 0.0 } else { std.f32.ceil((std.num.max("${highest}".len(), 3) + 3).to_f32() * one) }
+    let left = (if numbers > 0.0 { numbers + 8.0 } else { CODE_X }) + (if folds { FOLD_ROOM } else { 0.0 })
+    let room = width - left - CODE_X
+    let fits = std.f32.floor(std.f32.max(room / one, 1.0)).to_u64()
+    CodeShape { kind, one, line: kind.line(), numbers, left, room, width, most: std.num.max(fits, least) }
+}
+
+/// One column of code.
+@derive(Copy)
+struct CodeColumn {
+    block: ui.Id
+    side: CodeSide = .Both
+    shape: CodeShape
+    slid: f32 = 0.0
+}
+
+/// Words that a search found.
+@derive(Copy, Eq)
+pub struct CodeHit { row: u64, from: u64, to: u64 }
+
+/// What an app points out in code.
+pub struct CodeMarks {
+    hits: Vec<CodeHit> = []
+    /// Which of the hits the person is at.
+    hit: u64 = 0
+    /// Rows with a bar at their side, such as those that an agent changes now.
+    hues: Vec<(u64, Hue)> = []
+}
+
+/// The strips from `first` to `end`, which have no note between them. What someone does with them goes to `act`.
+fn code_run<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, column: CodeColumn, rows: [CodeRow], folds: [Fold], sheet: Sheet, first: u64, end: u64, marks: CodeMarks, act: |move CodeAct| -> Msg) {
+    let shape = column.shape
+    let hand = v.scope_id().child("run")
+    let mine: Option<CodePick> = if look.hands.pick is .Some(pick) && pick.hand == hand { .Some(pick) } else { .None }
+    v.stack("run", ui.Box { w: .Fixed(shape.width) }) { v =>
+        let inside = v.hover_within(hand)
+        v.col("lines", ui.Box {}) { v =>
+            let from = first
+            while from < end {
+                let to = std.num.min(from + CHUNK, end)
+                let top = sheet.tops[from]
+                v.stack_ix((from - first) / CHUNK, ui.Box { h: .Fixed(sheet.tops[to] - top) }) { v =>
+                    paint_ground(mut v, look, on, column, rows, sheet, from, to, marks)
+                    if column.slid > 0.0 || sheet.longest > shape.most || sheet.longest.to_f32() * shape.one > shape.room + 0.5 {
+                        // What is moved sideways goes under the numbers.
+                        v.row("cut", ui.Box { h: .Fill, pad: sides(shape.left - 2.0, 0.0) }) { v => v.stack("clip", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { v =>
+                            v.stack("words", ui.Box { h: .Fill }) { v => paint_words(mut v, look, on, column, rows, sheet, from, to, 2.0 - column.slid, mine, marks) }
+                        } }
+                    } else {
+                        v.stack("words", ui.Box { h: .Fill }) { v => paint_words(mut v, look, on, column, rows, sheet, from, to, shape.left, mine, marks) }
+                    }
+                    for i in from..to { strip_buttons(mut v, look, on, column, rows, folds, sheet, i, sheet.tops[i] - top, inside, act) }
+                }
+                from = to
+            }
+        }
+        // It lies next to where the drag ended, because the start of long code may be out of sight.
+        if mine is .Some(pick) && !pick.held && copy_top(sheet, first, end, shape, pick) is .Some(y) {
+            v.row("at", ui.Box { h: .Fixed(sheet.tops[end] - sheet.tops[first]), justify: .End, pad: insets(0.0, y, 5.0, 0.0) }) { v =>
+                copy_plate(mut v, look, i18n.t(look.locale, .UiCodeCopySelection), .Some(act(CodeAct { block: column.block, does: .Copy(pick.text(rows)) })))
+            }
+        }
+    }
+    // Skip `on_input` during keyboard navigation when nothing is selected, or this code block becomes a Tab stop.
+    if look.live.keys && mine is .None { return }
+    v.on_input { move e => code_input(look, column, rows, sheet, first, end, hand, mine, move e, act) }
+}
+
+/// How far below the first strip the button is that copies what is picked. None if the place isn't among these strips.
+priv fn copy_top(sheet: Sheet, first: u64, end: u64, shape: CodeShape, pick: CodePick) -> Option<f32> {
+    for i in first..end {
+        let strip = sheet.strips[i]
+        if strip.kind is .Text && strip.row == pick.to.row && pick.to.at <= strip.to {
+            let room = sheet.tops[end] - sheet.tops[first] - COPY_HIGH
+            return .Some(std.f32.max(std.f32.min(sheet.tops[i] - sheet.tops[first] + (shape.line - COPY_HIGH) / 2.0, room), 0.0))
+        }
+    }
+    .None
+}
+
+/// What an input does to the code it is on.
+priv fn code_input<Msg>(look: Look, column: CodeColumn, rows: [CodeRow], sheet: Sheet, first: u64, end: u64, hand: ui.Id, mine: Option<CodePick>, move e: ui.InputEvent, act: |move CodeAct| -> Msg) -> ui.Reply<Msg> {
+    let shape = column.shape
+    let y = e.y + sheet.tops[first]
+    let x = (e.x - shape.left + column.slid) / shape.one
+    match e.kind {
+        .Down { button: .Left, clicks } => {
+            if end == first || is_button(column, rows, sheet, sheet.strip_at(y), e.x) { return .Pass }
+            if mine is .Some(pick) && !pick.held && e.x > shape.width - COPY_HIGH - 5.0 && copy_top(sheet, first, end, shape, pick) is .Some(top) && e.y >= top && e.y < top + COPY_HIGH { return .Pass }
+            let .Some(place) = sheet.place_at(rows, first, end, y, x) else { return .Pass }
+            let numbers = shape.numbers > 0.0 && e.x < shape.numbers
+            let grain: CodeGrain = if numbers || clicks > 2 { .Line } else if clicks == 2 { .Word } else { .Letter }
+            if mine is .Some(pick) {
+                if e.mods.shift { return .Send(act(CodeAct { block: column.block, does: .Pick(CodePick { to: place, held: true, ..pick }) })) }
+                // The number of the only line that is picked lets go of it.
+                if numbers && pick.grain is .Line && pick.from.row == place.row && pick.to.row == place.row { return .Send(act(CodeAct { block: column.block, does: .Drop })) }
+            }
+            .Send(act(CodeAct { block: column.block, does: .Pick(CodePick { block: column.block, hand, side: column.side, grain, from: place, to: place }) }))
+        }
+        .Move => {
+            if mine is .Some(pick) && pick.held {
+                let .Some(place) = sheet.place_at(rows, first, end, y, x) else { return .Take }
+                return if place == pick.to { .Take } else { .Send(act(CodeAct { block: column.block, does: .Reach(place) })) }
+            }
+            let words = e.x >= shape.left && !is_button(column, rows, sheet, sheet.strip_at(y), e.x)
+            if words != (look.hands.over == column.block) { .Send(act(CodeAct { block: column.block, does: .Over(words) })) } else { .Pass }
+        }
+        .Leave => if look.hands.over == column.block { .Send(act(CodeAct { block: column.block, does: .Over(false) })) } else { .Pass }
+        .Up { .. } | .Cancel => if mine is .Some(_) { .Send(act(CodeAct { block: column.block, does: .Release })) } else { .Pass }
+        .Wheel { dx, dy, .. } => {
+            let by = if e.mods.shift && dx == 0.0 { dy } else { dx }
+            let most = std.f32.max(sheet.longest.to_f32() * shape.one - shape.room, 0.0)
+            if most <= 0.5 || std.f32.abs(by) <= std.f32.abs(dy) && !e.mods.shift { return .Pass }
+            let to = std.f32.clamp(column.slid + by, 0.0, most)
+            if to == column.slid { .Take } else { .Send(act(CodeAct { block: column.block, does: .Slide(to) })) }
+        }
+        .Key { key, .. } => {
+            let .Some(pick) = mine else { return .Pass }
+            if key is .Escape { return .Send(act(CodeAct { block: column.block, does: .Drop })) }
+            if !(e.mods.cmd || e.mods.ctrl) { return .Pass }
+            match key {
+                // C
+                .Char { ch: 99 } => .Send(act(CodeAct { block: column.block, does: .Copy(pick.text(rows)) }))
+                // A
+                .Char { ch: 97 } => {
+                    let (from, to) = (sheet.place_at(rows, first, end, sheet.tops[first] - 1.0, 0.0), sheet.place_at(rows, first, end, sheet.tops[end], 0.0))
+                    if from is .Some(a) && to is .Some(b) { .Send(act(CodeAct { block: column.block, does: .Pick(CodePick { grain: .Letter, from: a, to: b, held: false, ..pick }) })) } else { .Pass }
+                }
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+/// Whether something to press is there.
+priv fn is_button(column: CodeColumn, rows: [CodeRow], sheet: Sheet, at: u64, x: f32) -> bool {
+    let strip = sheet.strips[at]
+    let shape = column.shape
+    if strip.fold is .None { return false }
+    let dots = shape.left + sheet.width(rows, at).to_f32() * shape.one
+    x >= shape.left - ARROW - 1.0 && x < shape.left - 2.0 || strip.closed && x >= dots && x < dots + 4.0 * shape.one
+}
+
+/// The color of a line that a change put in or took out.
+priv fn Edit.hue(edit: Edit) -> Option<Hue> { match edit { .Same => .None, .Added => .Some(.Green), .Removed => .Some(.Red) } }
+
+/// Everything behind the words that reaches from side to side, and the numbers.
+priv fn paint_ground<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, column: CodeColumn, rows: [CodeRow], sheet: Sheet, first: u64, end: u64, marks: CodeMarks) {
+    let shape = column.shape
+    let top = sheet.tops[first]
+    // Lines next to each other that look the same are one box, so that nothing shows between them.
+    let i = first
+    while i < end {
+        let edit = edit_of(rows, sheet.strips[i])
+        let kind = sheet.strips[i].kind
+        let from = i
+        // Each file and each gap stands alone.
+        if kind is .Gap { i += 1 } else { while i < end && sheet.strips[i].kind == kind && edit_of(rows, sheet.strips[i]) == edit { i += 1 } }
+        let (y, high) = (sheet.tops[from] - top, sheet.tops[i] - sheet.tops[from])
+        if kind is .Gap && rows[sheet.strips[from].row] is .File(_) {
+            if from > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: shape.width, h: HAIRLINE }, fill: on.line }) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: y + high - HAIRLINE, w: shape.width, h: HAIRLINE }, fill: on.line })
+        } else if kind is .Gap { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: shape.width, h: high }, fill: on.hover }) }
+        // The other side has lines here, and this one has none.
+        if kind is .Blank { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: shape.width, h: high }, fill: on.hover }) }
+        let .Some(hue) = edit.hue() else { continue }
+        let mark = look.tone(hue).mark
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: shape.width, h: high }, fill: look.tint(on, hue) })
+        // The numbers lie on a stronger one, which leads the eye down the side.
+        if shape.numbers > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: shape.numbers, h: high }, fill: ui.Color.over_srgb(on.fill, mark, 0.15) }) }
+        if hue is .Green { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: BAR, h: high }, fill: mark }) } else {
+            // Dashes, so that nobody has to tell red from green.
+            let at: f32 = 0.0
+            while at < high { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: y + at, w: BAR, h: 2.0 }, fill: mark }); at += 4.0 }
+        }
+    }
+    for (row, hue) in marks.hues {
+        for k in first..end { if sheet.strips[k].row == row && sheet.strips[k].kind is .Text {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: sheet.tops[k] - top, w: BAR, h: shape.line }, fill: look.tone(hue).mark })
+        } }
+    }
+    let mine: Option<(CodePlace, CodePlace)> = if look.hands.pick is .Some(pick) && pick.block == column.block && pick.side == column.side && pick.grain is .Line { Option.Some(pick.ends(rows)) } else { .None }
+    if mine is .Some((from, to)) { for k in first..end {
+        // Picked lines are picked from their numbers on.
+        let strip = sheet.strips[k]
+        if strip.kind is .Text && strip.row >= from.row && strip.row <= to.row { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: sheet.tops[k] - top, w: shape.width, h: shape.line }, fill: look.picked() }) }
+    } }
+    if shape.numbers == 0.0 { return }
+    for k in first..end {
+        let strip = sheet.strips[k]
+        if !strip.first || !(strip.kind is .Text) { continue }
+        let .Line(line) = rows[strip.row] else { continue }
+        let number = if line.edit is .Removed || column.side is .Before { line.old } else { line.new }
+        if number == 0 { continue }
+        let text = "${number}"
+        let ink = if mine is .Some((from, to)) && strip.row >= from.row && strip.row <= to.row { on.ink } else if line.edit.hue() is .Some(hue) { look.tone(hue).text } else { on.third }
+        letters_at(mut v, text, shape, shape.numbers - (text.len() + 1).to_f32() * shape.one, sheet.tops[k] - top, ink)
+    }
+}
+
+priv fn edit_of(rows: [CodeRow], strip: CodeStrip) -> Edit { if strip.kind is .Text && rows[strip.row] is .Line(line) { line.edit } else { .Same } }
+
+/// What is picked, over any fill.
+fn Look.picked(look: Look) -> ui.Color { look.tone(.Blue).mark.with_alpha(if look.dark { 0.15 } else { 0.28 }) }
+
+priv fn letters_at<Msg>(mut v: ui.View<Msg>, text: str, shape: CodeShape, x: f32, y: f32, ink: ui.Color) {
+    // More room than it needs, so that no letter goes missing.
+    let wide = (letters(text) + 2).to_f32() * shape.one
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w: wide, h: shape.line }, color: ink, font: shape.kind.font() })
+}
+
+/// The words, and what lies behind only some of them.
+priv fn paint_words<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, column: CodeColumn, rows: [CodeRow], sheet: Sheet, first: u64, end: u64, left: f32, mine: Option<CodePick>, marks: CodeMarks) {
+    let shape = column.shape
+    let top = sheet.tops[first]
+    let said = ""
+    let picked: Option<(CodePlace, CodePlace)> = if mine is .Some(pick) && !(pick.grain is .Line) { Option.Some(pick.ends(rows)) } else { .None }
+    for i in first..end {
+        let strip = sheet.strips[i]
+        if !(strip.kind is .Text) { continue }
+        let .Line(line) = rows[strip.row] else { continue }
+        let y = sheet.tops[i] - top
+        let start = left + strip.indent.to_f32() * shape.one
+        if line.changed.len() > 0 && line.edit.hue() is .Some(hue) {
+            let strong = ui.Color.over_srgb(look.tint(on, hue), look.tone(hue).mark, if look.dark { 0.24 } else { 0.2 })
+            for change in line.changed { behind(mut v, line.text, strip, change, shape, start, y, strong, .None) }
+        }
+        for h in 0..marks.hits.len() {
+            let hit = marks.hits[h]
+            if hit.row != strip.row { continue }
+            let mark = look.tone(.Yellow).mark
+            behind(mut v, line.text, strip, (hit.from, hit.to), shape, start, y, mark.with_alpha(if look.dark { if h == marks.hit { 0.1 } else { 0.06 } } else if h == marks.hit { 0.5 } else { 0.28 }), if h == marks.hit { .Some(mark) } else { .None })
+        }
+        if picked is .Some((from, to)) && strip.row >= from.row && strip.row <= to.row {
+            let (a, b) = (if strip.row == from.row { from.at } else { 0 }, if strip.row == to.row { to.at } else { line.text.len() })
+            // The room before the words is picked with them, and the end of a line shows that the next one is too.
+            let early = if strip.first && a < strip.from { (strip.from - a).to_f32() * shape.one } else { 0.0 }
+            let more = if strip.row < to.row && strip.to == line.text.len() { shape.one * 0.6 } else { 0.0 }
+            let (x, w) = extent(line.text, strip, (a, b), shape, start)
+            if w > 0.0 || more > 0.0 || early > 0.0 && b > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - early, y, w: w + early + more, h: shape.line }, fill: look.picked() }) }
+        }
+    }
+    for i in first..end {
+        let strip = sheet.strips[i]
+        if !(strip.kind is .Text) { continue }
+        let .Line(line) = rows[strip.row] else { continue }
+        let y = sheet.tops[i] - top
+        let start = left + strip.indent.to_f32() * shape.one
+        if strip.from < strip.to {
+            if line.bits.len() == 0 { words_at(mut v, line.text, strip, (strip.from, strip.to), shape, start, y, on.ink) }
+            for bit in line.bits {
+                let (from, to) = (std.num.max(bit.from, strip.from), std.num.min(bit.to, strip.to))
+                if from < to { words_at(mut v, line.text, strip, (from, to), shape, start, y, bit.shade.ink(look)) }
+            }
+        }
+        if said.len() > 0 { said.push("\n") }
+        said.push(line.text[strip.from..strip.to])
+    }
+    v.describe(0, said)
+}
+
+/// Where the part of a strip between two bytes is, and how wide.
+priv fn extent(text: str, strip: CodeStrip, part: (u64, u64), shape: CodeShape, start: f32) -> (f32, f32) {
+    let from = std.num.clamp(part.0, strip.from, strip.to)
+    let to = std.num.clamp(part.1, from, strip.to)
+    (start + letters(text[strip.from..from]).to_f32() * shape.one, letters(text[from..to]).to_f32() * shape.one)
+}
+
+priv fn behind<Msg>(mut v: ui.View<Msg>, text: str, strip: CodeStrip, part: (u64, u64), shape: CodeShape, start: f32, y: f32, fill: ui.Color, edge: Option<ui.Color>) {
+    let (x, w) = extent(text, strip, part, shape, start)
+    if w > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 1.0, y: y + 1.0, w: w + 2.0, h: shape.line - 2.0 }, fill, radius: 3.0, border_w: if edge is .Some(_) { HAIRLINE } else { 0.0 }, border_color: edge ?? ui.Color.clear() }) }
+}
+
+/// Words in one color. A letter that may come from another font has a place of its own, so that the ones after it stay where they belong.
+priv fn words_at<Msg>(mut v: ui.View<Msg>, text: str, strip: CodeStrip, part: (u64, u64), shape: CodeShape, start: f32, y: f32, ink: ui.Color) {
+    let x = start + letters(text[strip.from..part.0]).to_f32() * shape.one
+    let from = part.0
+    let at = part.0
+    while at < part.1 {
+        if text.byte(at) < 128 { at += 1; continue }
+        if from < at {
+            letters_at(mut v, text[from..at], shape, x, y, ink)
+            x += (at - from).to_f32() * shape.one
+        }
+        let next = at + std.text.decode_char(text, at).len
+        letters_at(mut v, text[at..next], shape, x, y, ink)
+        x += letters(text[at..next]).to_f32() * shape.one
+        at = next
+        from = next
+    }
+    if from < part.1 { letters_at(mut v, text[from..part.1], shape, x, y, ink) }
+}
+
+/// What can be pressed on a line: the arrow that folds it, the dots that stand for what is hidden, and what a gap says.
+priv fn strip_buttons<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, column: CodeColumn, rows: [CodeRow], folds: [Fold], sheet: Sheet, at: u64, y: f32, inside: bool, act: |move CodeAct| -> Msg) {
+    let strip = sheet.strips[at]
+    let shape = column.shape
+    if strip.kind is .Gap {
+        v.row_at("gap", at, ui.Box { h: .Fixed(y + GAP_ROW), align: .Center, gap: 8.0, pad: insets(if column.side is .After { CODE_X } else { shape.left }, y, CODE_X, 0.0) }) { v =>
+            match rows[strip.row] {
+                .Unchanged(count) => if !(column.side is .After) { words(mut v, "text", i18n.plural(look.locale, .UiDiffUnchangedLines, count), .Meta, on.third) }
+                .File(path) => if !(column.side is .After) {
+                    icon(mut v, "file", .File, on.third, 14.0)
+                    cut_words(mut v, "path", path, .Meta, on.second)
+                }
+                _ => ()
+            }
+        }
+        return
+    }
+    let .Some(fold) = strip.fold else { return }
+    let msg = act(CodeAct { block: column.block, does: .Turn(fold) })
+    let label = i18n.t(look.locale, if strip.closed { .UiCodeUnfold } else { .UiCodeFold })
+    let id = v.scope_id().child("fold").index(at)
+    // An arrow that only closes waits for the pointer, because someone reads now.
+    let shown = strip.closed || inside || look.phone || look.live.focus == id.child("turn").child("press")
+    v.row_at("fold", at, ui.Box { h: .Fixed(y + shape.line), pad: insets(shape.left - ARROW, y + 2.0, 0.0, 2.0) }) { v =>
+        press(mut v, look, "turn", label, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: 4.0 }, .Fixed(14.0), .Fixed(shape.line - 4.0), middle(), .Some(move msg)) { v, over =>
+            if shown { icon(mut v, "arrow", if strip.closed { .ChevronRight } else { .ChevronDown }, if over { on.ink } else { on.third }, 12.0) }
+        }
+    }
+    if !strip.closed { return }
+    let x = shape.left + (sheet.width(rows, at).to_f32() + 0.5) * shape.one
+    v.row_at("dots", at, ui.Box { h: .Fixed(y + shape.line), pad: insets(x, y, 0.0, 0.0), gap: shape.one * 0.5, align: .Center }) { v =>
+        press(mut v, look, "show", label, Press { fill: on.hover, hover: on.pressed, pressed: on.pressed, ring: on.ink, radius: 4.0 }, .Fixed(shape.one * 2.4), .Fixed(shape.line - 6.0), middle(), .Some(act(CodeAct { block: column.block, does: .Turn(fold) }))) { v, over =>
+            v.row("dots", ui.Box { gap: 2.0, ..ui.Box.hug() }) { v => for k in 0..3 { v.row_ix(k, ui.Box { w: .Fixed(2.0), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if over { on.ink } else { on.second }), radius: 1.0 }) }) { _ => () } } }
+        }
+        if fold < folds.len() && folds[fold].end.len() > 0 { words(mut v, "end", folds[fold].end, shape.kind, Shade.Quiet.ink(look)) }
+    }
+}

@@ -1,0 +1,210 @@
+/// What a build channel works on: its files, its app and the picture of that. bwf.chat knows them, and workers of their own ask,
+/// because an answer can take as long as a computer in the cloud needs to start.
+namespace desktop
+
+pub struct FileChange { path: str, added: u64 = 0, removed: u64 = 0, fresh: bool = false, gone: bool = false }
+
+/// What one answer changed. `id` is the message in which the first change was made.
+pub struct BuildTurn { id: str, files: Vec<FileChange>, undone_by: str = "" }
+
+@derive(Copy, Eq)
+pub enum AppHealth { Asleep, Off, Open, Broken }
+
+pub struct BuildState {
+    repository: str = ""
+    branch: str = ""
+    /// Where the work goes with a push.
+    base: str = ""
+    /// There are instructions for the bots in the files.
+    instructions: bool = false
+    root: str = ""
+    turns: Vec<BuildTurn> = []
+    /// The answers that `base` doesn't have yet.
+    waiting: Vec<str> = []
+    /// What changed there without an answer.
+    other: Vec<FileChange> = []
+    app: AppHealth = .Asleep
+    error: str = ""
+}
+
+pub struct FilePatch { file: FileChange, patch: str }
+
+/// What can be asked about a channel.
+pub enum BuildWish {
+    /// With `wake`, the computer in the cloud and the app start if they sleep.
+    State { wake: bool }
+    /// The lines that an answer changed, or "other".
+    Lines(str)
+    Undo(str)
+    Restore(str)
+    Push { message: str }
+    /// What the instructions for the bots say.
+    ReadInstructions
+    WriteInstructions(str)
+    /// Whether the space is connected to GitHub.
+    GitHub
+}
+
+/// `at` is where the channel's work is on bwf.chat, and `space` where the space is.
+pub struct BuildAsk { session: str, at: str, space: str, token: str, wish: BuildWish }
+
+pub enum BuildNews {
+    State(BuildState)
+    Lines { id: str, files: Vec<FilePatch> }
+    Instructions(str)
+    GitHub(bool)
+    Done(BuildWish)
+    /// `reason` is empty when nothing came back that says one.
+    Refused { wish: BuildWish, reason: str }
+    Picture(AppPicture)
+}
+
+pub struct BuildHeard { session: str, news: BuildNews }
+
+/// How the app looks now, for the size that was asked for.
+pub struct AppPicture { pixels: Vec<u8>, width: u64, height: u64, seq: u64, path: str, error: str }
+
+/// The app is watched in this size. `phone` and `dark` are how it is told to look.
+@derive(Eq)
+pub struct AppView { session: str, at: str, token: str, width: u64, height: u64, phone: bool, dark: bool }
+
+/// Something that a person does with the app, as JSON.
+pub struct AppDeed { at: str, token: str, body: str, dy: f32 = 0.0, dx: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0 }
+
+fn change_in(json: std.json.Value) -> FileChange {
+    let status = text_at(json, ["status"])
+    FileChange { path: text_at(json, ["file"]), added: number_at(json, "additions"), removed: number_at(json, "deletions"), fresh: status == "added", gone: status == "deleted" }
+}
+
+fn state_in(json: std.json.Value) -> BuildState {
+    BuildState {
+        repository: text_at(json, ["repository"])
+        branch: text_at(json, ["branch"])
+        base: text_at(json, ["base"])
+        instructions: if json.get_view("instructions") is .Some(is) { is.as_bool() ?? false } else { false }
+        root: text_at(json, ["root"])
+        turns: [BuildTurn { id: text_at(x, ["id"]), files: [change_in(file) for file in list_at(x, ["files"])], undone_by: text_at(x, ["undoneBy"]) } for x in list_at(json, ["turns"])]
+        waiting: [x.as_str() ?? "" for x in list_at(json, ["waiting"])]
+        other: [change_in(file) for file in list_at(json, ["other"])]
+        app: match text_at(json, ["app", "state"]) { "open" => .Open, "broken" => .Broken, "off" => .Off, _ => .Asleep }
+        error: text_at(json, ["app", "error"])
+    }
+}
+
+/// The bodies are `{…}`, which is what makes a request a POST.
+priv fn build_answer(ask: BuildAsk) -> Answer needs { std.sys.Process } {
+    let (path, body): (str, str) = match ask.wish {
+        .State { wake } => (if wake { "?wake=1" } else { "" }, "")
+        .Lines(id) => ("/changes?id=${escaped(id)}", "")
+        .Undo(id) => ("/undo", "{\"id\":${std.json.encode(id)}}")
+        .Restore(id) => ("/restore", "{\"id\":${std.json.encode(id)}}")
+        .Push { message } => ("/push", "{\"message\":${std.json.encode(message)}}")
+        .ReadInstructions => ("/file?path=AGENTS.md", "")
+        .WriteInstructions(text) => ("/instructions", "{\"text\":${std.json.encode(text)}}")
+        .GitHub => return authorized(HttpCall { url: "${ask.space}/github", token: ask.token.clone() })
+    }
+    authorized(HttpCall { url: "${ask.at}${path}", token: ask.token.clone(), body })
+}
+
+priv fn news_of(ask: BuildAsk) -> BuildNews needs { std.sys.Process, std.sys.Fs } {
+    if ask.at.starts_with("local:") { return local_build_news(ask) }
+    let answer = build_answer(ask)
+    // No file is the same as one with nothing in it.
+    if ask.wish is .ReadInstructions && answer.status == 404 { return .Instructions("") }
+    let json = parsed(answer.body) ?? .Null
+    if answer.status < 200 || answer.status >= 300 { return .Refused { wish: ask.wish.clone(), reason: text_at(json, ["reason"]) } }
+    match ask.wish {
+        .State { .. } => .State(state_in(json))
+        .Lines(id) => .Lines { id: id.clone(), files: [FilePatch { file: change_in(x), patch: text_at(x, ["patch"]) } for x in list_at(json, ["data"])] }
+        .ReadInstructions => .Instructions(answer.body)
+        .GitHub => .GitHub(list_at(json, ["installations"]).len() > 0)
+        _ => .Done(ask.wish.clone())
+    }
+}
+
+pub fn build_worker(asks: std.sync.Channel<BuildAsk>, news: std.sync.Channel<BuildHeard>) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let ask = asks.recv() ?? return
+        let _ = news.send(BuildHeard { session: ask.session.clone(), news: news_of(ask) })
+    }
+}
+
+/// Between two looks at whether the picture is there, and after a request that failed.
+priv const PICTURE_LOOK: i64 = 15
+priv const PICTURE_AGAIN: i64 = 1500
+
+/// Asks for pictures of the app as long as someone watches it. bwf.chat answers when there is a new one, or after a while without.
+pub fn app_eyes(home: str, views: std.sync.Channel<Option<AppView>>, news: std.sync.Channel<BuildHeard>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let dir = media_cache_dir(home)
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let (picture, head) = ("${dir}/app-now.jpg", "${dir}/app-now.txt")
+    let watched: Option<AppView> = .None
+    let seq = 0u64
+    while !std.tasks.scope_cancelled() {
+        if watched is .None {
+            watched = views.recv() ?? return
+            seq = 0
+        }
+        while views.try_recv() is .Ok(next) {
+            if next != watched { seq = 0 }
+            watched = next
+        }
+        let .Some(view) = watched.clone() else { continue }
+        let url = "${view.at}/screen?width=${view.width}&height=${view.height}&after=${seq}${if view.phone { "&phone=1" } else { "" }}${if view.dark { "&dark=1" } else { "" }}"
+        let child = begin_download(DownloadCall { url, token: view.token.clone(), out_path: picture.clone(), head_path: head.clone() }) ?? {
+            std.tasks.sleep(std.time.millis(PICTURE_AGAIN)) ?? return
+            continue
+        }
+        let dropped = false
+        loop {
+            if (child.try_wait() ?? .None) is .Some(_) { break }
+            if views.try_recv() is .Ok(next) && next != watched {
+                watched = next
+                seq = 0
+                dropped = true
+                break
+            }
+            std.tasks.sleep(std.time.millis(PICTURE_LOOK)) ?? {
+                (move child).abort()
+                return
+            }
+        }
+        if dropped {
+            (move child).abort()
+            continue
+        }
+        let _ = (move child).close() ?? continue
+        let answer = answer_in(std.sys.Fs.read_text(head) ?? "") ?? Answer { status: 0, headers: [], body: "" }
+        if answer.status != 200 {
+            std.tasks.sleep(std.time.millis(PICTURE_AGAIN)) ?? return
+            continue
+        }
+        if !header(answer, "content-type").starts_with("image/") { continue }
+        let bytes = std.sys.Fs.read(picture) ?? continue
+        let decoded = image.decode(bytes.view_of(), image.Caps {}) ?? continue
+        seq = std.text.parse_u64(header(answer, "x-screen-seq")) ?? 0
+        let _ = news.send(BuildHeard { session: view.session.clone(), news: .Picture(AppPicture { width: decoded.w.to_u64(), height: decoded.h.to_u64(), pixels: move decoded.pixels, seq, path: header(answer, "x-screen-path"), error: header(answer, "x-screen-error") }) })
+    }
+}
+
+/// Does in the app what the person did in its picture, one after the other. A wheel turns faster than answers come, so its turns are added up.
+pub fn app_hands(deeds: std.sync.Channel<AppDeed>) needs { std.sys.Process } {
+    let left: Vec<AppDeed> = []
+    loop {
+        if left.len() == 0 { left.push(deeds.recv() ?? return) }
+        while deeds.try_recv() is .Ok(next) { left.push(move next) }
+        let batch = std.mem.take(mut left)
+        let i: u64 = 0
+        while i < batch.len() {
+            let deed = batch[i].clone()
+            i += 1
+            while deed.body.len() == 0 && i < batch.len() && batch[i].body.len() == 0 {
+                deed.dx += batch[i].dx
+                deed.dy += batch[i].dy
+                i += 1
+            }
+            let body = if deed.body.len() > 0 { deed.body.clone() } else { "{\"type\":\"scroll\",\"x\":${deed.x},\"y\":${deed.y},\"dx\":${deed.dx},\"dy\":${deed.dy}}" }
+            let _ = authorized(HttpCall { url: "${deed.at}/act", token: deed.token.clone(), body })
+        }
+    }
+}

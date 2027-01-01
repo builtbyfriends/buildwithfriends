@@ -1,0 +1,132 @@
+namespace glorb.sim
+
+pub fn Score.listen(mut s: Score, t: f64, a: f64, lean: f64, voice: Option<[f64; 7]>) {
+    let level = voice ?? [0.0; 7]
+    let live = voice is .Some(_)
+    if live {
+        for k in 0..6 {
+            let side = (k.to_f64() - 2.5) * 0.4
+            let near = level[if k == 0 { 1 } else { k }] + level[if k > 4 { 6 } else { k + 2 }]
+            let pressure = 0.36 * level[0] + 0.56 * level[k + 1] + 0.04 * near
+            s.undertow[k] = single(s.undertow[k] + (s.current[k] - s.undertow[k]) * (0.225 + 0.054 * side * lean))
+            s.current[k] = single(s.current[k] + (pressure - s.current[k]) * (0.605 + 0.29 * side * lean))
+        }
+    } else {
+        s.current = [0.0; 6]
+        s.undertow = [0.0; 6]
+    }
+    let u = (a + 0.23 * sin(0.68 * a) + 0.12 * sin(1.07 * a)) % 8.8
+    let attend = if live {
+        level[0]
+    } else {
+        hold(u, 0.04, 0.68, 2.55, 3.46) + 0.75 * hold(u, 3.82, 4.71, 6.97, 8.37)
+    }
+    let gather = if live {
+        max(0.0, s.current[2] - s.undertow[2])
+    } else {
+        pulse(u, 0.7, 0.52) + 0.72 * pulse(u, 4.85, 0.75)
+    }
+    let dip = pulse(u, 2.91, 0.23) + 0.61 * pulse(u, 7.31, 0.276)
+    let ease_up = pulse(u, 3.32, 0.31) + 0.45 * pulse(u, 7.84, 0.32)
+    let settle = pulse(u, 3.12, 0.29) + 0.58 * pulse(u, 7.59, 0.34)
+    let blink = pulse(u, 2.87, 0.074) + 0.94 * pulse(u, 6.41, 0.071)
+    let roll = sin(1.12 * t + 0.6 * sin(0.43 * t))
+    let drift = sin(0.81 * t - 1.46)
+    let breath = sin(1.86 * t + 0.39 * roll)
+    let tilt = (0.046 + 0.044 * attend - 0.037 * dip) * lean - 0.03 * roll
+    let hx = (0.081 + 0.014 * attend) * lean + 0.005 * drift
+    let hy = 0.023 * breath - 0.044 * dip + 0.021 * ease_up
+    let open = ramp(a, 0.095, 0.62)
+    let spread = 0.5 + 0.5 * open
+    // Speech comes in uneven phrases. A pressure front enters on the
+    // speaker's side, then each trough responds a fraction of a beat later.
+    let push = 6.84 * t + 1.24 * sin(2.33 * t) + 0.57 * cos(3.46 * t)
+    let energy = 0.345 + 0.5 * attend + 0.16 * gather + 0.094 * sin(3.14 * t + 0.3 * roll)
+    let receiver = lean * (1.42 - 0.42 * lean * lean)
+    let right = 0.5 + 0.5 * receiver
+    let left = 1.0 - right
+    let wind = 0.022 * sin(t * 2.83) + 0.015 * receiver
+    // The shallow waist carries all six peaks, including both eyes.
+    s.lens(0, hx, hy, 0.314, 0.181, 0.227, tilt * 0.39, 0.045)
+    s.lens(1, hx * 0.31, hy, 0.728 * spread, 0.104 + 0.013 * settle, 0.121, 0.032 * breath, 0.021)
+    for k in 0..6 {
+        let i = k.to_f64() - 2.5
+        let side = i * 0.4
+        let dist = side * side
+        let p = push + 0.48 * sin(1.24 * t + i * 1.37)
+        let phase = 1.84 * i
+        let peak = if live {
+            s.current[k]
+        } else {
+            right * sq(0.5 + 0.5 * sin(p + phase)) + left * sq(0.5 + 0.5 * sin(p - phase))
+        }
+        let wake = if live {
+            s.undertow[k]
+        } else {
+            right * sq(0.5 + 0.5 * sin(p + phase - 0.69)) + left * sq(0.5 + 0.5 * sin(p - phase - 0.69))
+        }
+        let wave = sin(2.75 * t + i * 1.12 + 0.38 * breath)
+        let x = hx * (0.398 - 0.18 * dist) + spread * (0.278 * i + 0.008 * wave)
+        let y = hy + 0.018 * sin(3.27 * t + i * 0.79) + 0.018 * side * lean
+        // A live silence is a shallow, breathing pool. Replace the entire
+        // demo pulse with measured energy, keeping the two surfaces coupled.
+        let strength = if live {
+            0.25 + 0.26 * (1.0 - dist)
+        } else {
+            (0.135 + 0.19 * (1.0 - dist)) * energy
+        }
+        let root = if live {
+            0.131 + 0.115 * (1.0 - dist) + 0.013 * wave
+        } else {
+            0.179 +
+                0.222 * (1.0 - dist) +
+                0.023 * cos(i * PI / 2.0) +
+                0.032 * wave -
+                0.065 * settle * (1.0 - dist)
+        }
+        // As a syllable lands, bend the tips and let the leading edge
+        // borrow height from the far side, then pour the excess back.
+        let surge = if live { peak - wake } else { 0.0 }
+        let swell = if live { 0.052 * wave * peak + 0.068 * surge * side * lean } else { 0.0 }
+        let height = root + (peak + wake) * 0.5 * strength + swell
+        let r = 0.087 + 0.007 * (1.0 - dist) - 0.007 * (peak + wake - 1.0)
+        let curve = wind + 0.026 * wave - 0.11 * surge * lean
+        let shift = y + (peak - wake) * 0.5 * strength
+        let h = open * height + (1.0 - open) * 0.176
+        let outer = k == 0 || k == 5
+        s.lens(k + 2, x, shift, r, if outer { h } else { h - 0.031 * open }, r * 1.52, curve, 0.012)
+        if outer {
+            continue
+        }
+        // Rounded crests trail the flow and fatten before they turn back.
+        for j in 0..2 {
+            let pol = j.to_f64() * 2.0 - 1.0
+            let cap = 0.092 + 0.006 * wave + 0.009 * sin(p + phase * receiver - 0.94 + pol * 0.32)
+            let sy = pol * (h - cap * 1.23)
+            s.lens(
+                WAVE_TIPS[(k - 1) * 2 + j],
+                x + sy * curve + 0.009 * sin(p + pol * 0.41),
+                shift + sy,
+                cap,
+                cap * 1.35,
+                cap * 1.37,
+                curve,
+                0.012,
+            )
+        }
+    }
+    let glance = hold(u, 0.04, 0.29, 2.58, 3.32) + 0.64 * hold(u, 4.08, 4.31, 6.77, 7.6)
+    s.lids(-0.081 * attend, 0.039 * lean * attend, 0.23 * dip, 0.22 * settle)
+    s.look_at(
+        hx + 0.025 * lean,
+        hy + 0.022 + 0.015 * attend - 0.019 * dip,
+        -tilt + 0.031 * roll - 0.054 * lean * dip,
+        (1.035 + 0.084 * gather + 0.026 * attend) * (1.0 - 0.986 * blink),
+        0.107 * settle,
+        -0.034 * attend,
+        lean * (0.16 + 0.265 * glance),
+        0.077 + 0.111 * attend - 0.263 * dip,
+        0.165 * settle + 0.09 * gather,
+        0.174 * gather,
+    )
+}

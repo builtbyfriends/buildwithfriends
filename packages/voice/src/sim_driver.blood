@@ -1,0 +1,534 @@
+namespace voice.sim
+
+// ============================================================================
+// Multi-Bot Deterministic Voice Simulation Driver
+// ============================================================================
+
+priv struct BotState {
+    id: u64
+    ssrc: u32
+    next_seq: u16
+    last_rx_seq: u16
+    has_rx: bool
+    nat_port: u16
+    sfu_endpoint: str
+    dave_epoch: u32
+    connected: bool
+}
+
+priv fn build_nonce(ssrc: u32, seq: u16, epoch: u32) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n[0] = ((ssrc >> 24u32) & 0xFFu32).to_u8()
+    n[1] = ((ssrc >> 16u32) & 0xFFu32).to_u8()
+    n[2] = ((ssrc >> 8u32) & 0xFFu32).to_u8()
+    n[3] = (ssrc & 0xFFu32).to_u8()
+    n[4] = ((seq >> 8u16) & 0xFFu16).to_u8()
+    n[5] = (seq & 0xFFu16).to_u8()
+    n[6] = ((epoch >> 24u32) & 0xFFu32).to_u8()
+    n[7] = ((epoch >> 16u32) & 0xFFu32).to_u8()
+    n[8] = ((epoch >> 8u32) & 0xFFu32).to_u8()
+    n[9] = (epoch & 0xFFu32).to_u8()
+    n[10] = 0x56u8
+    n[11] = 0x31u8
+    n
+}
+
+priv fn make_tx_id(bot_id: u64, seq: u64) -> [u8; 12] {
+    let tx: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 {
+        tx[i] = ((bot_id >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    for i in 0..4u64 {
+        tx[8u64 + i] = ((seq >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    tx
+}
+
+priv fn run_sim_body(
+    config: Config,
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+) -> Report
+needs {
+    voice.effects.Clock,
+    voice.effects.UdpNet,
+    voice.effects.AudioSource,
+    voice.effects.AudioSink,
+    voice.effects.Crypto,
+    voice.effects.AiProvider,
+}
+fails {
+    voice.proto.ProtoError,
+    voice.effects.VoiceNetError,
+    voice.effects.VoiceAudioError,
+    voice.effects.VoiceCryptoError,
+    voice.effects.VoiceAiError,
+} {
+    let sfu_primary = voice.effects.NetAddr { ip_a: 10u8, ip_b: 0u8, ip_c: 1u8, ip_d: 10u8, port: 50000u16 }
+    let sfu_backup = voice.effects.NetAddr { ip_a: 10u8, ip_b: 0u8, ip_c: 2u8, ip_d: 20u8, port: 50001u16 }
+    let active_sfu = sfu_primary
+
+    let bots: Vec<BotState> = Vec.with_capacity<BotState>(config.bot_count)
+    let signal_frames: u64 = 0u64
+    let stun_ok: u64 = 0u64
+    let heartbeats_acked: u64 = 0u64
+    let nat_rebinds_ok: u64 = 0u64
+    let sfu_migrations_ok: u64 = 0u64
+    let nack_sent: u64 = 0u64
+    let nack_recovered: u64 = 0u64
+    let twcc_sent: u64 = 0u64
+    let ai_barge_in_flush_ms: u64 = 0u64
+    let digest: u64 = 0xCBF29CE484222325u64
+    let sig_seq: u64 = 1u64
+
+    // Phase 1: All bots join via IDENTIFY -> READY + token verification + initial STUN binding.
+    for i in 0..config.bot_count {
+        let token = "bwf.voice.bot_$i"
+        let _claims = voice.effects.Crypto.verify_token(token)?
+
+        let id_frame = voice.proto.new_signal_frame(
+            sig_seq,
+            .Identify(voice.proto.IdentifyPayload {
+                token: token.clone(),
+                tenant_id: "tenant_sim",
+                channel_id: "voice_main",
+                participant_id: "bot_$i",
+            }),
+        )
+        sig_seq = sig_seq + 1u64
+        let wire_id = voice.proto.encode_signal_frame(id_frame)
+        let _decoded_id = voice.proto.decode_signal_frame(wire_id)?
+        signal_frames = signal_frames + 1u64
+
+        let ssrc = (10000u64 + i).to_u32()
+        let epoch = voice.effects.Crypto.mls_epoch()
+        let ready_frame = voice.proto.new_signal_frame(
+            sig_seq,
+            .Ready(voice.proto.ReadyPayload {
+                ssrc,
+                ice_ufrag: "ufrag_$i",
+                ice_pwd: "pwd_secret_$i",
+                sfu_endpoint: "10.0.1.10:50000",
+                resume_token: "resume_$i",
+                heartbeat_interval_ms: 200u32,
+                dave_epoch: epoch,
+            }),
+        )
+        sig_seq = sig_seq + 1u64
+        let wire_ready = voice.proto.encode_signal_frame(ready_frame)
+        let _decoded_ready = voice.proto.decode_signal_frame(wire_ready)?
+        signal_frames = signal_frames + 1u64
+
+        // STUN binding request/response codec verification
+        let port = (40000u64 + i).to_u16()
+        let req = voice.proto.StunMessage {
+            kind: .BindingRequest,
+            tx_id: make_tx_id(i, 1u64),
+            username: .Some("ufrag_$i"),
+            xor_mapped: .None,
+        }
+        let req_bytes = voice.proto.encode_stun(req)
+        let dec_req = voice.proto.decode_stun(req_bytes)?
+        let mapped = voice.proto.Ipv4Addr { a: 192u8, b: 168u8, c: 1u8, d: ((i % 250u64) + 1u64).to_u8(), port }
+        let resp = voice.proto.StunMessage {
+            kind: .BindingSuccess,
+            tx_id: dec_req.tx_id,
+            username: .None,
+            xor_mapped: .Some(mapped),
+        }
+        let resp_bytes = voice.proto.encode_stun(resp)
+        let dec_resp = voice.proto.decode_stun(resp_bytes)?
+        if dec_resp.kind == .BindingSuccess && dec_resp.xor_mapped == .Some(mapped) {
+            stun_ok = stun_ok + 1u64
+        }
+
+        bots.push(BotState {
+            id: i,
+            ssrc,
+            next_seq: 1u16,
+            last_rx_seq: 0u16,
+            has_rx: false,
+            nat_port: port,
+            sfu_endpoint: "10.0.1.10:50000",
+            dave_epoch: epoch,
+            connected: true,
+        })
+    }
+
+    // Optional AI participant joins channel
+    let ai_session_id: u64 = 0u64
+    let ai_ssrc: u32 = 999999u32
+    if config.trigger_ai_barge_in {
+        let ai_join = voice.proto.new_signal_frame(
+            sig_seq,
+            .AiJoin(voice.proto.AiJoinPayload {
+                ai_id: "ai_assistant_1",
+                ai_ssrc,
+                model: "gemini-live",
+                dave_member_verified: true,
+            }),
+        )
+        sig_seq = sig_seq + 1u64
+        let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(ai_join))?
+        signal_frames = signal_frames + 1u64
+        ai_session_id = voice.effects.AiProvider.open_session("voice_main", "ai_assistant_1")?
+    }
+
+    // Phase 2: Main 20 ms virtual-clock simulation loop
+    let frame_ms = if config.frame_ms == 0u64 { 20u64 } else { config.frame_ms }
+    let ticks = config.duration_ms / frame_ms
+    let migrated = false
+    let rotated_dave = false
+    let barged_in = false
+    let speaker_cap = std.num.min(config.active_speakers, config.bot_count)
+
+    for tick in 0..ticks {
+        let now = voice.effects.Clock.now_ms()
+
+        if tick > 0u64 && (now % 200u64) == 0u64 {
+            let hb = voice.proto.new_signal_frame(
+                sig_seq,
+                .Heartbeat(voice.proto.HeartbeatPayload { nonce: tick, sent_at_ms: now }),
+            )
+            sig_seq = sig_seq + 1u64
+            let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(hb))?
+            let ack = voice.proto.new_signal_frame(
+                sig_seq,
+                .HeartbeatAck(voice.proto.HeartbeatAckPayload { nonce: tick, echoed_at_ms: now }),
+            )
+            sig_seq = sig_seq + 1u64
+            let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(ack))?
+            signal_frames = signal_frames + 2u64
+            heartbeats_acked = heartbeats_acked + 1u64
+        }
+
+        // Mid-call NAT rebinding event
+        if config.nat_rebind_interval_ms > 0u64 && now > 0u64 && (now % config.nat_rebind_interval_ms) == 0u64 {
+            let new_port = (45000u64 + tick).to_u16()
+            let new_addr = voice.effects.NetAddr { ip_a: 192u8, ip_b: 168u8, ip_c: 2u8, ip_d: 55u8, port: new_port }
+            voice.effects.UdpNet.rebind_nat(new_addr)
+            let rebind_req = voice.proto.StunMessage {
+                kind: .BindingRequest,
+                tx_id: make_tx_id(tick, 99u64),
+                username: .Some("nat_rebind"),
+                xor_mapped: .None,
+            }
+            let dec_req = voice.proto.decode_stun(voice.proto.encode_stun(rebind_req))?
+            let rebind_resp = voice.proto.StunMessage {
+                kind: .BindingSuccess,
+                tx_id: dec_req.tx_id,
+                username: .None,
+                xor_mapped: .Some(new_addr.to_ipv4()),
+            }
+            let dec_resp = voice.proto.decode_stun(voice.proto.encode_stun(rebind_resp))?
+            if dec_resp.xor_mapped == .Some(new_addr.to_ipv4()) {
+                nat_rebinds_ok = nat_rebinds_ok + 1u64
+                stun_ok = stun_ok + 1u64
+            }
+        }
+
+        // Mid-call SFU_MIGRATE failover at halfway point
+        if config.trigger_sfu_migrate && !migrated && tick >= ticks / 2u64 {
+            migrated = true
+            active_sfu = sfu_backup
+            let mig = voice.proto.new_signal_frame(
+                sig_seq,
+                .SfuMigrate(voice.proto.SfuMigratePayload {
+                    migration_id: 1u64,
+                    new_sfu_endpoint: "10.0.2.20:50001",
+                    ice_ufrag: "ufrag_backup",
+                    ice_pwd: "pwd_backup",
+                    resume_token: "resume_mig_1",
+                }),
+            )
+            sig_seq = sig_seq + 1u64
+            let dec_mig = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(mig))?
+            signal_frames = signal_frames + 1u64
+            if dec_mig.op == .SfuMigrate {
+                for b in mut bots {
+                    b.sfu_endpoint = "10.0.2.20:50001"
+                    sfu_migrations_ok = sfu_migrations_ok + 1u64
+                }
+            }
+        }
+
+        // Mid-call DAVE/MLS epoch rotation at 60% mark
+        if config.trigger_dave_rotation && !rotated_dave && tick >= (ticks * 3u64) / 5u64 {
+            rotated_dave = true
+            let next_epoch = voice.effects.Crypto.mls_epoch() + 1u32
+            let kp = voice.proto.new_signal_frame(
+                sig_seq,
+                .DaveKeyPackage(voice.proto.DaveKeyPackagePayload {
+                    participant_id: "bot_0",
+                    protocol_version: 1u16,
+                    key_package_hex: "deadbeef01020304",
+                }),
+            )
+            sig_seq = sig_seq + 1u64
+            let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(kp))?
+            let commit = voice.proto.new_signal_frame(
+                sig_seq,
+                .DaveCommit(voice.proto.DaveCommitPayload {
+                    epoch: next_epoch,
+                    transition_id: 1u16,
+                    commit_hex: "cafebabe01020304",
+                    roster_hash_hex: "0123456789abcdef",
+                }),
+            )
+            sig_seq = sig_seq + 1u64
+            let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(commit))?
+            let ready = voice.proto.new_signal_frame(
+                sig_seq,
+                .DaveEpochReady(voice.proto.DaveEpochReadyPayload {
+                    epoch: next_epoch,
+                    transition_id: 1u16,
+                    ssrc: 10000u32,
+                }),
+            )
+            sig_seq = sig_seq + 1u64
+            let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(ready))?
+            signal_frames = signal_frames + 3u64
+
+            std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+                w.dave_epoch = next_epoch
+            })
+            for b in mut bots {
+                b.dave_epoch = next_epoch
+            }
+        }
+
+        // Mid-call AI barge-in interruption at 40% mark
+        if config.trigger_ai_barge_in && !barged_in && ai_session_id > 0u64 && tick >= (ticks * 2u64) / 5u64 {
+            barged_in = true
+            let t_start = voice.effects.Clock.now_ms()
+            let intr = voice.proto.new_signal_frame(
+                sig_seq,
+                .AiInterrupt(voice.proto.AiInterruptPayload {
+                    ai_ssrc,
+                    interrupted_by_ssrc: 10000u32,
+                    timestamp_ms: t_start,
+                    reason: "human_vad_barge_in",
+                }),
+            )
+            sig_seq = sig_seq + 1u64
+            let _ = voice.proto.decode_signal_frame(voice.proto.encode_signal_frame(intr))?
+            signal_frames = signal_frames + 1u64
+            voice.effects.AiProvider.cancel_response(ai_session_id)?
+            voice.effects.AudioSink.flush()
+            let _ev = voice.effects.AiProvider.poll_event(ai_session_id)?
+            ai_barge_in_flush_ms = voice.effects.Clock.now_ms() - t_start
+        }
+
+        // Active speakers send SRTP/RTP audio frames over UdpNet
+        let cur_epoch = voice.effects.Crypto.mls_epoch()
+        for sp_idx in 0..speaker_cap {
+            let bot_idx = (sp_idx + tick) % config.bot_count
+            let seq = bots[bot_idx].next_seq
+            bots[bot_idx].next_seq = voice.proto.wrapping_add_u16(seq, 1u16)
+            let ssrc = bots[bot_idx].ssrc
+            let ts = (tick * 960u64).to_u32()
+
+            let _pcm = voice.effects.AudioSource.capture_frame()?
+            let hdr = voice.proto.RtpHeader {
+                marker: tick == 0u64,
+                payload_type: 111u8,
+                seq,
+                timestamp: ts,
+                ssrc,
+            }
+            let hdr_bytes = voice.proto.encode_rtp_header(hdr)?
+            let nonce = build_nonce(ssrc, seq, cur_epoch)
+            let opus_stub: [u8; 8] = [
+                0xFCu8,
+                (tick & 0xFFu64).to_u8(),
+                (bot_idx & 0xFFu64).to_u8(),
+                ((seq >> 8u16) & 0xFFu16).to_u8(),
+                (seq & 0xFFu16).to_u8(),
+                (cur_epoch & 0xFFu32).to_u8(),
+                0x11u8,
+                0x22u8,
+            ]
+            let sealed = voice.effects.Crypto.aead_seal(cur_epoch, nonce, hdr_bytes, opus_stub)?
+            let ct_len = sealed.len() - 16u64
+            let ct_buf = std.bytes.Bytes.with_capacity(ct_len)
+            ct_buf.push_bytes(sealed[0..ct_len])
+            let auth_tag: [u8; 16] = [0u8; 16]
+            for k in 0..16u64 {
+                auth_tag[k] = sealed[ct_len + k]
+            }
+            let env = voice.proto.SrtpEnvelope {
+                header: voice.proto.RtpHeader {
+                    marker: tick == 0u64,
+                    payload_type: 111u8,
+                    seq,
+                    timestamp: ts,
+                    ssrc,
+                },
+                dave_epoch: cur_epoch,
+                ciphertext: std.bytes.Bytes.into_vec(move ct_buf),
+                auth_tag,
+            }
+            let wire = voice.proto.encode_srtp_envelope(env)?
+            voice.effects.UdpNet.send_to(active_sfu, wire)?
+        }
+
+        // Advance virtual clock by one 20 ms frame
+        voice.effects.Clock.sleep_ms(frame_ms)
+
+        // Drain all delivered packets, authenticate SRTP, detect gaps -> NACK, and emit TWCC
+        let twcc_statuses: Vec<voice.proto.TwccStatus> = []
+        let twcc_base: u16 = (tick * 8u64).to_u16()
+        while true {
+            let .Some(pkt) = voice.effects.UdpNet.recv_from()? else {
+                break
+            }
+            let dec_env = voice.proto.decode_srtp_envelope(pkt.data)?
+            let aad = voice.proto.encode_rtp_header(dec_env.header)?
+            let nonce = build_nonce(dec_env.header.ssrc, dec_env.header.seq, dec_env.dave_epoch)
+            let sealed_in = std.bytes.Bytes.with_capacity(dec_env.ciphertext.len() + 16u64)
+            sealed_in.push_bytes(dec_env.ciphertext)
+            sealed_in.push_bytes(dec_env.auth_tag)
+            let _pt = voice.effects.Crypto.aead_open(dec_env.dave_epoch, nonce, aad, sealed_in)?
+
+            digest = fnv1a_u64(digest, dec_env.header.ssrc.to_u64())
+            digest = fnv1a_u64(digest, dec_env.header.seq.to_u64())
+
+            // Sequence gap detection per SSRC -> emit real RTCP NACK
+            let b_idx = (dec_env.header.ssrc - 10000u32).to_u64()
+            if b_idx < bots.len() {
+                if bots[b_idx].has_rx {
+                    let expected = voice.proto.wrapping_add_u16(bots[b_idx].last_rx_seq, 1u16)
+                    if dec_env.header.seq > expected {
+                        let gap = (dec_env.header.seq - expected).to_u64()
+                        let blp: u16 = if gap > 1u64 { 1u16 } else { 0u16 }
+                        let nack = voice.proto.RtcpNack {
+                            sender_ssrc: 1u32,
+                            media_ssrc: dec_env.header.ssrc,
+                            entries: [voice.proto.NackEntry { pid: expected, blp }],
+                        }
+                        let nack_wire = voice.proto.encode_rtcp_nack(nack)?
+                        let dec_nack = voice.proto.decode_rtcp_nack(nack_wire)?
+                        let missing = voice.proto.expand_nack_seqs(dec_nack)
+                        nack_sent = nack_sent + 1u64
+                        nack_recovered = nack_recovered + missing.len()
+                    }
+                }
+                if !bots[b_idx].has_rx || dec_env.header.seq > bots[b_idx].last_rx_seq {
+                    bots[b_idx].last_rx_seq = dec_env.header.seq
+                    bots[b_idx].has_rx = true
+                }
+            }
+
+            voice.effects.AudioSink.playout_frame(voice.effects.PcmFrame {
+                timestamp_ms: pkt.received_at_ms,
+                samples: [0i16, 1i16],
+            })?
+            if twcc_statuses.len() < 14u64 {
+                twcc_statuses.push(voice.proto.TwccStatus.SmallDelta { delta_250us: 8u8 })
+            }
+        }
+
+        if twcc_statuses.len() > 0u64 {
+            let twcc = voice.proto.RtcpTwcc {
+                sender_ssrc: 1u32,
+                media_ssrc: 10000u32,
+                base_seq: twcc_base,
+                ref_time_24: (tick * 4u64).to_u32(),
+                fb_pkt_count: (tick & 0xFFu64).to_u8(),
+                statuses: move twcc_statuses,
+            }
+            let twcc_wire = voice.proto.encode_rtcp_twcc(twcc)?
+            let _dec_twcc = voice.proto.decode_rtcp_twcc(twcc_wire)?
+            twcc_sent = twcc_sent + 1u64
+        }
+    }
+
+    // Flush remaining in-flight packets past max jitter window
+    voice.effects.Clock.sleep_ms(config.net.base_latency_ms + config.net.jitter_ms + 80u64)
+    while true {
+        let .Some(pkt) = voice.effects.UdpNet.recv_from()? else {
+            break
+        }
+        let dec_env = voice.proto.decode_srtp_envelope(pkt.data)?
+        digest = fnv1a_u64(digest, dec_env.header.ssrc.to_u64())
+        digest = fnv1a_u64(digest, dec_env.header.seq.to_u64())
+    }
+
+    if ai_session_id > 0u64 {
+        voice.effects.AiProvider.close_session(ai_session_id)
+    }
+
+    let bots_dropped: u64 = 0u64
+    for b in bots {
+        if !b.connected {
+            bots_dropped = bots_dropped + 1u64
+        }
+    }
+
+    let stats = std.sync.Shared.with_mutex<World, (u64, u64, u64, u64, u32, u64, u64)>(
+        world,
+        |mut w: World| {
+            (
+                w.packets_sent,
+                w.packets_delivered,
+                w.packets_dropped,
+                w.packets_reordered,
+                w.dave_epoch,
+                w.audio_flushes,
+                w.now_ms,
+            )
+        },
+    )
+
+    digest = fnv1a_u64(digest, stats.0)
+    digest = fnv1a_u64(digest, stats.1)
+    digest = fnv1a_u64(digest, stats.2)
+    digest = fnv1a_u64(digest, stats.3)
+
+    Report {
+        seed: config.seed,
+        bots_joined: config.bot_count,
+        bots_dropped,
+        signal_frames_exchanged: signal_frames,
+        heartbeats_acked,
+        stun_bindings_ok: stun_ok,
+        nat_rebinds_ok,
+        sfu_migrations_ok,
+        dave_epoch_final: stats.4,
+        rtp_sent: stats.0,
+        rtp_delivered: stats.1,
+        rtp_dropped: stats.2,
+        rtp_reordered: stats.3,
+        nack_sent,
+        nack_recovered,
+        twcc_sent,
+        ai_barge_in_flush_ms,
+        ai_flushes: stats.5,
+        virtual_time_ms: stats.6,
+        state_digest: digest,
+    }
+}
+
+/// Runs a complete deterministic multi-bot voice simulation over the real `voice.proto`
+/// codecs and `voice.effects` typed effect interfaces.
+pub fn run_voice_sim(config: Config) -> Report
+fails {
+    voice.proto.ProtoError,
+    voice.effects.VoiceNetError,
+    voice.effects.VoiceAudioError,
+    voice.effects.VoiceCryptoError,
+    voice.effects.VoiceAiError,
+} {
+    let initial_addr = voice.effects.NetAddr { ip_a: 192u8, ip_b: 168u8, ip_c: 1u8, ip_d: 10u8, port: 40000u16 }
+    let world = std.sync.Shared.new_mutex<World>(World.new(config.seed, config.net, initial_addr))
+    defer std.sync.Shared.release_mutex<World>(move world)
+    provide {
+        SimClock(world),
+        SimUdpNet(world),
+        SimAudioSource(world),
+        SimAudioSink(world),
+        SimCrypto(world),
+        SimAiProvider(world),
+    } {
+        run_sim_body(config, world)?
+    }
+}

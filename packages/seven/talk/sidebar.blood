@@ -1,0 +1,346 @@
+/// The sidebar: the server that is open, what is in it, and the person.
+namespace seven
+
+pub const SIDEBAR_WIDTH: f32 = 248.0
+pub const INBOX_WIDTH: f32 = 300.0
+/// Where the menus of the switcher and of the person belong: this far from the side, below the first and above the second.
+pub const SIDEBAR_EDGE: f32 = 8.0
+pub const SWITCHER_BOTTOM: f32 = 80.0
+pub const PERSON_TOP: f32 = 44.0
+
+/// `top` draws the buttons of the top bar, which stand at its end. The controls of the window have its start.
+/// It has no fill, so draw it on a `window_ground`. `head` draws a `sidebar_head`, and `list` the rows and sections that scroll below it. `foot` stands still at the end,
+/// such as an `alert_card` with a `sidebar_person` after it. The width is `SIDEBAR_WIDTH`, or `INBOX_WIDTH` for rows of two lines.
+@inline
+pub fn sidebar<Msg>(mut v: ui.View<Msg>, look: Look, key: str, width: f32, top: |mut ui.View<Msg>| -> (), head: |mut ui.View<Msg>| -> (), list: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.col("parts", ui.Box { h: .Fill }) { v =>
+            v.row("top", ui.Box { justify: .End, ..bar(44.0, 4.0, sides(16.0, 8.0)) }) { v => top(mut v) }
+            v.col("head", ui.Box { pad: insets(SIDEBAR_EDGE, 4.0, SIDEBAR_EDGE, 0.0) }) { v => head(mut v) }
+            v.scroll("list", ui.Box { h: .Fill }) { v =>
+                v.col("rows", ui.Box { gap: 2.0, pad: insets(SIDEBAR_EDGE, 2.0, SIDEBAR_EDGE, 8.0) }) { v => list(mut v) }
+            }
+            v.col("foot", ui.Box { gap: 4.0, pad: insets(SIDEBAR_EDGE, 4.0, SIDEBAR_EDGE, 8.0) }) { v => foot(mut v) }
+        }
+    }
+}
+
+/// A place in the strip of a `phone_sidebar`, with an icon. `unread` puts a dot on it: gray, or orange when something needs the person.
+pub fn strip_icon<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, which: Icon, open: bool, unread: Option<Hue>, move msg: Msg) {
+    strip_tile(mut v, look, key, label, open, look.fit(5.0, 7.0), unread, move msg) { v, over => icon(mut v, "icon", which, if open || over { look.sidebar.ink } else { look.sidebar.third }, look.fit(16.0, 22.0)) }
+}
+
+/// The person, at the end of the sidebar. It opens their menu, and `tools` draws buttons after it.
+@inline
+pub fn sidebar_person<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, face: Face, open: bool, move msg: Msg, tools: |mut ui.View<Msg>| -> ()) {
+    let on = look.sidebar
+    let shape = Press { fill: if open { on.pressed } else { ui.Color.clear() }, hover: on.pressed, pressed: on.pressed, ring: on.ink, out: RING_IN }
+    v.row(key, ui.Box { gap: 4.0, align: .Center }) { v =>
+        press(mut v, look, "person", name, shape, .Fill, .Fixed(32.0), ui.Box { gap: 8.0, align: .Center, pad: sides(4.0, 8.0) }, .Some(move msg)) { v, _ =>
+            avatar(mut v, look, on, "face", face, 24.0)
+            cut_words(mut v, "name", name, .Body, on.ink)
+        }
+        tools(mut v)
+    }
+}
+
+/// A server, or the person at the end of the strip.
+pub fn strip_face<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, face: Face, open: bool, unread: Option<Hue>, move msg: Msg) {
+    // On a phone a person is smaller than a server, and a finger has the room around both.
+    let side = look.fit(24.0, if face is .Person { .. } { 32.0 } else { 40.0 })
+    strip_tile(mut v, look, key, label, false, look.fit(1.0, 0.0), unread, move msg) { v, _ =>
+        if open {
+            v.stack("open", ui.Box { style: v.style(ui.Style { radius: look.fit(7.0, 11.0), border_w: 1.0, border: .Some(look.sidebar.strong_line) }), w: .Fixed(side + 4.0), h: .Fixed(side + 4.0), pad: ui.Insets.all(2.0) }) { v =>
+                avatar(mut v, look, look.sidebar, "face", face, side)
+            }
+        } else {
+            avatar(mut v, look, look.sidebar, "face", face, side)
+        }
+    }
+}
+
+@inline
+priv fn strip_tile<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, open: bool, corner: f32, unread: Option<Hue>, move msg: Msg, body: |mut ui.View<Msg>, bool| -> ()) {
+    let on = look.sidebar
+    let shape = if open {
+        picked(look, look.fit(CONTROL_RADIUS, 12.0))
+    } else {
+        Press { hover: on.pressed, pressed: on.pressed, radius: look.fit(CONTROL_RADIUS, 12.0), ring: on.ink, out: RING_IN }
+    }
+    let (tile, spot) = (look.fit(32.0, 44.0), look.fit(6.0, 8.0))
+    v.stack(key, ui.Box { w: .Fixed(tile), h: .Fixed(tile) }) { v =>
+        press(mut v, look, "tile", said(look.locale, label, unread), shape, .Fill, .Fill, middle(), .Some(move msg)) { v, over => body(mut v, over) }
+        if unread is .Some(hue) { v.row("unread", ui.Box { justify: .End, pad: insets(0.0, corner, corner, 0.0) }) { v =>
+            v.stack("dot", ui.Box { w: .Fixed(spot), h: .Fixed(spot) }) { v =>
+                if corner < 5.0 { v.canvas_static("gap", ui.Size { w: spot, h: spot }) { c => c.arc(ui.canvas.Pt.new(spot / 2.0, spot / 2.0), spot / 2.0 + 0.75, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 2.5, ink: on.fill }) } }
+                disc(mut v, "dot", if hue is .Gray { on.third } else { look.tone(hue).mark }, spot)
+            }
+        } }
+    }
+}
+
+/// The dot, for who can't see it.
+priv fn said(locale: i18n.Locale, label: str, unread: Option<Hue>) -> str {
+    match unread {
+        .None => label.clone()
+        .Some(.Gray) => i18n.fmt(locale, .UiSidebarUnread, [("label", label.clone())])
+        .Some(_) => i18n.fmt(locale, .UiSidebarNeedsYou, [("label", label.clone())])
+    }
+}
+
+/// A short line between two groups in the strip.
+pub fn strip_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str) {
+    if look.phone {
+        v.col(key, ui.Box { w: .Fixed(16.0), h: .Fixed(9.0), justify: .Center }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(look.sidebar.strong_line) }), h: .Fixed(1.0) }) }
+    } else {
+        v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(look.sidebar.fourth) }), w: .Fixed(16.0), h: .Fixed(1.0) })
+    }
+}
+
+/// The name of the server that is open. It opens the list of servers.
+pub fn sidebar_switcher<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, face: Face, move msg: Msg) {
+    let shape = picked(look, CONTROL_RADIUS)
+    press(mut v, look, key, name, shape, .Fill, .Fixed(look.fit(32.0, 44.0)), ui.Box { gap: 8.0, align: .Center, pad: sides(4.0, 5.0) }, .Some(move msg)) { v, _ =>
+        avatar(mut v, look, look.card, "face", face, look.fit(24.0, 28.0))
+        cut_words(mut v, "name", name, if look.phone { .PhoneHead } else { .BodyStrong }, look.card.ink)
+        up_down(mut v, "open", look.card.second)
+    }
+}
+
+/// Two small arrows, which say that there are others to pick.
+priv fn up_down<Msg>(mut v: ui.View<Msg>, key: str, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { c =>
+        let pen = Pen { scale: 1.0, ink }
+        for (y, tip) in [(5.75f32, 3.0f32), (10.25, 13.0)] {
+            pen.line(mut c, 5.25, y, 8.0, tip)
+            pen.line(mut c, 8.0, tip, 10.75, y)
+        }
+    }
+    v.decorative()
+}
+
+/// The head of the list: a switcher or a title, and tool buttons after it.
+@inline
+pub fn sidebar_head<Msg>(mut v: ui.View<Msg>, look: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: look.fit(6.0, 8.0), pad: insets(0.0, 0.0, 0.0, look.fit(10.0, 0.0)) }) { v => body(mut v) }
+}
+
+pub fn sidebar_title<Msg>(mut v: ui.View<Msg>, look: Look, text: str) {
+    v.row("title", bar(look.fit(32.0, 44.0), 0.0, sides(8.0, 8.0))) { v => cut_words(mut v, "text", text, if look.phone { .PhoneHead } else { .BodyStrong }, look.sidebar.ink) }
+}
+
+/// A field in the list, to find a row by its name.
+@inline
+pub fn sidebar_search<Msg>(mut v: ui.View<Msg>, look: Look, key: str, move hint: str, value: ui.TextField, send: |move ui.FieldChange| -> Msg) {
+    v.col(key, ui.Box { pad: insets(0.0, 4.0, 0.0, 6.0) }) { v => text_field(mut v, look, look.sidebar, "field", Field { label: "", hint, icon: .Some(.Search) }, value) { move change => send(move change) } }
+}
+
+/// Sets the rows below it apart.
+pub fn sidebar_line<Msg>(mut v: ui.View<Msg>, look: Look, key: str) {
+    v.col(key, ui.Box { pad: insets(0.0, 6.0, 0.0, 6.0) }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(look.sidebar.strong_line) }), h: .Fixed(1.0) }) }
+}
+
+/// A raised square button in the head. A filter has a pressed fill and gets wider while `count` things are on in it.
+pub fn sidebar_tool<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, which: Icon, move msg: Msg, count: u64 = 0) {
+    let on = look.sidebar
+    let side = look.fit(32.0, 44.0)
+    let shape = if count > 0 { Press { fill: on.pressed, hover: on.pressed, pressed: on.pressed, ring: on.ink } } else { picked(look, CONTROL_RADIUS) }
+    let wide = if count > 0 { std.num.max(side, v.measure_text("${count}", Type.Meta.font()) + look.fit(34.0, 38.0)) } else { side }
+    press(mut v, look, key, if count > 0 { i18n.fmt(look.locale, .UiSidebarCountOn, [("label", label.clone()), ("count", "${count}")]) } else { label }, shape, .Fixed(wide), .Fixed(side), ui.Box { gap: 2.0, ..middle() }, .Some(move msg)) { v, over =>
+        icon(mut v, "icon", which, if over || count > 0 { look.card.ink } else { look.card.second }, look.fit(16.0, 20.0))
+        if count > 0 { words(mut v, "count", "${count}", .Meta, on.second) }
+    }
+}
+
+pub struct SidebarRow {
+    icon: Icon = .Channel
+    /// It takes the place of the icon.
+    face: Option<Face> = .None
+    open: bool = false
+    /// On the icon and the name while it is open or its rows show, where that means something, such as people in a call.
+    hue: Option<Hue> = .None
+    expanded: bool = false
+    /// It belongs to the row above, and a line joins them.
+    nested: bool = false
+    /// Gray for something new, which also makes the name strong, and orange when it needs the person.
+    unread: Option<Hue> = .None
+    /// How many things in it need the person. It takes the place of the orange dot.
+    needs: u64 = 0
+    /// A word at the end, such as "In call".
+    note: str = ""
+    /// Someone in a call: a green ring on the face while they talk, and a sign at the end while they are muted.
+    speech: Speech = .Quiet
+}
+
+pub fn sidebar_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, shape: SidebarRow, move msg: Msg, move more: Option<Msg> = .None) {
+    let on = look.sidebar
+    let new = shape.unread is .Some(.Gray)
+    let row = if shape.open {
+        picked(look, look.fit(CONTROL_RADIUS, 10.0))
+    } else {
+        Press { hover: on.pressed, pressed: on.pressed, radius: look.fit(CONTROL_RADIUS, 10.0), ring: on.ink, out: RING_IN }
+    }
+    let height = look.fit(28.0, 44.0)
+    let has_more = more is .Some(_)
+    v.stack(key, ui.Box { h: .Fixed(height) }) { v =>
+        let whole = v.scope_id()
+        let here = has_more && (v.hover_within(whole) || look.live.focus == whole.child("more").child("btn").child("press"))
+        // The line runs through the gap to the next row.
+        if shape.nested { v.col("join", ui.Box { pad: sides(look.fit(8.0, 14.0), 0.0) }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.strong_line) }), w: .Fixed(1.0), h: .Fixed(look.fit(30.0, 44.0)) }) } }
+        v.row("at", ui.Box { h: .Fill, pad: sides(if shape.nested { look.fit(24.0, 28.0) } else { 0.0 }, 0.0) }) { v =>
+            row_of(mut v, look, "row", label, row, height, ui.Box { gap: look.fit(8.0, 12.0), align: .Center, pad: sides(if shape.nested { look.fit(8.0, 12.0) } else { 8.0 }, if here { 28.0 } else { 8.0 }) }, .Some(move msg)) { v, over =>
+                let hue: Option<Hue> = if shape.open || shape.expanded { shape.hue } else { .None }
+                let ink = if hue is .Some(own) { look.tone(own).text } else if shape.open || new || over { on.ink } else { on.second }
+                let sign = if hue is .Some(own) { look.tone(own).mark } else if shape.open { on.second } else { on.third }
+                if shape.face is .Some(face) { talker(mut v, look, on, "face", face, 16.0, 1.25, shape.speech) } else { icon(mut v, "icon", shape.icon, sign) }
+                let strong = shape.open || shape.expanded || new
+                let kind: Type = if look.phone { if strong { .PhoneRowStrong } else { .PhoneRow } } else if strong { .BodyStrong } else { .Body }
+                cut_words(mut v, "label", label, kind, ink)
+                if !here && shape.note.len() > 0 { words(mut v, "note", shape.note, if look.phone { .PhoneBody } else { .Meta }, on.third) }
+                if !here && shape.needs > 0 { words(mut v, "needs", "${shape.needs}", .Figures, look.tone(.Orange).text) }
+                if !here && shape.speech is .Muted { icon(mut v, "muted", .MicOff, on.third) }
+                if !here && shape.unread is .Some(hue) { v.row("unread", tight(16.0, 0.0, sides(0.0, 4.0))) { v => disc(mut v, "dot", if hue is .Gray { on.third } else { look.tone(hue).mark }, look.fit(6.0, 8.0)) } }
+            }
+        }
+        if has_more {
+            v.row("more", ui.Box { h: .Fill, justify: .End, align: .Center, pad: sides(0.0, 2.0), style: v.style(ui.Style { opacity: if here { 1.0 } else { 0.0 } }) }) { v =>
+                icon_button(mut v, look, on, "btn", i18n.fmt(look.locale, .UiActionMoreFor, [("name", label.clone())]), .More, move more, .Ghost, .Small)
+            }
+        }
+    }
+}
+
+pub struct SidebarName {
+    icon: Icon = .Channel
+    /// It takes the place of the icon.
+    face: Option<Face> = .None
+    /// In the field while it is empty.
+    hint: str = ""
+    /// Below it, with a red line around the field.
+    error: str = ""
+    nested: bool = false
+    /// It is being saved. The field keeps the keyboard, and the app takes no changes.
+    busy: bool = false
+}
+
+/// A row whose name the person writes, to make something or to give it another name. It has the size of a `sidebar_row`, and its
+/// words are in the same place. Enter saves and Escape stops. Give `sidebar_name_field` to `ui.Cmds.focus` when it opens.
+@inline
+pub fn sidebar_name<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, shape: SidebarName, value: ui.TextField, move save: Msg, move cancel: Msg, send: |move ui.FieldChange| -> Msg) {
+    let on = look.card
+    let radius = look.fit(CONTROL_RADIUS, 10.0)
+    let (sign, gap) = (16.0f32, look.fit(8.0, 12.0))
+    let from = if shape.nested { look.fit(24.0, 28.0) } else { 0.0 }
+    v.col(key, ui.Box { gap: 4.0, pad: insets(from, 0.0, 0.0, if shape.error.len() > 0 { 6.0 } else { 0.0 }) }) { v =>
+        v.stack("box", ui.Box { h: .Fixed(look.fit(28.0, 44.0)) }) { v =>
+            let wrong = shape.error.len() > 0
+            let line = if wrong { look.tone(.Red).mark } else { look.card_line }
+            v.rect("surface", ui.Box { style: v.style(ui.Style { border: .Some(line), ..control(look, radius) }), h: .Fill })
+            v.row("sign", ui.Box { h: .Fill, align: .Center, pad: sides(8.0, 8.0) }) { v =>
+                if shape.busy { spinner(mut v, look, "busy", on.third) } else if shape.face is .Some(face) { avatar(mut v, look, on, "face", face, sign) } else { icon(mut v, "icon", shape.icon, on.second) }
+            }
+            let kind: Type = if look.phone { .PhoneRowStrong } else { .BodyStrong }
+            let ink = if value.value.len() == 0 || shape.busy { on.third } else { on.ink }
+            let style = v.style(ui.Style { color: .Some(ink), hover_color: .Some(ink), pressed_color: .Some(ink), caret_ink: .Some(if shape.busy { ui.Color.clear() } else { on.ink }), bg: .Some(ui.Color.clear()), font: kind.font(), text_align: .Some(.Left), pad: sides(2.0, 2.0) })
+            // What is selected has a fill as large as the field, so the field is only where the words are.
+            v.col("words", ui.Box { h: .Fill, pad: insets(6.0 + sign + gap, 4.0, 6.0, 4.0) }) { v =>
+                v.text_field("press", if value.value.len() > 0 || shape.hint.len() == 0 { label } else { shape.hint }, value, ui.FieldSpec { w: .Fill, h: .Fill, style }, { move change => send(move change) })
+                v.on_key(.Enter, ui.Mods {}, move save)
+                v.on_key(.Escape, ui.Mods {}, move cancel)
+            }
+            if look.live.focus == v.scope_id().child("words").child("press") {
+                glow(mut v, look, look.live.w + 12.0 + sign + gap, look.live.h + 8.0, if wrong { look.tone(.Red).mark } else { on.ink }, even(look.round(radius)), RING_FIELD)
+            }
+        }
+        if shape.error.len() > 0 { v.col("error", ui.Box { pad: sides(8.0, 8.0) }) { v => paragraph(mut v, "text", shape.error, .Meta, look.tone(.Red).text) } }
+    }
+}
+
+/// The field of a `sidebar_name`. `sidebar` is the id of the `sidebar` that has it in its list.
+pub fn sidebar_name_field(sidebar: ui.Id, key: str) -> ui.Id { sidebar_place(sidebar, key).child("box").child("words").child("press") }
+
+/// Where a row of the sidebar is, for a menu next to it.
+pub fn sidebar_place(sidebar: ui.Id, key: str) -> ui.Id { sidebar.child("parts").child("list").child("rows").child(key) }
+
+@derive(Copy)
+pub struct SidebarSection {
+    open: bool = true
+    /// It is the first thing in the list, so it has no room above it.
+    first: bool = false
+}
+
+/// The name of a group of rows. It folds them, and a button to add one shows while the pointer is on it.
+pub fn sidebar_section<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, shape: SidebarSection, move toggle: Msg, move add: Option<Msg>) {
+    let on = look.sidebar
+    v.col(key, ui.Box { pad: insets(0.0, if shape.first { 0.0 } else { look.fit(14.0, 12.0) }, 0.0, 0.0) }) { v =>
+        v.stack("in", ui.Box { h: .Fixed(look.fit(28.0, 36.0)) }) { v =>
+            let whole = v.scope_id()
+            v.row("parts", ui.Box { h: .Fill, align: .Center }) { v =>
+                press(mut v, look, "fold", label, Press { radius: 6.0, ring: on.ink, out: RING_IN }, .Fill, .Fill, ui.Box { gap: 4.0, align: .Center, pad: sides(8.0, 0.0) }, .Some(move toggle)) { v, over =>
+                    words(mut v, "text", label, if look.phone { .PhoneBodyStrong } else { .MetaStrong }, if over { on.ink } else { on.third })
+                    icon(mut v, "chevron", if shape.open { .ChevronDown } else { .ChevronRight }, on.third, look.fit(16.0, 12.0))
+                }
+                if add is .Some(_) {
+                    let here = v.hover_within(whole) || look.live.focus == v.scope_id().child("adds").child("add").child("press")
+                    v.row("adds", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: if here { 1.0 } else { 0.0 } }) }) { v => icon_button(mut v, look, on, "add", i18n.fmt(look.locale, .UiActionAddTo, [("name", label.clone())]), .Add, move add) }
+                }
+            }
+        }
+    }
+}
+
+pub struct InboxRow {
+    title: str
+    /// Who, and where.
+    from: str
+    icon: Icon = .Inbox
+    /// It takes the place of the icon.
+    face: Option<Face> = .None
+    open: bool = false
+    unread: Option<Hue> = .None
+}
+
+/// What happened, in the list of the inbox.
+pub fn inbox_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, row: InboxRow, move msg: Msg) {
+    let on = look.sidebar
+    let radius = look.fit(CONTROL_RADIUS, 10.0)
+    let shape = if row.open { picked(look, radius) } else { Press { hover: on.pressed, pressed: on.pressed, radius, ring: on.ink, out: RING_IN } }
+    let side = look.fit(30.0, 36.0)
+    row_of(mut v, look, key, row.title, shape, look.fit(48.0, 60.0), ui.Box { gap: look.fit(10.0, 12.0), align: .Center, pad: sides(8.0, 12.0) }, .Some(move msg)) { v, _ =>
+        if row.face is .Some(who) { avatar(mut v, look, on, "face", who, side) } else {
+            v.row("sign", ui.Box { w: .Fixed(side), h: .Fixed(side), ..middle() }) { v => icon(mut v, "icon", row.icon, if look.phone { on.second } else { on.third }, look.fit(16.0, 18.0)) }
+        }
+        v.col("text", ui.Box {}) { v =>
+            cut_words(mut v, "title", row.title, if look.phone { .PhoneRowStrong } else { .BodyStrong }, on.ink)
+            cut_words(mut v, "from", row.from, if look.phone { .PhoneBody } else { .Meta }, on.third)
+        }
+        if row.unread is .Some(hue) { disc(mut v, "dot", if hue is .Gray { on.third } else { look.tone(hue).mark }, look.fit(6.0, 8.0)) }
+    }
+}
+
+/// Takes the place of the rows when a filter leaves none, with the button that takes it off.
+pub fn sidebar_empty<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, label: str, move msg: Msg) {
+    v.col(key, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 32.0) }) { v =>
+        words(mut v, "text", text, if look.phone { .PhoneBodyStrong } else { .BodyStrong }, look.sidebar.second)
+        button(mut v, look, look.sidebar, "undo", label, Button {}, .Some(move msg))
+    }
+}
+
+/// Something that goes wrong for everyone, at the end of the sidebar.
+pub fn alert_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, text: str, move msg: Msg) {
+    let red = look.tone(.Red)
+    let fill = look.tint(look.sidebar, .Red)
+    let shape = Press { fill, hover: ui.Color.over_srgb(fill, red.mark, 0.04), pressed: ui.Color.over_srgb(fill, red.mark, 0.06), radius: PANEL_RADIUS, ring: red.mark, out: RING_IN }
+    let side = look.fit(12.0, 16.0)
+    press(mut v, look, key, title, shape, .Fill, .Fixed(look.fit(52.0, 66.0)), ui.Box { align: .Center, pad: sides(side, side) }, .Some(move msg)) { v, _ =>
+        v.col("in", ui.Box {}) { v =>
+            cut_words(mut v, "title", title, if look.phone { .PhoneRowStrong } else { .BodyStrong }, red.text)
+            cut_words(mut v, "text", text, if look.phone { .PhoneBody } else { .Meta }, ui.Color.over_srgb(fill, red.text, 0.72))
+        }
+    }
+}
+
+/// Active/selected chip style on the sidebar.
+priv fn picked(look: Look, radius: f32) -> Press {
+    Press { fill: look.chip, hover: look.chip, pressed: look.chip, line: look.card_edge, line_width: HAIRLINE, radius, shadow: look.card_shadow, ring: look.sidebar.ink, out: RING_IN }
+}

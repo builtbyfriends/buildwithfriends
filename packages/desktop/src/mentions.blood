@@ -1,0 +1,753 @@
+/// Multi-entity composer `@` mentions (people, tickets, LLM models, channels, messages, files, URLs),
+/// frecency + fuzzy subsequence ranking, atomic backspace, paste auto-upgrade, and rich pill hydration.
+namespace desktop
+
+@derive(Copy, Eq, Show)
+pub enum MentionKind { User, Ticket, Model, Channel, Message, File, Url }
+
+@derive(Copy, Eq, Show)
+pub enum MentionTab { All, People, Tickets, Models, Channels, Messages, Files }
+
+/// Wire-compatible structured entity reference (`Channel.Reference`).
+@derive(std.Json, Eq)
+pub struct MentionRef {
+    kind: str
+    id: str
+    label: str
+    url: str = ""
+    meta: str = ""
+}
+
+/// An atomic entity mention or auto-upgraded URL tracked inside a composer draft.
+@derive(Eq)
+pub struct DraftMention {
+    kind: MentionKind
+    id: str
+    label: str
+    token: str
+    url: str = ""
+    meta: str = ""
+}
+
+pub struct MentionCandidate {
+    kind: MentionKind
+    id: str
+    label: str
+    token: str
+    detail: str = ""
+    url: str = ""
+    meta: str = ""
+    face: Option<seven.Face> = .None
+    logo: Option<seven.Logo> = .None
+    icon: Option<seven.Icon> = .None
+    status: Option<seven.Status> = .None
+    hue: Option<seven.Hue> = .None
+    score: i64 = 0
+}
+
+pub struct Mentions {
+    /// Highlighted row index in the picker.
+    pick: u64 = 0
+    /// Byte offset + 1 of the `@` that the user explicitly dismissed with Escape.
+    closed: u64 = 0
+    /// Active category tab in the picker.
+    tab: MentionTab = .All
+    /// Most-recently-picked entity keys (`kind:id`) for frecency boosting.
+    recent: Vec<str> = []
+}
+
+@derive(Copy)
+pub enum MentionAct {
+    Move(i64)
+    Take(u64)
+    TakePicked
+    Tab(MentionTab)
+    RemoveDraft(u64)
+    Close
+}
+
+priv const MOST_MENTIONS: u64 = 8
+priv const MENTION_LIST_WIDTH: f32 = 432.0
+
+pub fn MentionKind.wire(k: MentionKind) -> str {
+    match k {
+        .User => "user"
+        .Ticket => "ticket"
+        .Model => "model"
+        .Channel => "channel"
+        .Message => "message"
+        .File => "file"
+        .Url => "url"
+    }
+}
+
+pub fn DraftMention.to_ref(m: DraftMention) -> MentionRef {
+    MentionRef { kind: m.kind.wire(), id: m.id.clone(), label: m.label.clone(), url: m.url.clone(), meta: m.meta.clone() }
+}
+
+/// Finds an active `@query` immediately before the caret in the composer.
+priv fn App.mention_begun(s: App, t: Talk) -> Option<(u64, str)> {
+    if s.slash_menu(t) is .Some(_) { return .None }
+    if s.shared_room() && !s.can_send(t) { return .None }
+    if t.draft.selection.anchor != t.draft.selection.caret { return .None }
+    let before = t.draft.value[..t.draft.selection.caret].clone()
+    let parts = before.split("@")
+    if parts.len() < 2 { return .None }
+    let query = parts[parts.len() - 1].clone()
+    // Stop triggering after a newline or very long freeform text.
+    if query.len() > 40 || std.text.contains(query, "\n") || std.text.contains(query, "\u{2063}") { return .None }
+    let at = before.len() - query.len() - 1
+    if at > 0 && !(before.byte(at - 1) == ' ' || before.byte(at - 1) == '\n' || before.byte(at - 1) == '(' || before.byte(at - 1) >= 128) { return .None }
+    .Some((at, query))
+}
+
+/// Parses an optional category prefix like `ticket:auth`, `model:claude`, `#gen`, `file:app`.
+priv fn split_category_prefix(raw: str, tab: MentionTab) -> (MentionTab, str) {
+    let low = std.text.lower(raw)
+    if low.starts_with("#") { return (.Channels, raw[1..].clone()) }
+    if low.starts_with("ticket:") { return (.Tickets, raw[7..].clone()) }
+    if low.starts_with("t:") { return (.Tickets, raw[2..].clone()) }
+    if low.starts_with("issue:") { return (.Tickets, raw[6..].clone()) }
+    if low.starts_with("model:") { return (.Models, raw[6..].clone()) }
+    if low.starts_with("m:") { return (.Models, raw[2..].clone()) }
+    if low.starts_with("channel:") { return (.Channels, raw[8..].clone()) }
+    if low.starts_with("ch:") { return (.Channels, raw[3..].clone()) }
+    if low.starts_with("msg:") { return (.Messages, raw[4..].clone()) }
+    if low.starts_with("message:") { return (.Messages, raw[8..].clone()) }
+    if low.starts_with("file:") { return (.Files, raw[5..].clone()) }
+    if low.starts_with("f:") { return (.Files, raw[2..].clone()) }
+    if low.starts_with("person:") { return (.People, raw[7..].clone()) }
+    if low.starts_with("user:") { return (.People, raw[5..].clone()) }
+    (tab, raw.clone())
+}
+
+/// Fuzzy subsequence + prefix + word-start ranker. Returns -1 when there is no match.
+priv fn fuzzy_score(haystack: str, needle: str) -> i64 {
+    if needle.len() == 0 { return 10 }
+    let h = std.text.lower(haystack)
+    let n = std.text.lower(needle)
+    if h == n { return 120 }
+    if h.starts_with(n) { return 95 }
+    if std.text.contains(h, " ${n}") || std.text.contains(h, "-${n}") || std.text.contains(h, "/${n}") || std.text.contains(h, "_${n}") { return 75 }
+    if std.text.contains(h, n) { return 55 }
+    // Subsequence match
+    let hi = 0u64
+    let ni = 0u64
+    let streak = 0i64
+    let bonus = 0i64
+    while hi < h.len() && ni < n.len() {
+        if h.byte(hi) == n.byte(ni) {
+            streak += 1
+            bonus += streak * 2
+            ni += 1
+        } else {
+            streak = 0
+        }
+        hi += 1
+    }
+    if ni == n.len() { 20 + std.num.min<i64>(bonus, 30) } else { -1 }
+}
+
+priv fn App.frecency_boost(s: App, kind: MentionKind, id: str) -> i64 {
+    let key = "${kind.wire()}:${id}"
+    let n = s.mentions.recent.len()
+    for i in 0..n {
+        if s.mentions.recent[i] == key { return 40 - std.num.min<i64>((n - 1 - i).to_i64() * 4, 32) }
+    }
+    0
+}
+
+priv fn App.record_frecency(mut s: App, kind: MentionKind, id: str) {
+    let key = "${kind.wire()}:${id}"
+    s.mentions.recent.retain({ x => x != key })
+    s.mentions.recent.push(key)
+    if s.mentions.recent.len() > 24 {
+        s.mentions.recent.drop_front(s.mentions.recent.len() - 24)
+    }
+}
+
+/// Returns ranked multi-entity candidates when the `@` picker should be visible.
+pub fn App.mention_candidates(s: App, t: Talk) -> Option<Vec<MentionCandidate>> {
+    let (at, raw_query) = s.mention_begun(t)?
+    if s.mentions.closed == at + 1 { return .None }
+    let (tab, query) = split_category_prefix(raw_query, s.mentions.tab)
+    let found: Vec<MentionCandidate> = []
+
+    // 1. People
+    if tab is .All | .People {
+        for person in s.multiplayer.view.people {
+            if person.userID == s.multiplayer.view.user_id || person.name.len() == 0 { continue }
+            let sc = fuzzy_score(person.name, query)
+            if sc < 0 { continue }
+            let score = sc + s.frecency_boost(.User, person.userID) + if tab is .All && query.len() == 0 { 18 } else { 8 }
+            found.push(MentionCandidate {
+                kind: .User
+                id: person.userID.clone()
+                label: person.name.clone()
+                token: "@${person.name}"
+                detail: "Person"
+                face: .Some(s.face(person.name))
+                score
+            })
+        }
+    }
+
+    // 2. Tickets / Issues
+    if tab is .All | .Tickets {
+        let seen_issues: Vec<str> = []
+        for issue in s.issues.all {
+            if issue.archived_at > 0 { continue }
+            let key_sc = if issue.key.len() > 0 { fuzzy_score(issue.key, query) } else { -1 }
+            let title_sc = fuzzy_score(issue.title, query)
+            let sc = std.num.max(key_sc, title_sc)
+            if sc < 0 { continue }
+            seen_issues.push(issue.id.clone())
+            let tag = if issue.key.len() > 0 { issue.key.clone() } else { issue.id.clone() }
+            let score = sc + s.frecency_boost(.Ticket, issue.id) + if tab is .All && query.len() == 0 { 12 } else { 6 }
+            found.push(MentionCandidate {
+                kind: .Ticket
+                id: issue.id.clone()
+                label: "${tag} ${issue.title}"
+                token: "@${tag}"
+                detail: tag.clone()
+                url: "bwf://issue/${issue.id}"
+                meta: issue.title.clone()
+                status: .Some(issue_status_mark(issue.status))
+                hue: .Some(.Orange)
+                score
+            })
+        }
+        if s.multiplayer.view.project is .Some(proj) {
+            for issue in proj.issues {
+                if has(seen_issues, issue.id) { continue }
+                let key_sc = if issue.key.len() > 0 { fuzzy_score(issue.key, query) } else { -1 }
+                let title_sc = fuzzy_score(issue.title, query)
+                let sc = std.num.max(key_sc, title_sc)
+                if sc < 0 { continue }
+                let tag = if issue.key.len() > 0 { issue.key.clone() } else { issue.id.clone() }
+                found.push(MentionCandidate {
+                    kind: .Ticket
+                    id: issue.id.clone()
+                    label: "${tag} ${issue.title}"
+                    token: "@${tag}"
+                    detail: tag.clone()
+                    url: "bwf://issue/${issue.id}"
+                    meta: issue.title.clone()
+                    status: .Some(issue_status_mark(issue.status))
+                    hue: .Some(.Orange)
+                    score: sc + s.frecency_boost(.Ticket, issue.id) + 4
+                })
+            }
+        }
+    }
+
+    // 3. LLM Models
+    if tab is .All | .Models {
+        let catalog = if s.models.len() > 0 { s.models } else { s.multiplayer.view.models }
+        let added_models = 0u64
+        for m in catalog {
+            if !m.enabled { continue }
+            let sc = std.num.max(fuzzy_score(m.name, query), fuzzy_score(m.id, query))
+            if sc < 0 { continue }
+            let key = m.key()
+            let logo = s.look.logo(m.company)
+            let recent_boost = if has(s.recent_models, key) { 20i64 } else { 0i64 }
+            found.push(MentionCandidate {
+                kind: .Model
+                id: key.clone()
+                label: m.name.clone()
+                token: "@${m.name}"
+                detail: s.provider_name(m.provider_id)
+                meta: m.company.clone()
+                logo
+                icon: if logo is .None { .Some(.Bot) } else { .None }
+                hue: .Some(.Purple)
+                score: sc + recent_boost + s.frecency_boost(.Model, key) + if tab is .All && query.len() == 0 { 8 } else { 4 }
+            })
+            added_models += 1
+            if tab is .All && query.len() == 0 && added_models >= 4 { break }
+        }
+    }
+
+    // 4. Channels
+    if tab is .All | .Channels {
+        let list = if s.multiplayer.view.channels.len() > 0 { s.multiplayer.view.channels } else { s.channels }
+        for ch in list {
+            if ch.name.len() == 0 { continue }
+            let sc = fuzzy_score(ch.name, query)
+            if sc < 0 { continue }
+            found.push(MentionCandidate {
+                kind: .Channel
+                id: ch.id.clone()
+                label: "#${ch.name}"
+                token: "@#${ch.name}"
+                detail: match ch.kind { .Build => "Build", .Voice => "Voice", .Text => "Channel" }
+                url: "bwf://channel/${ch.id}"
+                icon: .Some(channel_icon(ch.kind))
+                hue: .Some(.Blue)
+                score: sc + s.frecency_boost(.Channel, ch.id) + if tab is .All && query.len() == 0 { 6 } else { 4 }
+            })
+        }
+    }
+
+    // 5. Messages (recent messages in current talk)
+    if tab is .All | .Messages {
+        let rows = t.view.rows
+        let checked = 0u64
+        let idx = rows.len()
+        while idx > 0 && checked < 40 {
+            idx -= 1
+            let row = rows[idx]
+            if row.id.len() == 0 || row.event || row.text.len() == 0 { continue }
+            checked += 1
+            let sc = std.num.max(fuzzy_score(row.text, query), fuzzy_score(row.name, query))
+            if sc < 0 { continue }
+            let snippet = short_snippet(row.text, 44)
+            let short_id = if row.id.len() > 10 { row.id[..10].clone() } else { row.id.clone() }
+            found.push(MentionCandidate {
+                kind: .Message
+                id: row.id.clone()
+                label: "${row.name}: ${snippet}"
+                token: "@msg:${short_id}"
+                detail: "Message"
+                url: "bwf://msg/${row.id}"
+                meta: snippet
+                icon: .Some(.Message)
+                score: sc + s.frecency_boost(.Message, row.id) + if tab is .All && query.len() == 0 { 0 } else { 2 }
+            })
+            if tab is .All && query.len() == 0 && checked >= 3 { break }
+        }
+    }
+
+    // 6. Files (staged attachments, project memory files, recent message attachments)
+    if tab is .All | .Files {
+        let seen_files: Vec<str> = []
+        for att in t.attachments {
+            let sc = fuzzy_score(att.name, query)
+            if sc < 0 || has(seen_files, att.name) { continue }
+            seen_files.push(att.name.clone())
+            found.push(MentionCandidate {
+                kind: .File
+                id: att.path.clone()
+                label: att.name.clone()
+                token: "@${att.name}"
+                detail: format_bytes(att.size)
+                icon: .Some(icon_of_kind(att.kind))
+                hue: hue_of_kind(att.kind)
+                score: sc + s.frecency_boost(.File, att.path) + 10
+            })
+        }
+        if s.multiplayer.view.project is .Some(proj) {
+            for mem in proj.memory {
+                let sc = fuzzy_score(mem.path, query)
+                if sc < 0 || has(seen_files, mem.path) { continue }
+                seen_files.push(mem.path.clone())
+                found.push(MentionCandidate {
+                    kind: .File
+                    id: mem.path.clone()
+                    label: mem.path.clone()
+                    token: "@${mem.path}"
+                    detail: "Memory"
+                    icon: .Some(.File)
+                    score: sc + s.frecency_boost(.File, mem.path) + 4
+                })
+            }
+        }
+        let idx = t.view.rows.len()
+        while idx > 0 {
+            idx -= 1
+            for att in t.view.rows[idx].attachments {
+                let sc = fuzzy_score(att.name, query)
+                if sc < 0 || has(seen_files, att.name) { continue }
+                seen_files.push(att.name.clone())
+                found.push(MentionCandidate {
+                    kind: .File
+                    id: att.id.clone()
+                    label: att.name.clone()
+                    token: "@${att.name}"
+                    detail: format_bytes(att.size)
+                    url: att.url.clone()
+                    icon: .Some(icon_of_kind(att.kind))
+                    hue: hue_of_kind(att.kind)
+                    score: sc + s.frecency_boost(.File, att.id) + 3
+                })
+            }
+        }
+    }
+
+    found.sort_by({ a, b => b.score.cmp(a.score) })
+    found.truncate(MOST_MENTIONS)
+    if found.len() == 0 && tab is .All { .None } else { .Some(found) }
+}
+
+priv fn issue_status_mark(status: IssueStatus) -> seven.Status {
+    match status {
+        .Queued => .Queued
+        .Working => .Working
+        .NeedsYou => .Needs
+        .Blocked => .Failed
+        .Done | .Canceled => .Done
+    }
+}
+
+priv fn short_snippet(text: str, max_len: u64) -> str {
+    let one = std.text.trim(std.text.replace(text, "\n", " "))
+    if one.len() <= max_len { return one }
+    let cut = one.floor_char_boundary(max_len)
+    "${one[..cut]}…"
+}
+
+/// Keys intercepted by the composer while the mention picker is open.
+pub fn mention_keys(t: Talk) -> Vec<(ui.KeyIn, Msg)> {
+    [
+        (.Up, t.does(.Mention(.Move(-1))))
+        (.Down, t.does(.Mention(.Move(1))))
+        (.Enter, t.does(.Mention(.TakePicked)))
+        (.Tab, t.does(.Mention(.TakePicked)))
+        (.Escape, t.does(.Mention(.Close)))
+    ]
+}
+
+pub fn App.mention(mut s: App, mut cmds: ui.Cmds<Msg>, act: MentionAct) {
+    match act {
+        .Tab(tab) => {
+            s.mentions.tab = tab
+            s.mentions.pick = 0
+            cmds.focus(s.field_of(s.main))
+            return
+        }
+        .RemoveDraft(idx) => {
+            if idx < s.main.mentions.len() {
+                let removed = s.main.mentions.remove(idx) ?? return
+                let cleaned = std.text.replace(s.main.draft.value, "${removed.token} ", "")
+                let cleaned2 = std.text.replace(cleaned, removed.token, "")
+                s.main.draft.set(cleaned2)
+                s.main.draft.rev += 1
+            }
+            cmds.focus(s.field_of(s.main))
+            return
+        }
+        _ => ()
+    }
+    let .Some(items) = s.mention_candidates(s.main) else { return }
+    let .Some((at, _)) = s.mention_begun(s.main) else { return }
+    match act {
+        .Move(by) => {
+            if items.len() > 0 {
+                let count = items.len().to_i64()
+                s.mentions.pick = ((s.mentions.pick.to_i64() + by + count) % count).to_u64()
+            }
+        }
+        .TakePicked => {
+            if items.len() > 0 { s.take_mention(at, items[std.num.min(s.mentions.pick, items.len() - 1)].clone()) }
+        }
+        .Take(i) => {
+            if i < items.len() { s.take_mention(at, items[i].clone()) }
+            cmds.focus(s.field_of(s.main))
+        }
+        .Close => s.mentions = Mentions { closed: at + 1, recent: s.mentions.recent.clone() }
+        _ => ()
+    }
+}
+
+/// Puts someone's name into the message box.
+pub fn App.mention_person(mut s: App, who: desktop.replica.Author) {
+    let at = s.main.draft.selection.caret
+    let before = s.main.draft.value[..at].clone()
+    if before.len() > 0 && !before.ends_with(" ") {
+        let _ = s.main.draft.paste(" ")
+        at = s.main.draft.selection.caret
+    }
+    s.take_mention(at, MentionCandidate { kind: .User, id: who.userID.clone(), label: who.name.clone(), token: "@${who.name}", detail: "Person" })
+}
+
+priv fn App.take_mention(mut s: App, at: u64, item: MentionCandidate) {
+    s.main.draft.select(at, s.main.draft.selection.caret)
+    let _ = s.main.draft.paste("${item.token} ")
+    s.main.draft.rev += 1
+    s.record_frecency(item.kind, item.id)
+    if !s.main.mentions.any({ m => m.kind == item.kind && m.id == item.id }) {
+        s.main.mentions.push(DraftMention {
+            kind: item.kind
+            id: item.id.clone()
+            label: item.label.clone()
+            token: item.token.clone()
+            url: item.url.clone()
+            meta: item.meta.clone()
+        })
+    }
+    if item.url.starts_with("http://") || item.url.starts_with("https://") { s.request_favicon(item.url) }
+    s.mentions = Mentions { recent: s.mentions.recent.clone() }
+}
+
+/// Atomic backspace: if the user deleted the final character of a tracked mention token,
+/// remove the entire mention token cleanly in one step so mentions never leave half-broken stubs.
+pub fn App.sync_draft_mentions(mut s: App, before_value: str) {
+    let now = s.main.draft.value.clone()
+    // Detect single-char deletion at the tail of an existing mention token.
+    if now.len() + 1 == before_value.len() && s.main.draft.selection.anchor == s.main.draft.selection.caret {
+        let caret = s.main.draft.selection.caret
+        for i in 0..s.main.mentions.len() {
+            let tok = s.main.mentions[i].token.clone()
+            if tok.len() >= 2 && caret + 1 >= tok.len() && caret + 1 <= before_value.len() {
+                let start = caret + 1 - tok.len()
+                if before_value[start..caret + 1] == tok {
+                    let rebuilt = "${before_value[..start]}${before_value[caret + 1..]}"
+                    s.main.draft.set(rebuilt)
+                    s.main.draft.select(start, start)
+                    s.main.draft.rev += 1
+                    let _ = s.main.mentions.remove(i) ?? return
+                    return
+                }
+            }
+        }
+    }
+    // Prune any tracked mentions whose token is no longer present in the draft.
+    let current = s.main.draft.value.clone()
+    s.main.mentions.retain({ m => std.text.contains(current, m.token) })
+    // Auto-detect any URLs currently in the draft (including typed or pasted URLs).
+    for url in extract_urls(current) {
+        if !s.main.mentions.any({ m => m.kind is .Url && m.url == url }) {
+            s.main.mentions.push(DraftMention {
+                kind: .Url
+                id: url.clone()
+                label: url_short_label(url)
+                token: url.clone()
+                url: url.clone()
+            })
+        }
+        s.request_favicon(url)
+    }
+}
+
+/// Auto-upgrades pasted URLs, ticket keys (e.g. `BWF-42`), and `#channel` names into structured draft pills
+/// and fires speculative favicon/unfurl downloads immediately.
+pub fn App.auto_upgrade_paste(mut s: App, pasted: str) {
+    for url in extract_urls(pasted) {
+        if !s.main.mentions.any({ m => m.kind is .Url && m.url == url }) {
+            s.main.mentions.push(DraftMention {
+                kind: .Url
+                id: url.clone()
+                label: url_short_label(url)
+                token: url.clone()
+                url: url.clone()
+            })
+        }
+        s.request_favicon(url)
+    }
+    // Match known issue keys (e.g. BWF-42)
+    for issue in s.issues.all {
+        if issue.key.len() >= 3 && std.text.contains(pasted, issue.key) {
+            if !s.main.mentions.any({ m => m.kind is .Ticket && m.id == issue.id }) {
+                s.main.mentions.push(DraftMention {
+                    kind: .Ticket
+                    id: issue.id.clone()
+                    label: "${issue.key} ${issue.title}"
+                    token: issue.key.clone()
+                    url: "bwf://issue/${issue.id}"
+                    meta: issue.title.clone()
+                })
+            }
+        }
+    }
+}
+
+/// Draws the tiered multi-entity `@` mention menu above the composer.
+pub fn mention_list(mut v: ui.View<Msg>, s: App, t: Talk, items: Vec<MentionCandidate>, width: f32) {
+    let look = s.look.own
+    let tabs: [(str, MentionTab); 7] = [
+        ("All", .All)
+        ("People", .People)
+        ("Tickets", .Tickets)
+        ("Models", .Models)
+        ("Channels", .Channels)
+        ("Messages", .Messages)
+        ("Files", .Files)
+    ]
+    v.row("names", ui.Box { pad: insets((width - s.dock_width(t, width)) / 2.0, 0.0, 0.0, 4.0) }) { v =>
+        seven.base(mut v, look, "list", MENTION_LIST_WIDTH) { v =>
+            v.row("tabs", ui.Box { gap: 2.0, pad: sides(4.0, 4.0) }) { v =>
+                for (label, tab) in tabs {
+                    seven.menu_tab(mut v, look, "tab-${label}", label, s.mentions.tab == tab, .Some(t.does(.Mention(.Tab(tab)))))
+                }
+            }
+            seven.menu_panel(mut v, look, "panel") { v =>
+                if items.len() == 0 {
+                    v.row("empty", ui.Box { h: .Fixed(28.0), align: .Center, pad: sides(8.0, 8.0) }) { v =>
+                        seven.words(mut v, "text", i18n.t(s.locale, .MentionsEmpty), .Meta, look.card.third)
+                    }
+                } else {
+                    let picked = std.num.min(s.mentions.pick, items.len() - 1)
+                    for i in 0..items.len() {
+                        let item = items[i]
+                        seven.menu_item(mut v, look, "mention-${i}", item.label, seven.MenuItem {
+                            face: item.face
+                            logo: item.logo
+                            status: item.status
+                            icon: item.icon
+                            hue: item.hue
+                            note: item.detail.clone()
+                            open: i == picked
+                        }, .Some(t.does(.Mention(.Take(i)))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds sorted, non-overlapping inline pills for every mention and URL inside the composer draft.
+pub fn App.draft_inline_pills(s: App, t: Talk) -> Vec<seven.InlinePill> {
+    if t.mentions.len() == 0 || t.draft.value.len() == 0 { return [] }
+    let raw: Vec<seven.InlinePill> = []
+    let value = t.draft.value.clone()
+    for m in t.mentions {
+        if m.token.len() == 0 { continue }
+        let .Ok(from) = (try std.text.find(value, m.token)) else { continue }
+        let to = from + m.token.len()
+        let pill = match m.kind {
+            .User => seven.InlinePill { from, to, label: "@${m.label}", face: .Some(s.face(m.label)) }
+            .Ticket => seven.InlinePill { from, to, label: m.token.clone(), icon: .Some(.Issues), hue: .Some(.Orange) }
+            .Model => {
+                let logo = s.look.logo(m.meta)
+                seven.InlinePill { from, to, label: m.label.clone(), logo, icon: if logo is .None { .Some(.Bot) } else { .None }, hue: .Some(.Purple) }
+            }
+            .Channel => seven.InlinePill { from, to, label: m.label.clone(), icon: .Some(.Channel), hue: .Some(.Blue) }
+            .Message => seven.InlinePill { from, to, label: short_snippet(m.meta, 24), icon: .Some(.Message) }
+            .File => seven.InlinePill { from, to, label: m.label.clone(), icon: .Some(.File) }
+            .Url => {
+                let host = url_host(m.url)
+                let logo = s.domain_logo(host)
+                let fav = s.favicons.icon_of(host)
+                let title = s.favicons.title_of(m.url) ?? m.label.clone()
+                let fav_img: Option<ui.ImageId> = if logo is .None && fav is .Some(f) { .Some(f.image) } else { .None }
+                let fav_dark = if fav is .Some(f) { f.dark_ink } else { false }
+                let fallback_icon: Option<seven.Icon> = if logo is .None && fav_img is .None { .Some(.Globe) } else { .None }
+                seven.InlinePill { from, to, label: short_snippet(title, 32), icon: fallback_icon, logo, favicon: fav_img, favicon_dark: fav_dark, hue: .Some(.Blue) }
+            }
+        }
+        raw.push(move pill)
+    }
+    raw.sort_by({ a, b => a.from.cmp(b.from) })
+    let out: Vec<seven.InlinePill> = []
+    let last_end = 0u64
+    for p in raw {
+        if p.from >= last_end {
+            last_end = p.to
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Enriches rendered message blocks so `@person`, `@KEY` tickets, `@#channel`, `@model`, and `https://...`
+/// links render as rich interactive pills with avatars, company logos, and live favicons.
+pub fn App.enrich_blocks(s: App, blocks: [seven.Block]) -> Vec<seven.Block> {
+    let out: Vec<seven.Block> = []
+    for block in blocks {
+        out.push(match block {
+            .Text { spans } => .Text { spans: s.enrich_spans(spans) }
+            .Heading { level, spans } => .Heading { level, spans: s.enrich_spans(spans) }
+            .Quote { blocks: inner } => .Quote { blocks: s.enrich_blocks(inner) }
+            other => other.clone()
+        })
+    }
+    out
+}
+
+priv fn App.enrich_spans(s: App, spans: [seven.Span]) -> Vec<seven.Span> {
+    let out: Vec<seven.Span> = []
+    for span in spans {
+        if span.mark is .Mention && span.face is .None && span.icon is .None && span.logo is .None && span.text.starts_with("@") {
+            let name = span.text[1..].clone()
+            out.push(seven.Span { face: .Some(s.face(name)), ..span.clone() })
+            continue
+        }
+        if span.mark is .Link && (span.url.starts_with("https://") || span.url.starts_with("http://")) {
+            out.push(s.url_pill_span(span.url, span.text))
+            continue
+        }
+        if !(span.mark is .Plain) {
+            out.push(span.clone())
+            continue
+        }
+        // Split plain text on bare URLs and `@#channel` / `@TICKET-123` tokens.
+        let pieces = s.split_rich_plain(span)
+        for piece in pieces { out.push(piece.clone()) }
+    }
+    out
+}
+
+priv fn App.url_pill_span(s: App, url: str, raw_label: str) -> seven.Span {
+    let host = url_host(url)
+    let logo = s.domain_logo(host)
+    let fav = s.favicons.icon_of(host)
+    let fetched_title = s.favicons.title_of(url)
+    let label = if raw_label != url && raw_label.len() > 0 { raw_label.clone() } else if fetched_title is .Some(t) { short_snippet(t, 40) } else { url_short_label(url) }
+    let fav_img: Option<ui.ImageId> = if logo is .None && fav is .Some(f) { .Some(f.image) } else { .None }
+    let fav_dark = if fav is .Some(f) { f.dark_ink } else { false }
+    let fallback_icon: Option<seven.Icon> = if logo is .None && fav_img is .None { .Some(.Globe) } else { .None }
+    seven.entity_pill(label, url.clone(), fallback_icon, logo, fav_img, fav_dark, .Some(.Blue))
+}
+
+priv fn App.split_rich_plain(s: App, span: seven.Span) -> Vec<seven.Span> {
+    let text = span.text.clone()
+    let urls = extract_urls(text)
+    if urls.len() > 0 {
+        let out: Vec<seven.Span> = []
+        let rest = text.clone()
+        for url in urls {
+            if (try std.text.find(rest, url)) is .Ok(at) {
+                if at > 0 {
+                    let sub = s.split_rich_plain(seven.Span { text: rest[..at].clone(), ..span.clone() })
+                    for p in sub { out.push(p.clone()) }
+                }
+                out.push(s.url_pill_span(url, ""))
+                rest = rest[at + url.len()..].clone()
+            }
+        }
+        if rest.len() > 0 {
+            let sub = s.split_rich_plain(seven.Span { text: rest, ..span.clone() })
+            for p in sub { out.push(p.clone()) }
+        }
+        return out
+    }
+    if std.text.contains(text, "@#") {
+        let list = if s.multiplayer.view.channels.len() > 0 { s.multiplayer.view.channels } else { s.channels }
+        for ch in list {
+            let needle = "@#${ch.name}"
+            if (try std.text.find(text, needle)) is .Ok(at) {
+                let out: Vec<seven.Span> = []
+                if at > 0 {
+                    let sub = s.split_rich_plain(seven.Span { text: text[..at].clone(), ..span.clone() })
+                    for p in sub { out.push(p.clone()) }
+                }
+                out.push(seven.entity_pill("#${ch.name}", "bwf://channel/${ch.id}", .Some(channel_icon(ch.kind)), .None, .None, false, .Some(.Blue)))
+                if at + needle.len() < text.len() {
+                    let sub = s.split_rich_plain(seven.Span { text: text[at + needle.len()..].clone(), ..span.clone() })
+                    for p in sub { out.push(p.clone()) }
+                }
+                return out
+            }
+        }
+    }
+    // Check for `@KEY` ticket mentions in plain text
+    for issue in s.issues.all {
+        if issue.key.len() < 3 { continue }
+        let needle = "@${issue.key}"
+        if (try std.text.find(text, needle)) is .Ok(at) {
+            let out: Vec<seven.Span> = []
+            if at > 0 {
+                let sub = s.split_rich_plain(seven.Span { text: text[..at].clone(), ..span.clone() })
+                for p in sub { out.push(p.clone()) }
+            }
+            out.push(seven.entity_pill("${issue.key}", "bwf://issue/${issue.id}", .Some(.Issues), .None, .None, false, .Some(.Orange)))
+            if at + needle.len() < text.len() {
+                let sub = s.split_rich_plain(seven.Span { text: text[at + needle.len()..].clone(), ..span.clone() })
+                for p in sub { out.push(p.clone()) }
+            }
+            return out
+        }
+    }
+    [span.clone()]
+}

@@ -1,0 +1,82 @@
+/// The keys of the issues. Single letters only work while no field has the keyboard, because a field takes them first.
+namespace desktop
+
+/// A letter with Shift. Some keyboards send the small letter, and others the large one.
+pub fn shifted(mut v: ui.View<Msg>, ch: str, mods: ui.Mods, msg: || -> Msg) {
+    let small = ch.byte(0).to_u32()
+    v.key(.Char { ch: small }, mods, msg())
+    v.key(.Char { ch: small - 32 }, mods, msg())
+    if !mods.cmd && !mods.opt { v.key(.Char { ch: small - 32 }, ui.Mods { shift: false, ..mods }, msg()) }
+}
+
+/// The key for a new issue, on every page.
+pub fn new_issue_keys(mut v: ui.View<Msg>, s: App) {
+    if !s.has_issues() { return }
+    shifted(mut v, "i", ui.Mods { cmd: true, shift: true }) { .Go(ISSUES_PLACE) }
+    if s.place == "Settings" || s.sees_issues() { return }
+    v.key(char("c"), ui.Mods {}, .Issues(.New("")))
+}
+
+/// What changes a property, for the list, the board and an open issue.
+priv fn property_keys(mut v: ui.View<Msg>, s: App) {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    for (key, prop, part) in [("s", IssueProp.Status, "sign"), ("p", .Priority, "level"), ("a", .Assignee, "owner"), ("l", .Labels, "labels")] { v.key(char(key), none, .Issues(.Menu(.Set(prop), s.key_place(prop, part)))) }
+    shifted(mut v, "p", shift) { .Issues(.Menu(.Set(.Project), s.key_place(.Project, "project"))) }
+    shifted(mut v, "l", shift) { .Issues(.Menu(.Unlabel, s.key_place(.Labels, "labels"))) }
+    if s.issues.past.len() > 0 { v.key(char("z"), ui.Mods { cmd: true }, .Issues(.Undo)) }
+}
+
+/// Where a menu hangs that a key opens: from the bar for what is picked, or from the issue.
+priv fn App.key_place(s: App, prop: IssueProp, part: str) -> MenuFrom {
+    if !s.sees_issues() { return .Prop(prop) }
+    if s.issue_view().picked.len() > 0 { return .Bulk(prop.key()) }
+    .Row { id: "", part: part.clone() }
+}
+
+pub fn issues_keys(mut v: ui.View<Msg>, s: App, view: IssuesViewState) {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let cmd = ui.Mods { cmd: true }
+    for (key, by) in [("j", 1i64), ("k", -1)] {
+        v.key(char(key), none, .Issues(.Step(by, false)))
+        shifted(mut v, key, shift) { .Issues(.Step(by, true)) }
+    }
+    for (key, by) in [(ui.KeyIn.Down, 1i64), (.Up, -1)] {
+        v.key(key, none, .Issues(if by > 0 && s.board.finding is .Typing { .Found } else { .Step(by, false) }))
+        v.key(key, shift, .Issues(.Step(by, true)))
+        v.key(key, ui.Mods { opt: true, shift: true }, .Issues(.Shift(by)))
+    }
+    for (key, by) in [(ui.KeyIn.Right, 1i64), (.Left, -1)] {
+        v.key(key, none, .Issues(.Side(by)))
+        v.key(key, ui.Mods { opt: true }, .Issues(.Nudge(by)))
+    }
+    v.key(.Enter, none, .Issues(.OpenHere))
+    v.key(char("x"), none, .Issues(.CheckHere(false)))
+    shifted(mut v, "x", shift) { .Issues(.CheckHere(true)) }
+    v.key(char("a"), cmd, .Issues(.CheckAll))
+    v.key(char("a"), ui.Mods { cmd: true, opt: true }, .Issues(.CheckLane("")))
+    if view.picked.len() == 0 { v.key(.Escape, none, .Issues(if s.board.finding is .Off { .Uncheck } else { .Find(false) })) }
+    v.key(char("f"), none, .Issues(.Menu(.Filter(.None), .Tool("filter"))))
+    shifted(mut v, "f", shift) { .Issues(.UnfilterLast) }
+    shifted(mut v, "f", ui.Mods { shift: true, opt: true }) { .Issues(.ClearFilters) }
+    shifted(mut v, "v", shift) { .Issues(.Menu(.Display, .Tool("display"))) }
+    v.key(char("/"), none, .Issues(.Find(true)))
+    v.key(char("f"), cmd, .Issues(.Find(true)))
+    v.key(char("b"), cmd, .Issues(.Layout))
+    v.key(char("c"), none, .Issues(.New(if view.board { view.lane.clone() } else { "" })))
+    if s.issue_targets().len() > 0 { v.key(char("."), cmd, .Issues(.Menu(.About, .Row { id: "", part: "more" }))) }
+    property_keys(mut v, s)
+}
+
+pub fn issue_keys(mut v: ui.View<Msg>, s: App, issue: Issue) {
+    let none = ui.Mods {}
+    v.key(.Escape, none, .Issues(if s.board.doc.sub is .Some(_) { .Sub(false) } else if s.board.doc.edits.len() > 0 { .EditComment("") } else { .Close }))
+    v.key(char("j"), none, .Issues(.Turn(1)))
+    v.key(char("k"), none, .Issues(.Turn(-1)))
+    v.key(char("]"), none, .Issues(.Inspector))
+    v.key(char("e"), none, .Issues(.WriteBody(true)))
+    shifted(mut v, "o", ui.Mods { cmd: true, shift: true }) { .Issues(.Sub(true)) }
+    v.key(.Enter, ui.Mods { cmd: true }, if s.board.doc.edits.len() > 0 { .Issues(.SaveComment) } else { .Issues(.Say) })
+    property_keys(mut v, s)
+}

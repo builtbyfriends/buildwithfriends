@@ -1,0 +1,159 @@
+/// The thread that is open next to the chat of its project. Both are talks: each has its own messages, draft and scroll.
+namespace desktop
+
+/// A talk as the page shows it.
+pub struct Talk {
+    /// Where the thread is, or nothing for the talk of the page itself.
+    place: str = ""
+    view: SharedTalk = SharedTalk {}
+    /// What the bot asks, with what the person said to it so far. `answering` is the question whose answer is on its way.
+    question: Option<PromptQuestion> = .None
+    answering: str = ""
+    /// The model that the person just picked here, until the service has it.
+    picking: Option<Picking> = .None
+    /// The person's own words for that question.
+    question_draft: ui.TextField = ui.TextField {}
+    /// The messages as the page draws them, one for each row, and the answer that is still written.
+    read: Vec<ReadMessage> = []
+    partial: ReadMessage = ReadMessage {}
+    /// Who can be named in them.
+    names: Vec<str> = []
+    /// For each row, the first one of those that stand together with it.
+    heads: Vec<u64> = []
+    draft: ui.TextField = ui.TextField {}
+    /// Structured entity mentions and auto-upgraded URLs tracked in the current draft.
+    mentions: Vec<DraftMention> = []
+    /// Local files staged in this composer, waiting to upload when sent.
+    attachments: Vec<DraftAttachment> = []
+    /// The commands that hang over the message box after "/".
+    slash: Slash = Slash {}
+    reel: Reel = Reel {}
+    /// It has something new at its end, and the window scrolls there.
+    to_end: bool = false
+    /// The message box gets the keyboard as soon as it is there.
+    to_field: bool = false
+    /// While the bot works, the next message goes in the way that isn't usual here: `App.queues` says which one that is.
+    other_delivery: bool = false
+}
+
+pub fn Talk.is_thread(t: Talk) -> bool { t.place.len() > 0 }
+
+/// The bot works, or waits for an answer.
+pub fn Talk.bot_works(t: Talk) -> bool { t.view.bot is .Thinking | .AskedAgain || t.view.question is .Some(_) }
+
+/// What a press in this talk does. In a thread it is meant for the thread.
+pub fn Talk.does(t: Talk, move msg: Msg) -> Msg { if t.is_thread() { .InThread(move msg) } else { msg } }
+
+/// Where a message goes that is written in this talk.
+pub fn App.place_of(s: App, t: Talk) -> str { if t.is_thread() { t.place.clone() } else { s.subscription() } }
+
+/// Does something with the open thread that is written for the talk of the page.
+pub fn App.in_thread<R>(mut s: App, act: |mut App| -> R) -> R {
+    std.mem.swap(mut s.main, mut s.side)
+    let out = act(mut s)
+    std.mem.swap(mut s.main, mut s.side)
+    out
+}
+
+/// The Threads tab shows a thread, and not the list.
+pub fn App.reads_thread(s: App) -> bool { s.side.is_thread() && s.has_panes() && !s.in_build() }
+
+/// A person can see the open thread.
+pub fn App.sees_thread(s: App) -> bool { s.reads_thread() && s.panes.shows("threads") }
+
+/// The caret is in the open thread's message box.
+pub fn App.writes_in_thread(s: App) -> bool { s.sees_thread() && s.look.own.writing.field == s.field_of(s.side) }
+
+/// The place of a thread of the open project, for `App.go`.
+pub fn App.thread_link_to(s: App, session: str) -> str { "shared/${s.active_space_id}/${s.workspace.loaded_project_id}/${session}" }
+
+/// Goes to the project of a thread, and opens it there.
+pub fn App.go_to_thread(mut s: App, project: str, move session: str) {
+    s.go(project_place(project))
+    s.open_thread(move session)
+}
+
+/// Opens a thread in the Threads tab, which comes into sight.
+pub fn App.open_thread(mut s: App, move session: str) {
+    s.panes.open("threads")
+    s.workspace.open_thread = ""
+    if s.thread_open != session || !s.side.is_thread() {
+        s.leave_thread()
+        s.thread_open = move session
+        s.show_thread()
+    }
+    s.main.to_field = false
+    s.side.to_field = true
+}
+
+/// Goes back to the list.
+pub fn App.close_thread(mut s: App) {
+    s.leave_thread()
+    s.thread_open = ""
+    s.workspace.open_thread = ""
+    s.command("aside", "")
+}
+
+/// Asks for the thread that was open in this project, if there is one.
+pub fn App.show_thread(mut s: App) {
+    if s.thread_open.len() == 0 { return }
+    let place = "${s.subscription()}/${s.thread_open}"
+    s.side = Talk { place: place.clone(), to_end: true }
+    for item in mut s.multiplayer.outbox { if item.place == place { item.failed = true } }
+    if s.drafts.find_index({ x => x.place == place }) is .Some(at) {
+        let text = s.drafts[at].text.clone()
+        seven.set_lines(mut s.side.draft, text)
+        s.drafts.retain({ x => x.place != place })
+    }
+    s.command("aside", s.thread_open)
+}
+
+/// Puts the thread away, with what was being written in it.
+pub fn App.leave_thread(mut s: App) {
+    if !s.side.is_thread() { return }
+    let place = s.side.place.clone()
+    s.drafts.retain({ x => x.place != place })
+    if s.side.unsent() is .Some(draft) { s.drafts.push(draft) }
+    s.side = Talk {}
+}
+
+/// What was begun in the open thread, and not sent.
+pub fn Talk.unsent(t: Talk) -> Option<Draft> {
+    let text = seven.lines_text(t.draft)
+    if t.is_thread() && std.text.trim(text).len() > 0 { .Some(Draft { place: t.place.clone(), text }) } else { .None }
+}
+
+/// How high the bar with the name of the open thread is.
+pub const THREAD_BAR: f32 = 40.0
+
+/// Where the open thread is in the window.
+pub fn App.thread_page_id(s: App) -> ui.Id { s.panes.body(PANES, "threads").child("thread") }
+
+/// The thread in place of the list: its name with a way back, its messages, and a message box of its own.
+pub fn thread_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let entry = s.entry_of(s.thread_open)
+    let title = if entry is .Some(x) { x.title.clone() } else { s.side.view.title.clone() }
+    let open = entry is .Some(x) && s.shows_details(x)
+    v.stack("thread", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        talk_body(mut v, s, s.side, width, THREAD_BAR) { v =>
+            if open && entry is .Some(x) {
+                v.col("about", ui.Box { gap: 12.0, pad: insets(16.0, 12.0, 16.0, 12.0) }) { v => thread_details(mut v, s, x, width - 32.0) }
+                across(mut v, "line", on.line)
+            }
+            conversation(mut v, s, width) { v => shared_content(mut v, s, s.side, s.readable(width)) }
+        }
+        seven.header_bar(mut v, look, "bar", THREAD_BAR, 4.0, sides(8.0, 12.0), s.behind()) { v =>
+            let loc = s.locale
+            seven.icon_button(mut v, look, on, "back", i18n.t(loc, .AsidesActionAllThreads), .ChevronLeft, .Some(.Project(.CloseThread)))
+            v.col("title", ui.Box {}) { v => seven.cut_words(mut v, "text", title, .Body, on.second) }
+            if entry is .Some(x) {
+                let others = s.overlapping(x)
+                if others.len() > 0 { seven.icon_button(mut v, look, on, "same files", i18n.fmt(loc, .AsidesWarningOverlapping, [("others", others)]), .Warning, .None) }
+                if x.only_reads() { v.row("reads", ui.Box { w: .Hug, pad: sides(4.0, 4.0) }) { v => seven.words(mut v, "text", i18n.t(loc, .AsidesBadgeReadOnly), .Meta, on.third) } }
+                seven.icon_button(mut v, look, on, "more", i18n.t(loc, .ChatActionMore), .More, .Some(.Open(.Thread(x.id.clone()))))
+            }
+        }
+    }
+}

@@ -1,0 +1,290 @@
+/// The page of one issue: its title and its text to write in, what is under it, what was said, and its properties next to that.
+namespace desktop
+
+priv const ISSUE_SIDE: f32 = 280.0
+/// Below this width the properties are pills under the title.
+priv const INSPECTOR_FITS: f32 = 820.0
+priv const TEXT_WIDTH: f32 = 720.0
+/// A field on a page grows with its text.
+priv const ALL_LINES: u64 = 4000
+
+pub fn App.issue_page_id(s: App) -> ui.Id { OPEN_PAGE.child("issue") }
+
+/// The column with everything that is written.
+fn App.issue_words(s: App) -> ui.Id { s.issue_page_id().child("body").child("scroll").child("center").child("text") }
+
+/// The field where a new sub-issue gets its name.
+fn App.sub_field(s: App) -> ui.Id { s.issue_words().child("sub").child("field").child("box").child("press") }
+
+/// Where each text is written.
+pub fn App.issue_field(s: App, which: IssueText) -> ui.Id {
+    let words = s.issue_words()
+    match which {
+        .Title => words.child("title").child("field")
+        .Body => words.child("write").child("in").child("field")
+        .Comment => words.child("say").child("card").child("in").child("words").child("field")
+        .Edited => words.child("comments").child("comment/${s.board.doc.edits}").child("say").child("panel").child("in").child("edit").child("field")
+        .DraftTitle => s.composer_id().child("card").child("in").child("title").child("field")
+        .DraftBody => s.composer_id().child("card").child("in").child("body").child("in").child("field")
+    }
+}
+
+/// A field at the top of a box that is at least `least` high. A press below the text writes there too.
+pub fn roomy_field(mut v: ui.View<Msg>, key: str, high: f32, least: f32, move press: Msg, field: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Fixed(std.f32.max(high, least)) }) { v =>
+        v.stack("in", ui.Box { h: .Fixed(high) }) { v => field(mut v) }
+        if high < least {
+            v.stack("below", ui.Box { h: .Fill }) { _ => () }
+            v.on_click(move press)
+            v.decorative()
+        }
+    }
+}
+
+/// The panel next to the issue has room, and the person wants it.
+priv fn App.shows_inspector(s: App, width: f32) -> bool { s.board.inspector && width >= INSPECTOR_FITS }
+
+pub fn issue_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let .Some(issue) = s.issues.issue(s.open_issue()) else {
+        if !s.issues.loaded { return empty_page(mut v, s, width, "", "") { v => seven.spinner(mut v, look, "busy", look.page.third) } }
+        let loc = s.locale
+        return empty_page(mut v, s, width, i18n.t(loc, .IssuesMissingTitle), i18n.t(loc, .IssuesMissingBody)) { v => seven.button(mut v, look, look.page, "all", i18n.t(loc, .IssuesMissingSeeAll), seven.Button {}, .Some(.Go(ISSUES_PLACE))) }
+    }
+    if !s.menu_open() { issue_keys(mut v, s, issue) }
+    let side = s.shows_inspector(width)
+    let room = width - if side { ISSUE_SIDE } else { 0.0 }
+    v.col("issue", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        issue_bar(mut v, s, issue, width)
+        v.row("body", ui.Box { h: .Fill }) { v =>
+            v.scroll("scroll", ui.Box { w: .Fixed(room), h: .Fill }) { v =>
+                v.col("center", ui.Box { align: .Center, pad: insets(24.0, 20.0, 24.0, 64.0) }) { v =>
+                    let wide = std.f32.min(room - 48.0, TEXT_WIDTH)
+                    v.col("text", ui.Box { w: .Fixed(wide) }) { v => issue_text(mut v, s, issue, wide, side) }
+                }
+            }
+            if side { v.scroll("side", ui.Box { w: .Fixed(ISSUE_SIDE), h: .Fill }) { v => v.col("in", ui.Box { gap: 8.0, pad: insets(0.0, 8.0, 8.0, 24.0) }) { v => issue_side(mut v, s, issue) } } }
+        }
+    }
+}
+
+priv fn issue_bar(mut v: ui.View<Msg>, s: App, issue: Issue, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let order = unique([x.0.clone() for x in s.issues_in_order()])
+    pane_bar(mut v, s, true, { v =>
+        seven.crumb(mut v, look, on, "all", i18n.t(loc, .SidebarIssues), .None, .Gray, .Go(ISSUES_PLACE))
+        if width > 640.0 && s.project_of(issue.project_id) is .Some((project, hue)) { seven.crumb(mut v, look, on, "project", project.name, .Some(project.sign()), hue, .Go(project_place(project.id))) }
+        if issue.parent_id.len() > 0 && s.issues.issue(issue.parent_id) is .Some(parent) { seven.crumb(mut v, look, on, "parent", if parent.key.len() > 0 { parent.key } else { parent.title }, .None, .Gray, .Issues(.Open(parent.id.clone()))) }
+        if issue.key.len() > 0 { seven.button(mut v, look, on, "key", issue.key, seven.Button { kind: .Ghost, size: .Small }, .Some(.Issues(.CopyKey(issue.id.clone())))) }
+    }) { v =>
+        push(mut v, "rest")
+        if order.find_index({ x => x == issue.id }) is .Some(at) && order.len() > 1 {
+            v.row("turn", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { v =>
+                seven.words(mut v, "at", "${at + 1} / ${order.len()}", .Figures, on.third)
+                v.spacer("room", .Fixed(4.0), .Fill)
+                seven.icon_button(mut v, look, on, "before", i18n.t(loc, .IssuesNavPrevious), .ChevronLeft, if at > 0 { .Some(.Issues(.Turn(-1))) } else { .None })
+                seven.icon_button(mut v, look, on, "after", i18n.t(loc, .IssuesNavNext), .ChevronRight, if at + 1 < order.len() { .Some(.Issues(.Turn(1))) } else { .None })
+            }
+        }
+        seven.icon_button(mut v, look, on, "more", i18n.t(loc, .IssuesBulkMore), .More, .Some(.Issues(.Menu(.About, .Tool("more")))))
+        if width >= INSPECTOR_FITS { seven.icon_button(mut v, look, on, "panel", if s.board.inspector { i18n.t(loc, .IssuesPanelHide) } else { i18n.t(loc, .IssuesPanelShow) }, .Panel, .Some(.Issues(.Inspector))) }
+    }
+}
+
+priv fn issue_text(mut v: ui.View<Msg>, s: App, issue: Issue, width: f32, side: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let doc = s.board.doc
+    if doc.clash is .Some(clash) {
+        v.row("clash", ui.Box { style: v.style(ui.Style { bg: .Some(look.wash(on, .Yellow, 0.14)), radius: look.round(seven.PANEL_RADIUS) }), gap: 8.0, align: .Center, pad: insets(12.0, 8.0, 8.0, 8.0) }) { v =>
+            seven.cut_words(mut v, "text", if clash.title { i18n.t(loc, .IssuesClashTitleChanged) } else { i18n.t(loc, .IssuesClashDescriptionChanged) }, .Body, on.ink)
+            seven.button(mut v, look, on, "theirs", i18n.t(loc, .IssuesClashUseTheirs), seven.Button { size: .Small }, .Some(.Issues(.Mine(false))))
+            seven.button(mut v, look, on, "mine", i18n.t(loc, .IssuesClashKeepMine), seven.Button { kind: .Solid, size: .Small }, .Some(.Issues(.Mine(true))))
+        }
+        gap(mut v, "after clash", 16.0)
+    }
+    let title = seven.Type.PageTitle
+    let high = seven.lines_height(mut v, doc.title, title, width, ALL_LINES)
+    v.stack("title", ui.Box { h: .Fixed(high) }) { v => seven.lines_field(mut v, look, on, "field", i18n.t(loc, .IssuesFieldTitlePlaceholder), doc.title, title, width, .Some(.Issues(.WriteBody(true))), { move edit => .Issues(.Write(.Title, move edit)) }, [(.Escape, .Focus(s.issue_words()))], ALL_LINES) }
+    if !side {
+        gap(mut v, "before pills", 12.0)
+        property_pills(mut v, s, issue, width)
+    }
+    gap(mut v, "before text", 16.0)
+    if doc.writes {
+        let kind = look.message_kind()
+        let high = seven.lines_height(mut v, doc.body, kind, width, ALL_LINES)
+        roomy_field(mut v, "write", high, kind.line() * 3.0, .Focus(s.issue_field(.Body))) { v => seven.lines_field(mut v, look, on, "field", i18n.t(loc, .IssuesFieldDescriptionPlaceholder), doc.body, kind, width, .Some(.Issues(.Write(.Body, .Put("\n")))), { move edit => .Issues(.Write(.Body, move edit)) }, [(.Escape, .Issues(.WriteBody(false)))], ALL_LINES) }
+    } else {
+        v.stack("read", ui.Box {}) { v =>
+            if doc.body.value.len() == 0 { seven.words(mut v, "hint", i18n.t(loc, .IssuesFieldDescriptionPlaceholder), look.message_kind(), on.third) } else {
+                seven.markdown_with_tasks(mut v, look, on, "text", seven.read_markdown(seven.lines_text(doc.body)), width, { url => if is_web_page(url) { .Some(.OpenUrl(url.clone())) } else { .None } }, { move act => .Code(move act) }, { source => .Some(.OpenDiagram(source.clone())) }) { nth => .Issues(.Tick(nth)) }
+            }
+        }
+        v.on_click(.Issues(.WriteBody(true)))
+        v.describe(0u8, i18n.t(loc, .IssuesFieldEditDescription))
+    }
+    gap(mut v, "before subs", 24.0)
+    sub_issues(mut v, s, issue, width)
+    gap(mut v, "before said", 24.0)
+    activity(mut v, s, issue, width)
+}
+
+/// The issues under this one, and a field for the next.
+priv fn sub_issues(mut v: ui.View<Msg>, s: App, issue: Issue, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let children = s.issues.children(issue.id)
+    if children.len() > 0 {
+        let real = [x.clone() for x in children if !(x.status is .Canceled)]
+        let done = [x.id.clone() for x in real if x.status is .Done].len()
+        let view = IssuesViewState { scope: issue.project_id.clone(), group: .Nothing }
+        seven.issue_group(mut v, look, "subs", children.len(), 0, { v => seven.issue_head(mut v, look, "head", .Icon(.Subtask), i18n.t(loc, .IssuesDisplaySwitchSubs), children.len(), .Some((done, real.len())), .None, .None) { v => seven.icon_button(mut v, look, look.tray, "add", i18n.t(loc, .IssuesActionAddSubIssue), .Add, .Some(.Issues(.Sub(true))), .Ghost, .Small) } }) { v =>
+            for i in 0..children.len() {
+                let id = children[i].id.clone()
+                seven.issue_row(mut v, look, "issue/${id}", seven.IssueFace { parent: "", ..s.issue_face(children[i], view) }, seven.IssueStand { touched: s.issues.is_touched(id, s.now), first: i == 0, last: i + 1 == children.len(), fixed: true }, width) { part => part_act(part, id) }
+            }
+        }
+    }
+    if s.board.doc.sub is .Some(field) {
+        if children.len() > 0 { gap(mut v, "above sub", 8.0) }
+        v.row("sub", ui.Box { gap: 6.0, align: .Center }) { v =>
+            seven.text_field(mut v, look, look.page, "field", seven.Field { label: "", hint: i18n.t(loc, .IssuesSubPlaceholder), icon: .Some(.Subtask) }, field, .Some(.Issues(.MakeSub))) { move change => .Issues(.SubName(move change)) }
+            seven.icon_button(mut v, look, look.page, "close", i18n.t(loc, .CommonClose), .Close, .Some(.Issues(.Sub(false))))
+        }
+    } else if children.len() == 0 { v.row("start", ui.Box { pad: sides(0.0, 0.0) }) { v => seven.button(mut v, look, look.page, "sub", i18n.t(loc, .IssuesActionAddSubIssue), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Add) }, .Some(.Issues(.Sub(true)))) } }
+}
+
+/// What people said, after when it was made and last changed.
+priv fn activity(mut v: ui.View<Msg>, s: App, issue: Issue, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.page
+    let zone = s.inbox.zone
+    v.row("activity", bar(24.0, 8.0)) { v =>
+        seven.words(mut v, "name", i18n.t(loc, .IssuesActivityTitle), .BodyStrong, on.ink)
+        push(mut v, "rest")
+        let made = when_said(issue.created_at.to_i64(), s.now, zone)
+        let changed = when_said(issue.updated_at.to_i64(), s.now, zone)
+        if made.len() > 0 { seven.words(mut v, "when", if changed == made { i18n.fmt(loc, .IssuesActivityMade, [("when", made)]) } else { i18n.fmt(loc, .IssuesActivityMadeChanged, [("made", made), ("changed", changed)]) }, .Figures, on.third) }
+    }
+    gap(mut v, "below", 8.0)
+    let me = s.multiplayer.view.user_id
+    v.col("comments", ui.Box { gap: 8.0 }) { v =>
+        if !s.issues.detail_loaded && !issue.id.starts_with(UNSENT) { v.row("wait", ui.Box { justify: .Center, ..bar(36.0, 0.0) }) { v => seven.spinner(mut v, look, "busy", on.third) } }
+        for x in s.issues.comments {
+            let author = s.comment_author(x)
+            let own = x.author_id == me && !x.by_agent && !x.id.starts_with(UNSENT)
+            let edits = s.board.doc.edits == x.id
+            v.stack("comment/${x.id}", ui.Box {}) { v =>
+                let whole = v.scope_id()
+                seven.comment(mut v, look, "say", author, if own && v.hover_within(whole) && !edits { "" } else { when_came(x.created_at.to_i64(), s.now, zone) }, "") { v =>
+                    let wide = seven.comment_width(width)
+                    if !edits { return answer_blocks(mut v, look, "text", seven.read_markdown(x.body), wide) }
+                    let kind = look.message_kind()
+                    v.stack("edit", ui.Box { h: .Fixed(seven.lines_height(mut v, s.board.doc.edited, kind, wide, ALL_LINES)) }) { v => seven.lines_field(mut v, look, look.card, "field", i18n.t(loc, .IssuesCommentPlaceholder), s.board.doc.edited, kind, wide, .Some(.Issues(.Write(.Edited, .Put("\n")))), { move edit => .Issues(.Write(.Edited, move edit)) }, [(.Escape, .Issues(.EditComment("")))], ALL_LINES) }
+                    v.row("acts", ui.Box { justify: .End, gap: 8.0 }) { v =>
+                        seven.button(mut v, look, look.card, "no", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost, size: .Small }, .Some(.Issues(.EditComment(""))))
+                        seven.button(mut v, look, look.card, "yes", i18n.t(loc, .CommonSave), seven.Button { kind: .Solid, size: .Small }, .Some(.Issues(.SaveComment)))
+                    }
+                }
+                if own && v.hover_within(whole) && !edits { v.row("tools", ui.Box { justify: .End, h: .Fixed(38.0), align: .Center, gap: 0.0, pad: sides(0.0, 8.0) }) { v =>
+                    seven.icon_button(mut v, look, look.tray, "edit", i18n.t(loc, .CommonEdit), .Edit, .Some(.Issues(.EditComment(x.id.clone()))), .Ghost, .Small)
+                    seven.icon_button(mut v, look, look.tray, "delete", i18n.t(loc, .CommonDelete), .Trash, .Some(.Issues(.DropComment(x.id.clone()))), .Ghost, .Small)
+                } }
+            }
+        }
+    }
+    if s.issues.comments.len() > 0 { gap(mut v, "after comments", 8.0) }
+    seven.tray(mut v, look, "say") { v => seven.card(mut v, look, "card") { v =>
+        v.row("in", ui.Box { gap: 8.0, align: .End, pad: insets(12.0, 8.0, 6.0, 6.0) }) { v =>
+            let wide = width - 2.0 * seven.GAP - 12.0 - 8.0 - 28.0 - 6.0 - 2.0
+            let kind = look.message_kind()
+            let field = s.board.doc.comment
+            v.stack("words", ui.Box { w: .Fixed(wide), h: .Fixed(seven.lines_height(mut v, field, kind, wide, 20) + 4.0) }) { v => seven.lines_field(mut v, look, look.card, "field", i18n.t(loc, .IssuesCommentPlaceholder), field, kind, wide, .Some(.Issues(.Write(.Comment, .Put("\n")))), { move edit => .Issues(.Write(.Comment, move edit)) }, [(.Escape, .Focus(s.issue_words()))], 20) }
+            let some = std.text.trim(field.value).len() > 0
+            seven.icon_button(mut v, look, look.card, "send", i18n.fmt(loc, .IssuesCommentSend, [("mod", primary_mod_label())]), .Send, if some { .Some(.Issues(.Say)) } else { .None }, if some { .Solid } else { .Ghost })
+        }
+    } }
+}
+
+pub fn App.labels_of(s: App, ids: Vec<str>) -> Vec<IssueLabel> {
+    let out: Vec<IssueLabel> = []
+    for id in ids { if s.issues.label(id) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// The value of a property as it shows in the panel and on a pill.
+priv fn App.property_words(s: App, issue: Issue, prop: IssueProp) -> (seven.PickSign, str, bool) {
+    let loc = s.locale
+    if prop is .Labels {
+        let names = [x.name.clone() for x in s.labels_of(issue.label_ids)]
+        return (if issue.label_ids.len() == 1 { s.value_sign(.Labels, issue.label_ids[0]) } else { .Icon(.Tag) }, if names.len() == 0 { i18n.t(loc, .IssuesPropLabels) } else if names.len() < 3 { std.text.join(names, ", ") } else { i18n.fmt(loc, .IssuesFilterCountLabels, [("count", "${names.len()}")]) }, names.len() == 0)
+    }
+    let value = issue.values(prop)[0].clone()
+    let empty = value == NO_ONE || prop is .Priority && value == "0"
+    (s.value_sign(prop, value), if empty { match prop { .Assignee => i18n.t(loc, .IssuesPropAssignee), .Project => i18n.t(loc, .IssuesPropProject), _ => i18n.t(loc, .IssuesPropPriority) } } else { s.lane_name(prop, value) }, empty)
+}
+
+priv const PILLS: [IssueProp; 5] = [.Status, .Priority, .Assignee, .Labels, .Project]
+
+/// The properties next to each other, in as many lines as they need.
+pub fn property_pills(mut v: ui.View<Msg>, s: App, issue: Issue, width: f32) {
+    let loc = s.locale
+    let lines: Vec<Vec<IssueProp>> = [[]]
+    let used: f32 = 0.0
+    for prop in PILLS {
+        let (_, text, _) = s.property_words(issue, prop)
+        let wide = seven.pill_width(mut v, text) + 6.0
+        if used + wide > width && used > 0.0 {
+            lines.push([])
+            used = 0.0
+        }
+        lines[lines.len() - 1].push(prop)
+        used += wide
+    }
+    v.col("pills", ui.Box { gap: 6.0 }) { v =>
+        for i in 0..lines.len() { v.row_ix(i, ui.Box { gap: 6.0 }) { v => for prop in lines[i] {
+            let (sign, text, quiet) = s.property_words(issue, prop)
+            seven.property_pill(mut v, s.look.own, prop.key(), prop.name(loc), sign, text, quiet, .Issues(.Menu(.Set(prop), .Prop(prop))))
+        } } }
+    }
+}
+
+priv fn issue_side(mut v: ui.View<Msg>, s: App, issue: Issue) {
+    let look = s.look.own
+    let loc = s.locale
+    seven.side_list(mut v, look, "properties", i18n.t(loc, .IssuesSideProperties)) { v =>
+        for prop in PILLS {
+            let (sign, text, quiet) = s.property_words(issue, prop)
+            let marks: Vec<seven.LabelMark> = if prop is .Labels { [seven.LabelMark { name: x.name.clone(), color: seven.label_color(look, x.color) } for x in s.labels_of(issue.label_ids)] } else { [] }
+            seven.property_line(mut v, look, prop.key(), prop.name(loc), sign, text, marks, prop.keys(), quiet, .Issues(.Menu(.Set(prop), .Prop(prop))))
+        }
+    }
+    let works = issue.linked_thread_id.len() > 0 || issue.branch.len() > 0 || issue.pr_url.len() > 0 || issue.linear_url.len() > 0 || issue.touched_scopes.len() > 0
+    if works {
+        seven.side_list(mut v, look, "work", i18n.t(loc, .IssuesSideWork)) { v =>
+            if issue.linked_thread_id.len() > 0 { seven.property_line(mut v, look, "thread", i18n.t(loc, .IssuesSideThread), .Icon(.Message), s.thread_name(issue.linked_thread_id), [], "", false, .Issues(.OpenThread(issue.id.clone()))) }
+            if issue.branch.len() > 0 { seven.property_line(mut v, look, "branch", i18n.t(loc, .IssuesSideBranch), .Icon(.Branch), issue.branch, [], "", false, .Issues(.CopyBranch(issue.id.clone()))) }
+            if issue.pr_url.len() > 0 { seven.property_line(mut v, look, "pull", i18n.t(loc, .IssuesSidePullRequest), .Icon(.PullRequest), i18n.fmt(loc, .IssuesSidePullRequestName, [("name", pull_name(issue.pr_url))]), [], "", false, .OpenUrl(issue.pr_url.clone())) }
+            if is_web_page(issue.linear_url) { seven.property_line(mut v, look, "linear", i18n.t(loc, .SettingsPageLinear), .Icon(.Link), i18n.t(loc, .IssuesSideOpenInLinear), [], "", false, .OpenUrl(issue.linear_url.clone())) }
+            for i in 0..issue.touched_scopes.len() { v.row_ix(i, bar(28.0, 8.0, sides(10.0, 10.0))) { v =>
+                seven.icon(mut v, "icon", .File, look.card.third)
+                seven.cut_words(mut v, "text", issue.touched_scopes[i], .Figures, look.card.second)
+            } }
+        }
+    }
+    let clash = s.issues.overlaps(issue)
+    if clash.len() > 0 {
+        let keys = std.text.join([x.0.clone() for x in clash], ", ")
+        seven.clash_note(mut v, look, "overlap") { v =>
+            seven.paragraph(mut v, "what", if clash.len() == 1 { i18n.fmt(loc, .IssuesClashOverlapOne, [("keys", keys.clone())]) } else { i18n.fmt(loc, .IssuesClashOverlapMany, [("keys", keys.clone())]) }, .BodyStrong, look.page.ink)
+            seven.paragraph(mut v, "where", clash[0].1, .Meta, look.page.second)
+        }
+    }
+}
+
+priv fn App.thread_name(s: App, id: str) -> str { if s.workspace.threads.find_index({ x => x.session_id == id }) is .Some(at) { s.workspace.threads[at].title.clone() } else { i18n.t(s.locale, .IssuesSideOpenThread) } }

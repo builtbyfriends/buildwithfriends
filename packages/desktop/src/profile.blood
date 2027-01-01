@@ -1,0 +1,526 @@
+/// What others see of the person: the base profile, and what differs from it in each space.
+namespace desktop
+
+/// Longer ones are refused by the service, which counts as JavaScript does.
+priv const NAME_LIMIT: u64 = 80
+priv const ABOUT_LIMIT: u64 = 120
+/// The color is sent when the slider rests this long, in milliseconds.
+priv const COLOR_RESTS: i64 = 400
+/// How long a request for the profile rests after one failed, in milliseconds. It doubles each time.
+priv const ASK_RESTS: i64 = 1000
+/// The accent of someone who never picked one.
+priv const USUAL_ACCENT: f32 = 300.0
+
+/// What one profile has. In the one of a space, an empty field comes from the base.
+@derive(Eq)
+pub struct ProfileLook {
+    name: str = ""
+    about: str = ""
+    /// The sha256 of a picture, or "letter" for the letter although the base has a picture.
+    picture: str = ""
+    hue: Option<u64> = .None
+}
+
+/// Without an email the space uses the primary one.
+@derive(Eq)
+pub struct SpaceProfile { id: str, look: ProfileLook, email: str = "", joined: u64 = 0 }
+
+@derive(Eq)
+pub struct ProfileInfo { base: ProfileLook, spaces: Vec<SpaceProfile> = [] }
+
+@derive(Copy, Eq)
+pub enum ProfileField { Name, About, Picture, Hue, Email }
+
+/// One change. `who` is the id of a space, or nothing for the base. An empty value takes what was there away.
+@derive(Eq)
+pub struct ProfileEdit { who: str, field: ProfileField, value: str }
+
+/// What the notice can take back.
+@derive(Eq)
+pub enum ProfileUndo { Nothing, Edit(ProfileEdit), Primary(str) }
+
+pub struct Profiles {
+    /// Whose they are.
+    user: str = ""
+    info: Option<ProfileInfo> = .None
+    /// The open one: the id of a space, or nothing for the base.
+    who: str = ""
+    /// What the person writes, until it is saved.
+    name: Option<ui.TextField> = .None
+    about: Option<ui.TextField> = .None
+    photo: Option<PhotoFit> = .None
+    undo: ProfileUndo = .Nothing
+    /// The last request. An older answer comes too late.
+    turn: u64 = 0
+    /// A color that the slider still changes, and when it is sent.
+    color: Option<ProfileEdit> = .None
+    color_due: i64 = 0
+    /// The last request only asked. One that failed is asked again later, each time after a longer rest.
+    asking: bool = false
+    misses: i64 = 0
+    ask_due: i64 = 0
+    /// What the space said last about the person. Another device may have changed it.
+    told: str = ""
+    /// The connection is lost, and the faces that failed get another try when it is back.
+    away: bool = false
+}
+
+pub enum ProfileAct {
+    Show(str)
+    WriteName(ui.FieldChange)
+    WriteAbout(seven.LinesEdit)
+    /// Takes back what was written and not saved.
+    Revert(ProfileField)
+    Save(ProfileField)
+    UseBase(ProfileField)
+    RemovePicture
+    Color(f32)
+    Shuffle
+    UseEmail(str)
+    NewEmail
+    Undo
+}
+
+/// A profile as others see it, with what comes from the base.
+pub fn ProfileInfo.seen(info: ProfileInfo, who: str) -> ProfileLook {
+    let .Some(at) = info.spaces.find_index({ x => x.id == who }) else { return info.base.clone() }
+    let own = info.spaces[at].look
+    ProfileLook {
+        name: if own.name.len() > 0 { own.name.clone() } else { info.base.name.clone() }
+        about: if own.about.len() > 0 { own.about.clone() } else { info.base.about.clone() }
+        picture: if own.picture.len() > 0 { own.picture.clone() } else { info.base.picture.clone() }
+        hue: if own.hue is .Some(_) { own.hue } else { info.base.hue }
+    }
+}
+
+/// Only what this profile has itself.
+pub fn ProfileInfo.own(info: ProfileInfo, who: str) -> ProfileLook {
+    if info.spaces.find_index({ x => x.id == who }) is .Some(at) { info.spaces[at].look.clone() } else { info.base.clone() }
+}
+
+priv fn ProfileLook.value(look: ProfileLook, field: ProfileField) -> str {
+    match field {
+        .Name => look.name.clone()
+        .About => look.about.clone()
+        .Picture => look.picture.clone()
+        .Hue => if look.hue is .Some(hue) { "${hue}" } else { "" }
+        .Email => ""
+    }
+}
+
+priv fn ProfileInfo.value(info: ProfileInfo, who: str, field: ProfileField) -> str {
+    if field is .Email && info.spaces.find_index({ x => x.id == who }) is .Some(at) { return info.spaces[at].email.clone() }
+    info.own(who).value(field)
+}
+
+pub fn ProfileInfo.email_of(info: ProfileInfo, who: str) -> str { info.value(who, .Email) }
+
+priv fn ProfileInfo.put(mut info: ProfileInfo, edit: ProfileEdit) {
+    let at = info.spaces.find_index({ x => x.id == edit.who })
+    if at is .None && edit.who.len() > 0 { return }
+    if edit.field is .Email {
+        if at is .Some(i) { info.spaces[i].email = edit.value.clone() }
+        return
+    }
+    let look = info.own(edit.who)
+    match edit.field {
+        .Name => look.name = edit.value.clone()
+        .About => look.about = edit.value.clone()
+        .Picture => look.picture = edit.value.clone()
+        .Hue => look.hue = (try std.text.parse_u64(edit.value)).ok()
+        .Email => ()
+    }
+    if at is .Some(i) { info.spaces[i].look = look } else { info.base = look }
+}
+
+/// As JSON. Nothing is null, which the service reads as the one of the base.
+priv fn ProfileEdit.body(edit: ProfileEdit) -> str {
+    let key = match edit.field { .Name => "name", .About => "about", .Picture => "picture", .Hue => "hue", .Email => "email" }
+    let value = if edit.value.len() == 0 { "null" } else if edit.field is .Hue { edit.value.clone() } else { std.json.encode(edit.value) }
+    "{\"${key}\":${value}}"
+}
+
+priv fn look_in(v: std.json.Value) -> ProfileLook { ProfileLook { name: text_at(v, ["name"]), about: text_at(v, ["about"]), picture: text_at(v, ["picture"]), hue: u64_at(v, ["hue"]) } }
+
+pub fn profile_in(body: str) -> Option<ProfileInfo> {
+    let root = parsed(body)?
+    let base = look_in(root.get("base") ?? .Null)
+    if base.name.len() == 0 { return .None }
+    .Some(ProfileInfo { base, spaces: [SpaceProfile { id: text_at(x, ["tenantID"]), look: look_in(x), email: text_at(x, ["email"]), joined: u64_at(x, ["joinedAt"]) ?? 0 } for x in list_at(root, ["spaces"])] })
+}
+
+test "a profile of a space takes what it lacks from the base" {
+    let info = profile_in("{\"base\":{\"name\":\"Emily Carter\",\"about\":\"Makes games\",\"hue\":300},\"spaces\":[{\"tenantID\":\"a\",\"name\":\"Emily\",\"joinedAt\":5}]}") ?? ProfileInfo { base: ProfileLook {} }
+    assert info.seen("a") == (ProfileLook { name: "Emily", about: "Makes games", hue: .Some(300) })
+    assert info.own("a").about == ""
+    info.put(ProfileEdit { who: "a", field: .Name, value: "" })
+    info.put(ProfileEdit { who: "a", field: .Hue, value: "20" })
+    info.put(ProfileEdit { who: "gone", field: .Name, value: "Nobody" })
+    assert info.seen("a").name == "Emily Carter" && info.seen("a").hue == .Some(20) && info.base.hue == .Some(300)
+    assert (ProfileEdit { who: "a", field: .Name, value: "" }).body() == "{\"name\":null}"
+    assert (ProfileEdit { who: "a", field: .Hue, value: "20" }).body() == "{\"hue\":20}"
+}
+
+priv fn profile_path(who: str) -> str { if who.len() == 0 { "/api/account/profile" } else { "/api/account/profile/${escaped(who)}" } }
+
+priv fn Gateway.profile(g: Gateway, mut tokens: Tokens, ask: GatewayRequest) -> ProfileInfo needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, ask)?
+    profile_in(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid profile response." }
+}
+
+pub fn Gateway.read_profile(g: Gateway, mut tokens: Tokens) -> ProfileInfo needs { std.sys.Process } fails { GatewayError } { g.profile(mut tokens, GatewayRequest { path: profile_path("") })? }
+
+pub fn Gateway.edit_profile(g: Gateway, mut tokens: Tokens, edit: ProfileEdit) -> ProfileInfo needs { std.sys.Process } fails { GatewayError } {
+    g.profile(mut tokens, GatewayRequest { method: "PATCH", path: profile_path(edit.who), body: edit.body() })?
+}
+
+/// Cuts the photo, gives it to the service and takes it for this profile.
+pub fn Gateway.send_photo(g: Gateway, mut tokens: Tokens, who: str, cut: PhotoCut, folder: str) -> ProfileInfo needs { std.sys.Fs, std.sys.Process } fails { GatewayError } {
+    // It also gets a new token when this one is too old.
+    let _ = g.read_profile(mut tokens)?
+    let file = "${folder}/own-photo.png"
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    if !cut_photo(cut, file) { fail GatewayError { fault: .Invalid, status: 0, message: "That photo can’t be read any more." } }
+    let answer = authorized_upload(UploadCall { url: "${g.url}/api/pictures", token: tokens.access_token.clone(), file_path: file, filename: "photo.png", mime_type: "image/png" })
+    if answer.status == 0 { fail GatewayError { fault: .Offline, status: 0, message: "Offline" } }
+    if answer.status >= 400 { fail gateway_error_in(answer) }
+    let hash = if parsed(answer.body) is .Some(root) { text_at(root, ["picture"]) } else { "" }
+    if hash.len() == 0 { fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid picture response." } }
+    g.edit_profile(mut tokens, ProfileEdit { who: who.clone(), field: .Picture, value: hash })?
+}
+
+/// The name of the person, in the open space.
+pub fn App.me(s: App) -> str {
+    let .Some(account) = s.account else { return "" }
+    if s.profiles.info is .Some(info) { return info.seen(s.active_space_id).name }
+    if s.person(s.multiplayer.view.user_id) is .Some(me) && me.name.len() > 0 { return me.name }
+    account.name.clone()
+}
+
+/// The email that the open space uses for the person. Nobody else sees it.
+pub fn App.email(s: App) -> str {
+    let own = if s.profiles.info is .Some(info) { info.value(s.active_space_id, .Email) } else { "" }
+    if own.len() > 0 { own } else { s.primary_email() }
+}
+
+pub fn App.primary_email(s: App) -> str { if s.account is .Some(a) { a.email.clone() } else { "" } }
+
+/// Someone in the open space.
+pub fn App.person(s: App, id: str) -> Option<desktop.replica.Author> {
+    if id.len() == 0 { return .None }
+    if s.multiplayer.view.people.find_index({ x => x.userID == id }) is .Some(at) { .Some(s.multiplayer.view.people[at].clone()) } else { .None }
+}
+
+/// Everyone sees the same picture or color of a person wherever the name is.
+pub fn App.face(s: App, name: str) -> seven.Face {
+    if name == s.me() && s.profiles.info is .Some(info) { return s.face_in(info.seen(s.active_space_id)) }
+    if s.multiplayer.view.people.find_index({ x => x.name == name }) is .Some(at) { return s.person_face(s.multiplayer.view.people[at]) }
+    seven.Face.person(name, hue_of_person(name))
+}
+
+pub fn App.person_face(s: App, x: desktop.replica.Author) -> seven.Face { s.face_in(ProfileLook { name: x.name.clone(), picture: x.picture.clone(), hue: x.hue }) }
+
+pub fn App.face_in(s: App, look: ProfileLook) -> seven.Face {
+    if s.media.image_of(photo_face(look.picture)) is .Some(picture) { return .Picture { image: picture.image } }
+    seven.Face.person(look.name, look.color())
+}
+
+/// Until the person picks one, the color comes from the name.
+pub fn ProfileLook.color(look: ProfileLook) -> seven.Hue { if look.hue is .Some(turn) { .Own { turn: turn.to_f32() } } else { hue_of_person(look.name) } }
+
+fn App.read_profile(mut s: App) {
+    if s.tokens().access_token.len() == 0 { return }
+    s.gateway_turn += 1
+    s.profiles.turn = s.gateway_turn
+    s.profiles.asking = true
+    s.profiles.ask_due = 0
+    s.gateway_asks.push(.ReadProfile { turn: s.gateway_turn, tokens: s.tokens() })
+}
+
+priv fn App.send_profile(mut s: App, move edit: ProfileEdit) {
+    s.gateway_turn += 1
+    s.profiles.turn = s.gateway_turn
+    s.profiles.asking = false
+    s.gateway_asks.push(.EditProfile { turn: s.gateway_turn, tokens: s.tokens(), edit })
+}
+
+pub fn App.send_photo(mut s: App, who: str, move cut: PhotoCut) {
+    s.gateway_turn += 1
+    s.profiles.turn = s.gateway_turn
+    s.profiles.asking = false
+    s.gateway_asks.push(.SendPhoto { turn: s.gateway_turn, tokens: s.tokens(), who: who.clone(), cut, folder: media_cache_dir(s.home) })
+}
+
+priv fn App.put_profile(mut s: App, edit: ProfileEdit) {
+    if std.mem.replace(mut s.profiles.info, .None) is .Some(info) {
+        let next = info
+        next.put(edit)
+        s.profiles.info = .Some(move next)
+    }
+}
+
+/// Shows a change at once and sends it. What was there before can come back.
+priv fn App.change_profile(mut s: App, move edit: ProfileEdit, move note: str) {
+    let .Some(info) = s.profiles.info else { return }
+    let was = ProfileEdit { value: info.value(edit.who, edit.field), ..edit.clone() }
+    if was == edit { return }
+    s.put_profile(edit)
+    s.send_profile(move edit)
+    s.say_later(move note)
+    s.profiles.undo = .Edit(move was)
+}
+
+pub fn App.hear_profile(mut s: App, turn: u64, info: ProfileInfo) {
+    if turn != s.profiles.turn { return }
+    let before = s.profiles.info.clone()
+    s.profiles.info = .Some(info.clone())
+    s.profiles.misses = 0
+    s.profiles.ask_due = 0
+    // A face that couldn't be read gets another try.
+    s.media.failed.retain({ x => !x.starts_with("face-") })
+    if s.account is .Some(a) && a.name != info.base.name { s.account = .Some(Profile { name: info.base.name.clone(), ..a.clone() }) }
+    if s.profiles.color is .Some(edit) { s.put_profile(edit) }
+    if s.profiles.photo is .Some(fit) && fit.sending {
+        let who = fit.who.clone()
+        s.media.drop_photo(fit.id)
+        s.profiles.photo = .None
+        s.say_later(i18n.t(s.locale, .SettingsProfilesNoticePicture))
+        if before is .Some(old) { s.profiles.undo = .Edit(ProfileEdit { who: who.clone(), field: .Picture, value: old.value(who, .Picture) }) }
+    }
+    // The color that was picked before profiles had one belongs to the person. compat: expires: 2027-03-01
+    if info.base.hue is .None && s.accent != USUAL_ACCENT && !info.spaces.any({ x => x.look.hue is .Some(_) }) {
+        let edit = ProfileEdit { who: "", field: .Hue, value: "${std.f32.round(s.accent).to_u64()}" }
+        s.put_profile(edit)
+        s.send_profile(move edit)
+    }
+}
+
+/// The service didn't take it, so what it has shows again.
+pub fn App.miss_profile(mut s: App, turn: u64, error: GatewayError) {
+    if turn != s.profiles.turn { return }
+    let asked = s.profiles.asking
+    let first = s.profiles.misses == 0
+    if s.profiles.misses < 5 { s.profiles.misses += 1 }
+    s.profiles.ask_due = s.now + (ASK_RESTS << s.profiles.misses)
+    if asked {
+        if first && s.place == "Settings" { s.say_later(gateway_words(error, s.locale)) }
+        return
+    }
+    if std.mem.replace(mut s.profiles.photo, .None) is .Some(fit) {
+        s.profiles.photo = .Some(PhotoFit { sending: false, ..fit })
+    } else if s.profiles.undo is .Edit(was) {
+        s.put_profile(was.clone())
+    }
+    s.say_later(gateway_words(error, s.locale))
+}
+
+/// Keeps the profile, the faces and the accent in step with the service and the open space. True when something looks different.
+pub fn App.follow_profile(mut s: App) -> bool {
+    let user = s.multiplayer.view.user_id.clone()
+    if s.account is .None || user.len() == 0 { return false }
+    if s.profiles.user != user { s.profiles = Profiles { user: user.clone() } }
+    let (told, known) = match (s.person(user), s.profiles.info) {
+        (.Some(me), .Some(info)) => {
+            let look = ProfileLook { name: me.name.clone(), about: me.about.clone(), picture: me.picture.clone(), hue: me.hue }
+            let seen = info.seen(s.active_space_id)
+            let same = look.name == seen.name && look.about == seen.about && look.hue == seen.hue && (look.picture == seen.picture || look.picture.len() < 64 && seen.picture.len() < 64)
+            ("${s.active_space_id} ${look.name} ${look.about} ${look.picture} ${look.value(.Hue)}", same && info.spaces.any({ x => x.id == s.active_space_id }))
+        }
+        (_, .Some(_)) => (s.profiles.told.clone(), true)
+        _ => (if s.tokens().access_token.len() > 0 { "first ${user}" } else { "" }, false)
+    }
+    if told != s.profiles.told {
+        s.profiles.told = told
+        if !known && s.profiles.color is .None { s.read_profile() }
+    }
+    let lost = s.multiplayer.view.link is .Lost
+    if s.profiles.away && !lost {
+        s.media.failed.retain({ x => !x.starts_with("face-") })
+        if s.profiles.ask_due > 0 { s.read_profile() }
+    }
+    s.profiles.away = lost
+    if s.profiles.ask_due > 0 && s.now >= s.profiles.ask_due && !lost { s.read_profile() }
+    if s.profiles.color_due > 0 && s.now >= s.profiles.color_due { s.send_color() }
+    s.want_faces()
+    let .Some(info) = s.profiles.info else { return false }
+    let accent = if info.seen(s.active_space_id).hue is .Some(hue) { hue.to_f32() } else { USUAL_ACCENT }
+    if s.accent == accent { return false }
+    s.accent = accent
+    s.recolor()
+    true
+}
+
+priv fn App.send_color(mut s: App) {
+    s.profiles.color_due = 0
+    if std.mem.replace(mut s.profiles.color, .None) is .Some(edit) { s.send_profile(move edit) }
+}
+
+/// Asks for the pictures of the people in the space, and for the person's own.
+priv fn App.want_faces(mut s: App) {
+    let wanted: Vec<str> = []
+    for x in s.multiplayer.view.people { if x.picture.len() == 64 { wanted.push(x.picture.clone()) } }
+    if s.profiles.info is .Some(info) {
+        wanted.push(info.base.picture.clone())
+        for x in info.spaces { wanted.push(x.look.picture.clone()) }
+    }
+    for hash in wanted {
+        if hash.len() != 64 { continue }
+        s.want_picture(photo_face(hash), "/api/pictures/${hash}")
+    }
+}
+
+priv fn App.want_picture(mut s: App, id: str, url: str) {
+    if s.media.images.any({ x => x.id == id }) || has(s.media.pending, id) || has(s.media.failed, id) { return }
+    let token = s.tokens().access_token
+    if token.len() == 0 { return }
+    s.media.pending.push(id.clone())
+    s.media.asks.push(MediaFetchAsk { id: id.clone(), name: "face.png", url: url.clone(), kind: "image", token })
+}
+
+/// As many letters as the service takes.
+priv fn shortened(text: str, limit: u64) -> str {
+    let (at, count) = (0u64, 0u64)
+    while at < text.len() {
+        let one = std.text.decode_char(text, at)
+        count += if one.c > 0xFFFF { 2 } else { 1 }
+        if count > limit { return text[..at].clone() }
+        at += one.len
+    }
+    text.clone()
+}
+
+test "a text is cut where the service would refuse it" {
+    assert shortened("Emily", 5) == "Emily"
+    assert shortened("Émilie", 3) == "Émi"
+    assert shortened("a😀b", 2) == "a"
+}
+
+/// The field for the name, and whether what is in it can be saved.
+pub fn App.profile_name(s: App) -> (ui.TextField, bool) {
+    let own = if s.profiles.info is .Some(info) { info.own(s.profiles.who).name } else { "" }
+    if s.profiles.name is .Some(field) {
+        let name = std.text.trim(field.value)
+        return (field.clone(), name != own && (name.len() > 0 || s.profiles.who.len() > 0))
+    }
+    let field = ui.TextField {}
+    field.set(own)
+    (field, false)
+}
+
+pub fn App.profile_about(s: App) -> (ui.TextField, bool) {
+    let own = if s.profiles.info is .Some(info) { info.own(s.profiles.who).about } else { "" }
+    if s.profiles.about is .Some(field) { return (field.clone(), about_text(field) != own) }
+    let field = ui.TextField {}
+    seven.set_lines(mut field, own)
+    (field, false)
+}
+
+/// It is one text, so a new line is a space.
+priv fn about_text(field: ui.TextField) -> str { std.text.trim(std.text.replace(seven.lines_text(field), "\n", " ")) }
+
+/// The open profile as others will see it, with what the person is writing.
+pub fn App.profile_draft(s: App) -> ProfileLook {
+    let .Some(info) = s.profiles.info else { return ProfileLook { name: s.me() } }
+    let next = info.clone()
+    if s.profiles.name is .Some(field) {
+        let name = std.text.trim(field.value)
+        if name.len() > 0 || s.profiles.who.len() > 0 { next.put(ProfileEdit { who: s.profiles.who.clone(), field: .Name, value: name }) }
+    }
+    if s.profiles.about is .Some(field) { next.put(ProfileEdit { who: s.profiles.who.clone(), field: .About, value: about_text(field) }) }
+    next.seen(s.profiles.who)
+}
+
+/// Opens the profile of this space, or the base with nothing.
+pub fn App.show_profile(mut s: App, who: str) {
+    s.send_color()
+    s.profiles.who = if s.profiles.info is .Some(info) && !info.spaces.any({ x => x.id == who }) { "" } else { who.clone() }
+    s.profiles.name = .None
+    s.profiles.about = .None
+}
+
+pub fn App.profile_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ProfileAct) {
+    let who = s.profiles.who.clone()
+    let loc = s.locale
+    match move act {
+        .Show(other) => {
+            s.menu = .None
+            s.show_profile(other)
+        }
+        .WriteName(change) => {
+            let (field, _) = s.profile_name()
+            let _ = field.apply_change(change)
+            let short = shortened(field.value, NAME_LIMIT)
+            if short != field.value { field.set(short) }
+            s.profiles.name = .Some(move field)
+        }
+        .WriteAbout(edit) => {
+            if edit is .Paste {
+                s.pasting = true
+                return
+            }
+            if edit is .Place { id, .. } { cmds.focus(id) }
+            let (field, _) = s.profile_about()
+            let copied = seven.edit_lines(mut field, move edit)
+            if copied.len() > 0 { s.copied = copied }
+            let short = shortened(seven.lines_text(field), ABOUT_LIMIT)
+            if short != seven.lines_text(field) { seven.set_lines(mut field, short) }
+            s.profiles.about = .Some(move field)
+        }
+        .Revert(field) => if field is .Name { s.profiles.name = .None } else { s.profiles.about = .None }
+        .Save(field) => {
+            let (text, can) = if field is .Name { s.profile_name() } else { s.profile_about() }
+            let value = if field is .Name { std.text.trim(text.value) } else { about_text(text) }
+            if !can && field is .Name && value.len() == 0 { return }
+            if field is .Name { s.profiles.name = .None } else { s.profiles.about = .None }
+            if can { s.change_profile(ProfileEdit { who, field, value }, i18n.t(loc, if field is .Name { .SettingsProfilesNoticeName } else { .SettingsProfilesNoticeAbout })) }
+        }
+        .UseBase(field) => {
+            if field is .Name { s.profiles.name = .None }
+            if field is .About { s.profiles.about = .None }
+            if field is .Hue {
+                s.profiles.color = .None
+                s.profiles.color_due = 0
+            }
+            s.change_profile(ProfileEdit { who, field, value: "" }, i18n.t(loc, match field { .Name => .SettingsProfilesNoticeBaseName, .About => .SettingsProfilesNoticeBaseAbout, .Hue => .SettingsProfilesNoticeBaseAccent, _ => .SettingsProfilesNoticeBasePicture }))
+        }
+        .RemovePicture => {
+            // In a space the letter has to hide the picture of the base.
+            let hides = who.len() > 0 && s.profiles.info is .Some(info) && info.base.picture.len() == 64
+            s.change_profile(ProfileEdit { who, field: .Picture, value: if hides { "letter" } else { "" } }, i18n.t(loc, .SettingsProfilesNoticePictureRemoved))
+        }
+        .Color(hue) => s.pick_color(hue)
+        // `on` has no random numbers, so the next hue is a golden angle away.
+        .Shuffle => s.pick_color(s.look.own.turn_of(s.profile_draft().color()) + 137.5)
+        .UseEmail(email) => {
+            s.menu = .None
+            let value = if email == s.primary_email() { "" } else { email.clone() }
+            s.change_profile(ProfileEdit { who: who.clone(), field: .Email, value }, i18n.fmt(loc, .SettingsProfilesNoticeEmail, [("space", s.space_name_of(who)), ("email", email)]))
+        }
+        .NewEmail => {
+            s.menu = .None
+            s.open_setting("Account")
+            s.account_link_act(mut cmds, .Start)
+        }
+        .Undo => {
+            match std.mem.replace(mut s.profiles.undo, .Nothing) {
+                .Nothing => ()
+                .Edit(edit) => {
+                    s.put_profile(edit)
+                    s.send_profile(move edit)
+                }
+                .Primary(email) => s.account_link_act(mut cmds, .MakePrimary(move email))
+            }
+            s.hush()
+        }
+    }
+}
+
+priv fn App.pick_color(mut s: App, hue: f32) {
+    let turn = std.f32.round(if hue > 360.0 { hue - 360.0 } else { std.f32.max(hue, 0.0) }).to_u64()
+    let edit = ProfileEdit { who: s.profiles.who.clone(), field: .Hue, value: "${turn}" }
+    s.put_profile(edit)
+    s.profiles.color = .Some(move edit)
+    s.profiles.color_due = s.now + COLOR_RESTS
+}
+
+pub fn App.space_name_of(s: App, id: str) -> str { if s.spaces.find_index({ x => x.id == id }) is .Some(at) { s.spaces[at].name.clone() } else { "" } }

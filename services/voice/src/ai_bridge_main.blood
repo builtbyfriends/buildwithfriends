@@ -1,0 +1,192 @@
+namespace voice_gateway.ai_bridge_main
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_bool_or(s: str, fallback: bool) -> bool {
+    if s == "true" || s == "1" || s == "yes" {
+        return true
+    }
+    if s == "false" || s == "0" || s == "no" {
+        return false
+    }
+    fallback
+}
+
+priv fn parse_backend_mode(s: str) -> voice_gateway.ai_bridge.AiBackendMode {
+    if s == "modular" || s == "modular_pipeline" || s == "stt_llm_tts" {
+        return .ModularPipeline
+    }
+    .SpeechToSpeech
+}
+
+priv fn parse_ai_bridge_config() -> voice_gateway.ai_bridge.AiBridgeConfig
+needs { std.sys.Env } {
+    let node_id = std.sys.Env.var("BWF_AI_NODE_ID") ?? "ai-bridge-1"
+    let host = std.sys.Env.var("BWF_AI_HOST") ?? "127.0.0.1"
+    let udp_port = parse_u64_or(std.sys.Env.var("BWF_AI_UDP_PORT") ?? "0", 0u64).to_u16()
+    let admin_port = parse_u64_or(std.sys.Env.var("BWF_AI_ADMIN_PORT") ?? "50180", 50180u64).to_u16()
+    let sfu_addr = std.sys.Env.var("BWF_AI_SFU_ADDR") ?? "127.0.0.1:50000"
+    let gateway_addr = std.sys.Env.var("BWF_AI_GATEWAY_ADDR") ?? ""
+    let tenant_id = std.sys.Env.var("BWF_AI_TENANT_ID") ?? "default"
+    let room_id = std.sys.Env.var("BWF_AI_ROOM_ID") ?? "default-room"
+    let ai_id = std.sys.Env.var("BWF_AI_ID") ?? "bwf-ai-1"
+    let ai_ssrc = parse_u64_or(std.sys.Env.var("BWF_AI_SSRC") ?? "900001", 900001u64).to_u32()
+    let model = std.sys.Env.var("BWF_AI_MODEL") ?? "gemini-live-2.5-flash"
+    let backend_url = std.sys.Env.var("BWF_AI_BACKEND_URL") ?? "ws://127.0.0.1:50190/stream"
+    let backend_mode = parse_backend_mode(std.sys.Env.var("BWF_AI_BACKEND_MODE") ?? "s2s")
+    let vad_threshold = parse_u64_or(std.sys.Env.var("BWF_AI_VAD_THRESHOLD") ?? "25", 25u64).to_u8()
+    let vad_prob_threshold_permille = parse_u64_or(std.sys.Env.var("BWF_AI_VAD_PROB_PERMILLE") ?? "500", 500u64).to_u16()
+    let smart_turn_threshold_permille = parse_u64_or(std.sys.Env.var("BWF_AI_SMART_TURN_PERMILLE") ?? "500", 500u64).to_u16()
+    let speculative_window_ms = parse_u64_or(std.sys.Env.var("BWF_AI_SPECULATIVE_WINDOW_MS") ?? "220", 220u64)
+    let pace_ms = parse_u64_or(std.sys.Env.var("BWF_AI_PACE_MS") ?? "20", 20u64)
+    let vad_hangover_env = std.sys.Env.var("BWF_AI_VAD_HANGOVER_FRAMES") ?? (std.sys.Env.var("BWF_AI_VAD_HANGOVER") ?? "30")
+    let vad_hangover_frames = parse_u64_or(vad_hangover_env, 30u64)
+    let dave_member_verified = parse_bool_or(std.sys.Env.var("BWF_AI_DAVE_VERIFIED") ?? "true", true)
+    let shm_path = std.sys.Env.var("BWF_VOICE_SHM_PATH") ?? ""
+    let shm_mode = std.sys.Env.var("BWF_VOICE_SHM_MODE") ?? "file"
+    let models_dir = std.sys.Env.var("BWF_AI_MODELS_DIR") ?? "services/voice/.models"
+    let social_url = std.sys.Env.var("BWF_SOCIAL_URL") ?? ""
+    let social_secret = std.sys.Env.var("BWF_SOCIAL_SECRET") ?? ""
+    let jwt_secret = std.sys.Env.var("BWF_VOICE_TOKEN_SECRET") ?? ""
+
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--node-id" && i + 1u64 < args.len() {
+            node_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--udp-port" && i + 1u64 < args.len() {
+            udp_port = parse_u64_or(args[i + 1u64], 0u64).to_u16()
+            i = i + 2u64
+        } else if a == "--admin-port" && i + 1u64 < args.len() {
+            admin_port = parse_u64_or(args[i + 1u64], 50180u64).to_u16()
+            i = i + 2u64
+        } else if a == "--sfu-addr" && i + 1u64 < args.len() {
+            sfu_addr = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--gateway-addr" && i + 1u64 < args.len() {
+            gateway_addr = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--tenant-id" && i + 1u64 < args.len() {
+            tenant_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--room" && i + 1u64 < args.len() {
+            room_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--ai-id" && i + 1u64 < args.len() {
+            ai_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--ai-ssrc" && i + 1u64 < args.len() {
+            ai_ssrc = parse_u64_or(args[i + 1u64], 900001u64).to_u32()
+            i = i + 2u64
+        } else if a == "--model" && i + 1u64 < args.len() {
+            model = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--backend-url" && i + 1u64 < args.len() {
+            backend_url = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--backend-mode" && i + 1u64 < args.len() {
+            backend_mode = parse_backend_mode(args[i + 1u64])
+            i = i + 2u64
+        } else if a == "--vad-threshold" && i + 1u64 < args.len() {
+            vad_threshold = parse_u64_or(args[i + 1u64], 25u64).to_u8()
+            i = i + 2u64
+        } else if a == "--vad-prob-threshold" && i + 1u64 < args.len() {
+            vad_prob_threshold_permille = parse_u64_or(args[i + 1u64], 500u64).to_u16()
+            i = i + 2u64
+        } else if a == "--smart-turn-threshold" && i + 1u64 < args.len() {
+            smart_turn_threshold_permille = parse_u64_or(args[i + 1u64], 500u64).to_u16()
+            i = i + 2u64
+        } else if a == "--speculative-window-ms" && i + 1u64 < args.len() {
+            speculative_window_ms = parse_u64_or(args[i + 1u64], 220u64)
+            i = i + 2u64
+        } else if a == "--pace-ms" && i + 1u64 < args.len() {
+            pace_ms = parse_u64_or(args[i + 1u64], 20u64)
+            i = i + 2u64
+        } else if (a == "--vad-hangover-frames" || a == "--vad-hangover") && i + 1u64 < args.len() {
+            vad_hangover_frames = parse_u64_or(args[i + 1u64], 30u64)
+            i = i + 2u64
+        } else if (a == "--barge-in-frames" || a == "--addressed") && i + 1u64 < args.len() {
+            i = i + 2u64
+        } else if a == "--dave-verified" && i + 1u64 < args.len() {
+            dave_member_verified = parse_bool_or(args[i + 1u64], true)
+            i = i + 2u64
+        } else if a == "--shm-path" && i + 1u64 < args.len() {
+            shm_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--shm-mode" && i + 1u64 < args.len() {
+            shm_mode = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--models-dir" && i + 1u64 < args.len() {
+            models_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--social-url" && i + 1u64 < args.len() {
+            social_url = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--social-secret" && i + 1u64 < args.len() {
+            social_secret = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--jwt-secret" && i + 1u64 < args.len() {
+            jwt_secret = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    voice_gateway.ai_bridge.AiBridgeConfig {
+        node_id,
+        host,
+        udp_port,
+        admin_port,
+        sfu_addr,
+        gateway_addr,
+        tenant_id,
+        room_id,
+        ai_id,
+        ai_ssrc,
+        model,
+        backend_url,
+        backend_mode,
+        vad_threshold,
+        vad_prob_threshold_permille,
+        smart_turn_threshold_permille,
+        speculative_window_ms,
+        pace_ms,
+        vad_hangover_frames,
+        dave_member_verified,
+        shm_path,
+        shm_mode,
+        models_dir,
+        social_url,
+        social_secret,
+        jwt_secret,
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        voice_gateway.shm_ring.ShmRingFfi,
+        voice_gateway.ai_bridge.TurnControllerFfi,
+    } {
+        let cfg = parse_ai_bridge_config()
+        if cfg.jwt_secret.is_empty() {
+            std.sys.Stdio.eprintln("ai-bridge: BWF_VOICE_TOKEN_SECRET must be set")
+            fail std.Malformed { at: 0u64 }
+        }
+        voice_gateway.ai_bridge.run_ai_bridge_server(move cfg)?
+    }
+}

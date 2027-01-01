@@ -1,0 +1,635 @@
+namespace voice.wasm
+
+// WebAssembly C-ABI exports over `voice.dave` for browser WebRTC Encoded Transform
+// integration (`caps: []`, pure RFC 8439 ChaCha20-Poly1305 AEAD, zero host imports).
+
+pub const DAVE_FRAME_OVERHEAD: u32 = 26u32
+pub const WASM_MAX_SENDERS: u32 = 32u32
+pub const WASM_MAX_RTP_EXT_BYTES: u64 = 64u64
+
+pub const ERR_INVALID_ARG: i32 = -1i32
+pub const ERR_OUTPUT_TOO_SMALL: i32 = -2i32
+pub const ERR_NO_KEY: i32 = -3i32
+pub const ERR_EPOCH_UNAVAILABLE: i32 = -4i32
+pub const ERR_MALFORMED_FRAME: i32 = -5i32
+pub const ERR_DECRYPT_FAILED: i32 = -6i32
+pub const ERR_SENDER_TABLE_FULL: i32 = -7i32
+pub const ERR_SENDER_UNAVAILABLE: i32 = -8i32
+pub const ERR_CONTEXT_MISMATCH: i32 = -9i32
+
+@repr(C)
+@derive(Copy)
+pub struct SenderSlot {
+    pub ssrc: u32
+    pub key: [u8; 32]
+    pub base_nonce: [u8; 12]
+}
+
+@repr(C)
+pub struct DaveSession {
+    pub previous_expires_at_ms: u64
+    pub has_current: u32
+    pub current_epoch: u32
+    pub current_sender_count: u32
+    pub has_previous: u32
+    pub previous_epoch: u32
+    pub previous_sender_count: u32
+    pub local_ssrc: u32
+    pub reserved_pad: u32
+    pub current_senders: [SenderSlot; 32]
+    pub previous_senders: [SenderSlot; 32]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DaveFrameMeta {
+    pub epoch: u32
+    pub encrypted_body_len: u32
+    pub magic: u16
+    pub opus_toc: u8
+    pub is_dtx: u8
+    pub unencrypted_len: u8
+    pub protocol_version: u8
+    pub reserved: u16
+}
+
+priv layer WasmDaveCrypto(): voice.dave.Crypto {
+    fn sha256(_data: [u8]) -> [u8; 32] {
+        [0u8; 32]
+    }
+
+    fn hkdf_extract(_salt: [u8], _ikm: [u8]) -> [u8; 32] {
+        [0u8; 32]
+    }
+
+    fn hkdf_expand(_prk: [u8], _info: [u8], _out_len: u64) -> Vec<u8> fails { voice.dave.DaveError } {
+        fail voice.dave.DaveError.KeyDerivationFailed
+    }
+
+    fn x25519_base(_secret: [u8]) -> [u8; 32] fails { voice.dave.DaveError } {
+        fail voice.dave.DaveError.DhFailed
+    }
+
+    fn x25519_dh(_secret: [u8], _peer_public: [u8]) -> [u8; 32] fails { voice.dave.DaveError } {
+        fail voice.dave.DaveError.DhFailed
+    }
+
+    fn ed25519_keypair_from_seed(_seed: [u8]) -> voice.dave.Ed25519Keypair fails { voice.dave.DaveError } {
+        fail voice.dave.DaveError.KeyDerivationFailed
+    }
+
+    fn ed25519_sign(_secret_key: [u8], _message: [u8]) -> [u8; 64] fails { voice.dave.DaveError } {
+        fail voice.dave.DaveError.InvalidSignature
+    }
+
+    fn ed25519_verify(_public_key: [u8], _message: [u8], _signature: [u8]) -> bool {
+        false
+    }
+
+    fn aead_encrypt(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plaintext: [u8],
+    ) -> voice.dave.Sealed fails { voice.dave.DaveError } {
+        voice.wasm.aead.encrypt_ietf(key, nonce, aad, plaintext)?
+    }
+
+    fn aead_decrypt(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        ciphertext: [u8],
+        auth_tag: [u8],
+    ) -> Vec<u8> fails { voice.dave.DaveError } {
+        voice.wasm.aead.decrypt_ietf(key, nonce, aad, ciphertext, auth_tag)?
+    }
+}
+
+priv fn make_rtp_header_ext(
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    ext_profile: u32,
+    ext_data: [u8],
+) -> Option<voice.proto.RtpHeader> {
+    if ext_data.len() == 0u64 {
+        if ext_profile != 0u32 {
+            return .None
+        }
+        return .Some(voice.proto.RtpHeader {
+            padding: false,
+            marker: marker != 0u32,
+            payload_type: (payload_type & 0x7Fu32).to_u8(),
+            seq: (seq & 0xFFFFu32).to_u16(),
+            timestamp,
+            ssrc,
+        })
+    }
+    if ext_profile == 0u32 || ext_profile > 0xFFFFu32 {
+        return .None
+    }
+    if ext_data.len() > WASM_MAX_RTP_EXT_BYTES || (ext_data.len() % 4u64) != 0u64 {
+        return .None
+    }
+    let ext_vec: Vec<u8> = Vec.with_capacity<u8>(ext_data.len())
+    for i in 0..ext_data.len() {
+        ext_vec.push(ext_data[i])
+    }
+    .Some(voice.proto.RtpHeader {
+        padding: false,
+        marker: marker != 0u32,
+        payload_type: (payload_type & 0x7Fu32).to_u8(),
+        seq: (seq & 0xFFFFu32).to_u16(),
+        timestamp,
+        ssrc,
+        csrcs: [],
+        ext_profile: ext_profile.to_u16(),
+        ext_data: move ext_vec,
+    })
+}
+
+priv fn empty_sender_slot() -> SenderSlot {
+    SenderSlot {
+        ssrc: 0u32,
+        key: [0u8; 32],
+        base_nonce: [0u8; 12],
+    }
+}
+
+priv fn to_dave_sender_slot(
+    slot: SenderSlot,
+    epoch: u32,
+    expires_at_ms: u64,
+) -> voice.dave.SenderKeySlot {
+    voice.dave.SenderKeySlot {
+        leaf_index: 0u32,
+        ssrc: slot.ssrc,
+        epoch,
+        sender_key: slot.key,
+        base_nonce: slot.base_nonce,
+        expires_at_ms,
+    }
+}
+
+priv fn lookup_current_sender(s: DaveSession, ssrc: u32) -> Option<voice.dave.SenderKeySlot> {
+    if s.has_current == 0u32 {
+        return .None
+    }
+    let count = if s.current_sender_count > WASM_MAX_SENDERS {
+        WASM_MAX_SENDERS
+    } else {
+        s.current_sender_count
+    }
+    for i in 0..count.to_u64() {
+        let entry = s.current_senders[i]
+        if entry.ssrc == ssrc {
+            return .Some(to_dave_sender_slot(entry, s.current_epoch, 0u64))
+        }
+    }
+    .None
+}
+
+priv fn lookup_previous_sender(s: DaveSession, ssrc: u32) -> Option<voice.dave.SenderKeySlot> {
+    if s.has_previous == 0u32 {
+        return .None
+    }
+    let count = if s.previous_sender_count > WASM_MAX_SENDERS {
+        WASM_MAX_SENDERS
+    } else {
+        s.previous_sender_count
+    }
+    for i in 0..count.to_u64() {
+        let entry = s.previous_senders[i]
+        if entry.ssrc == ssrc {
+            return .Some(to_dave_sender_slot(entry, s.previous_epoch, s.previous_expires_at_ms))
+        }
+    }
+    .None
+}
+
+priv fn clear_previous(mut s: DaveSession) {
+    s.has_previous = 0u32
+    s.previous_epoch = 0u32
+    s.previous_sender_count = 0u32
+    s.previous_expires_at_ms = 0u64
+    for i in 0..WASM_MAX_SENDERS.to_u64() {
+        s.previous_senders[i] = empty_sender_slot()
+    }
+}
+
+@export("dave_session_size")
+pub fn dave_session_size() -> u32 {
+    // 8 (u64) + 8 * 4 (u32) + 32 * 48 + 32 * 48 = 3112 bytes
+    3112u32
+}
+
+@export("dave_meta_size")
+pub fn dave_meta_size() -> u32 {
+    16u32
+}
+
+@export("dave_frame_overhead")
+pub fn dave_frame_overhead() -> u32 {
+    DAVE_FRAME_OVERHEAD
+}
+
+@export("dave_session_init")
+pub fn dave_session_init(mut s: DaveSession) {
+    s.has_current = 0u32
+    s.current_epoch = 0u32
+    s.current_sender_count = 0u32
+    s.local_ssrc = 0u32
+    s.reserved_pad = 0u32
+    for i in 0..WASM_MAX_SENDERS.to_u64() {
+        s.current_senders[i] = empty_sender_slot()
+    }
+    clear_previous(mut s)
+}
+
+@export("dave_set_local_ssrc")
+pub fn dave_set_local_ssrc(mut s: DaveSession, ssrc: u32) {
+    s.local_ssrc = ssrc
+}
+
+@export("dave_install_sender_key")
+pub fn dave_install_sender_key(
+    mut s: DaveSession,
+    epoch: u32,
+    ssrc: u32,
+    sender_key: [u8],
+    base_nonce: [u8],
+    now_ms: u64,
+    grace_window_ms: u64,
+) -> i32 {
+    if epoch == 0u32 || ssrc == 0u32 || sender_key.len() != 32u64 || base_nonce.len() != 12u64 {
+        return ERR_INVALID_ARG
+    }
+    if s.has_current != 0u32 && s.current_epoch != epoch {
+        if grace_window_ms > 0u64 {
+            s.has_previous = 1u32
+            s.previous_epoch = s.current_epoch
+            s.previous_sender_count = s.current_sender_count
+            s.previous_expires_at_ms = now_ms + grace_window_ms
+            for i in 0..WASM_MAX_SENDERS.to_u64() {
+                s.previous_senders[i] = s.current_senders[i]
+            }
+        } else {
+            clear_previous(mut s)
+        }
+        s.current_sender_count = 0u32
+        for i in 0..WASM_MAX_SENDERS.to_u64() {
+            s.current_senders[i] = empty_sender_slot()
+        }
+    }
+
+    s.has_current = 1u32
+    s.current_epoch = epoch
+
+    let k_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        k_arr[i] = sender_key[i]
+    }
+    let n_arr: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        n_arr[i] = base_nonce[i]
+    }
+    let new_slot = SenderSlot {
+        ssrc,
+        key: k_arr,
+        base_nonce: n_arr,
+    }
+
+    let count = s.current_sender_count.to_u64()
+    for i in 0..count {
+        if s.current_senders[i].ssrc == ssrc {
+            s.current_senders[i] = new_slot
+            return 0i32
+        }
+    }
+    if count >= WASM_MAX_SENDERS.to_u64() {
+        return ERR_SENDER_TABLE_FULL
+    }
+    s.current_senders[count] = new_slot
+    s.current_sender_count = s.current_sender_count + 1u32
+    0i32
+}
+
+@export("dave_clear_grace_window")
+pub fn dave_clear_grace_window(mut s: DaveSession) {
+    clear_previous(mut s)
+}
+
+@export("dave_current_epoch")
+pub fn dave_current_epoch(s: DaveSession) -> u32 {
+    if s.has_current != 0u32 {
+        return s.current_epoch
+    }
+    0u32
+}
+
+priv fn encrypt_frame_impl(
+    s: DaveSession,
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    turn_id: u32,
+    vad: u32,
+    addressee: u32,
+    ext_profile: u32,
+    ext_data: [u8],
+    opus_in: [u8],
+    mut out_buf: [u8],
+) -> i32 {
+    if s.has_current == 0u32 {
+        return ERR_NO_KEY
+    }
+    if opus_in.len() == 0u64 || vad > 255u32 {
+        return ERR_INVALID_ARG
+    }
+    if s.local_ssrc != 0u32 && ssrc != s.local_ssrc {
+        return ERR_CONTEXT_MISMATCH
+    }
+    let .Some(header) = make_rtp_header_ext(ssrc, seq, timestamp, payload_type, marker, ext_profile, ext_data) else {
+        return ERR_INVALID_ARG
+    }
+    let .Some(slot) = lookup_current_sender(s, ssrc) else {
+        return ERR_SENDER_UNAVAILABLE
+    }
+    let ctx = voice.proto.DaveFrameContext {
+        ssrc,
+        turn_id,
+        vad: vad.to_u8(),
+        addressee,
+    }
+
+    provide { WasmDaveCrypto() } {
+        let res = try voice.dave.encrypt_opus_frame(slot, header, ctx, opus_in)
+        match move res {
+            .Ok(enc) => {
+                let total = enc.wire_payload.len() + 16u64
+                if out_buf.len() < total {
+                    return ERR_OUTPUT_TOO_SMALL
+                }
+                for i in 0..enc.wire_payload.len() {
+                    out_buf[i] = enc.wire_payload[i]
+                }
+                let tag_off = enc.wire_payload.len()
+                for i in 0..16u64 {
+                    out_buf[tag_off + i] = enc.auth_tag[i]
+                }
+                total.to_i32()
+            }
+            .Err(voice.dave.DaveError.MalformedFrame) => ERR_MALFORMED_FRAME,
+            .Err(_) => ERR_INVALID_ARG,
+        }
+    }
+}
+
+/// Encrypts a plaintext Opus packet without RTP header extensions into `wire_payload || auth_tag`.
+@export("dave_encrypt_frame")
+pub fn dave_encrypt_frame(
+    s: DaveSession,
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    turn_id: u32,
+    vad: u32,
+    addressee: u32,
+    opus_in: [u8],
+    mut out_buf: [u8],
+) -> i32 {
+    let no_ext: [u8; 0] = []
+    encrypt_frame_impl(
+        s,
+        ssrc,
+        seq,
+        timestamp,
+        payload_type,
+        marker,
+        turn_id,
+        vad,
+        addressee,
+        0u32,
+        no_ext,
+        opus_in,
+        mut out_buf,
+    )
+}
+
+/// Encrypts a plaintext Opus packet with RFC 5285 RTP header extensions (`ext_profile`, `ext_data`)
+/// bound into SFrame AAD v2 (`{ssrc, turn_id, vad, addressee}`).
+@export("dave_encrypt_frame_ext")
+pub fn dave_encrypt_frame_ext(
+    s: DaveSession,
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    turn_id: u32,
+    vad: u32,
+    addressee: u32,
+    ext_profile: u32,
+    ext_data: [u8],
+    opus_in: [u8],
+    mut out_buf: [u8],
+) -> i32 {
+    encrypt_frame_impl(
+        s,
+        ssrc,
+        seq,
+        timestamp,
+        payload_type,
+        marker,
+        turn_id,
+        vad,
+        addressee,
+        ext_profile,
+        ext_data,
+        opus_in,
+        mut out_buf,
+    )
+}
+
+priv fn decrypt_frame_impl(
+    mut s: DaveSession,
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    turn_id: u32,
+    vad: u32,
+    addressee: u32,
+    ext_profile: u32,
+    ext_data: [u8],
+    now_ms: u64,
+    frame_in: [u8],
+    mut out_buf: [u8],
+) -> i32 {
+    if vad > 255u32 {
+        return ERR_INVALID_ARG
+    }
+    let .Some(header) = make_rtp_header_ext(ssrc, seq, timestamp, payload_type, marker, ext_profile, ext_data) else {
+        return ERR_INVALID_ARG
+    }
+    let min_len = 1u64 + voice.dave.DAVE_FOOTER_LEN + 16u64
+    if frame_in.len() < min_len {
+        return ERR_MALFORMED_FRAME
+    }
+    let wire_len = frame_in.len() - 16u64
+    let wire_payload = frame_in[0..wire_len]
+    let auth_tag: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        auth_tag[i] = frame_in[wire_len + i]
+    }
+
+    let meta = match try voice.dave.inspect_sfu_frame(wire_payload) {
+        .Ok(m) => m,
+        .Err(_) => return ERR_MALFORMED_FRAME,
+    }
+
+    if s.has_previous != 0u32 && now_ms > s.previous_expires_at_ms {
+        clear_previous(mut s)
+    }
+
+    let slot: voice.dave.SenderKeySlot =
+        if s.has_current != 0u32 && meta.epoch == s.current_epoch {
+            match lookup_current_sender(s, ssrc) {
+                .Some(found) => found,
+                .None => return ERR_SENDER_UNAVAILABLE,
+            }
+        } else if s.has_previous != 0u32 && meta.epoch == s.previous_epoch && now_ms <= s.previous_expires_at_ms {
+            match lookup_previous_sender(s, ssrc) {
+                .Some(found) => found,
+                .None => return ERR_SENDER_UNAVAILABLE,
+            }
+        } else {
+            return ERR_EPOCH_UNAVAILABLE
+        }
+
+    let ctx = voice.proto.DaveFrameContext {
+        ssrc,
+        turn_id,
+        vad: vad.to_u8(),
+        addressee,
+    }
+
+    provide { WasmDaveCrypto() } {
+        let res = try voice.dave.decrypt_opus_frame(slot, header, ctx, wire_payload, auth_tag)
+        match move res {
+            .Ok(plain) => {
+                if out_buf.len() < plain.len() {
+                    return ERR_OUTPUT_TOO_SMALL
+                }
+                for i in 0..plain.len() {
+                    out_buf[i] = plain[i]
+                }
+                plain.len().to_i32()
+            }
+            .Err(voice.dave.DaveError.MalformedFrame) => ERR_MALFORMED_FRAME,
+            .Err(voice.dave.DaveError.InvalidEpoch { .. }) => ERR_EPOCH_UNAVAILABLE,
+            .Err(_) => ERR_DECRYPT_FAILED,
+        }
+    }
+}
+
+/// Verifies AEAD authentication (including SFrame AAD v2 `{ssrc, turn_id, vad, addressee}`)
+/// and decrypts an extensionless `wire_payload || auth_tag` frame.
+@export("dave_decrypt_frame")
+pub fn dave_decrypt_frame(
+    mut s: DaveSession,
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    turn_id: u32,
+    vad: u32,
+    addressee: u32,
+    now_ms: u64,
+    frame_in: [u8],
+    mut out_buf: [u8],
+) -> i32 {
+    let no_ext: [u8; 0] = []
+    decrypt_frame_impl(
+        mut s,
+        ssrc,
+        seq,
+        timestamp,
+        payload_type,
+        marker,
+        turn_id,
+        vad,
+        addressee,
+        0u32,
+        no_ext,
+        now_ms,
+        frame_in,
+        mut out_buf,
+    )
+}
+
+/// Verifies AEAD authentication (including RFC 5285 RTP header extensions and SFrame AAD v2
+/// `{ssrc, turn_id, vad, addressee}`) and decrypts a `wire_payload || auth_tag` frame.
+@export("dave_decrypt_frame_ext")
+pub fn dave_decrypt_frame_ext(
+    mut s: DaveSession,
+    ssrc: u32,
+    seq: u32,
+    timestamp: u32,
+    payload_type: u32,
+    marker: u32,
+    turn_id: u32,
+    vad: u32,
+    addressee: u32,
+    ext_profile: u32,
+    ext_data: [u8],
+    now_ms: u64,
+    frame_in: [u8],
+    mut out_buf: [u8],
+) -> i32 {
+    decrypt_frame_impl(
+        mut s,
+        ssrc,
+        seq,
+        timestamp,
+        payload_type,
+        marker,
+        turn_id,
+        vad,
+        addressee,
+        ext_profile,
+        ext_data,
+        now_ms,
+        frame_in,
+        mut out_buf,
+    )
+}
+
+/// Zero-key SFU metadata inspection of a DAVE `wire_payload` (1B Opus TOC + encrypted body + 10B footer).
+/// Returns 0 on success or `ERR_MALFORMED_FRAME` on invalid framing.
+@export("dave_inspect_frame")
+pub fn dave_inspect_frame(wire_in: [u8], mut out_meta: DaveFrameMeta) -> i32 {
+    match try voice.dave.inspect_sfu_frame(wire_in) {
+        .Ok(meta) => {
+            out_meta.epoch = meta.epoch
+            out_meta.encrypted_body_len = meta.encrypted_body_len.to_u32()
+            out_meta.magic = meta.magic
+            out_meta.opus_toc = meta.opus_toc
+            out_meta.is_dtx = if meta.is_dtx { 1u8 } else { 0u8 }
+            out_meta.unencrypted_len = meta.unencrypted_len
+            out_meta.protocol_version = meta.protocol_version
+            out_meta.reserved = 0u16
+            0i32
+        }
+        .Err(_) => ERR_MALFORMED_FRAME,
+    }
+}

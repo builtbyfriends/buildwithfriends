@@ -1,0 +1,86 @@
+/// The commands that hang over a message box while the person writes "/".
+namespace seven
+
+/// One command, or one of the choices that a command has. Those with the same `group` follow each other below its name.
+pub struct CommandRow {
+    group: str = ""
+    icon: Icon
+    /// It takes the place of the icon.
+    logo: Option<Logo> = .None
+    /// What the person can write for it, such as "/compact".
+    label: str
+    /// The words that it takes. Show them once it is picked, because the list gets hard to read with them.
+    hint: str = ""
+    about: str = ""
+    /// The keys that do the same.
+    keys: str = ""
+    /// It is how things are now.
+    checked: bool = false
+    /// It leads to more rows.
+    opens: bool = false
+    /// It is the first row, and leads back to the ones before.
+    back: bool = false
+}
+
+priv const COMMAND: f32 = 32.0
+priv const COMMAND_GROUP: f32 = 28.0
+priv const COMMANDS_MOST: f32 = 9.5 * COMMAND + GAP
+
+/// Draw it above the composer, as wide as that is. The keyboard stays in the message box, so the app moves `chosen`,
+/// and turns the list by `command_turn` when that one is out of sight.
+pub fn command_menu<Msg>(mut v: ui.View<Msg>, look: Look, key: str, rows: [CommandRow], chosen: u64, width: f32, pick: |u64| -> Msg) {
+    let high = commands_height(look, rows, std.f32.min(COMMANDS_MOST, std.f32.max(COMMAND + 2.0 * GAP, v.vp().h * 0.45)))
+    base(mut v, look, key, width) { v =>
+        v.col("panel", ui.Box { style: v.style(floating_panel(look)) }) { v =>
+            v.scroll("list", ui.Box { h: .Fixed(high), pad: ui.Insets.all(GAP) }) { v =>
+                for i in 0..rows.len {
+                    if names_group(rows, i) { v.row("group ${rows[i].group}", ui.Box { h: .Fixed(COMMAND_GROUP), align: .Center, pad: sides(8.0, 8.0) }) { v => words(mut v, "text", rows[i].group, .MetaStrong, look.card.third) } }
+                    command_row(mut v, look, i, rows[i], i == chosen, pick(i))
+                }
+            }
+        }
+    }
+}
+
+/// How far to turn the wheel over the menu with this id so that the chosen row can be seen, or 0.
+/// A list that has nowhere to go gives the wheel to the page behind it.
+pub fn command_turn<Msg>(scene: ui.Scene<Msg>, menu: ui.Id, rows: [CommandRow], chosen: u64) -> f32 {
+    let above = if chosen == 0 && names_group(rows, 0) { COMMAND_GROUP } else if chosen == 1 && rows[0].back { COMMAND } else { 0.0 }
+    turn_to(scene, command_list(menu), "command ${chosen}", above + GAP)
+}
+
+/// The part of the menu that scrolls.
+pub fn command_list(menu: ui.Id) -> ui.Id { menu.child("panel").child("list") }
+
+priv fn names_group(rows: [CommandRow], at: u64) -> bool { rows[at].group.len() > 0 && (at == 0 || rows[at - 1].group != rows[at].group) }
+
+/// As high as the rows, or up to `most`. Then it ends in the middle of a row, so that the list shows that it goes on.
+priv fn commands_height(look: Look, rows: [CommandRow], most: f32) -> f32 {
+    let row = look.fit(COMMAND, 44.0)
+    let high = GAP
+    let cut = GAP + row
+    for i in 0..rows.len {
+        if names_group(rows, i) { high += COMMAND_GROUP }
+        if high + row / 2.0 <= most { cut = high + row / 2.0 }
+        high += row
+    }
+    if high + GAP <= most { high + GAP } else { cut }
+}
+
+priv fn command_row<Msg>(mut v: ui.View<Msg>, look: Look, at: u64, row: CommandRow, chosen: bool, move msg: Msg) {
+    let card = look.card
+    let lit = look.over.row
+    // The mouse often rests where the list opens, and then it must not look like the chosen one.
+    let near = lit.with_alpha(lit.a * 0.45)
+    let shape = Press { fill: if chosen { lit } else { ui.Color.clear() }, hover: if chosen { lit } else { near }, pressed: lit, ring: ui.Color.clear() }
+    row_of(mut v, look, "command ${at}", row.label, shape, look.fit(COMMAND, 44.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        logo_or_icon(mut v, look, row.logo, row.icon, if chosen { card.ink } else { card.second })
+        words(mut v, "label", row.label, .BodyStrong, if row.back { card.second } else { card.ink })
+        if row.hint.len() > 0 { words(mut v, "hint", row.hint, .Body, card.third) }
+        cut_words(mut v, "about", row.about, .Body, card.second)
+        if row.keys.len() > 0 { shortcut(mut v, row.keys, card.third) }
+        if row.checked { icon(mut v, "check", .Check, card.ink) }
+        if row.opens { icon(mut v, "opens", .ChevronRight, card.third) }
+    }
+    if chosen { v.describe(ui.SELECTED, "") }
+}

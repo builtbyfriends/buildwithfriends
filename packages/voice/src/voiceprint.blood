@@ -1,0 +1,466 @@
+/// Pure-Blood (`caps: []`) local speaker voiceprint enrollment and 3-class Personal VAD (PVAD).
+///
+/// Extracts a compact 24-dim L2-normalized vocal-tract + pitch/formant signature from voiced
+/// 20 ms 48 kHz frames, enrolls a speaker centroid over ~2.4 s of active speech, and classifies
+/// live frames into `Silence`, `TargetSpeaker`, or `NonTargetSpeech` with sticky utterance
+/// hysteresis so background roommates/TV are ignored without chopping the user's own speech.
+namespace voice.voiceprint
+
+pub const VOICEPRINT_DIMS: u64 = 24u64
+pub const ENROLL_TARGET_FRAMES: u32 = 100u32
+pub const DEFAULT_MATCH_THRESHOLD: f64 = 0.67f64
+pub const DEFAULT_HOLD_THRESHOLD: f64 = 0.54f64
+
+priv const FRAME_16K_SAMPLES: u64 = 320u64
+priv const SR_16K: f64 = 16000.0f64
+
+/// 3-class Personal VAD output.
+@derive(Copy, Eq, Show)
+pub enum SpeakerClass {
+    Silence
+    TargetSpeaker
+    NonTargetSpeech
+}
+
+pub fn SpeakerClass.wire(c: SpeakerClass) -> str {
+    match c {
+        .Silence => "silence"
+        .TargetSpeaker => "target"
+        .NonTargetSpeech => "other"
+    }
+}
+
+/// Enrolled local speaker voiceprint (unit-length 24-dim vector).
+@derive(Show)
+pub struct Voiceprint {
+    pub vec: Vec<f64>
+}
+
+pub fn Voiceprint.empty() -> Voiceprint {
+    Voiceprint { vec: [] }
+}
+
+pub fn Voiceprint.from_vec(raw: [f64]) -> Option<Voiceprint> {
+    if raw.len() != VOICEPRINT_DIMS {
+        return .None
+    }
+    let norm_sq: f64 = 0.0f64
+    for v in raw {
+        norm_sq += v * v
+    }
+    if norm_sq < 1e-8f64 {
+        return .None
+    }
+    let inv = 1.0f64 / std.f64.sqrt(norm_sq)
+    let out: Vec<f64> = Vec.with_capacity<f64>(VOICEPRINT_DIMS)
+    for v in raw {
+        out.push(v * inv)
+    }
+    .Some(Voiceprint { vec: move out })
+}
+
+pub fn Voiceprint.is_valid(vp: Voiceprint) -> bool {
+    vp.vec.len() == VOICEPRINT_DIMS
+}
+
+/// Cosine similarity in `[-1.0, 1.0]` between two equal-length vectors.
+pub fn cosine_similarity(a: [f64], b: [f64]) -> f64 {
+    if a.len() != b.len() || a.len() == 0u64 {
+        return 0.0f64
+    }
+    let dot: f64 = 0.0f64
+    let na: f64 = 0.0f64
+    let nb: f64 = 0.0f64
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    let denom = std.f64.sqrt(na * nb)
+    if denom < 1e-9f64 {
+        return 0.0f64
+    }
+    std.f64.clamp(dot / denom, -1.0f64, 1.0f64)
+}
+
+/// Goertzel single-frequency power detector at 16 kHz over `samples`.
+priv fn goertzel_power(samples: [f64], freq_hz: f64) -> f64 {
+    let n = samples.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let omega = std.f64.TAU * freq_hz / SR_16K
+    let coeff = 2.0f64 * std.f64.cos(omega)
+    let s1: f64 = 0.0f64
+    let s2: f64 = 0.0f64
+    for i in 0..n {
+        let s0 = samples[i] + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    }
+    let pwr = s1 * s1 + s2 * s2 - coeff * s1 * s2
+    let inv = 1.0f64 / (n.to_f64() * n.to_f64())
+    std.f64.max(pwr * inv, 1e-12f64)
+}
+
+/// Extracts a 24-dim L2-normalized vocal-tract + pitch signature from one 48 kHz mono frame
+/// (typically 960 samples = 20 ms). Returns `.None` when the frame lacks voiced energy.
+pub fn extract_frame_features(pcm_48k: [i16]) -> Option<[f64; 24]> {
+    if pcm_48k.len() < 300u64 {
+        return .None
+    }
+    let n16 = std.num.min(pcm_48k.len() / 3u64, FRAME_16K_SAMPLES)
+    if n16 < 160u64 {
+        return .None
+    }
+
+    // 3:1 boxcar decimation to 16 kHz + pre-emphasis (0.95) for formant clarity.
+    let raw16: Vec<f64> = Vec.with_capacity<f64>(n16)
+    let emph16: Vec<f64> = Vec.with_capacity<f64>(n16)
+    let sum_sq: f64 = 0.0f64
+    let prev: f64 = 0.0f64
+    let zero_crossings: u64 = 0u64
+    for i in 0..n16 {
+        let base = i * 3u64
+        let s = (pcm_48k[base].to_f64() + pcm_48k[base + 1u64].to_f64() + pcm_48k[base + 2u64].to_f64()) / (3.0f64 * 32768.0f64)
+        sum_sq += s * s
+        if i > 0u64 && ((s >= 0.0f64 && prev < 0.0f64) || (s < 0.0f64 && prev >= 0.0f64)) {
+            zero_crossings += 1u64
+        }
+        raw16.push(s)
+        emph16.push(s - 0.95f64 * prev)
+        prev = s
+    }
+
+    let rms = std.f64.sqrt(sum_sq / n16.to_f64())
+    if rms < 0.004f64 {
+        return .None
+    }
+
+    // Pitch periodicity & fundamental frequency estimate via autocorrelation (lags 40..200 => 80..400 Hz).
+    let best_corr: f64 = 0.0f64
+    let best_lag: u64 = 0u64
+    let max_lag = std.num.min(200u64, n16 / 2u64)
+    let lag = 40u64
+    while lag <= max_lag {
+        let num: f64 = 0.0f64
+        let e1: f64 = 0.0f64
+        let e2: f64 = 0.0f64
+        let len = n16 - lag
+        let k = 0u64
+        while k < len {
+            let a = raw16[k]
+            let b = raw16[k + lag]
+            num += a * b
+            e1 += a * a
+            e2 += b * b
+            k += 2u64
+        }
+        let denom = std.f64.sqrt(e1 * e2)
+        if denom > 1e-9f64 {
+            let corr = num / denom
+            if corr > best_corr {
+                best_corr = corr
+                best_lag = lag
+            }
+        }
+        lag += 2u64
+    }
+
+    // Require genuine voiced periodicity so unvoiced consonants, breaths, and clicks
+    // don't pollute enrollment or drag down real-speech similarity.
+    if best_corr < 0.42f64 || best_lag == 0u64 {
+        return .None
+    }
+
+    // 16 perceptually spaced vocal-tract formant bands (120 Hz .. 6000 Hz).
+    let freqs: [f64; 16] = [
+        120.0f64, 185.0f64, 260.0f64, 355.0f64,
+        470.0f64, 610.0f64, 780.0f64, 990.0f64,
+        1250.0f64, 1580.0f64, 1980.0f64, 2480.0f64,
+        3100.0f64, 3880.0f64, 4850.0f64, 6000.0f64,
+    ]
+    let log_bands: [f64; 16] = [0.0f64; 16]
+    let mean_log: f64 = 0.0f64
+    let emph_view = emph16.view_of()
+    for b in 0..16u64 {
+        let p = goertzel_power(emph_view, freqs[b])
+        let lp = std.f64.log10(p)
+        log_bands[b] = lp
+        mean_log += lp
+    }
+    mean_log = mean_log / 16.0f64
+
+    // Mean-subtracted log-band energies make the signature invariant to mic gain / distance.
+    let feat: [f64; 24] = [0.0f64; 24]
+    let low_e: f64 = 0.0f64
+    let mid_e: f64 = 0.0f64
+    let high_e: f64 = 0.0f64
+    let centroid_num: f64 = 0.0f64
+    let centroid_den: f64 = 0.0f64
+    for b in 0..16u64 {
+        let centered = log_bands[b] - mean_log
+        feat[b] = centered
+        let lin_w = std.f64.max(centered + 4.0f64, 0.0f64)
+        centroid_num += b.to_f64() * lin_w
+        centroid_den += lin_w
+        if b < 5u64 {
+            low_e += centered
+        } else if b < 11u64 {
+            mid_e += centered
+        } else {
+            high_e += centered
+        }
+    }
+
+    // 8 prosodic & spectral-shape descriptors (weighted to distinguish speaker pitch/timbre).
+    let f0_hz = if best_lag > 0u64 && best_corr >= 0.35f64 {
+        SR_16K / best_lag.to_f64()
+    } else {
+        0.0f64
+    }
+    let f0_norm = if f0_hz > 0.0f64 {
+        std.f64.clamp((f0_hz - 160.0f64) / 120.0f64, -1.5f64, 2.0f64)
+    } else {
+        0.0f64
+    }
+    let centroid = if centroid_den > 1e-6f64 { (centroid_num / centroid_den - 7.5f64) / 4.0f64 } else { 0.0f64 }
+    let zcr = zero_crossings.to_f64() / n16.to_f64()
+
+    feat[16] = low_e / 5.0f64
+    feat[17] = mid_e / 6.0f64
+    feat[18] = high_e / 5.0f64
+    feat[19] = (low_e / 5.0f64) - (high_e / 5.0f64)
+    feat[20] = centroid
+    feat[21] = f0_norm * 2.5f64
+    feat[22] = (best_corr - 0.5f64) * 2.0f64
+    feat[23] = (zcr - 0.15f64) * 3.0f64
+
+    // L2 normalize so cosine similarity is a simple dot product.
+    let norm_sq: f64 = 0.0f64
+    for i in 0..VOICEPRINT_DIMS {
+        norm_sq += feat[i] * feat[i]
+    }
+    if norm_sq < 1e-8f64 {
+        return .None
+    }
+    let inv = 1.0f64 / std.f64.sqrt(norm_sq)
+    for i in 0..VOICEPRINT_DIMS {
+        feat[i] = feat[i] * inv
+    }
+    .Some(feat)
+}
+
+// ============================================================================
+// Voiceprint Enroller (~10 s wall-clock / ~2.4 s active speech)
+// ============================================================================
+
+pub struct Enroller {
+    active: bool
+    target_frames: u32
+    collected_frames: u32
+    accum: [f64; 24]
+}
+
+pub fn Enroller.new(target_frames: u32) -> Enroller {
+    Enroller {
+        active: false,
+        target_frames: if target_frames == 0u32 { ENROLL_TARGET_FRAMES } else { target_frames },
+        collected_frames: 0u32,
+        accum: [0.0f64; 24],
+    }
+}
+
+pub fn Enroller.start(mut e: Enroller) {
+    e.active = true
+    e.collected_frames = 0u32
+    for i in 0..VOICEPRINT_DIMS {
+        e.accum[i] = 0.0f64
+    }
+}
+
+pub fn Enroller.cancel(mut e: Enroller) {
+    e.active = false
+    e.collected_frames = 0u32
+}
+
+pub fn Enroller.is_active(e: Enroller) -> bool {
+    e.active
+}
+
+pub fn Enroller.progress(e: Enroller) -> f64 {
+    if !e.active || e.target_frames == 0u32 {
+        return 0.0f64
+    }
+    std.f64.clamp(e.collected_frames.to_f64() / e.target_frames.to_f64(), 0.0f64, 1.0f64)
+}
+
+pub fn Enroller.is_complete(e: Enroller) -> bool {
+    e.active && e.collected_frames >= e.target_frames
+}
+
+/// Feeds one 20 ms 48 kHz frame into enrollment (only accumulates when `vad_open` and voiced).
+/// Returns updated progress in `[0.0, 1.0]`.
+pub fn Enroller.push_frame(mut e: Enroller, pcm_48k: [i16], vad_open: bool) -> f64 {
+    if !e.active {
+        return 0.0f64
+    }
+    if vad_open && e.collected_frames < e.target_frames {
+        if extract_frame_features(pcm_48k) is .Some(feat) {
+            for i in 0..VOICEPRINT_DIMS {
+                e.accum[i] = e.accum[i] + feat[i]
+            }
+            e.collected_frames += 1u32
+        }
+    }
+    e.progress()
+}
+
+/// Finalizes the enrolled voiceprint once `is_complete()` is true and resets the enroller.
+pub fn Enroller.finish(mut e: Enroller) -> Option<Voiceprint> {
+    if e.collected_frames == 0u32 {
+        e.active = false
+        return .None
+    }
+    let raw: Vec<f64> = Vec.with_capacity<f64>(VOICEPRINT_DIMS)
+    let inv_n = 1.0f64 / e.collected_frames.to_f64()
+    for i in 0..VOICEPRINT_DIMS {
+        raw.push(e.accum[i] * inv_n)
+    }
+    e.active = false
+    e.collected_frames = 0u32
+    Voiceprint.from_vec(raw.view_of())
+}
+
+// ============================================================================
+// 3-Class Personal VAD (PVAD)
+// ============================================================================
+
+pub struct PersonalVad {
+    voiceprint: Option<Voiceprint>
+    enabled: bool
+    match_threshold: f64
+    hold_threshold: f64
+    feat_ema: [f64; 24]
+    feat_ema_init: bool
+    smooth_sim: f64
+    locked_target: bool
+    target_streak: u32
+    other_streak: u32
+    silence_streak: u32
+}
+
+pub fn PersonalVad.new() -> PersonalVad {
+    PersonalVad {
+        voiceprint: .None,
+        enabled: false,
+        match_threshold: DEFAULT_MATCH_THRESHOLD,
+        hold_threshold: DEFAULT_HOLD_THRESHOLD,
+        feat_ema: [0.0f64; 24],
+        feat_ema_init: false,
+        smooth_sim: 0.0f64,
+        locked_target: false,
+        target_streak: 0u32,
+        other_streak: 0u32,
+        silence_streak: 0u32,
+    }
+}
+
+pub fn PersonalVad.set_voiceprint(mut p: PersonalVad, move vp: Option<Voiceprint>) {
+    p.voiceprint = move vp
+    p.feat_ema_init = false
+    p.smooth_sim = 0.0f64
+    p.locked_target = false
+    p.target_streak = 0u32
+    p.other_streak = 0u32
+    p.silence_streak = 0u32
+}
+
+pub fn PersonalVad.set_enabled(mut p: PersonalVad, enabled: bool) {
+    p.enabled = enabled
+    if !enabled {
+        p.feat_ema_init = false
+        p.locked_target = false
+        p.target_streak = 0u32
+        p.other_streak = 0u32
+    }
+}
+
+pub fn PersonalVad.is_active(p: PersonalVad) -> bool {
+    p.enabled && p.voiceprint is .Some(_)
+}
+
+/// Classifies one 20 ms 48 kHz frame into `Silence`, `TargetSpeaker`, or `NonTargetSpeech`,
+/// returning `(class, smoothed_similarity)`.
+pub fn PersonalVad.classify(mut p: PersonalVad, pcm_48k: [i16], vad_open: bool) -> (SpeakerClass, f64) {
+    if !vad_open {
+        p.silence_streak += 1u32
+        p.other_streak = 0u32
+        if p.silence_streak >= 10u32 {
+            p.locked_target = false
+            p.feat_ema_init = false
+            p.smooth_sim = p.smooth_sim * 0.7f64
+        }
+        return (.Silence, 0.0f64)
+    }
+    p.silence_streak = 0u32
+
+    if !p.enabled {
+        return (.TargetSpeaker, 1.0f64)
+    }
+    let .Some(vp) = p.voiceprint else {
+        return (.TargetSpeaker, 1.0f64)
+    }
+    if !vp.is_valid() {
+        return (.TargetSpeaker, 1.0f64)
+    }
+
+    let .Some(feat) = extract_frame_features(pcm_48k) else {
+        // Unvoiced consonant/fricative inside an active utterance: preserve current lock.
+        if p.locked_target {
+            return (.TargetSpeaker, p.smooth_sim)
+        }
+        return (.NonTargetSpeech, p.smooth_sim)
+    }
+
+    // Smooth speaker features over ~100 ms so single-phoneme transitions don't distort cosine similarity.
+    if !p.feat_ema_init {
+        for i in 0..VOICEPRINT_DIMS {
+            p.feat_ema[i] = feat[i]
+        }
+        p.feat_ema_init = true
+    } else {
+        for i in 0..VOICEPRINT_DIMS {
+            p.feat_ema[i] = p.feat_ema[i] * 0.72f64 + feat[i] * 0.28f64
+        }
+    }
+
+    let sim = cosine_similarity(p.feat_ema[0..VOICEPRINT_DIMS], vp.vec.view_of())
+    p.smooth_sim = if p.smooth_sim <= 0.01f64 { sim } else { p.smooth_sim * 0.55f64 + sim * 0.45f64 }
+
+    if p.locked_target {
+        if p.smooth_sim >= p.hold_threshold {
+            p.other_streak = 0u32
+            return (.TargetSpeaker, p.smooth_sim)
+        }
+        p.other_streak += 1u32
+        if p.other_streak >= 6u32 {
+            p.locked_target = false
+            return (.NonTargetSpeech, p.smooth_sim)
+        }
+        return (.TargetSpeaker, p.smooth_sim)
+    }
+
+    if p.smooth_sim >= p.match_threshold {
+        p.target_streak += 1u32
+        p.other_streak = 0u32
+        if p.target_streak >= 2u32 {
+            p.locked_target = true
+            return (.TargetSpeaker, p.smooth_sim)
+        }
+        return (.NonTargetSpeech, p.smooth_sim)
+    }
+    p.target_streak = 0u32
+    p.other_streak += 1u32
+    (.NonTargetSpeech, p.smooth_sim)
+}

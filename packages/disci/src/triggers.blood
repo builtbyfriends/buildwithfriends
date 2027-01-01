@@ -1,0 +1,69 @@
+/// Workflow trigger matching (glob, paths, paths-ignore, tags, branches, workflow_dispatch).
+/// Delegates core glob/path matching to `disci.wire`.
+namespace disci
+
+pub fn glob(pattern: str, path: str) -> bool { disci.wire.glob(pattern, path) }
+
+pub fn matches_paths(patterns: Vec<str>, path: str) -> bool { disci.wire.matches_paths(patterns, path) }
+
+@derive(std.Json)
+pub struct TriggerDecision {
+    pub triggered: bool
+    pub reason: str
+    pub matched: Vec<str>
+}
+
+pub fn evaluate_trigger(wf: WorkflowDef, event: str, branch: str, tag: str, changed_paths: Vec<str>) -> TriggerDecision {
+    if event == "workflow_dispatch" || wf.trigger_rules.is_empty() {
+        return TriggerDecision { triggered: true, reason: "Triggered manually.", matched: [] }
+    }
+    let matched_rule: Option<TriggerRule> = .None
+    for r in wf.trigger_rules {
+        if r.event == event || (event == "ket" && r.event == "push") {
+            matched_rule = .Some(r.clone())
+            break
+        }
+    }
+    let .Some(rule) = matched_rule else {
+        return TriggerDecision { triggered: false, reason: "Workflow does not listen to '$event'.", matched: [] }
+    }
+
+    if !rule.tags.is_empty() {
+        if tag.is_empty() || !matches_paths(rule.tags, tag) {
+            return TriggerDecision { triggered: false, reason: "Tag '$tag' did not match on.$event.tags.", matched: [] }
+        }
+    }
+
+    if !rule.branches.is_empty() {
+        if branch.is_empty() || !matches_paths(rule.branches, branch) {
+            return TriggerDecision { triggered: false, reason: "Branch '$branch' did not match on.$event.branches.", matched: [] }
+        }
+    }
+
+    if !rule.paths.is_empty() {
+        if changed_paths.is_empty() {
+            return TriggerDecision { triggered: false, reason: "No changed paths provided for on.$event.paths.", matched: [] }
+        }
+        let hits: Vec<str> = []
+        for p in changed_paths {
+            if matches_paths(rule.paths, p) { hits.push(p.clone()) }
+        }
+        if hits.is_empty() {
+            return TriggerDecision { triggered: false, reason: "No changed paths matched on.$event.paths.", matched: [] }
+        }
+        return TriggerDecision { triggered: true, reason: "Matched ${hits.len()} changed path(s).", matched: hits }
+    }
+
+    if !rule.paths_ignore.is_empty() && !changed_paths.is_empty() {
+        let kept: Vec<str> = []
+        for p in changed_paths {
+            if !matches_paths(rule.paths_ignore, p) { kept.push(p.clone()) }
+        }
+        if kept.is_empty() {
+            return TriggerDecision { triggered: false, reason: "All changed paths matched on.$event.paths-ignore.", matched: [] }
+        }
+        return TriggerDecision { triggered: true, reason: "Matched ${kept.len()} non-ignored path(s).", matched: kept }
+    }
+
+    TriggerDecision { triggered: true, reason: "Matched event '$event'.", matched: [] }
+}

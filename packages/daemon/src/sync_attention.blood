@@ -1,0 +1,528 @@
+/// Attention actions, reordering, social events, outbound scheduling, and handoffs for SyncEngine.
+namespace daemon
+
+/// Lists local synced attention items filtered by bucket/source/hidden and deterministically ranked.
+pub fn SyncEngine.list_attention(
+    mut engine: SyncEngine,
+    bucket: str = "",
+    source: str = "",
+    include_hidden: bool = false,
+) -> Vec<AttentionRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = engine.store.list_attention(
+        engine.config.server_url,
+        engine.config.account_id,
+        AttentionFilter { bucket: bucket.clone(), source: source.clone(), include_hidden },
+    )?
+    sort_attention_items(raw[..])
+}
+
+/// Forwards a human-authoritative attention action to `POST /u/attention/action` and commits the
+/// server-confirmed result to SQLite with access-epoch fencing.
+pub fn SyncEngine.apply_attention_action(
+    mut engine: SyncEngine,
+    body: str,
+) -> AttentionActionReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return AttentionActionReport { ok: false, status: 401, error: "Signed out." }
+    }
+    let req_root = json_parse(body) ?? {
+        return AttentionActionReport { ok: false, status: 400, error: "Invalid JSON body." }
+    }
+    let id = json_str_at(req_root, ["id"])
+    let action = json_str_at(req_root, ["action"])
+    let allows_empty_id = action == "global_allow" || action == "global_deny"
+    if action.len() == 0 || (id.len() == 0 && !allows_empty_id) {
+        return AttentionActionReport { ok: false, status: 400, error: "Missing required fields: id, action." }
+    }
+
+    let space_id = ""
+    let captured_epoch: i64 = 0
+    if id.len() > 0 && engine.store.get_attention(engine.config.server_url, engine.config.account_id, id)? is .Some(existing) {
+        space_id = existing.space_id.clone()
+        if space_id.len() > 0 {
+            let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, space_id)?
+            if acc.revoked {
+                return AttentionActionReport {
+                    ok: false
+                    status: 403
+                    id: id.clone()
+                    error: "Space ${space_id} is revoked."
+                }
+            }
+            captured_epoch = acc.epoch
+        }
+    }
+
+    let url = "${engine.config.server_url}/u/attention/action"
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), body) ?? {
+        return AttentionActionReport {
+            ok: false
+            status: 503
+            id: id.clone()
+            error: "Authoritative server unreachable."
+        }
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return AttentionActionReport {
+            ok: false
+            status: 401
+            id: id.clone()
+            error: "Account unauthorized (401); local private cache wiped."
+        }
+    }
+    if ans.status == 403 {
+        let err_msg = match json_parse(ans.body) {
+            .Some(v) => json_str_at(v, ["message"])
+            .None => ""
+        }
+        return AttentionActionReport {
+            ok: false
+            status: 403
+            id: id.clone()
+            error: if err_msg.len() > 0 { err_msg } else { "Access denied (403)." }
+        }
+    }
+    if ans.status < 200 || ans.status >= 300 {
+        return AttentionActionReport {
+            ok: false
+            status: ans.status
+            id: id.clone()
+            error: "Server rejected attention action with HTTP ${ans.status}"
+        }
+    }
+
+    let res_root = json_parse(ans.body) ?? {
+        return AttentionActionReport {
+            ok: false
+            status: 502
+            id: id.clone()
+            error: "Invalid JSON response from /u/attention/action."
+        }
+    }
+    if json_bool_at(res_root, ["removed"]) == .Some(true) {
+        let accepted = engine.store.delete_attention_with_epoch(
+            engine.config.server_url,
+            engine.config.account_id,
+            space_id,
+            captured_epoch,
+            id,
+        )?
+        if !accepted {
+            return AttentionActionReport {
+                ok: false
+                status: 409
+                stale_rejected: true
+                id: id.clone()
+                error: "Stale access epoch rejected."
+            }
+        }
+        return AttentionActionReport {
+            ok: true
+            status: 200
+            removed: true
+            id: id.clone()
+        }
+    }
+
+    let res_noop = json_bool_at(res_root, ["noop"]) == .Some(true)
+    let res_expired = json_bool_at(res_root, ["expired"]) == .Some(true)
+    let res_ignored = json_bool_at(res_root, ["ignored"]) == .Some(true)
+    let res_reopened_opt = json_bool_at(res_root, ["reopened"])
+    let res_reopened_true = res_reopened_opt == .Some(true)
+    let res_reopened_false = res_reopened_opt == .Some(false)
+    if res_noop || res_expired || res_ignored || res_reopened_true || res_reopened_false {
+        if decode_attention_value(res_root) is .None {
+            return AttentionActionReport {
+                ok: true
+                status: 200
+                noop: res_noop
+                reopened: res_reopened_true
+                expired: res_expired
+                ignored: res_ignored
+                id: id.clone()
+            }
+        }
+    }
+
+    let updated_item = decode_attention_value(res_root) ?? {
+        return AttentionActionReport {
+            ok: false
+            status: 502
+            id: id.clone()
+            error: "Missing attention item fields in server response."
+        }
+    }
+    let commit_space = if space_id.len() > 0 { space_id.clone() } else { updated_item.space_id.clone() }
+    let commit_epoch = if space_id.len() > 0 {
+        captured_epoch
+    } else if commit_space.len() > 0 {
+        let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, commit_space)?
+        acc.epoch
+    } else {
+        0
+    }
+    let batch: Vec<AttentionRecord> = [updated_item.clone()]
+    let accepted = engine.store.upsert_attention_with_epoch(
+        engine.config.server_url,
+        engine.config.account_id,
+        commit_space,
+        commit_epoch,
+        batch[..],
+    )?
+    if !accepted {
+        return AttentionActionReport {
+            ok: false
+            status: 409
+            stale_rejected: true
+            id: id.clone()
+            error: "Stale access epoch rejected."
+        }
+    }
+    AttentionActionReport {
+        ok: true
+        status: 200
+        id: updated_item.id.clone()
+        item: .Some(updated_item)
+    }
+}
+
+/// Forwards fractional drag-to-place reordering to `POST /u/attention/reorder` and persists the
+/// server-confirmed `updated` items in SQLite with access-epoch fencing.
+pub fn SyncEngine.reorder_attention(
+    mut engine: SyncEngine,
+    body: str,
+) -> AttentionReorderReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return AttentionReorderReport { ok: false, status: 401, error: "Signed out." }
+    }
+    let req_root = json_parse(body) ?? {
+        return AttentionReorderReport { ok: false, status: 400, error: "Invalid JSON body." }
+    }
+    let id = json_str_at(req_root, ["id"])
+    if id.len() == 0 {
+        return AttentionReorderReport { ok: false, status: 400, error: "Missing required field: id." }
+    }
+
+    let space_id = ""
+    let captured_epoch: i64 = 0
+    if engine.store.get_attention(engine.config.server_url, engine.config.account_id, id)? is .Some(existing) {
+        space_id = existing.space_id.clone()
+        if space_id.len() > 0 {
+            let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, space_id)?
+            if acc.revoked {
+                return AttentionReorderReport {
+                    ok: false
+                    status: 403
+                    error: "Space ${space_id} is revoked."
+                }
+            }
+            captured_epoch = acc.epoch
+        }
+    }
+
+    let url = "${engine.config.server_url}/u/attention/reorder"
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), body) ?? {
+        return AttentionReorderReport {
+            ok: false
+            status: 503
+            error: "Authoritative server unreachable."
+        }
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return AttentionReorderReport {
+            ok: false
+            status: 401
+            error: "Account unauthorized (401); local private cache wiped."
+        }
+    }
+    if ans.status == 403 {
+        let err_msg = match json_parse(ans.body) {
+            .Some(v) => json_str_at(v, ["message"])
+            .None => ""
+        }
+        return AttentionReorderReport {
+            ok: false
+            status: 403
+            error: if err_msg.len() > 0 { err_msg } else { "Access denied (403)." }
+        }
+    }
+    if ans.status < 200 || ans.status >= 300 {
+        return AttentionReorderReport {
+            ok: false
+            status: ans.status
+            error: "Server rejected attention reorder with HTTP ${ans.status}"
+        }
+    }
+
+    let res_root = json_parse(ans.body) ?? {
+        return AttentionReorderReport {
+            ok: false
+            status: 502
+            error: "Invalid JSON response from /u/attention/reorder."
+        }
+    }
+    let updated: Vec<AttentionRecord> = []
+    for entry in json_array_at(res_root, ["updated"]) {
+        if decode_attention_value(entry) is .Some(item) {
+            updated.push(item)
+        }
+    }
+    if updated.len() > 0 {
+        let accepted = engine.store.upsert_attention_with_epoch(
+            engine.config.server_url,
+            engine.config.account_id,
+            space_id,
+            captured_epoch,
+            updated[..],
+        )?
+        if !accepted {
+            return AttentionReorderReport {
+                ok: false
+                status: 409
+                stale_rejected: true
+                error: "Stale access epoch rejected."
+            }
+        }
+    }
+    AttentionReorderReport {
+        ok: true
+        status: 200
+        updated
+    }
+}
+
+/// Applies one live event from a space's Social WebSocket (`TenantSocialDO`).
+pub fn SyncEngine.apply_social_event(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    captured_epoch: i64,
+    ev: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return
+    }
+    let kind = json_str_at(ev, ["type"])
+    let now = now_ms()
+    if kind == "chat.message" {
+        let msg_val = ev.get_view("message") ?? return
+        let msg = decode_message_value(msg_val, tenant_id, "") ?? return
+        if msg.channel_id.len() == 0 { return }
+        let ch_id = msg.channel_id.clone()
+        let client_id = msg.client_message_id.clone()
+        let batch: Vec<MessageRecord> = [msg]
+        let commit = engine.apply_with_epoch(tenant_id, ch_id, captured_epoch, batch[..])?
+        if commit.accepted {
+            remove_pending_send(mut engine.ephemeral, client_id)
+        }
+        return
+    }
+    if kind == "channel.created" {
+        let ch_val = ev.get_view("channel") ?? return
+        let ch = decode_channel_value(ch_val, tenant_id) ?? return
+        let channels: Vec<ChannelRecord> = [ch]
+        let _ = engine.store.commit_channels_with_epoch(
+            engine.config.server_url,
+            engine.config.account_id,
+            tenant_id,
+            captured_epoch,
+            channels[..],
+        )?
+        return
+    }
+    if kind == "channel.deleted" {
+        let ch_id = json_str_at(ev, ["channelID"])
+        if ch_id.len() > 0 {
+            let _ = engine.store.delete_channel_with_epoch(
+                engine.config.server_url,
+                engine.config.account_id,
+                tenant_id,
+                captured_epoch,
+                ch_id,
+            )?
+        }
+        return
+    }
+    if kind == "channel.session_bound" {
+        let ch_id = json_str_at(ev, ["channelID"])
+        let sid = json_str_at(ev, ["openCodeSessionID"])
+        if ch_id.len() > 0 {
+            let _ = engine.store.bind_channel_session_with_epoch(
+                engine.config.server_url,
+                engine.config.account_id,
+                tenant_id,
+                captured_epoch,
+                ch_id,
+                sid,
+                now,
+            )?
+        }
+        return
+    }
+    if kind == "presence.updated" {
+        let users: Vec<str> = []
+        for item in json_array_at(ev, ["onlineUserIDs"]) {
+            if item.as_str() is .Some(u) { users.push(u) }
+        }
+        engine.set_presence(tenant_id, users)
+        return
+    }
+    if kind == "voice.roster" {
+        let ch_id = json_str_at(ev, ["channelID"])
+        if ch_id.len() == 0 { return }
+        let participants: Vec<VoiceParticipant> = []
+        for item in json_array_at(ev, ["participants"]) {
+            let uid_camel = json_str_at(item, ["userID"])
+            let uid = if uid_camel.len() > 0 { uid_camel } else { json_str_at(item, ["user_id"]) }
+            let name = json_str_at(item, ["name"])
+            if uid.len() > 0 {
+                participants.push(VoiceParticipant { user_id: uid, name })
+            }
+        }
+        engine.set_voice_roster(tenant_id, ch_id, participants)
+        return
+    }
+    if kind == "project.changed" || kind == "project_updated" {
+        let pid_camel = json_str_at(ev, ["projectID"])
+        let pid = if pid_camel.len() > 0 { pid_camel } else { json_str_at(ev, ["project_id"]) }
+        let resource = json_str_at(ev, ["resource"])
+        engine.bump_project_revision(tenant_id, pid, resource, now)
+        return
+    }
+    if kind == "outbound.scheduled" || kind == "outbound.cancelled" || kind == "outbound.executed" {
+        let fallback_status = if kind == "outbound.cancelled" {
+            "cancelled"
+        } else if kind == "outbound.executed" {
+            "executed"
+        } else {
+            "pending"
+        }
+        let entry_opt = match ev.get_view("action") {
+            .Some(a) => decode_outbound_value(a, tenant_id, fallback_status)
+            .None => match ev.get_view("outbound") {
+                .Some(o) => decode_outbound_value(o, tenant_id, fallback_status)
+                .None => decode_outbound_value(ev, tenant_id, fallback_status)
+            }
+        }
+        if entry_opt is .Some(entry) {
+            upsert_outbound_ephemeral(mut engine.ephemeral, entry)
+        }
+        return
+    }
+}
+
+/// Schedules a 10-second undoable outbound action via `POST /t/:tenant_id/social/outbound`.
+pub fn SyncEngine.schedule_outbound(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let root = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let tid_raw = json_str_at(root, ["tenant_id"])
+    let tenant_id = if tid_raw.len() > 0 { tid_raw } else { json_str_at(root, ["space_id"]) }
+    if !is_safe_path_segment(tenant_id) {
+        return UpstreamProxyResult {
+            status: 400
+            body: "{\"ok\":false,\"error\":\"Invalid or missing tenant_id\"}"
+        }
+    }
+    let url = "${engine.config.server_url}/t/${tenant_id}/social/outbound"
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), body) ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    if ans.status >= 200 && ans.status < 300 {
+        if json_parse(ans.body) is .Some(parsed) {
+            if decode_outbound_value(parsed, tenant_id, "pending") is .Some(entry) {
+                upsert_outbound_ephemeral(mut engine.ephemeral, entry)
+            }
+        }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}
+
+/// Cancels a pending outbound action via `POST /t/:tenant_id/social/outbound/:id/cancel`.
+pub fn SyncEngine.cancel_outbound(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let root = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let tid_raw = json_str_at(root, ["tenant_id"])
+    let tenant_id = if tid_raw.len() > 0 { tid_raw } else { json_str_at(root, ["space_id"]) }
+    let id_raw = json_str_at(root, ["id"])
+    let outbound_id = if id_raw.len() > 0 { id_raw } else { json_str_at(root, ["outbound_id"]) }
+    if !is_safe_path_segment(tenant_id) || !is_safe_path_segment(outbound_id) {
+        return UpstreamProxyResult {
+            status: 400
+            body: "{\"ok\":false,\"error\":\"Invalid or missing tenant_id or id\"}"
+        }
+    }
+    let url = "${engine.config.server_url}/t/${tenant_id}/social/outbound/${outbound_id}/cancel"
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), "{}") ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    if ans.status >= 200 && ans.status < 300 {
+        if json_parse(ans.body) is .Some(parsed) {
+            if decode_outbound_value(parsed, tenant_id, "cancelled") is .Some(entry) {
+                upsert_outbound_ephemeral(mut engine.ephemeral, entry)
+            }
+        }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}
+
+/// Hands off an attention item to a teammate via `POST /t/:tenant_id/social/attention/:id/handoff`.
+pub fn SyncEngine.handoff_attention(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let root = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let tid_raw = json_str_at(root, ["tenant_id"])
+    let tenant_id = if tid_raw.len() > 0 { tid_raw } else { json_str_at(root, ["space_id"]) }
+    let aid_raw = json_str_at(root, ["attention_id"])
+    let attention_id = if aid_raw.len() > 0 { aid_raw } else { json_str_at(root, ["id"]) }
+    let target_user_id = json_str_at(root, ["target_user_id"])
+    if !is_safe_path_segment(tenant_id) || !is_safe_path_segment(attention_id) || target_user_id.len() == 0 {
+        return UpstreamProxyResult {
+            status: 400
+            body: "{\"ok\":false,\"error\":\"Invalid or missing tenant_id, attention_id, or target_user_id\"}"
+        }
+    }
+    let url = "${engine.config.server_url}/t/${tenant_id}/social/attention/${attention_id}/handoff"
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), body) ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}

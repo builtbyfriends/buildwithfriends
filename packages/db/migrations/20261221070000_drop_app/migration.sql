@@ -1,0 +1,1 @@
+DROP TABLE "bwf_tenant"."app";

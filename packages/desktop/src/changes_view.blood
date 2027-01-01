@@ -1,0 +1,165 @@
+/// The page with the changes: the changelog, or one change, or the main branch and its runs.
+namespace desktop
+
+/// The parts of the code stand next to it from here on.
+priv const CODE_MAP: f32 = 320.0
+priv const CODE_BOTH: f32 = 820.0
+/// Longer lines are hard to read.
+const PROSE: f32 = 760.0
+
+pub fn changes_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let ran = s.changes.runs.list is .Some(runs) && runs.runs.len() > 0
+    if s.changes.list is .Some(list) && list.changes.len() == 0 && !ran {
+        v.stack("empty", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+            v.col("news", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: sides(24.0, 24.0) }) { v => nothing_yet(mut v, s, list) }
+            pane_bar(mut v, s, true, { v => title(mut v, s.look.own.page, i18n.t(s.locale, .SidebarChanges)) }, { _ => })
+        }
+        return
+    }
+    v.row("changes", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        let .Some(info) = s.open_info() else { return match s.changes.page {
+            .Log => log_page(mut v, s, width)
+            .Main => main_page(mut v, s, width)
+            .Run => run_page(mut v, s, width)
+        } }
+        let covers = width < CODE_BOTH
+        let maps = s.changes.tab is .Code && !covers
+        if maps {
+            code_map_pane(mut v, s, CODE_MAP)
+            down(mut v, "edge", s.look.own.page.line)
+        }
+        open_change(mut v, s, info, if maps { width - CODE_MAP - 1.0 } else { width }, covers)
+    }
+}
+
+/// How each main branch is. A server that doesn't say so yet has runs that do.
+pub fn App.mains(s: App) -> Vec<MainInfo> {
+    let .Some(list) = s.changes.list else { return [] }
+    if list.main.len() > 0 { return list.main.clone() }
+    let .Some(runs) = s.changes.runs.list else { return [] }
+    let all: Vec<MainInfo> = []
+    for run in runs.runs {
+        if all.any({ x => x.repo == run.repo }) { continue }
+        // The newest one that checked something. How it was before doesn't matter.
+        let status: MainStatus = match run.status() { .Running => .Checking, .Passed => .Healthy, .Failed => .Broken, _ => continue }
+        let broken = if status is .Broken && list.changes.find_index({ x => x.run == run.id }) is .Some(at) { list.changes[at].id.clone() } else { "" }
+        all.push(MainInfo { repo: run.repo.clone(), status, since: run.finished_at ?? run.started_at, broken_by: broken })
+    }
+    if all.len() == 0 && runs.runs.len() > 0 { all.push(MainInfo { repo: "", status: .Unknown, since: 0, broken_by: "" }) }
+    all
+}
+
+/// "main", or the name of the repository when there are more.
+pub fn App.main_name(s: App, repo: str) -> str { if s.changes.list is .Some(list) && list.repos.len() > 1 && repo.len() > 0 { repo_name(repo) } else { "main" } }
+
+fn changes_trouble(mut v: ui.View<Msg>, look: seven.Look, why: str) {
+    seven.words(mut v, "why", why, .Message, look.page.second)
+    seven.button(mut v, look, look.page, "again", i18n.t(look.locale, .InviteDialogTryAgain), seven.Button { size: .Small }, .Some(.Changes(.Retry)))
+}
+
+priv fn nothing_yet(mut v: ui.View<Msg>, s: App, list: ChangeList) {
+    let look = s.look.own
+    let loc = s.locale
+    let manages = s.active_space() is .Some(space) && (space.role == "owner" || space.role == "admin")
+    let text = if list.repos.len() > 0 { i18n.t(loc, .ChangesEmptyHasRepos) } else if list.connected { i18n.t(loc, .ChangesEmptyConnected) } else if manages { i18n.t(loc, .ChangesEmptyConnectAdmin) } else { i18n.t(loc, .ChangesEmptyConnectMember) }
+    seven.words(mut v, "title", i18n.t(loc, .ChangesEmptyTitle), .PanelTitle, look.page.ink)
+    seven.words(mut v, "text", text, .Message, look.page.second)
+    if !list.connected && s.changes.visit.len() > 0 {
+        gap(mut v, "room", 8.0)
+        v.row("wait", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { v =>
+            seven.spinner(mut v, look, "busy", look.page.third)
+            seven.words(mut v, "text", i18n.t(loc, .ChangesConnectWaiting), .Body, look.page.second)
+        }
+        gap(mut v, "more", 4.0)
+        seven.button(mut v, look, look.page, "again", i18n.t(loc, .ChangesConnectOpenAgain), seven.Button { kind: .Ghost, size: .Small }, .Some(.OpenUrl(s.changes.visit.clone())))
+        return
+    }
+    if !list.connected && manages {
+        gap(mut v, "room", 8.0)
+        if s.changes.ket_form.open {
+            v.col("ket-card", ui.Box { w: .Fixed(380.0), pad: ui.Insets.all(16.0), gap: 12.0, style: v.style(ui.Style { bg: .Some(look.card.fill), border: .Some(look.card_line), border_w: 1.0, radius: look.round(10.0) }) }) { v =>
+                seven.words(mut v, "heading", i18n.t(loc, .ChangesKetTitle), .PanelTitle, look.card.ink)
+                ket_connect_fields(mut v, s, look.card, true)
+            }
+        } else {
+            v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { v =>
+                seven.button(mut v, look, look.page, "connect", i18n.t(loc, .ChangesConnectAction), seven.Button { loading: s.changes.connecting }, .Some(.Changes(.Connect)))
+                seven.button(mut v, look, look.page, "connect-ket", i18n.t(loc, .ChangesConnectKet), seven.Button {}, .Some(.Changes(.Ket(.Open))))
+            }
+        }
+    }
+}
+
+/// Form fields for connecting a space to a Ket Hub server (and optional Ket Gate).
+fn ket_connect_fields(mut v: ui.View<Msg>, s: App, on: seven.Ground, show_cancel: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let form = s.changes.ket_form
+    let can = !form.saving && std.text.trim(form.url.value).len() > 0 && std.text.trim(form.key.value).len() > 0
+    let submit: Msg = .Changes(.Ket(.Submit))
+    seven.text_field(mut v, look, on, "ket-url", seven.Field { label: "", hint: i18n.t(loc, .ChangesKetUrlHint), disabled: form.saving }, form.url, if can { .Some(submit.clone()) } else { .None }) { move change => .Changes(.Ket(.WriteUrl(move change))) }
+    seven.text_field(mut v, look, on, "ket-key", seven.Field { label: "", hint: i18n.t(loc, .ChangesKetKeyHint), error: form.error.clone(), disabled: form.saving }, form.key, if can { .Some(submit.clone()) } else { .None }) { move change => .Changes(.Ket(.WriteKey(move change))) }
+    v.row("gate-row", ui.Box { w: .Fill, align: .Center }) { v =>
+        seven.button(mut v, look, on, "gate-toggle", i18n.t(loc, .ChangesKetGateToggle), seven.Button { kind: .Ghost, size: .Small }, .Some(.Changes(.Ket(.ToggleGate))))
+    }
+    if form.show_gate {
+        seven.text_field(mut v, look, on, "gate-url", seven.Field { label: "", hint: i18n.t(loc, .ChangesKetGateUrlHint), disabled: form.saving }, form.gate_url, if can { .Some(submit.clone()) } else { .None }) { move change => .Changes(.Ket(.WriteGateUrl(move change))) }
+        seven.text_field(mut v, look, on, "gate-key", seven.Field { label: "", hint: i18n.t(loc, .ChangesKetGateKeyHint), disabled: form.saving }, form.gate_key, if can { .Some(submit.clone()) } else { .None }) { move change => .Changes(.Ket(.WriteGateKey(move change))) }
+        seven.text_field(mut v, look, on, "gate-repo", seven.Field { label: "", hint: i18n.t(loc, .ChangesKetGateRepoHint), disabled: form.saving }, form.gate_repo, if can { .Some(submit.clone()) } else { .None }) { move change => .Changes(.Ket(.WriteGateRepo(move change))) }
+    }
+    v.row("control", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .End }) { v =>
+        if show_cancel {
+            seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small, kind: .Ghost }, if form.saving { .None } else { .Some(.Changes(.Ket(.Cancel))) })
+        }
+        seven.button(mut v, look, on, "send", i18n.t(loc, .ChangesKetSubmit), seven.Button { size: .Small, kind: .Solid, loading: form.saving }, if can { .Some(move submit) } else { .None })
+    }
+}
+
+// -- Names and times --------------------------------------------------------------------------
+
+/// Without the kind that some people write before it, such as "fix(desktop): ". The list of commits has all of it.
+fn change_title(title: str) -> str {
+    if title.starts_with("Undo \"") && title.ends_with("\"") && title.len() > 7 { return "Undo \"${change_title(title[6..title.len() - 1].clone())}\"" }
+    let end = 0u64
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        if b == ':' {
+            end = i
+            break
+        }
+        // A kind is one small word, and what it is about can follow in brackets.
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' && i > 0 || b == '(' || b == ')' || b == '!' || b == '-' || b == '/' || b == ',') { return title.clone() }
+    }
+    if end == 0 || end + 2 >= title.len() || title.byte(end + 1) != ' ' { return title.clone() }
+    capital(title[end + 2..].clone())
+}
+
+fn repo_name(full: str) -> str {
+    let parts = full.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn when(loc: i18n.Locale, ms: i64, now: i64, zone: i64) -> str { capital(since(loc, ms, now, zone)) }
+
+/// The first letter is a capital one.
+priv fn capital(text: str) -> str {
+    if text.len() == 0 { return "" }
+    let first = std.text.decode_char(text, 0)
+    "${text[..first.len].upper()}${text[first.len..]}"
+}
+
+/// The day in the middle of a sentence.
+priv fn day_said(loc: i18n.Locale, ms: i64, now: i64, zone: i64) -> str {
+    let day = day_name(ms, now, zone)
+    if day == "Today" { i18n.t(loc, .ChangesTimeToday) } else if day == "Yesterday" { i18n.t(loc, .ChangesTimeYesterday) } else { day }
+}
+
+/// Such as "yesterday at 9:41 AM", in the middle of a sentence.
+fn since(loc: i18n.Locale, ms: i64, now: i64, zone: i64) -> str {
+    i18n.fmt(loc, .ChangesTimeAt, [("day", day_said(loc, ms, now, zone)), ("time", time_of_day(ms, zone))])
+}
+
+fn lasted(ms: i64) -> str {
+    let seconds = std.num.max(ms, 0) / 1_000
+    if seconds < 1 { "<1s" } else if seconds < 60 { "${seconds}s" } else { "${seconds / 60}m ${seconds % 60}s" }
+}

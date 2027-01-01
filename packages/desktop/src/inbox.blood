@@ -1,0 +1,642 @@
+/// The inbox: everything that waits for the person, from every space, and what they do with it.
+/// What they do shows at once, and bwf.chat hears of it after that.
+namespace desktop
+
+pub const INBOX_PLACE: str = "Inbox"
+
+priv const BUCKETS: [(str, str, seven.Icon); 4] = [
+    ("Needs you", "needs_you", .Inbox)
+    ("In progress", "in_progress", .StatusQueued)
+    ("Later", "later", .Clock)
+    ("Done", "done", .StatusDone)
+]
+priv const SENDERS: [(str, seven.Icon); 4] = [("Everything", .Inbox), ("Bots", .Bot), ("People", .Person), ("Apps", .Globe)]
+/// Those that were sorted out before the person saw them, from any part.
+priv const HIDDEN: u64 = 4
+/// The columns of the board.
+priv const BOARD: [(str, str); 5] = [("Needs you", "needs_you"), ("In progress", "in_progress"), ("Blocked", "blocked"), ("Later", "later"), ("Done", "done")]
+/// What the digest has, and how far back it looks for what got done, in milliseconds.
+priv const DIGEST: [str; 3] = ["Needs you first", "Shipped", "Finished"]
+priv const DIGEST_SPAN: i64 = 3 * 24 * 60 * 60 * 1000
+priv const PRESSING: i64 = 7
+priv const FREEDOMS: [(str, str); 3] = [("Check with me first", "review_when_done"), ("Act, then tell me", "act_and_notify"), ("Don’t tell me", "background")]
+priv const INBOX_MENU: f32 = 220.0
+/// A page that is not as wide as this shows the list or what is open, and not both.
+priv const BOTH: f32 = 720.0
+/// How long an answer waits before it goes out, and how long the keys of the answers rest after one, in milliseconds.
+priv const HOLD: i64 = 5000
+priv const KEY_REST: i64 = 700
+/// How long the app trusts what it shows more than what bwf.chat last said.
+priv const TRUST: i64 = 15_000
+/// How long the messages around a mention stay, in milliseconds.
+priv const TALK_STAYS: i64 = 15_000
+
+/// How the page shows what is in it: a part as a list next to what is open, every part as a column, or only what matters.
+@derive(std.Json, Copy, Eq)
+pub enum InboxView { List, Board, Digest }
+
+/// The one with this name.
+pub fn inbox_view(name: str) -> Option<InboxView> { match name { "inbox" => .Some(.List), "board" => .Some(.Board), "digest" => .Some(.Digest), _ => .None } }
+
+@derive(Copy, Eq)
+pub enum InboxMenu { None, Parts, Kinds, More, Later, RowLater }
+
+/// What Undo brings back.
+@derive(Eq)
+pub enum InboxUndo {
+    Part { id: str, bucket: str, snoozed_until: i64 }
+    /// It goes out at `at`.
+    Reply { id: str, space_id: str, reply_id: str, text: str, at: i64 }
+    /// The answer that `held` still has.
+    Answer { id: str }
+    /// It was hidden or shown again, which `held` still has.
+    Sight { id: str }
+}
+
+/// What the person can still take back. It goes out at `at`.
+priv struct HeldAsk { ask: InboxAsk, at: i64 }
+
+/// Where the person put something, until bwf.chat says the same.
+@derive(Eq)
+priv struct Moved {
+    id: str
+    bucket: str
+    until: i64
+    /// The reply that put it there.
+    reply: str = ""
+}
+
+pub enum InboxMsg {
+    Row(str, seven.InboxAct)
+    Letter(seven.InboxLetterAct)
+    Ask(seven.QuickAct)
+    Menu(InboxMenu)
+    View(InboxView)
+    Part(u64)
+    Kind(u64)
+    Until(u64)
+    Urgent
+    /// Says to everyone in the space that the person is on it, or no longer.
+    Hold(bool)
+    HandTo(u64)
+    Freedom(u64)
+    /// Hides it, and what is like it from now on.
+    Hide
+    /// Gives this answer, now and each time that the bots of the project ask the same.
+    Always(u64)
+    /// Whether the bots of the project learn from how the reply was changed.
+    Learn(bool)
+    Write(seven.LinesEdit)
+    Send
+    Undo
+    Retry
+    /// The keys J and K.
+    Step(i64)
+    /// The key R.
+    Reply
+    /// The key of an answer.
+    Pick(u64)
+}
+
+pub struct Inbox {
+    items: Vec<AttentionItem> = []
+    /// bwf.chat said what is in it.
+    heard: bool = false
+    view: InboxView = .List
+    part: u64 = 0
+    kind: u64 = 0
+    open: str = ""
+    /// Where the page has no room for both, or shows the board or the digest: what is open shows, and not the others.
+    reading: bool = false
+    steps_open: bool = false
+    menu: InboxMenu = .None
+    /// The row that is put off.
+    row: str = ""
+    /// Where the page is, and what opened the menu.
+    area: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    anchor: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// The row that the pointer carries, and where it was among those that show.
+    carried: str = ""
+    carried_from: u64 = 0
+    own: ui.TextField = ui.TextField {}
+    reply: ui.TextField = ui.TextField {}
+    /// Replies that were started, by item.
+    started: Vec<(str, str)> = []
+    moved: Vec<Moved> = []
+    undo: Option<InboxUndo> = .None
+    held: Option<HeldAsk> = .None
+    learns: bool = false
+    /// bwf.chat can hide what is like an item, and teach the bots.
+    can_learn: bool = false
+    /// The minute when that was asked.
+    asked: i64 = 0
+    /// What the bots learn once the person can't take it back any more.
+    lesson: Option<HeldAsk> = .None
+    picked_at: i64 = 0
+    people: Vec<Teammate> = []
+    people_of: str = ""
+    /// The messages around the mention `talk_of`, what was asked for last, and when to ask again.
+    talk: Talk = Talk {}
+    talk_of: str = ""
+    /// The message in it to bring into sight once it is drawn.
+    talk_seek: str = ""
+    talk_asked: str = ""
+    talk_due: i64 = 0
+    /// What was looked at, each with its epoch.
+    seen: Vec<str> = []
+    /// The minute that the times on the page are from.
+    minute: i64 = 0
+    /// How many minutes the computer is ahead of UTC, and when to ask it again.
+    zone: i64 = 0
+    zone_due: i64 = 0
+    /// G was pressed, and the next key says where to go.
+    going: i64 = 0
+    /// The last mention that the app told about, for the key O.
+    alert: str = ""
+    alert_at: i64 = 0
+}
+
+priv fn AttentionItem.kind_at(item: AttentionItem) -> u64 {
+    if item.kind == "external" { 3 } else if item.kind == "mention" || item.provider == "teammate" { 2 } else { 1 }
+}
+
+/// Where someone can answer in words: the channel of a mention, or a thread of a project.
+priv fn AttentionItem.can_reply(item: AttentionItem) -> bool { item.thread_id.len() > 0 && (item.kind == "mention" || item.project_id.len() > 0) }
+
+fn AttentionItem.can_decide(item: AttentionItem) -> bool { item.decision_id.len() > 0 && item.project_id.len() > 0 }
+
+fn AttentionItem.sight(item: AttentionItem) -> str { "${item.id}@${item.epoch}" }
+
+/// When the sender did something for it last. A board counts its epochs instead, so there it is the last change.
+priv fn AttentionItem.came_at(item: AttentionItem) -> i64 { if item.epoch > 1_000_000_000_000 { item.epoch } else { item.updated_at } }
+
+/// The part that bwf.chat has it in.
+fn AttentionItem.part(item: AttentionItem) -> str { if item.hidden { "hidden" } else { item.bucket.clone() } }
+
+/// The part that it is in: where the person just put it, or where bwf.chat has it. What was put off comes back by itself.
+fn App.bucket(s: App, item: AttentionItem) -> str {
+    if s.inbox.moved.find_index({ x => x.id == item.id }) is .Some(at) { return s.inbox.moved[at].bucket.clone() }
+    if item.hidden { return item.part() }
+    if item.bucket == "later" && item.snoozed_until > 0 && item.snoozed_until <= s.now { return "needs_you" }
+    item.bucket.clone()
+}
+
+fn App.inbox_item(s: App, id: str) -> Option<AttentionItem> {
+    let at = s.inbox.items.find_index({ x => x.id == id }) ?? return .None
+    .Some(s.inbox.items[at].clone())
+}
+
+/// Something else has to happen before it can go on.
+priv fn App.is_blocked(s: App, item: AttentionItem) -> bool {
+    item.steps.any({ x => x.state == "blocked" }) || item.thread_id.len() > 0 && s.workspace.issues.any({ x => x.linked_thread_id == item.thread_id && x.status is .Blocked })
+}
+
+priv fn App.inbox_column(s: App, item: AttentionItem) -> str {
+    let bucket = s.bucket(item)
+    if (bucket == "needs_you" || bucket == "in_progress") && s.is_blocked(item) { "blocked" } else { bucket }
+}
+
+/// Where the digest has it, if at all.
+priv fn App.inbox_digest(s: App, item: AttentionItem) -> Option<u64> {
+    let bucket = s.bucket(item)
+    if bucket == "needs_you" { return if item.urgency >= PRESSING || item.kind == "decision" { .Some(0) } else { .None } }
+    if bucket != "done" || item.updated_at < s.now - DIGEST_SPAN { return .None }
+    .Some(if item.provider == "github" { 1 } else { 2 })
+}
+
+/// Those that show, in the order that they have on the page. Each group has them in the order that bwf.chat gives them, but on the
+/// board and in the digest, what was done last is the first of what is done.
+fn App.inbox_shown(s: App) -> Vec<AttentionItem> {
+    let out: Vec<AttentionItem> = []
+    match s.inbox.view {
+        .List => {
+            let part = if s.inbox.kind == HIDDEN { "hidden" } else { BUCKETS[s.inbox.part].1 }
+            for x in s.inbox.items { if s.bucket(x) == part && s.inbox_lets(x) { out.push(x.clone()) } }
+        }
+        .Board => for (_, key) in BOARD { for x in s.inbox.items { if s.inbox_column(x) == key && s.inbox_lets(x) { s.inbox_add(mut out, x) } } }
+        .Digest => for i in 0..DIGEST.len() { for x in s.inbox.items { if s.inbox_digest(x) == .Some(i) && s.inbox_lets(x) { s.inbox_add(mut out, x) } } }
+    }
+    out
+}
+
+priv fn App.inbox_add(s: App, mut to: Vec<AttentionItem>, x: AttentionItem) {
+    let at = to.len()
+    if s.bucket(x) == "done" { while at > 0 && s.bucket(to[at - 1]) == "done" && (s.inbox.view is .Board || s.inbox_digest(to[at - 1]) == s.inbox_digest(x)) && to[at - 1].came_at() < x.came_at() { at -= 1 } }
+    to.insert(at, x.clone()) ?? return
+}
+
+/// The filter lets it through.
+priv fn App.inbox_lets(s: App, x: AttentionItem) -> bool { s.inbox.kind == 0 || s.inbox.kind == HIDDEN || x.kind_at() == s.inbox.kind }
+
+/// How many are in a part, by the name that bwf.chat has for it.
+priv fn App.inbox_waiting(s: App, part: str) -> u64 {
+    let n = 0u64
+    for x in s.inbox.items { if s.bucket(x) == part { n += 1 } }
+    n
+}
+
+/// Something waits for the person that they didn’t look at.
+pub fn App.inbox_has_news(s: App) -> bool { s.inbox.items.any({ x => s.bucket(x) == "needs_you" && !has(s.inbox.seen, x.sight()) }) }
+
+fn App.inbox_is_both(s: App) -> bool { s.inbox.view is .List && (s.inbox.area.w == 0.0 || s.inbox.area.w >= BOTH) }
+
+/// What is open shows on the page.
+pub fn App.inbox_reads(s: App) -> bool { s.inbox_is_both() || s.inbox.reading }
+
+priv fn bucket_label(loc: i18n.Locale, i: u64) -> str {
+    match i {
+        0 => i18n.t(loc, .InboxBucketNeedsYou)
+        1 => i18n.t(loc, .InboxBucketInProgress)
+        2 => i18n.t(loc, .InboxBucketLater)
+        _ => i18n.t(loc, .InboxBucketDone)
+    }
+}
+
+priv fn sender_label(loc: i18n.Locale, i: u64) -> str {
+    match i {
+        0 => i18n.t(loc, .InboxFilterEverything)
+        1 => i18n.t(loc, .InboxFilterBots)
+        2 => i18n.t(loc, .InboxFilterPeople)
+        _ => i18n.t(loc, .InboxFilterApps)
+    }
+}
+
+priv fn board_label(loc: i18n.Locale, key: str) -> str {
+    match key {
+        "needs_you" => i18n.t(loc, .InboxBucketNeedsYou)
+        "in_progress" => i18n.t(loc, .InboxBucketInProgress)
+        "blocked" => i18n.t(loc, .InboxBoardBlocked)
+        "later" => i18n.t(loc, .InboxBucketLater)
+        _ => i18n.t(loc, .InboxBucketDone)
+    }
+}
+
+priv fn digest_label(loc: i18n.Locale, i: u64) -> str {
+    match i {
+        0 => i18n.t(loc, .InboxDigestNeedsYou)
+        1 => i18n.t(loc, .InboxDigestShipped)
+        _ => i18n.t(loc, .InboxDigestFinished)
+    }
+}
+
+priv fn freedom_label(loc: i18n.Locale, i: u64) -> str {
+    match i {
+        0 => i18n.t(loc, .InboxFreedomReview)
+        1 => i18n.t(loc, .InboxFreedomActNotify)
+        _ => i18n.t(loc, .InboxFreedomBackground)
+    }
+}
+
+/// The name of the room that it is from, or of its space. Without a name the app has no place to go to.
+priv fn App.inbox_place(s: App, item: AttentionItem) -> (str, seven.Icon) {
+    if s.is_change(item) { return (i18n.t(s.locale, .InboxPlaceChanges), .PullRequest) }
+    if item.space_id == s.active_space_id {
+        if s.server_projects.find_index({ p => p.id == item.project_id }) is .Some(at) { return (s.server_projects[at].name.clone(), s.server_projects[at].sign()) }
+        if s.channels.find_index({ c => c.id == item.thread_id }) is .Some(at) { return (s.channels[at].name.clone(), .Channel) }
+    }
+    if s.spaces.find_index({ x => x.id == item.space_id }) is .Some(at) { return (s.spaces[at].name.clone(), .Folder) }
+    ("", .Forward)
+}
+
+/// It is about a change that the Changes page has. What comes from the person’s own GitHub names no space.
+priv fn App.is_change(s: App, item: AttentionItem) -> bool { item.provider == "github" && (item.space_id.len() == 0 || item.space_id == s.active_space_id) && s.has_changes() }
+
+fn App.inbox_go(mut s: App, item: AttentionItem) {
+    if s.is_change(item) { return s.go_to_change("${item.title}\n${item.text}") }
+    let room = if item.project_id.len() > 0 { item.project_id.clone() } else { item.thread_id.clone() }
+    if item.space_id == s.active_space_id && s.server_projects.any({ p => p.id == room }) { return s.go(project_place(room)) }
+    if item.space_id == s.active_space_id && s.channels.any({ c => c.id == room }) { return s.go(channel_place(room)) }
+    if s.spaces.any({ x => x.id == item.space_id }) { s.go(if room.len() > 0 { "shared/${item.space_id}/${room}" } else { "shared/${item.space_id}" }) }
+}
+
+/// A person has the same color wherever the name is.
+pub fn hue_of_person(name: str) -> seven.Hue {
+    let hues: [seven.Hue; 5] = [.Cyan, .Red, .Green, .Blue, .Yellow]
+    let sum = 0u64
+    for i in 0..name.len() { sum += name.byte(i).to_u64() }
+    hues[sum % 5]
+}
+
+priv fn App.inbox_face(s: App, item: AttentionItem) -> Option<seven.Face> {
+    match item.kind_at() {
+        1 => if item.kind == "board" { .None } else { .Some(s.look.service_bot(item.sender)) }
+        2 => .Some(s.face(item.sender))
+        _ => .None
+    }
+}
+
+priv fn AttentionItem.icon(item: AttentionItem) -> seven.Icon { if item.kind == "board" { .List } else if item.provider == "github" { if item.bucket == "done" { .Merge } else { .PullRequest } } else { .Globe } }
+
+/// What it says, without what its title has already.
+priv fn AttentionItem.words(item: AttentionItem) -> str { if std.text.trim(item.text) == std.text.trim(item.title) { "" } else { item.text.clone() } }
+
+/// Someone else is on it.
+priv fn App.inbox_holder(s: App, item: AttentionItem) -> str { if item.holder_id.len() > 0 && item.holder_id != s.multiplayer.view.user_id { item.holder.clone() } else { "" } }
+
+pub fn inbox_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let inbox = s.inbox
+    if !s.menu_open() { inbox_keys(mut v, s) }
+    let both = inbox.view is .List && width >= BOTH
+    let item = s.inbox_item(inbox.open)
+    let list = both || !inbox.reading || item is .None
+    let hidden = s.sidebar_hidden
+    // An empty list says nothing while bwf.chat can't be reached.
+    let unknown = !inbox.heard || inbox.items.len() == 0 && s.multiplayer.view.link is .Lost
+    let before: f32 = if hidden { WINDOW_BUTTONS } else { 0.0 }
+    v.row("inbox", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        if list {
+            v.stack("left", ui.Box { w: .Fixed(if both { seven.INBOX_LIST_WIDTH } else { width }), h: .Fill }) { v =>
+                let rows = s.inbox_shown()
+                if unknown { inbox_trouble(mut v, s) } else if rows.len() == 0 && !both { seven.inbox_empty(mut v, look, "empty", nothing_in(inbox, s.locale)) } else {
+                    match inbox.view {
+                        .List => seven.inbox_list(mut v) { v => for x in rows { inbox_row(mut v, s, x) } }
+                        .Board => board_view(mut v, s, rows, width)
+                        .Digest => digest_view(mut v, s, rows, width)
+                    }
+                }
+                seven.inbox_head(mut v, look, inbox.name(s.locale), if inbox.view is .List { rows.len() } else { 0 }, if inbox.kind > 0 { rows.len() } else { 0 }, .Inbox(.Menu(.Parts)), .Inbox(.Menu(.Kinds)), before, s.behind()) { v => show_sidebar(mut v, s) }
+            }
+        }
+        if both { v.rect("line", ui.Box { w: .Fixed(seven.HAIRLINE), h: .Fill, style: v.style(ui.Style { bg: .Some(look.page.strong_line) }) }) }
+        if both || !list {
+            let room = if both { width - seven.INBOX_LIST_WIDTH - seven.HAIRLINE } else { width }
+            match item {
+                .Some(x) => inbox_letter(mut v, s, x, room, if both { 0.0 } else { before }, !both)
+                .None => if !unknown { seven.inbox_empty(mut v, look, "empty", nothing_in(inbox, s.locale)) }
+            }
+        }
+    }
+}
+
+/// Every part next to the others. One with nothing in it is left out.
+priv fn board_view(mut v: ui.View<Msg>, s: App, rows: Vec<AttentionItem>, width: f32) {
+    let look = s.look.own
+    let columns: Vec<(str, str, u64)> = []
+    for (_, key) in BOARD {
+        let n = 0u64
+        for x in rows { if s.inbox_column(x) == key { n += 1 } }
+        if n > 0 { columns.push((board_label(s.locale, key), key.clone(), n)) }
+    }
+    seven.inbox_board(mut v, width, columns.len()) { v, each =>
+        for (name, key, n) in columns {
+            seven.inbox_column(mut v, look, key, name, n, each) { v =>
+                for x in rows { if s.inbox_column(x) == key { seven.inbox_card(mut v, look, x.id, inbox_shape(s, x)) { act => .Inbox(.Row(x.id.clone(), act)) } } }
+            }
+        }
+    }
+}
+
+/// What waits for a decision, and what got done.
+priv fn digest_view(mut v: ui.View<Msg>, s: App, rows: Vec<AttentionItem>, width: f32) {
+    seven.inbox_list(mut v, width) { v =>
+        let first = true
+        for i in 0..DIGEST.len() {
+            let n = 0u64
+            for x in rows { if s.inbox_digest(x) == .Some(i) { n += 1 } }
+            if n == 0 { continue }
+            seven.inbox_label(mut v, s.look.own, "label-${i}", digest_label(s.locale, i), n, first)
+            first = false
+            for x in rows { if s.inbox_digest(x) == .Some(i) { inbox_row(mut v, s, x) } }
+        }
+    }
+}
+
+priv fn Inbox.name(inbox: Inbox, loc: i18n.Locale) -> str {
+    match inbox.view { .Board => i18n.t(loc, .InboxViewBoard), .Digest => i18n.t(loc, .InboxViewDigest), .List => if inbox.kind == HIDDEN { i18n.t(loc, .InboxBucketHidden) } else { bucket_label(loc, inbox.part) } }
+}
+
+priv fn show_sidebar(mut v: ui.View<Msg>, s: App) {
+    if s.sidebar_hidden { seven.icon_button(mut v, s.look.own, s.look.own.page, "sidebar", i18n.t(s.locale, .PaneShowSidebar), .Sidebar, .Some(.ToggleSidebar)) }
+}
+
+priv fn nothing_in(inbox: Inbox, loc: i18n.Locale) -> str { if (inbox.part == 0 || !(inbox.view is .List)) && inbox.kind == 0 { i18n.t(loc, .InboxEmptyCaughtUp) } else { i18n.t(loc, .InboxEmptyNothingHere) } }
+
+/// The list before bwf.chat said anything.
+priv fn inbox_trouble(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let gone = s.multiplayer.view.failed || s.multiplayer.view.link is .Lost || s.multiplayer.view.no_inbox || s.tokens().access_token.len() == 0 && s.multiplayer.view.status.len() > 0
+    v.col("trouble", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: sides(24.0, 24.0) }) { v =>
+        if gone {
+            seven.words(mut v, "text", i18n.t(loc, .InboxTroubleUnreachable), .Message, look.page.second)
+            seven.button(mut v, look, look.page, "again", i18n.t(loc, .ChatActionTryAgain), seven.Button {}, .Some(.Inbox(.Retry)))
+        } else { seven.status_icon(mut v, look, look.page, "wait", .Working) }
+    }
+}
+
+priv fn inbox_row(mut v: ui.View<Msg>, s: App, x: AttentionItem) { seven.inbox_item(mut v, s.look.own, x.id, inbox_shape(s, x)) { act => .Inbox(.Row(x.id.clone(), act)) } }
+
+priv fn inbox_shape(s: App, x: AttentionItem) -> seven.InboxItem {
+    let inbox = s.inbox
+    let bucket = s.bucket(x)
+    let holder = s.inbox_holder(x)
+    seven.InboxItem {
+        title: x.title.clone(), from: x.sender.clone(), text: x.words().replace("\n", " ")
+        time: if bucket == "later" && x.snoozed_until > 0 { when_back(x.snoozed_until, s.now, inbox.zone) } else { when_came(x.came_at(), s.now, inbox.zone) }
+        face: s.inbox_face(x), icon: x.icon()
+        unread: bucket == "needs_you" && !has(inbox.seen, x.sight()), urgent: x.urgency >= URGENT
+        holder: if holder.len() > 0 { .Some(s.face(holder)) } else { .None }
+        open: x.id == inbox.open, away: is_away(bucket), back: return_words(bucket, s.locale), held: inbox.menu is .RowLater && x.id == inbox.row, carried: x.id == inbox.carried
+    }
+}
+
+priv fn is_away(bucket: str) -> bool { bucket == "later" || bucket == "done" || bucket == "hidden" }
+
+priv fn return_words(bucket: str, loc: i18n.Locale) -> str { if bucket == "hidden" { i18n.t(loc, .InboxActionShowSimilar) } else { i18n.t(loc, .InboxActionMoveNeedsYou) } }
+
+/// It waits for an answer that the person can give right here.
+fn App.inbox_asks(s: App, x: AttentionItem) -> bool { !is_over(s.bucket(x)) && (x.can_decide() || x.options.len() > 0 && x.can_reply()) }
+
+fn App.inbox_can_reply(s: App, x: AttentionItem) -> bool { x.can_reply() && !s.inbox_asks(x) && !is_over(s.bucket(x)) }
+
+priv fn is_over(bucket: str) -> bool { bucket == "done" || bucket == "hidden" }
+
+/// The bots of its project can remember something about it.
+fn AttentionItem.can_teach(item: AttentionItem) -> bool { item.space_id.len() > 0 && item.project_id.len() > 0 }
+
+priv fn inbox_letter(mut v: ui.View<Msg>, s: App, x: AttentionItem, width: f32, before: f32, alone: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let inbox = s.inbox
+    let (place, place_icon) = s.inbox_place(x)
+    let steps = [seven.Helper { text: step.text.clone(), status: if step.state == "done" { .Done } else if step.state == "active" { .Working } else { .Queued } } for step in x.steps]
+    let talk = x.kind == "mention" && inbox.talk_of == x.id && inbox.talk.view.rows.len() > 0
+    let letter = seven.InboxLetter {
+        from: x.sender.clone(), face: s.inbox_face(x), icon: x.icon()
+        time: when_came(x.came_at(), s.now, inbox.zone), title: if x.kind == "mention" { "" } else { x.title.clone() }, text: x.words(), bare: talk, steps, steps_open: inbox.steps_open
+        place, place_icon, away: is_away(s.bucket(x)), again: return_words(s.bucket(x), loc), back: alone
+    }
+    seven.inbox_letter(mut v, look, "letter", letter, width, before, s.behind(), { v => if alone { show_sidebar(mut v, s) } }, { act => .Inbox(.Letter(act)) }, { v, room =>
+        if talk { v.col("talk", ui.Box { gap: s.tuned(.Between) }) { v => groups(mut v, s, inbox.talk, 0, inbox.talk.view.rows.len(), room) { _ => () } } }
+        if s.bucket(x) == "hidden" {
+            v.row("hidden", ui.Box { gap: 8.0 }) { v =>
+                seven.icon(mut v, "icon", .Info, look.page.third)
+                seven.paragraph(mut v, "text", if x.hidden_reason.len() > 0 { i18n.fmt(loc, .InboxLetterHiddenReason, [("reason", x.hidden_reason.clone())]) } else { i18n.t(loc, .InboxLetterHiddenDefault) }, .Body, look.page.second)
+            }
+        }
+        let holder = s.inbox_holder(x)
+        if holder.len() > 0 {
+            v.row("held", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { v =>
+                seven.avatar(mut v, look, look.page, "who", s.face(holder), 16.0)
+                seven.words(mut v, "text", i18n.fmt(loc, .InboxLetterHolder, [("holder", holder.clone())]), .Body, look.page.second)
+            }
+        }
+        if s.inbox_asks(x) {
+            let ask = seven.QuickAsk { answers: [seven.Answer { title: o.label.clone(), text: o.description.clone(), advised: o.recommended } for o in x.options], picked: [], hint: if x.options.len() > 0 { i18n.t(loc, .AnswersQuestionOtherHint) } else { i18n.t(loc, .AnswersQuestionAnswerHint) }, skips: false }
+            seven.quick_ask(mut v, look, "ask", ask, inbox.own) { move act => .Inbox(.Ask(move act)) }
+        }
+    }) { v, room =>
+        if !s.inbox_can_reply(x) { return }
+        let written = seven.lines_text(inbox.reply)
+        if x.draft.len() > 0 {
+            v.row("draft", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center, pad: insets(12.0, 0.0, 12.0, 0.0) }) { v =>
+                if written == x.draft { seven.words(mut v, "text", i18n.t(loc, .InboxLetterDraftNote), .Meta, look.page.third) } else if inbox.can_learn && x.can_teach() && inbox.is_written(x) {
+                    let learn_label = i18n.t(loc, .InboxLetterLearnStyle)
+                    seven.words(mut v, "text", learn_label, .Meta, look.page.third)
+                    seven.switch(mut v, look, look.page, "learn", learn_label, inbox.learns, .Some(.Inbox(.Learn(!inbox.learns))))
+                }
+            }
+        }
+        let send: Option<Msg> = if std.text.trim(written).len() > 0 { .Some(.Inbox(.Send)) } else { .None }
+        let text = seven.composer_room(mut v, look, inbox.reply, room, 0.0, false)
+        seven.composer(mut v, look, "reply", seven.Composer { text, adds: false }, .None, send.clone(), { _ => () }, { _ => () }) { v =>
+            seven.composer_field(mut v, look, i18n.fmt(loc, .InboxLetterReplyPlaceholder, [("sender", x.sender.clone())]), inbox.reply, text.width, send.clone()) { move change => .Inbox(.Write(move change)) }
+        }
+    }
+}
+
+/// The menu that is open, over the window.
+pub fn inbox_menu(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let inbox = s.inbox
+    if inbox.menu is .None || s.place != INBOX_PLACE { return }
+    let near = inbox.anchor
+    let x = if inbox.menu is .Parts { near.x } else { near.x + near.w - INBOX_MENU }
+    seven.float_over(mut v, "inbox-menu", x, near.y + near.h + seven.GAP, .Inbox(.Menu(.None))) { v =>
+        seven.base(mut v, look, "base", INBOX_MENU) { v =>
+            let base = v.scope_id()
+            let panel = base.child("panel")
+            match inbox.menu {
+                .Parts => {
+                    seven.menu_panel(mut v, look, "panel") { v => for i in 0..4 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", bucket_label(loc, i), seven.MenuItem { icon: .Some(BUCKETS[i].2), count: if i == 3 { 0 } else { s.inbox_waiting(BUCKETS[i].1) }, checked: inbox.view is .List && inbox.kind != HIDDEN && i == inbox.part }, .Some(.Inbox(.Part(i)))) } } }
+                    seven.menu_panel(mut v, look, "views") { v =>
+                        v.row_ix(0, ui.Box {}) { v => seven.menu_item(mut v, look, "row", i18n.t(loc, .InboxViewBoard), seven.MenuItem { icon: .Some(.Board), checked: inbox.view is .Board }, .Some(.Inbox(.View(.Board)))) }
+                        v.row_ix(1, ui.Box {}) { v => seven.menu_item(mut v, look, "row", i18n.t(loc, .InboxViewDigest), seven.MenuItem { icon: .Some(.List), checked: inbox.view is .Digest }, .Some(.Inbox(.View(.Digest)))) }
+                    }
+                    let rows = rows_of(panel, 4)
+                    for id in rows_of(base.child("views"), 2) { rows.push(id) }
+                    seven.menu_keys(mut v, look, rows, match inbox.view { .List => inbox.part, .Board => 4, .Digest => 5 }) { id => .Focus(id) }
+                }
+                .Kinds => {
+                    seven.menu_panel(mut v, look, "panel") { v => for i in 0..4 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", sender_label(loc, i), seven.MenuItem { icon: .Some(SENDERS[i].1), checked: i == inbox.kind }, .Some(.Inbox(.Kind(i)))) } } }
+                    let rows = rows_of(panel, 4)
+                    let hidden = s.inbox_waiting("hidden")
+                    if hidden > 0 || inbox.kind == HIDDEN {
+                        seven.menu_panel(mut v, look, "more") { v => v.row_ix(0, ui.Box {}) { v => seven.menu_item(mut v, look, "row", i18n.t(loc, .InboxBucketHidden), seven.MenuItem { icon: .Some(.Filter), count: hidden, checked: inbox.kind == HIDDEN }, .Some(.Inbox(.Kind(HIDDEN)))) } }
+                        for id in rows_of(base.child("more"), 1) { rows.push(id) }
+                    }
+                    seven.menu_keys(mut v, look, rows, inbox.kind) { id => .Focus(id) }
+                }
+                .Later | .RowLater => {
+                    seven.menu_panel(mut v, look, "panel") { v =>
+                        for i in 0..3 {
+                            let (name, at) = s.later(i)
+                            let note = if i == 0 { time_of_day(at, inbox.zone) } else if i == 1 { i18n.t(loc, .InboxSnoozeTomorrowTime) } else { i18n.t(loc, .InboxSnoozeNextWeekTime) }
+                            v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", name, seven.MenuItem { note }, .Some(.Inbox(.Until(i)))) }
+                        }
+                    }
+                    seven.menu_keys(mut v, look, rows_of(panel, 3), 0) { id => .Focus(id) }
+                }
+                .More => if s.inbox_item(inbox.open) is .Some(item) { more_menu(mut v, s, item, base) }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn more_menu(mut v: ui.View<Msg>, s: App, item: AttentionItem, base: ui.Id) {
+    let look = s.look.own
+    let loc = s.locale
+    let inbox = s.inbox
+    let mine = item.holder_id.len() > 0 && item.holder_id == s.multiplayer.view.user_id
+    let theirs = s.inbox_holder(item).len() > 0
+    // The bots can't learn what to hide, because only what comes from other apps is sorted.
+    let hides = inbox.can_learn && item.kind_at() == 3 && s.bucket(item) != "hidden"
+    let rows = rows_of(base.child("panel"), if hides { 3 } else { 2 })
+    seven.menu_panel(mut v, look, "panel") { v =>
+        v.row_ix(0, ui.Box {}) { v => seven.menu_item(mut v, look, "row", if theirs { i18n.t(loc, .InboxMenuTakeOver) } else if mine { i18n.t(loc, .InboxMenuRelease) } else { i18n.t(loc, .InboxMenuClaim) }, seven.MenuItem { icon: .Some(.Hand) }, .Some(.Inbox(.Hold(!mine)))) }
+        v.row_ix(1, ui.Box {}) { v => seven.menu_item(mut v, look, "row", if item.urgency >= URGENT { i18n.t(loc, .InboxMenuNotUrgent) } else { i18n.t(loc, .InboxMenuMarkUrgent) }, seven.MenuItem { icon: .Some(.Warning) }, .Some(.Inbox(.Urgent))) }
+        if hides { v.row_ix(2, ui.Box {}) { v => seven.menu_item(mut v, look, "row", i18n.t(loc, .InboxMenuHideSimilar), seven.MenuItem { icon: .Some(.Filter), note: if item.space_id.len() > 0 { i18n.t(loc, .InboxMenuForEveryone) } else { "" } }, .Some(.Inbox(.Hide))) } }
+    }
+    if inbox.can_learn && s.inbox_asks(item) && item.can_decide() && item.can_teach() && item.options.len() > 0 {
+        seven.menu_label(mut v, look, i18n.t(loc, .InboxMenuAlwaysHeading))
+        for id in rows_of(base.child("always"), item.options.len()) { rows.push(id) }
+        seven.menu_panel(mut v, look, "always") { v => for i in 0..item.options.len() { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", item.options[i].label, seven.MenuItem {}, .Some(.Inbox(.Always(i)))) } } }
+    }
+    if inbox.people_of == item.space_id && inbox.people.len() > 0 {
+        seven.menu_label(mut v, look, i18n.t(loc, .InboxMenuHandToHeading))
+        for id in rows_of(base.child("people"), inbox.people.len()) { rows.push(id) }
+        seven.menu_panel(mut v, look, "people") { v => for i in 0..inbox.people.len() { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", inbox.people[i].name, seven.MenuItem { icon: .Some(.Person) }, .Some(.Inbox(.HandTo(i)))) } } }
+    }
+    if item.kind_at() == 1 {
+        seven.menu_label(mut v, look, i18n.t(loc, .InboxMenuFreedomHeading))
+        for id in rows_of(base.child("freedom"), 3) { rows.push(id) }
+        seven.menu_panel(mut v, look, "freedom") { v => for i in 0..3 { v.row_ix(i, ui.Box {}) { v => seven.menu_item(mut v, look, "row", freedom_label(loc, i), seven.MenuItem { checked: item.freedom == FREEDOMS[i].1 }, .Some(.Inbox(.Freedom(i)))) } } }
+    }
+    seven.menu_keys(mut v, look, rows, 0) { id => .Focus(id) }
+}
+
+priv fn rows_of(panel: ui.Id, n: u64) -> Vec<ui.Id> {
+    let out: Vec<ui.Id> = []
+    for i in 0..n { out.push(panel.index(i).child("row").child("press")) }
+    out
+}
+
+/// The three times that something can be put off to.
+fn App.later(s: App, which: u64) -> (str, i64) {
+    let loc = s.locale
+    match which {
+        0 => (i18n.t(loc, .InboxSnoozeInAnHour), s.now + ONE_HOUR)
+        1 => (i18n.t(loc, .InboxSnoozeTomorrow), morning(s.now, s.inbox.zone, false))
+        _ => (i18n.t(loc, .InboxSnoozeNextWeek), morning(s.now, s.inbox.zone, true))
+    }
+}
+
+priv fn inbox_frame() -> ui.Id { OPEN_PAGE.child("inbox") }
+
+pub fn App.inbox_field(s: App) -> ui.Id { seven.composer_text(inbox_frame().child("letter").child("foot").child("in").child("reply")) }
+
+/// Its row in the list, or its card on the board.
+fn App.inbox_row_id(s: App, id: str) -> ui.Id {
+    let place = inbox_frame().child("left")
+    if s.inbox.view is .Board && s.inbox_item(id) is .Some(item) { seven.inbox_card_id(place, s.inbox_column(item), id) } else { seven.inbox_item_id(place, id) }
+}
+
+/// What the open menu hangs from.
+fn App.inbox_opener(s: App) -> Option<ui.Id> {
+    let frame = inbox_frame()
+    let head = frame.child("letter").child("body").child("head").child("in")
+    match s.inbox.menu {
+        .None => .None
+        .Parts => .Some(frame.child("left").child("head").child("in").child("parts"))
+        .Kinds => .Some(frame.child("left").child("head").child("in").child("filter"))
+        .Later => .Some(head.child("later"))
+        .More => .Some(head.child("more"))
+        .RowLater => .Some(s.inbox_row_id(s.inbox.row))
+    }
+}
+
+/// Keeps where the page is, and what opened the menu. It says whether one of them changed.
+pub fn App.inbox_follow(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let area = scene.rect_of(inbox_frame()) ?? s.inbox.area
+    let anchor = if s.inbox_opener() is .Some(id) { scene.rect_of(id) ?? s.inbox.anchor } else { s.inbox.anchor }
+    let changed = area != s.inbox.area || anchor != s.inbox.anchor
+    s.inbox.area = area
+    s.inbox.anchor = anchor
+    changed
+}
+
+/// Where the notice goes: over the list, so that it covers no words that the person writes.
+pub fn App.inbox_notice(s: App) -> f32 { if s.inbox_is_both() { seven.INBOX_LIST_WIDTH } else { s.inbox.area.w } }

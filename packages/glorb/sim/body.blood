@@ -1,0 +1,726 @@
+namespace glorb.sim
+
+// Sample the acting score once per tick, independent of the view's size.
+// Advance the springs twice on a linear ramp between consecutive samples.
+// This keeps the fast lid and gaze modes from alternating around the target.
+const STEP: f64 = 1.0 / 60.0
+const HALF: f64 = 1.0 / 120.0
+
+/// The 19 blobs a take places, and the hollow the face sits in.
+pub const NODES: u64 = 20
+
+const MOODS: [Mood; 9] = [
+    .Flow, .Curious, .Flow, .Drowsy, .Flow, .Startled, .Curious, .Flow, .Drowsy,
+]
+
+pub fn Cue.is_task(c: Cue) -> bool {
+    match c {
+        .Ready | .Listening | .Thinking | .Working | .Waiting | .NeedsYou | .Done | .Asleep => true,
+        _ => false,
+    }
+}
+
+/// How long a reaction plays, in seconds. An activity has no end.
+pub fn Cue.length(c: Cue) -> f64 {
+    match c {
+        .Love => 3.12,
+        .Pearl => PEARL_LENGTH,
+        .HighFive => 4.84,
+        .Curious | .Startled | .Drowsy => 5.96,
+        .Joy => 4.35,
+        .Sad => 5.56,
+        .Frustrated => 4.63,
+        _ => 0.0,
+    }
+}
+
+fn hump(x: f64, c: f64, w: f64) -> f64 { exp(-sq((x - c) / w)) }
+
+@derive(Copy)
+struct Spring { v: f64 = 0.0, speed: f64 = 0.0, last: f64 = 0.0 }
+
+fn Spring.at(v: f64) -> Spring { Spring { v, last: v } }
+
+/// Moves toward a goal at `w` radians per second with damping `z`. A goal that
+/// jumps is met halfway, unless it has to land at once.
+fn Spring.to(mut s: Spring, goal: f64, w: f64, z: f64 = 0.85, immediate: bool = false) -> f64 {
+    let pull = HALF * w * w
+    let drag = 1.0 - 2.0 * z * w * HALF
+    let mid = if immediate { goal } else { (s.last + goal) * 0.5 }
+    s.last = goal
+    let speed = drag * s.speed + pull * (mid - s.v)
+    s.v += HALF * speed
+    s.speed = drag * speed + pull * (goal - s.v)
+    s.v += HALF * s.speed
+    s.v
+}
+
+/// A position, shape and rate of change persist for each region. Interrupting
+/// an action changes targets only. Small unused nodes sink into the mass.
+struct Node {
+    at: [f64; 7] = [0.0; 7],
+    speed: [f64; 7] = [0.0; 7],
+    last: [f64; 7] = [0.0; 7],
+}
+
+fn Node.shift(mut n: Node, target: [f64], rate: f64, initial: bool) {
+    for k in 0..7 {
+        let w = if k >= 2 { rate * 1.13 } else { rate }
+        let goal = target[k]
+        if initial {
+            n.at[k] = goal
+            n.last[k] = goal
+        }
+        let pull = HALF * w * w
+        let drag = 1.0 - 1.82 * w * HALF
+        let v = drag * n.speed[k] + pull * ((n.last[k] + goal) * 0.5 - n.at[k])
+        n.last[k] = goal
+        let x = n.at[k] + HALF * v
+        n.speed[k] = drag * v + pull * (goal - x)
+        n.at[k] = x + HALF * n.speed[k]
+    }
+}
+
+/// What the glass shader needs to draw one character.
+pub struct Pose {
+    /// Per blob: x, y and the two inverse squared radii.
+    rig: [f64; 80] = [0.0; 80],
+    /// Per blob: squared depth, shear, softness and the half length of its spine.
+    shape: [f64; 80] = [0.0; 80],
+    /// The last two are the turn of the whole body and its scale.
+    center: [f64; 4] = [0.0; 4],
+    eyes: [f64; 4] = [0.0; 4],
+    lids: [f64; 4] = [0.0; 4],
+    mouth: [f64; 4] = [0.0; 4],
+    stage: [f64; 4] = [0.0; 4],
+    face: [f64; 4] = [0.0; 4],
+    dye: [f64; 4] = [0.0; 4],
+    light: [f64; 4] = [0.0; 4],
+}
+
+/// One living character.
+pub struct Body {
+    pose: Pose = Pose {},
+    /// Its own clock, in seconds.
+    time: f64,
+    task: Cue = .Ready,
+    gesture: Option<Cue> = .None,
+    voice: Option<[f64; 7]> = .None,
+    /// Reacts to strokes, tickles, rushes and neighbours, and dozes off when
+    /// left alone. Off, it moves exactly like Glim.
+    lively: bool = false,
+    /// How many seconds a lively character rests untouched before it falls
+    /// asleep. It yawns a little past halfway. 0 keeps it awake.
+    nap_after: f64 = 45.0,
+
+    priv life: Life = Life {},
+    priv score: Score = Score {},
+    priv nodes: Vec<Node> = [],
+    priv caps: [Spring; 5] = [Spring {}; 5],
+    priv gaze: [Spring; 18] = [Spring {}; 18],
+    priv pressure: Spring = Spring {},
+    priv target_x: Spring = Spring {},
+    priv target_y: Spring = Spring {},
+    priv attention: Spring = Spring {},
+    priv turn: Spring = Spring { v: 0.78, last: 0.78 },
+    priv hand_x: Spring = Spring {},
+    priv hand_y: Spring = Spring {},
+    priv approach: Spring = Spring {},
+    priv bulk: Spring = Spring { v: 1.0, last: 1.0 },
+    priv volume: f64 = 1.0,
+
+    // Preserve a clean pose before contact, so an interruption never
+    // applies the same tug twice. The heel is last to change course.
+    priv previous: [f64; 133] = [0.0; 133],
+    priv start: [f64; 133] = [0.0; 133],
+    priv transition: f64 = 1.0,
+    priv slow: bool = false,
+    priv cut: bool = false,
+    priv prior: Cue = .Ready,
+
+    priv initial: bool = true,
+    priv age: f64 = 0.0,
+    priv gtime: f64 = 0.0,
+    priv frame: u64 = 0,
+    priv owed: f64 = 0.0,
+    priv met: Option<f64> = .None,
+    priv ux: f64 = 0.0,
+    priv uy: f64 = 0.0,
+    priv watch: bool = false,
+    priv since: f64 = 9.0,
+    priv grip_x: f64 = 0.0,
+    priv grip_y: f64 = 0.0,
+    priv held: bool = false,
+    priv poke: f64 = 9.0,
+    priv poke_x: f64 = 0.0,
+    priv poke_y: f64 = 0.0,
+    priv let_go: f64 = 9.0,
+    priv release_x: f64 = 0.0,
+    priv release_y: f64 = 0.0,
+    priv pearl_light: f64 = 0.0,
+    priv bead: f64 = 0.0,
+    priv pass: u64 = 0,
+}
+
+/// Wakes a character `offset` seconds into its life, already settled.
+pub fn Body.new(task: Cue = .Ready, offset: f64 = 0.0) -> Body {
+    let lead = 22.0 * STEP
+    let t = offset + lead
+    let b = Body {
+        time: t, task, prior: task, age: t,
+        frame: (offset * 60.0).floor().to_u64() + 22,
+        bead: offset % DURATION,
+    }
+    if task == .Ready {
+        b.bead += 0.904 * lead +
+            0.119 / 0.751 * (cos(0.751 * offset) - cos(0.751 * t)) +
+            0.111 / 0.34 * (sin(0.34 * t) - sin(0.34 * offset))
+    }
+    for _ in 0..PARTS { b.nodes.push(Node {}) }
+    for _ in 0..12 { b.tick() }
+    b
+}
+
+/// Seconds into the reaction, or into the activity when there is none.
+pub fn Body.playhead(b: Body) -> f64 { if b.gesture is .Some(_) { b.gtime } else { b.age } }
+
+/// True while a hand is up and nobody has met it yet.
+pub fn Body.inviting(b: Body) -> bool {
+    b.gesture == .Some(.HighFive) && b.met is .None && b.gtime < 3.51
+}
+
+/// Starts an activity or plays a reaction. Asking for a high five twice meets it.
+pub fn Body.cue(mut b: Body, key: Cue) {
+    b.life.bored = 0.0
+    b.life.yawned = false
+    if b.life.napping {
+        // Whoever asks for something else has woken it.
+        b.life.napping = false
+        if !key.is_task() { b.play(.Ready) }
+    }
+    b.play(key)
+}
+
+fn Body.play(mut b: Body, key: Cue) {
+    if key.is_task() {
+        if b.task != key {
+            b.task = key
+            b.age = 0.0
+        }
+        if key == .Ready && b.prior != .Ready && b.bead > 1.3 && b.bead < 4.5 { b.bead = 0.25 }
+        b.gesture = .None
+    } else {
+        if key == .HighFive && b.inviting() {
+            b.tap(0.0, 0.0)
+            return
+        }
+        b.cut = true
+        b.gesture = .Some(key)
+    }
+    b.gtime = 0.0
+    b.met = .None
+}
+
+/// Looks toward a point, or gives up looking.
+pub fn Body.aim(mut b: Body, x: f64, y: f64, active: bool = true) {
+    b.watch = active
+    b.since = 0.0
+    if active {
+        b.ux = max(-1.0, min(1.0, x * 1.48))
+        b.uy = max(-1.0, min(1.0, y * 1.48))
+    }
+}
+
+pub fn Body.grab(mut b: Body, x: f64, y: f64) {
+    b.held = true
+    b.drag(x, y)
+}
+
+pub fn Body.drag(mut b: Body, x: f64, y: f64) {
+    let limit = 0.84 / max(0.84, hypot(x, y))
+    b.grip_x = x * limit
+    b.grip_y = y * limit
+    b.aim(x, y)
+}
+
+pub fn Body.release(mut b: Body) {
+    if b.held {
+        b.let_go = 0.0
+        b.release_x = b.hand_x.v
+        b.release_y = b.hand_y.v
+    }
+    b.held = false
+}
+
+/// Pokes the glass, or meets a raised hand.
+pub fn Body.tap(mut b: Body, x: f64, y: f64) {
+    if b.inviting() {
+        b.met = .Some(max(b.gtime, 0.556))
+        return
+    }
+    b.poke = 0.0
+    b.poke_x = max(-0.82, min(0.82, x))
+    b.poke_y = max(-0.82, min(0.82, y))
+}
+
+/// Moves time forward. The body always ticks 60 times a second, so what it does
+/// doesn't depend on how often the screen refreshes.
+pub fn Body.advance(mut b: Body, dt: f64) {
+    if !(dt > 0.0 && dt < 1.0e9) { return }
+    b.owed += dt
+    while b.owed >= STEP - 0.000000001 {
+        b.tick()
+        b.owed -= STEP
+    }
+}
+
+fn Body.blend(mut b: Body, action: Cue) {
+    if action != b.prior || b.cut {
+        b.start = b.previous
+        b.transition = HALF
+        b.cut = false
+        b.slow = b.gesture is .None && (b.task != .Ready || b.prior.is_task())
+        b.prior = action
+    }
+    let slow = b.slow
+    if b.transition < (if slow { 0.48 } else { 0.36 }) {
+        let settle = ease(b.transition / (if slow { 0.369 } else { 0.238 }))
+        let follow = ease(b.transition / (if slow { 0.462 } else { 0.338 }))
+        for i in 0..PARTS {
+            if i == 11 || i == 12 || i == 18 { continue }
+            let j = i * FIELDS
+            let old = b.start[j + 4] > 0.003
+            let next = b.score.values[j + 4] > 0.003
+            if !old && !next { continue }
+            let amount = if is_foot(i) && action != .Listening { follow } else { settle }
+            let size = if is_loose(i) && !next && !slow {
+                ease((b.transition - 0.123) / 0.186)
+            } else {
+                amount
+            }
+            let x = b.start[if old { j } else { 0 }]
+            let y = b.start[if old { j + 1 } else { 1 }]
+            let to_x = b.score.values[if next { j } else { 0 }]
+            let to_y = b.score.values[if next { j + 1 } else { 1 }]
+            b.score.values[j] = mix(x, to_x, amount)
+            b.score.values[j + 1] = mix(y, to_y, amount)
+            for k in 2..7 {
+                b.score.values[j + k] = mix(b.start[j + k], b.score.values[j + k], size)
+            }
+        }
+        b.transition += STEP
+    }
+    b.previous = b.score.values
+}
+
+/// The parts that carry the weight.
+fn is_foot(i: u64) -> bool { i == 2 || i == 3 || i == 10 || i == 17 }
+
+/// The parts that can come free of the pool.
+fn is_loose(i: u64) -> bool { i == 13 || i == 15 }
+
+/// The parts that follow a finger.
+fn is_drag(i: u64) -> bool { i == 11 || i == 12 || i == 18 }
+
+fn Body.tick(mut b: Body) {
+    b.time += STEP
+    b.frame += 1
+    if b.gesture is .None { b.age += STEP }
+    b.gtime += STEP
+    b.since += STEP
+    b.poke += STEP
+    b.let_go += STEP
+    if b.lively { b.live() }
+    if b.gesture is .Some(g) {
+        let deadline = if g == .HighFive && b.met is .Some(m) { m + 1.372 } else { g.length() }
+        if b.gtime >= deadline {
+            b.gesture = .None
+            b.met = .None
+            if b.task == .Ready && b.bead > 1.3 && b.bead < 4.5 { b.bead = 5.82 }
+        }
+    }
+    let t = b.time
+    let reacting = b.gesture is .Some(_)
+    let action = b.gesture ?? b.task
+    let listening = action == .Listening
+    let focus = if listening { 1.0 } else { 1.0 - ease((b.since - 1.85) / 1.12) }
+    let want = on(b.watch) * focus
+    let wx = b.ux
+    let wy = b.uy
+    if b.lively && b.life.peek() > want {
+        want = b.life.peek()
+        wx = b.life.gx
+        wy = b.life.gy
+    }
+    let seen = b.attention.to(want, 15.0, 0.93, true)
+    let tx = b.target_x.to(wx * seen, 18.0, 0.92)
+    let ty = b.target_y.to(wy * seen, 17.0, 0.92)
+    let lean = b.turn.to(0.78 * (1.0 - seen) + tx, 8.3, 1.0, true)
+    if !reacting && b.task == .Ready {
+        b.bead += STEP * (0.904 + 0.119 * sin(0.751 * t) + 0.111 * cos(t * 0.34))
+        if b.bead >= DURATION {
+            b.bead -= DURATION
+            b.pass += 1
+        }
+    }
+    let age = if reacting { b.gtime } else { b.age }
+    let take = Beat {
+        t, age, lean, bead: b.bead, met: b.met, voice: b.voice,
+        mood: MOODS[b.pass % MOODS.len()],
+        dir: if b.pass % 2 == 1 { 1.0 } else { -1.0 },
+    }
+    b.score.prepare(action, take)
+
+    let base_x = b.score.values[0]
+    let base_y = b.score.values[1]
+    let switched = action != b.prior || b.cut
+    if b.lively && switched && !b.initial { b.life.morph = 0.0 }
+    let feel = if b.lively { b.life.feel() } else { Feel {} }
+    b.blend(action)
+    let pressed = unit(b.pressure.to(on(b.held), 23.0, 0.91, true))
+    let grip = 1.0 / max(0.94, b.bulk.v)
+    let gx = b.hand_x.to(b.grip_x * grip, 33.0, 0.9, true)
+    let gy = b.hand_y.to(b.grip_y * grip, 33.0, 0.9, true)
+    let reach = pressed * ease(hypot(gx, gy) / 0.46)
+    let hx = b.score.values[0]
+    let hy = b.score.values[1]
+    let sx = mix(hx, gx, reach)
+    let sy = mix(hy, gy, reach)
+    let bead = (0.146 + 0.014 * sin(t * 3.2)) * reach
+    b.score.blob(11, sx, sy, bead, bead, bead, 0.0)
+    b.score.blob(12, mix(hx, sx, 0.727), mix(hy, sy, 0.727), 0.157 * reach, 0.165 * reach, 0.162 * reach, 0.0)
+    b.score.blob(18, mix(hx, sx, 0.47), mix(hy, sy, 0.47), 0.172 * reach, 0.17 * reach, 0.174 * reach, 0.0)
+
+    let cue_turn = if reacting {
+        0.24
+    } else if action == .Ready {
+        1.0
+    } else if listening {
+        0.225
+    } else if action == .Asleep {
+        0.08
+    } else {
+        0.48
+    }
+    let kick = hump(b.poke, 0.083, 0.073)
+    let spill = hump(b.poke, 0.318, 0.149)
+    let returning = hump(b.let_go, 0.212, 0.192)
+    let follow_x = 0.136 * tx * cue_turn
+    let follow_y = 0.089 * ty * cue_turn
+    let eye_bias = (if listening { 0.94 } else { cue_turn }) * seen
+    let a = b.score.gaze
+    a[0] += 0.052 * tx * cue_turn + 0.024 * pressed * gx
+    a[1] += 0.047 * ty * cue_turn + 0.024 * pressed * gy
+    a[2] -= 0.203 * cue_turn * tx + 0.14 * pressed * gx + 0.151 * kick * (b.poke_x + 0.31)
+    a[3] = max(0.05, a[3] * (1.0 - 0.94 * kick)) +
+        (0.069 * seen + 0.115 * pressed) * ease(a[3] / 0.46)
+    a[4] = max_of([a[4], 0.9 * hump(b.poke, 0.481, 0.213), 0.66 * returning])
+    if b.lively {
+        // Leans into a hand that strokes it, and stares at whatever made it jump.
+        a[2] -= 0.11 * feel.pleased * tx
+        a[3] *= 1.0 + 0.32 * feel.wide
+        a[4] = max(a[4], 0.92 * feel.pleased)
+        a[5] += 0.09 * feel.wide
+        a[8] += 0.5 * feel.burst
+    }
+
+    let live = 0.033 * sin(t * 1.17 + 0.5 * cos(0.95 * t))
+    let float = 0.033 * cos(t * 1.45)
+    let hand = action == .HighFive || action == .NeedsYou
+    let contact = if hand && b.met is .Some(m) { b.gtime - m } else { -10.0 }
+    let tied = match action {
+        .Working | .Waiting | .Love | .Curious | .Startled | .HighFive | .NeedsYou => true,
+        _ => false,
+    }
+    let p = b.score.values
+
+    for i in 0..PARTS {
+        let j = i * FIELDS
+        let drag = is_drag(i)
+        if p[j + 4] < 0.00001 {
+            p[j] = p[0] + (b.nodes[i].at[0] - p[0]) * 0.81
+            p[j + 1] = p[1] + (b.nodes[i].at[1] - p[1]) * 0.81
+            p[j + 2] = 0.003
+            p[j + 3] = 0.003
+            p[j + 4] = 0.003
+            p[j + 5] = 0.0
+            p[j + 6] = 0.0
+        } else if !drag {
+            let head = i < 2
+            let foot = is_foot(i)
+            let free = is_loose(i)
+            let weight = if i == 0 {
+                1.0
+            } else if listening {
+                0.38
+            } else if head {
+                0.53
+            } else if foot {
+                -0.19
+            } else if free {
+                0.03
+            } else {
+                0.81
+            }
+            let fold = if listening {
+                0.159
+            } else if tied {
+                if foot { 0.28 } else { 0.172 }
+            } else if foot {
+                0.83
+            } else if head {
+                0.16
+            } else if free {
+                0.075
+            } else {
+                0.48
+            }
+            let pull = reach *
+                (if free { 0.69 } else if foot { 0.36 } else if head { 0.3 } else { 0.44 })
+            let dent = if b.poke < 1.0 {
+                hump(b.poke, 0.044 + 0.143 * hypot(p[j] - b.poke_x, p[j + 1] - b.poke_y), 0.096)
+            } else {
+                0.0
+            }
+            let fall = if b.let_go < 1.5 {
+                let far = hypot(p[j] - b.release_x, p[j + 1] - b.release_y)
+                hump(b.let_go, 0.102 + 0.136 * far, 0.163)
+            } else {
+                0.0
+            }
+            let force = 1.0 - 0.4 * pressed
+            let wave_x = 3.45 * p[j] + 2.27 * p[j + 1]
+            let wave_y = 2.51 * p[j + 1] - 1.4 * p[j]
+            let slide = 0.026 * sin(2.51 * t + wave_x) + 0.013 * cos(0.82 * t + 0.6 * wave_x)
+            p[j] += follow_x * weight + fold * (live + slide) -
+                dent * 0.14 * b.poke_x -
+                0.099 * fall * b.release_x
+            p[j + 1] += follow_y * weight + fold * (float + 0.025 * sin(t * 2.31 + wave_y)) -
+                dent * (0.061 + 0.091 * b.poke_y) -
+                0.098 * fall * b.release_y
+            p[j] = mix(p[j], gx, pull)
+            p[j + 1] = mix(p[j + 1], gy, pull)
+            p[j + 2] *= (1.0 + 0.123 * dent - 0.042 * fall + 0.025 * fold * sin(2.24 * t + wave_x)) *
+                (1.0 - 0.092 * reach)
+            p[j + 3] *= 1.0 - 0.174 * dent + 0.038 * fall + fold * 0.12 * cos(1.93 * t + wave_y)
+            p[j + 5] += fold * (0.183 * cos(2.3 * t - 0.67 * wave_x) * force - 0.21 * spill) +
+                0.09 * gx * reach
+            if b.lively {
+                // A purr under the hand, a jump back, and a breath in before a new shape.
+                p[j] += 0.004 * feel.pleased * sin(41.0 * t + 1.9 * i.to_f64()) - 0.075 * feel.away * feel.fx
+                p[j + 1] -= 0.018 * feel.pleased + 0.075 * feel.away * feel.fy
+                if i > 0 {
+                    let k = 1.0 - 0.17 * feel.gather + 0.06 * feel.burst
+                    p[j] = p[0] + (p[j] - p[0]) * k
+                    p[j + 1] = p[1] + (p[j + 1] - p[1]) * k
+                }
+                p[j + 2] *= 1.0 + 0.05 * feel.pleased - 0.06 * feel.away + 0.07 * feel.gather * on(i == 0)
+                p[j + 3] *= 1.0 - 0.05 * feel.pleased + 0.08 * feel.away
+            }
+        }
+        let rate = if drag {
+            32.0
+        } else if hand && i >= 4 && !is_loose(i) {
+            24.0 + 14.0 * hump(contact, 0.076, 0.19)
+        } else if i == 0 {
+            21.0
+        } else if i == 1 {
+            14.5
+        } else if action == .Working {
+            22.0
+        } else if listening {
+            if b.voice is .Some(_) { 34.0 } else { 16.0 }
+        } else if i == 2 || i == 3 {
+            10.3
+        } else if hand {
+            19.6
+        } else if is_loose(i) {
+            17.8
+        } else {
+            14.4
+        }
+        b.nodes[i].shift(p[j..j + 7], rate, b.initial)
+        if i >= 4 && i <= 8 {
+            let _ = b.caps[i - 4].to(b.score.spans[i - 4] * ease(b.transition / 0.226), rate, 0.916)
+        }
+    }
+
+    let core_x = b.nodes[0].at[0]
+    let core_y = b.nodes[0].at[1]
+    let ex = core_x + b.gaze[0].to(max(-0.104, min(0.104, a[0] - base_x)), 32.0, 0.95)
+    let ey = core_y + b.gaze[1].to(max(-0.106, min(0.106, a[1] - base_y)), 34.0, 0.93)
+    let heading = b.gaze[2].to(a[2], 21.0, 0.88)
+    let c = cos(heading)
+    let s = sin(heading)
+    let lid = b.gaze[3].to(max(0.035, min(1.33, a[3])), 50.0, 0.83, switched)
+    b.pose.lids = [
+        b.gaze[10].to(a[10], 30.0),
+        b.gaze[11].to(a[11], 33.0),
+        b.gaze[12].to(a[12], 29.0),
+        b.gaze[13].to(a[13] + 0.64 * kick, 32.0),
+    ]
+    let joy = unit(b.gaze[4].to(a[4], 27.0, 0.92))
+    let eye_x = c * ex + s * ey
+    let eye_y = c * ey - s * ex
+    b.pose.eyes = [eye_x, eye_y, lid, joy]
+    b.pose.center[2] = heading
+    b.pose.center[3] = 1.0
+    b.shape_glass(c, s)
+
+    if b.initial || b.frame % 3 == 1 {
+        b.volume = max(0.87, min(1.127, (0.484 / b.pose.volume()).cbrt()))
+    }
+    if b.initial { b.bulk = Spring.at(b.volume) }
+    b.initial = false
+
+    let meet = if contact >= 0.0 {
+        0.159 * hump(contact, 0.062, 0.067) -
+            0.115 * hump(contact, 0.236, 0.096) +
+            0.041 * hump(contact, 0.44, 0.141)
+    } else {
+        0.0
+    }
+    let factor = b.bulk.to(b.volume, 11.2, 0.932, true) *
+        (1.0 + b.approach.to(meet, 29.0, 0.903, true))
+    let dx = mix(b.pose.rig[52], b.pose.rig[60], a[15]) - eye_x
+    let dy = mix(b.pose.rig[53], b.pose.rig[61], a[15]) - eye_y
+    let distance = hypot(dx, dy)
+    let fix = a[14] * ease((distance - 0.285) / 0.194) * ease(b.transition / 0.176)
+    let norm = max(0.16, distance)
+    a[6] = mix(mix(a[6], dx / norm, fix), c * tx + s * ty, eye_bias)
+    a[7] = mix(mix(a[7], dy / norm, fix), c * ty - s * tx, eye_bias)
+    let lips = expression(action, age, b.met ?? -1.0, t, a)
+    lips[0] = mix(lips[0], 0.91, max(returning, a[4] * 0.79))
+    lips[1] = max_of([lips[1], 0.58 * kick, 0.35 * spill])
+    if b.lively {
+        lips[0] = mix(lips[0], 0.86, feel.pleased)
+        lips[1] = max(lips[1], 0.42 * feel.wide)
+    }
+    for k in 0..4 {
+        b.pose.mouth[k] = b.gaze[14 + k].to(lips[k], if k == 1 { 29.0 } else { 22.0 }, 0.94)
+    }
+
+    if action == .Pearl {
+        b.pose.stage[0] = b.gtime
+        b.pearl_light = 1.0
+    } else {
+        b.pearl_light = max(0.0, b.pearl_light - STEP / 0.18)
+        if b.pearl_light == 0.0 { b.pose.stage[0] = 0.0 }
+    }
+    b.pose.stage[1] = t
+    b.pose.stage[2] = ease(b.pearl_light)
+    b.pose.face = [
+        factor,
+        b.gaze[5].to(a[5], 24.0),
+        b.gaze[6].to(a[6], 46.0, 0.85, switched),
+        b.gaze[7].to(a[7], 46.0, 0.85, switched),
+    ]
+    let flash = b.gaze[8].to(a[8] + spill + 0.78 * returning, 16.0)
+    let heat = b.gaze[9].to(a[9], 12.0)
+    b.pose.dye = [
+        contact,
+        0.149 * sin(t * 0.766 - 0.72) + 0.102 * core_x + 0.053 * heat,
+        0.47 + 0.426 * sin(0.912 * t + 0.33 * cos(t * 0.76)) + 0.176 * heat,
+        0.53 * sin(t * 0.96 + 0.8) + 0.32 * heat,
+    ]
+    b.pose.light = [flash, core_x, core_y, heat]
+}
+
+/// Turns the moving blobs into the sheared paraboloids the shader blends.
+fn Body.shape_glass(mut b: Body, c: f64, s: f64) {
+    for i in 0..PARTS {
+        let j = i * 4
+        let v = b.nodes[i].at
+        let w = max(0.003, v[2])
+        let h = max(0.003, v[3])
+        let z = max(0.003, v[4])
+        let aa = sq(z / w)
+        let bb = sq(z / h)
+        let u = c - v[5] * s
+        let k = -s - v[5] * c
+        let major = aa * u * u + bb * s * s
+        let cross = aa * u * k + bb * s * c
+        let emerge = ease((z - 0.014) / 0.053)
+        let slant = -cross / major
+        let minor = aa * bb / major
+        let span = -0.0046 * (1.0 - emerge)
+        let wide = major
+        if i >= 4 && i <= 8 && b.caps[i - 4].v > 0.00001 {
+            span += b.caps[i - 4].v * max(0.35, u) * emerge
+            let fraction = ease(span / 0.043)
+            slant = mix(slant, -k / max(0.35, u), fraction)
+            let axis = 1.0 + slant * slant
+            wide = mix(major, aa / axis, fraction)
+            minor = mix(minor, aa * axis, fraction)
+        }
+        b.pose.rig[j] = c * v[0] + s * v[1]
+        b.pose.rig[j + 1] = c * v[1] - s * v[0]
+        b.pose.rig[j + 2] = wide
+        b.pose.rig[j + 3] = minor
+        b.pose.shape[j] = z * z
+        b.pose.shape[j + 1] = slant
+        b.pose.shape[j + 2] = max(0.0001, v[6] * emerge * 2.34)
+        b.pose.shape[j + 3] = span
+    }
+    let j = PARTS * 4
+    b.pose.rig[j] = b.pose.eyes[0]
+    b.pose.rig[j + 1] = b.pose.eyes[1]
+    b.pose.rig[j + 2] = 0.29
+    b.pose.rig[j + 3] = 0.365
+    b.pose.shape[j] = 0.033
+    b.pose.shape[j + 1] = 0.0
+    b.pose.shape[j + 2] = 0.076
+    b.pose.shape[j + 3] = 0.0
+}
+
+/// Roughly how much glass there is, so a character can keep the same amount
+/// whatever shape it takes.
+pub fn Pose.volume(q: Pose) -> f64 {
+    let cell = 0.075
+    // A row is 22 columns wide. They are worked out four at a time, which gives the
+    // same numbers; the two spare columns at the end are never added up.
+    let zero = std.simd.f64x4.splat(0.0)
+    let one = std.simd.f64x4.splat(1.0)
+    let four = std.simd.f64x4.splat(4.0)
+    let columns: [simd<f64, 4>; 6] = [zero; 6]
+    for g in 0..6 {
+        let at: [f64; 4] = [0.0; 4]
+        for i in 0..4 { at[i] = ((g * 4 + i).to_f64() - 10.5) * cell }
+        columns[g] = std.simd.f64x4.from_array(at)
+    }
+    let total = 0.0
+    for iy in 0..25 {
+        let y = (iy.to_f64() - 12.0) * cell
+        let row: [simd<f64, 4>; 6] = [std.simd.f64x4.splat(-2.0); 6]
+        for n in 0..NODES {
+            let j = n * 4
+            let dy = y - q.rig[j + 1]
+            let slant = q.shape[j + 1]
+            let k = q.shape[j + 2]
+            let span = q.shape[j + 3]
+            let along = if span > 0.0 { ease(span / 0.043) * slant / (1.0 + slant * slant) } else { 0.0 }
+            let end = if span > 0.0 { 0.0 } else { abs(dy) }
+            let peak = q.shape[j] + min(0.0, span) - end * end * q.rig[j + 3]
+            if peak < -k { continue }
+            let x = std.simd.f64x4.splat(q.rig[j] + slant * dy)
+            let wide = q.rig[j + 2]
+            let tall = q.rig[j + 3]
+            let glue = k / 16.0
+            for g in 0..6 {
+                let dx = columns[g] - x
+                let tip = zero
+                if span > 0.0 {
+                    let off = dx * along + std.simd.f64x4.splat(dy)
+                    tip = (off.max(-off) - std.simd.f64x4.splat(span)).max(zero)
+                }
+                let value = std.simd.f64x4.splat(peak) - dx * dx * wide - tip * tip * tall
+                let prev = row[g]
+                let gap = value - prev
+                let h = (one - gap.max(-gap) / k).max(zero)
+                row[g] = prev.max(value) + h * glue * h * h * (four - h)
+            }
+        }
+        for ix in 0..22 { total += sqrt(max(0.0, row[ix / 4].lane(ix % 4))) }
+    }
+    total * cell * cell * 2.0
+}

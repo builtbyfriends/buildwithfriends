@@ -1,0 +1,429 @@
+/// Multimedia attachments: local staging, image decoding, background downloads, and full-size preview.
+namespace desktop
+
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024
+pub const MAX_DRAFT_ATTACHMENTS: u64 = 8
+
+/// A local file staged in a composer before upload.
+@derive(Eq)
+pub struct DraftAttachment {
+    path: str
+    name: str
+    mime_type: str
+    kind: str
+    size: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    preview: Option<ui.ImageId> = .None
+}
+
+/// User actions for adding, removing, and opening multimedia attachments.
+pub enum AttachAct {
+    /// Opens the native OS file picker.
+    Pick
+    /// Attaches one or more local file paths (e.g. drag-and-drop or clipboard files).
+    Drop(Vec<str>)
+    /// Removes the staged attachment at the given index.
+    Remove(u64)
+    /// Opens an image in the lightbox or downloads and opens a video/audio/file attachment.
+    Open { id: str, name: str, kind: str, url: str, width: u64 = 0, height: u64 = 0 }
+    /// Closes the full-size image preview overlay.
+    CloseLightbox
+}
+
+/// Full-size image preview shown over the window.
+@derive(Eq)
+pub struct MediaLightbox {
+    id: str
+    name: str
+    url: str
+    width: u64 = 0
+    height: u64 = 0
+}
+
+pub struct LoadedImage {
+    id: str
+    image: ui.ImageId
+    width: u64 = 0
+    height: u64 = 0
+    local_path: str = ""
+    /// The same as a small blur, for what shines out from behind it.
+    glow: Option<ui.ImageId> = .None
+}
+
+pub struct MediaFetchAsk {
+    id: str
+    name: str
+    url: str
+    kind: str
+    open: bool = false
+    token: str = ""
+    origin: str = ""
+}
+
+pub struct MediaFetchResult {
+    id: str
+    name: str
+    kind: str
+    local_path: str = ""
+    ok: bool = false
+    open: bool = false
+    /// Those of a picture.
+    pixels: Vec<u8> = []
+    glow: Vec<u8> = []
+    width: u64 = 0
+    height: u64 = 0
+}
+
+pub struct MediaCache {
+    images: Vec<LoadedImage> = []
+    local_files: Vec<(str, str)> = []
+    /// Pictures that nothing shows any more, for the window's loop to let go of.
+    gone: Vec<ui.ImageId> = []
+    pending: Vec<str> = []
+    failed: Vec<str> = []
+    asks: Vec<MediaFetchAsk> = []
+    /// Queued picker open handled on the window loop where `ui.desktop.Host` lives.
+    want_pick: bool = false
+    /// The same for the photo of a profile.
+    want_photo: bool = false
+    /// Queued file paths to stage on the window loop where `std.sys.Fs` and `ui.Window` live.
+    want_paths: Vec<str> = []
+    /// True when the pending pick/drop belongs to the side thread composer.
+    for_thread: bool = false
+    /// Local path to reveal/open with the OS once ready.
+    open_local: str = ""
+}
+
+pub fn MediaCache.image_of(c: MediaCache, id: str) -> Option<LoadedImage> {
+    for item in c.images { if item.id == id { return .Some(item.clone()) } }
+    .None
+}
+
+pub fn MediaCache.local_of(c: MediaCache, id: str) -> Option<str> {
+    for item in c.images { if item.id == id && item.local_path.len() > 0 { return .Some(item.local_path.clone()) } }
+    for pair in c.local_files { if pair.0 == id { return .Some(pair.1.clone()) } }
+    .None
+}
+
+/// Lets go of the photo that was in the dialog.
+pub fn MediaCache.drop_photo(mut c: MediaCache, id: str) {
+    for x in c.images { if x.id == id { c.gone.push(x.image) } }
+    c.images.retain({ x => x.id != id })
+}
+
+pub fn file_basename(path: str) -> str {
+    let slash = try std.text.rfind(path, "/")
+    let bslash = try std.text.rfind(path, "\\")
+    let cut = match (slash, bslash) {
+        (.Ok(a), .Ok(b)) => if a > b { a + 1 } else { b + 1 }
+        (.Ok(a), .Err(_)) => a + 1
+        (.Err(_), .Ok(b)) => b + 1
+        (.Err(_), .Err(_)) => 0
+    }
+    if cut < path.len() { path[cut..].clone() } else { "attachment" }
+}
+
+priv fn file_extension(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? return ""
+    if dot + 1 >= name.len() { return "" }
+    std.text.lower(name[dot + 1..].clone())
+}
+
+pub fn mime_of_path(path: str) -> str {
+    match file_extension(file_basename(path)) {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "gif" => "image/gif"
+        "bmp" => "image/bmp"
+        "svg" => "image/svg+xml"
+        "mp4" | "m4v" => "video/mp4"
+        "webm" => "video/webm"
+        "mov" => "video/quicktime"
+        "mkv" => "video/x-matroska"
+        "mp3" => "audio/mpeg"
+        "wav" => "audio/wav"
+        "ogg" | "opus" => "audio/ogg"
+        "m4a" => "audio/mp4"
+        "flac" => "audio/flac"
+        "aac" => "audio/aac"
+        "pdf" => "application/pdf"
+        "txt" => "text/plain"
+        "md" => "text/markdown"
+        "json" => "application/json"
+        "csv" => "text/csv"
+        "zip" => "application/zip"
+        _ => "application/octet-stream"
+    }
+}
+
+pub fn kind_of_mime(mime: str, name: str) -> str {
+    if mime.starts_with("image/") { return "image" }
+    if mime.starts_with("video/") { return "video" }
+    if mime.starts_with("audio/") { return "audio" }
+    match file_extension(name) {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" => "image"
+        "mp4" | "webm" | "mov" | "m4v" | "mkv" => "video"
+        "mp3" | "wav" | "ogg" | "m4a" | "flac" | "aac" | "opus" => "audio"
+        _ => "file"
+    }
+}
+
+pub fn icon_of_kind(kind: str) -> seven.Icon {
+    match kind {
+        "image" => .Image
+        "video" => .Play
+        "audio" => .Headphones
+        _ => .File
+    }
+}
+
+pub fn hue_of_kind(kind: str) -> Option<seven.Hue> {
+    match kind {
+        "image" => .Some(.Blue)
+        "video" => .Some(.Purple)
+        "audio" => .Some(.Orange)
+        _ => .None
+    }
+}
+
+pub fn kind_label(kind: str, loc: i18n.Locale = .En) -> str {
+    match kind {
+        "image" => i18n.t(loc, .MediaKindImage)
+        "video" => i18n.t(loc, .MediaKindVideo)
+        "audio" => i18n.t(loc, .MediaKindAudio)
+        _ => i18n.t(loc, .MediaKindFile)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    if bytes < 1024 * 1024 { return "${(bytes + 512) / 1024} KB" }
+    let tenths = (bytes * 10 + 524_288) / 1_048_576
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+pub fn attachment_detail(att: desktop.replica.Attachment, loc: i18n.Locale = .En) -> str {
+    let size = format_bytes(att.size)
+    let label = kind_label(att.kind, loc)
+    if att.durationMs > 0 {
+        let secs = (att.durationMs + 500) / 1000
+        let mins = secs / 60
+        let rem = secs % 60
+        let pad = if rem < 10 { "0" } else { "" }
+        return "${label} · ${mins}:${pad}${rem} · ${size}"
+    }
+    "${label} · ${size}"
+}
+
+/// What was read, with its pixels when it is a picture. Reading a large one takes long, so the window's loop doesn't do it.
+priv fn fetched(ask: MediaFetchAsk, path: str) -> MediaFetchResult needs { std.sys.Fs } {
+    let none = MediaFetchResult { id: ask.id.clone(), name: ask.name.clone(), kind: ask.kind.clone(), open: ask.open }
+    if ask.kind == "film" {
+        // Its first picture shows until it plays.
+        let first = first_picture(path) ?? return none
+        return MediaFetchResult { local_path: path.clone(), ok: true, width: first.width, height: first.height, glow: glow_of(first.pixels.view_of(), first.width, first.height), pixels: first.pixels, ..none }
+    }
+    if ask.kind != "image" { return MediaFetchResult { local_path: path.clone(), ok: true, ..none } }
+    let bytes = std.sys.Fs.read(path) ?? return none
+    let decoded = image.decode(bytes.view_of(), image.Caps {}) ?? return none
+    if decoded.w == 0 || decoded.h == 0 { return none }
+    let w = decoded.w.to_u64()
+    let h = decoded.h.to_u64()
+    if ask.id.starts_with("face-") { return MediaFetchResult { local_path: path.clone(), ok: true, width: face_size(), height: face_size(), pixels: face_pixels(decoded.pixels.view_of(), w, h), ..none } }
+    let step = if ask.id.starts_with("news-") { w / CARD_PIXELS } else { 1 }
+    if step > 1 && w / step > 0 && h / step > 0 { return MediaFetchResult { local_path: path.clone(), ok: true, width: w / step, height: h / step, pixels: smaller(decoded.pixels.view_of(), w, h, step), ..none } }
+    let glow: Vec<u8> = if ask.id.starts_with("log-") { glow_of(decoded.pixels.view_of(), w, h) } else { [] }
+    MediaFetchResult { local_path: path.clone(), ok: true, width: w, height: h, glow, pixels: move decoded.pixels, ..none }
+}
+
+/// The size of a glow. It is 16:10 with the picture in its middle, and `seven.GLOW_SCALE` larger than that.
+pub const GLOW_W: u64 = 64
+pub const GLOW_H: u64 = 40
+priv const GLOW_X: u64 = 12
+priv const GLOW_Y: u64 = 7
+priv const GLOW_SPREAD: i64 = 9
+
+/// The colors of a picture, blurred until only light is left, and gone at the edge.
+priv fn glow_of(from: [u8], w: u64, h: u64) -> Vec<u8> {
+    if w == 0 || h == 0 || from.len() < w * h * 4 { return [] }
+    let (iw, ih) = (GLOW_W - 2 * GLOW_X, GLOW_H - 2 * GLOW_Y)
+    // Red, green, blue and how much there is, for each cell.
+    let cells = Vec.filled(GLOW_W * GLOW_H * 4, 0.0f32)
+    for y in 0..ih { for x in 0..iw {
+        let to = ((y + GLOW_Y) * GLOW_W + x + GLOW_X) * 4
+        // A few pixels are enough for something that gets blurred.
+        for dy in 0..4u64 { for dx in 0..4u64 {
+            let at = ((y * 4 + dy) * h / (ih * 4) * w + (x * 4 + dx) * w / (iw * 4)) * 4
+            for part in 0..3u64 { cells[to + part] += from[at + part].to_f32() / 16.0 }
+        } }
+        cells[to + 3] = 1.0
+    } }
+    let blurred = blur_cells(blur_cells(cells, 1, 0), 0, 1)
+    let out: Vec<u8> = Vec.with_capacity(GLOW_W * GLOW_H * 4)
+    for y in 0..GLOW_H { for x in 0..GLOW_W {
+        let at = (y * GLOW_W + x) * 4
+        let there = blurred[at + 3]
+        let rest = std.num.min(std.num.min(x, GLOW_W - 1 - x), std.num.min(y, GLOW_H - 1 - y)).to_f32()
+        let gray = (blurred[at] + blurred[at + 1] + blurred[at + 2]) / 3.0
+        // A blur makes colors dull, so they get a little back.
+        for part in 0..3u64 { out.push(if there > 0.0 { std.f32.clamp((gray + (blurred[at + part] - gray) * 1.4) / there, 0.0, 255.0).to_u8() } else { 0u8 }) }
+        out.push((std.f32.clamp(there * std.f32.min(rest / 5.0, 1.0), 0.0, 1.0) * 255.0).to_u8())
+    } }
+    out
+}
+
+/// One way at a time, across or down, with a bell curve.
+priv fn blur_cells(cells: Vec<f32>, dx: i64, dy: i64) -> Vec<f32> {
+    let out = Vec.filled(cells.len(), 0.0f32)
+    let weights: Vec<f32> = [std.f32.exp(-(i * i).to_f32() / 24.0) for i in -GLOW_SPREAD..GLOW_SPREAD + 1]
+    let whole = 0.0f32
+    for x in weights { whole += x }
+    for y in 0..GLOW_H.to_i64() { for x in 0..GLOW_W.to_i64() { for i in 0..weights.len() {
+        let by = i.to_i64() - GLOW_SPREAD
+        let (fx, fy) = (x + dx * by, y + dy * by)
+        if fx < 0 || fy < 0 || fx >= GLOW_W.to_i64() || fy >= GLOW_H.to_i64() { continue }
+        for part in 0..4i64 { out[((y * GLOW_W.to_i64() + x) * 4 + part).to_u64()] += cells[((fy * GLOW_W.to_i64() + fx) * 4 + part).to_u64()] * weights[i] / whole }
+    } } }
+    out
+}
+
+test "a glow has the color of its picture in the middle and nothing at the edge" {
+    let red: Vec<u8> = []
+    for _ in 0..200u64 { for x in [200u8, 40, 40, 255] { red.push(x) } }
+    let glow = glow_of(red.view_of(), 20, 10)
+    let middle = (20 * GLOW_W + 32) * 4
+    assert glow.len() == GLOW_W * GLOW_H * 4
+    assert glow[middle] > 190 && glow[middle + 1] < 40 && glow[middle + 3] > 240
+    assert glow[3] == 0
+}
+
+/// A picture on a card is at most this wide on a screen with two pixels per point.
+priv const CARD_PIXELS: u64 = 760
+
+/// Each pixel is the average of `step` by `step` ones, so a card doesn't keep a whole screen in memory and small words stay readable.
+fn smaller(from: [u8], w: u64, h: u64, step: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((w / step) * (h / step) * 4)
+    for y in 0..h / step { for x in 0..w / step { for part in 0..4u64 {
+        let sum = 0u64
+        for dy in 0..step { for dx in 0..step { sum += from[((y * step + dy) * w + x * step + dx) * 4 + part].to_u64() } }
+        out.push((sum / (step * step)).to_u8())
+    } } }
+    out
+}
+
+test "a smaller picture has the average of its pixels" {
+    let from: Vec<u8> = [0, 0, 0, 255, 100, 40, 8, 255, 9, 9, 9, 9, 100, 40, 8, 255, 200, 80, 0, 255, 9, 9, 9, 9]
+    assert smaller(from.view_of(), 3, 2, 2) == [100, 40, 4, 255]
+}
+
+pub fn stage_local_file(path: str, mut window: ui.Window, loc: i18n.Locale = .En) -> Result<DraftAttachment, str> needs { std.sys.Fs, ui.WindowHost } {
+    let bytes = std.sys.Fs.read(path) ?? return .Err(i18n.fmt(loc, .MediaErrorReadFailed, [("name", file_basename(path))]))
+    let size = bytes.len()
+    if size == 0 { return .Err(i18n.fmt(loc, .MediaErrorEmptyFile, [("name", file_basename(path))])) }
+    if size > MAX_ATTACHMENT_BYTES { return .Err(i18n.fmt(loc, .MediaErrorTooLarge, [("name", file_basename(path))])) }
+    let name = file_basename(path)
+    let mime_type = mime_of_path(path)
+    let kind = kind_of_mime(mime_type, name)
+    let width = 0u64
+    let height = 0u64
+    let preview: Option<ui.ImageId> = .None
+    if kind == "image" {
+        if (try image.decode(bytes.view_of(), image.Caps {})) is .Ok(decoded) {
+            width = decoded.w.to_u64()
+            height = decoded.h.to_u64()
+            if width > 0 && height > 0 {
+                preview = .Some(window.upload_image(decoded.pixels.view_of(), width, height))
+            }
+        }
+    }
+    .Ok(DraftAttachment { path: path.clone(), name, mime_type, kind, size, width, height, preview })
+}
+
+pub fn stage_clipboard_png(home: str, now_ms: i64, png: Vec<u8>, mut window: ui.Window, loc: i18n.Locale = .En) -> Result<DraftAttachment, str> needs { std.sys.Fs, ui.WindowHost } {
+    if png.len() == 0 { return .Err(i18n.t(loc, .MediaErrorClipboardEmpty)) }
+    let dir = media_cache_dir(home)
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let path = "${dir}/clipboard-${now_ms}.png"
+    std.sys.Fs.write(path, png) ?? return .Err(i18n.t(loc, .MediaErrorClipboardSaveFailed))
+    stage_local_file(path, mut window, loc)
+}
+
+pub fn media_cache_dir(home: str) -> str {
+    if home.len() > 0 { "${home}/.cache/buildwithfriends/media" } else { "/tmp/bwf-media" }
+}
+
+priv fn safe_cache_name(name: str) -> str {
+    let out = std.text.replace(name, "/", "_")
+    out = std.text.replace(out, "\\", "_")
+    out = std.text.replace(out, "..", "_")
+    // A name can be a whole sentence, and its end says what kind of file it is.
+    let from = out.len() - std.num.min(out.len(), 120)
+    while !out.is_char_boundary(from) { from += 1 }
+    if out.len() == 0 { "file" } else { out[from..].clone() }
+}
+
+pub fn media_worker(home: str, asks: std.sync.Channel<MediaFetchAsk>, results: std.sync.Channel<MediaFetchResult>) needs { std.sys.Fs, std.sys.Process } {
+    let dir = media_cache_dir(home)
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    while !std.tasks.scope_cancelled() {
+        let ask = asks.recv() ?? return
+        // It is on this computer already.
+        if ask.kind == "photo" {
+            let _ = results.send(shown_photo(ask))
+            continue
+        }
+        let out_path = "${dir}/${ask.id}-${safe_cache_name(ask.name)}"
+        let already = try std.sys.Fs.read(out_path)
+        if already is .Ok(bytes) && bytes.len() > 0 {
+            let _ = results.send(fetched(ask, out_path))
+            continue
+        }
+        let full_url = if ask.url.starts_with("http://") || ask.url.starts_with("https://") { ask.url.clone() } else { "${ask.origin}${ask.url}" }
+        // Only bwf.chat gets to know who asks. The proof of a change can be anywhere.
+        let status = authorized_download(full_url, if full_url.starts_with("${ask.origin}/") { ask.token.clone() } else { "" }, out_path)
+        let ok = status >= 200 && status < 300
+        if !ok { std.sys.Fs.remove(out_path) ?? () }
+        let _ = results.send(if ok { fetched(ask, out_path) } else { MediaFetchResult { id: ask.id, name: ask.name, kind: ask.kind, open: ask.open } })
+    }
+}
+
+/// Draws the full-size image lightbox modal over the window.
+pub fn media_lightbox_overlay(mut v: ui.View<Msg>, s: App, lb: MediaLightbox, width: f32, height: f32) {
+    let look = s.look.own
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.84 }), overlay: true })
+    let max_w = std.f32.max(200.0, width - 96.0)
+    let max_h = std.f32.max(160.0, height - 140.0)
+    let loaded = s.media.image_of(lb.id)
+    let nw = if loaded is .Some(img) { img.width } else { lb.width }
+    let nh = if loaded is .Some(img) { img.height } else { lb.height }
+    let draw_w = std.f32.min(max_w, 640.0)
+    let draw_h = std.f32.min(max_h, 420.0)
+    if nw > 0 && nh > 0 {
+        let scale = std.f32.min(1.0, std.f32.min(max_w / nw.to_f32(), max_h / nh.to_f32()))
+        draw_w = std.f32.max(80.0, std.f32.round(nw.to_f32() * scale))
+        draw_h = std.f32.max(60.0, std.f32.round(nh.to_f32() * scale))
+    }
+    let bar_w = std.f32.min(max_w, std.f32.max(draw_w, 280.0))
+    v.stack("media-lightbox", ui.Box { style: backdrop, w: .Fixed(width), h: .Fixed(height) }) { v =>
+        v.key(.Escape, ui.Mods {}, .Attach(.CloseLightbox))
+        v.col("in", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(32.0) }) { v =>
+            v.row("bar", ui.Box { w: .Fixed(bar_w), align: .Center, justify: .SpaceBetween }) { v =>
+                seven.words(mut v, "title", lb.name, .BodyStrong, ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.95 })
+                seven.icon_button(mut v, look, look.card, "close", i18n.t(s.locale, .MediaLightboxClose), .Close, .Some(.Attach(.CloseLightbox)), .Ghost, .Small)
+            }
+            let frame = v.style(ui.Style { bg: .Some(look.card.fill), radius: seven.PANEL_RADIUS, border_w: seven.HAIRLINE, border: .Some(look.card_edge), clip_children: true })
+            v.stack("frame", ui.Box { style: frame, w: .Fixed(draw_w), h: .Fixed(draw_h) }) { v =>
+                if loaded is .Some(img) {
+                    v.image("img", ui.Size { w: draw_w, h: draw_h }, img.image)
+                } else {
+                    v.row("wait", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { v =>
+                        seven.spinner(mut v, look, "spin", look.card.second)
+                        seven.words(mut v, "text", i18n.t(s.locale, .MediaLightboxLoading), .Body, look.card.second)
+                    }
+                }
+            }
+        }
+    }
+}

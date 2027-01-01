@@ -1,0 +1,468 @@
+/// Multiplayer sync coordinator and in-memory ephemeral state (presence, voice rosters, pending sends).
+///
+/// Enforces these sync safety invariants:
+/// 1. Cached history is never surfaced after restart until access is verified against the server.
+/// 2. Losing access or signing out atomically wipes local SQLite rows and advances `access_epoch`.
+/// 3. Delayed in-flight responses from an older `access_epoch` are rejected and cannot restore data.
+/// 4. Presence, voice rosters, and unconfirmed pending sends live only in memory, never in SQLite.
+namespace daemon
+
+pub struct SyncConfig {
+    server_url: str
+    account_id: str
+    access_token: str
+    db_path: str
+}
+
+/// Ephemeral multiplayer state kept strictly in memory (never persisted to SQLite).
+pub struct EphemeralState {
+    presence: Vec<PresenceEntry> = []
+    voice_rosters: Vec<VoiceRosterEntry> = []
+    pending_sends: Vec<PendingSend> = []
+    outbound_actions: Vec<OutboundActionEntry> = []
+    verified_spaces: Vec<str> = []
+    project_revisions: Vec<ProjectRevision> = []
+    sockets: SocketsStatus = SocketsStatus {}
+    signed_out: bool = false
+}
+
+pub struct SyncEngine {
+    config: SyncConfig
+    store: SyncStore
+    ephemeral: EphemeralState = EphemeralState {}
+}
+
+@derive(std.Json)
+pub struct SpaceStatusSummary {
+    tenant_id: str
+    slug: str
+    name: str
+    role: str
+    verified: bool
+    access_epoch: i64
+    revoked: bool
+    cached_messages: i64
+    channels: Vec<ChannelRecord> = []
+}
+
+@derive(std.Json)
+pub struct SyncStatusReport {
+    ok: bool
+    server_url: str
+    account_id: str
+    hub_cursor: HubCursor
+    spaces: Vec<SpaceStatusSummary> = []
+    invites: Vec<InviteRecord> = []
+    presence: Vec<PresenceEntry> = []
+    voice_rosters: Vec<VoiceRosterEntry> = []
+    pending_sends: Vec<PendingSend> = []
+    outbound_actions: Vec<OutboundActionEntry> = []
+    project_revisions: Vec<ProjectRevision> = []
+    sockets: SocketsStatus = SocketsStatus {}
+    memory_gate: MemoryGateMetrics = MemoryGateMetrics {}
+    mem_available_mb: i64 = 0
+    psi_some_avg10: f64 = 0.0
+    queued_count: u64 = 0
+    admitted_count: u64 = 0
+    fail_open_count: u64 = 0
+    paused_count: u64 = 0
+    running_count: u64 = 0
+}
+
+pub struct HubSnapshotSync {
+    ok: bool = false
+    account_revoked: bool = false
+    cursor: HubCursor = HubCursor {}
+    revoked_tenants: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CatchupReport {
+    ok: bool
+    status: u64 = 200
+    account_revoked: bool = false
+    hub_epoch: str = ""
+    hub_seq: i64 = 0
+    verified_spaces: Vec<str> = []
+    revoked_spaces: Vec<str> = []
+    inserted_messages: i64 = 0
+    deduplicated_messages: i64 = 0
+    stale_rejected: i64 = 0
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct SendReport {
+    ok: bool
+    status: u64 = 200
+    revoked: bool = false
+    stale_rejected: bool = false
+    pending_count_during_flight: u64 = 0
+    pending_count_after: u64 = 0
+    message_id: str = ""
+    client_message_id: str = ""
+    access_epoch: i64 = 0
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct MessagesReport {
+    ok: bool
+    status: u64 = 200
+    verified: bool = false
+    revoked: bool = false
+    access_epoch: i64 = 0
+    messages: Vec<MessageRecord> = []
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct AttentionActionReport {
+    ok: bool
+    status: u64 = 200
+    removed: bool = false
+    noop: bool = false
+    reopened: bool = false
+    expired: bool = false
+    ignored: bool = false
+    stale_rejected: bool = false
+    id: str = ""
+    item: Option<AttentionRecord> = .None
+    error: str = ""
+}
+
+@derive(std.Json)
+pub struct AttentionReorderReport {
+    ok: bool
+    status: u64 = 200
+    stale_rejected: bool = false
+    updated: Vec<AttentionRecord> = []
+    error: str = ""
+}
+
+pub struct UpstreamProxyResult {
+    status: u16 = 200
+    body: str = "{}"
+}
+
+@derive(std.Json)
+pub struct MemberListReport {
+    ok: bool
+    status: u64 = 200
+    tenant_id: str = ""
+    members: Vec<MemberRecord> = []
+    error: str = ""
+}
+
+pub fn SyncEngine.open(config: SyncConfig) -> SyncEngine needs { std.sys.Fs } fails { bsqlite.Error } {
+    let store = SyncStore.open(config.db_path)?
+    SyncEngine { config: config.clone(), store }
+}
+
+priv fn auth_headers(token: str, json_body: bool) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if token.len() > 0 {
+        headers.push(("Authorization", "Bearer ${token}"))
+    }
+    if json_body {
+        headers.push(("Content-Type", "application/json"))
+    }
+    headers
+}
+
+priv fn is_space_verified(ephemeral: EphemeralState, tenant_id: str) -> bool {
+    for tid in ephemeral.verified_spaces {
+        if tid == tenant_id { return true }
+    }
+    false
+}
+
+priv fn mark_verified(mut ephemeral: EphemeralState, tenant_id: str) {
+    if !is_space_verified(ephemeral, tenant_id) {
+        ephemeral.verified_spaces.push(tenant_id.clone())
+    }
+}
+
+priv fn clear_ephemeral_for_space(mut ephemeral: EphemeralState, tenant_id: str) {
+    ephemeral.verified_spaces.retain({ tid => tid != tenant_id })
+    ephemeral.presence.retain({ entry => entry.tenant_id != tenant_id })
+    ephemeral.voice_rosters.retain({ entry => entry.tenant_id != tenant_id })
+    ephemeral.pending_sends.retain({ item => item.tenant_id != tenant_id })
+    ephemeral.outbound_actions.retain({ item => item.tenant_id != tenant_id })
+    ephemeral.project_revisions.retain({ item => item.tenant_id != tenant_id })
+}
+
+priv fn clear_all_ephemeral(mut ephemeral: EphemeralState) {
+    ephemeral.verified_spaces = []
+    ephemeral.presence = []
+    ephemeral.voice_rosters = []
+    ephemeral.pending_sends = []
+    ephemeral.outbound_actions = []
+    ephemeral.project_revisions = []
+}
+
+priv fn upsert_outbound_ephemeral(mut ephemeral: EphemeralState, entry: OutboundActionEntry) {
+    let target_id = entry.id.clone()
+    ephemeral.outbound_actions.retain({ item => item.id != target_id })
+    ephemeral.outbound_actions.push(entry.clone())
+}
+
+priv fn is_safe_path_segment(s: str) -> bool {
+    if s.len() == 0 || s == "." || s == ".." { return false }
+    if s.contains("/") || s.contains("\\") || s.contains("?") || s.contains("#") { return false }
+    if s.contains("%") || s.contains("..") { return false }
+    if std.bytes.of_str(s).any({ b => b <= 32u8 || b >= 127u8 }) { return false }
+    true
+}
+
+priv fn remove_pending_send(mut ephemeral: EphemeralState, client_message_id: str) {
+    if client_message_id.len() == 0 { return }
+    ephemeral.pending_sends.retain({ item => item.client_message_id != client_message_id })
+}
+
+/// Updates in-memory presence for a space (never written to SQLite).
+pub fn SyncEngine.set_presence(mut engine: SyncEngine, tenant_id: str, online_user_ids: Vec<str>) {
+    engine.ephemeral.presence.retain({ entry => entry.tenant_id != tenant_id })
+    engine.ephemeral.presence.push(PresenceEntry { tenant_id: tenant_id.clone(), online_user_ids: online_user_ids.clone() })
+}
+
+/// Updates in-memory voice roster for a channel (never written to SQLite).
+pub fn SyncEngine.set_voice_roster(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    channel_id: str,
+    participants: Vec<VoiceParticipant>,
+) {
+    engine.ephemeral.voice_rosters.retain({ entry => entry.tenant_id != tenant_id || entry.channel_id != channel_id })
+    engine.ephemeral.voice_rosters.push(VoiceRosterEntry {
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+        participants: participants.clone()
+    })
+}
+
+/// Atomically revokes a single space or signs out the entire account, wiping local SQLite rows
+/// and clearing all in-memory ephemeral state for that scope.
+pub fn SyncEngine.revoke(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    sign_out: bool,
+) -> RevokeResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_ms()
+    if sign_out || tenant_id.len() == 0 {
+        let res = engine.store.signout_account(engine.config.server_url, engine.config.account_id, now)?
+        clear_all_ephemeral(mut engine.ephemeral)
+        engine.ephemeral.signed_out = true
+        engine.ephemeral.sockets.hub.connected = false
+        engine.ephemeral.sockets.hub.live = false
+        engine.ephemeral.sockets.active_tenant_id = ""
+        engine.ephemeral.sockets.voice_tenant_id = ""
+        engine.ephemeral.sockets.voice_channel_id = ""
+        engine.ephemeral.sockets.social = []
+        return res
+    }
+    let res = engine.store.revoke_space(engine.config.server_url, engine.config.account_id, tenant_id, now)?
+    clear_ephemeral_for_space(mut engine.ephemeral, tenant_id)
+    res
+}
+
+/// Applies messages carrying an in-flight `response_epoch`. If the space was revoked or its
+/// monotonic `access_epoch` moved ahead, the batch is atomically rejected and cannot restore data.
+pub fn SyncEngine.apply_with_epoch(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    channel_id: str,
+    response_epoch: i64,
+    messages: [MessageRecord],
+) -> CommitResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = ChannelScope {
+        server_url: engine.config.server_url.clone()
+        account_id: engine.config.account_id.clone()
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+    }
+    engine.store.commit_messages_with_epoch(scope, response_epoch, messages)?
+}
+
+/// Reads cached messages for a channel ONLY after authoritative access verification succeeds.
+pub fn SyncEngine.read_messages(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    channel_id: str,
+) -> MessagesReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    if !is_space_verified(engine.ephemeral, tenant_id) {
+        let check = engine.verify_and_catchup(tenant_id)?
+        if !check.ok || !is_space_verified(engine.ephemeral, tenant_id) {
+            let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, tenant_id)?
+            return MessagesReport {
+                ok: false
+                status: 403
+                verified: false
+                revoked: true
+                access_epoch: acc.epoch
+                messages: []
+                error: "Access verification failed for space ${tenant_id}; cached history withheld and wiped."
+            }
+        }
+    }
+    let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, tenant_id)?
+    if acc.revoked {
+        return MessagesReport {
+            ok: false
+            status: 403
+            verified: false
+            revoked: true
+            access_epoch: acc.epoch
+            messages: []
+            error: "Space ${tenant_id} is revoked."
+        }
+    }
+    let scope = ChannelScope {
+        server_url: engine.config.server_url.clone()
+        account_id: engine.config.account_id.clone()
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+    }
+    let msgs = engine.store.list_messages(scope)?
+    MessagesReport {
+        ok: true
+        status: 200
+        verified: true
+        revoked: false
+        access_epoch: acc.epoch
+        messages: msgs
+    }
+}
+
+/// Returns current sync store & ephemeral status without surfacing unverified private message bodies.
+pub fn SyncEngine.status(
+    mut engine: SyncEngine,
+    gate_metrics: MemoryGateMetrics,
+) -> SyncStatusReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hub_cursor = engine.store.hub_cursor(engine.config.server_url, engine.config.account_id)?
+    let spaces_raw = engine.store.list_spaces(engine.config.server_url, engine.config.account_id)?
+    let invites = engine.store.list_invites(engine.config.server_url, engine.config.account_id)?
+    let access_states = engine.store.list_access_states(engine.config.server_url, engine.config.account_id)?
+    let msg_counts = engine.store.count_messages_by_space(engine.config.server_url, engine.config.account_id)?
+    let channels_by_space = engine.store.list_all_channels(engine.config.server_url, engine.config.account_id)?
+    let spaces: Vec<SpaceStatusSummary> = []
+    for sp in spaces_raw {
+        let acc = access_states.get_cloned_str(sp.id) ?? AccessState { epoch: 1, revoked: false, verified_at: 0 }
+        let verified = is_space_verified(engine.ephemeral, sp.id)
+        let cached_messages = msg_counts.get_cloned_str(sp.id) ?? 0
+        let channels = if verified {
+            channels_by_space.remove(sp.id) ?? []
+        } else {
+            []
+        }
+        spaces.push(SpaceStatusSummary {
+            tenant_id: sp.id.clone()
+            slug: sp.slug.clone()
+            name: sp.name.clone()
+            role: sp.role.clone()
+            verified
+            access_epoch: acc.epoch
+            revoked: acc.revoked
+            cached_messages
+            channels
+        })
+    }
+    let mem_available_mb = gate_metrics.mem_available_mb
+    let psi_some_avg10 = gate_metrics.psi_some_avg10
+    let queued_count = gate_metrics.queued_count
+    let admitted_count = gate_metrics.admitted_count
+    let fail_open_count = gate_metrics.fail_open_count
+    let paused_count = gate_metrics.paused_count
+    let running_count = gate_metrics.running_count
+    SyncStatusReport {
+        ok: true
+        server_url: engine.config.server_url.clone()
+        account_id: engine.config.account_id.clone()
+        hub_cursor
+        spaces
+        invites
+        presence: engine.ephemeral.presence.clone()
+        voice_rosters: engine.ephemeral.voice_rosters.clone()
+        pending_sends: engine.ephemeral.pending_sends.clone()
+        outbound_actions: engine.ephemeral.outbound_actions.clone()
+        project_revisions: engine.ephemeral.project_revisions.clone()
+        sockets: engine.ephemeral.sockets.clone()
+        memory_gate: gate_metrics.clone()
+        mem_available_mb
+        psi_some_avg10
+        queued_count
+        admitted_count
+        fail_open_count
+        paused_count
+        running_count
+    }
+}
+
+pub struct VoiceTranscribeForwardInput {
+    server_url: str
+    access_token: str
+    query: str
+    content_type: str
+    extra_headers: Vec<(str, str)>
+}
+
+/// Forwards binary or multipart voice audio to gateway `POST /api/voice/transcribe` without
+/// holding the `SyncEngine` mutex.
+pub fn transcribe_voice_upstream(
+    input: VoiceTranscribeForwardInput,
+    body: [u8],
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let url = if input.query.len() > 0 {
+        "${input.server_url}/api/voice/transcribe?${input.query}"
+    } else {
+        "${input.server_url}/api/voice/transcribe"
+    }
+    let headers: Vec<(str, str)> = []
+    if input.access_token.len() > 0 {
+        headers.push(("Authorization", "Bearer ${input.access_token}"))
+    }
+    if input.content_type.len() > 0 {
+        headers.push(("Content-Type", input.content_type.clone()))
+    } else {
+        headers.push(("Content-Type", "application/octet-stream"))
+    }
+    for (k, v) in input.extra_headers {
+        headers.push((k.clone(), v.clone()))
+    }
+    let ans = http_request_bytes("POST", url, headers, body, 25) ?? {
+        return UpstreamProxyResult {
+            status: 503
+            body: "{\"error\":\"Gateway voice transcription endpoint unreachable\"}"
+        }
+    }
+    UpstreamProxyResult {
+        status: ans.status.to_u16()
+        body: ans.body
+    }
+}
+
+/// Bumps the in-memory revision counter for `(tenant_id, project_id)` on live project updates.
+pub fn SyncEngine.bump_project_revision(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    project_id: str,
+    resource: str,
+    now: i64,
+) {
+    let pid = if project_id.len() > 0 { project_id.clone() } else { "default" }
+    let prev: i64 = 0
+    for item in engine.ephemeral.project_revisions {
+        if item.tenant_id == tenant_id && item.project_id == pid {
+            prev = item.revision
+            break
+        }
+    }
+    engine.ephemeral.project_revisions.retain({ item => item.tenant_id != tenant_id || item.project_id != pid })
+    engine.ephemeral.project_revisions.push(ProjectRevision {
+        tenant_id: tenant_id.clone()
+        project_id: pid
+        revision: prev + 1
+        last_resource: resource.clone()
+        updated_at: now
+    })
+}

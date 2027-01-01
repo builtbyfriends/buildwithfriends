@@ -1,0 +1,114 @@
+/// The person has one key and each agent has its own. The hub only keeps the hashes of the agents' keys.
+namespace ket_hub
+
+@derive(Eq)
+pub enum Caller {
+    Nobody
+    Person
+    Agent { name: str, reads_only: bool }
+}
+
+priv fn hash_of(key: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key))) }
+
+pub fn secret() -> str needs { std.sys.Random } fails { Wrong } {
+    let bytes = std.sys.Random.bytes(24) ?? fail Wrong { why: "This computer has no random numbers" }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// 30 days in milliseconds.
+pub const SESSION_TTL_MS: u64 = 2_592_000_000
+
+/// Also makes the person's key and the tables when they aren't there yet.
+pub fn open_keys(data: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Wrong } {
+    std.sys.Fs.make_dir_all(data) ?? fail Wrong { why: "Can't make $data" }
+    let _ = chmod_mode(data, "700")
+    let file = "$data/person.key"
+    if !(std.sys.Fs.exists(file) ?? false) {
+        if !write_private_file(file, std.bytes.of_str("ket_person_${secret()?}\n").view_of()) { fail Wrong { why: "Can't write $file" } }
+    } else {
+        let _ = chmod_mode(file, "600")
+    }
+    init_store(data)?
+    change_store(data, "CREATE TABLE IF NOT EXISTS agents (name TEXT PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, reads_only INTEGER NOT NULL DEFAULT 0)", [])?
+    change_store(data, "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)", [])?
+    change_store(data, "CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON sessions (expires_at)", [])?
+    let _ = chmod_mode("$data/hub.sqlite", "600")
+}
+
+pub fn create_session(data: str, now: u64, ttl_ms: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Wrong } {
+    change_store(data, "DELETE FROM sessions WHERE expires_at <= ?", [.Int(now.to_i64())])?
+    let token = "ket_sess_${secret()?}"
+    let expires_at = (now + ttl_ms).to_i64()
+    change_store(data, "INSERT INTO sessions (token_hash, expires_at) VALUES (?, ?)", [sql_text(hash_of(token)), .Int(expires_at)])?
+    token
+}
+
+pub fn is_valid_session(data: str, token: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if token.is_empty() { return false }
+    let rows = rows_in(data, "SELECT expires_at FROM sessions WHERE token_hash = ?", [sql_text(hash_of(token))]) ?? return false
+    if rows.is_empty() { return false }
+    if rows[0].vals[0] is .Int(exp) { exp > now.to_i64() } else { false }
+}
+
+pub fn revoke_session(data: str, token: str) needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if token.is_empty() { return }
+    change_store(data, "DELETE FROM sessions WHERE token_hash = ?", [sql_text(hash_of(token))])?
+}
+
+pub fn person_key(data: str) -> str needs { std.sys.Fs } { std.text.trim(std.sys.Fs.read_text("$data/person.key") ?? "") }
+
+pub fn is_person_key(data: str, key: str) -> bool needs { std.sys.Fs } {
+    let known = person_key(data)
+    !known.is_empty() && std.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(key)), std.crypto.sha256(std.bytes.of_str(known)))
+}
+
+pub fn agent_with(data: str, key: str) -> Caller needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if key.is_empty() { return .Nobody }
+    let rows = rows_in(data, "SELECT name, revoked, reads_only FROM agents WHERE key_hash = ? AND revoked = 0", [sql_text(hash_of(key))])?
+    if rows.is_empty() { return .Nobody }
+    .Agent { name: text_in(rows[0], 0), reads_only: flag_in(rows[0], 2) }
+}
+
+pub fn agents_in(data: str) -> Vec<ket_hub.wire.Agent> needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let rows = rows_in(data, "SELECT name, revoked, reads_only FROM agents ORDER BY name", [])?
+    [ket_hub.wire.Agent { name: text_in(row, 0), revoked: flag_in(row, 1), reads_only: flag_in(row, 2) } for row in rows]
+}
+
+priv fn is_agent_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && (i == 0 || b != '-') { return false }
+    }
+    true
+}
+
+/// Gives back the key, which can't be shown again. An older key with this name stops working.
+pub fn add_agent(config: Config, name: str, reads_only: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Wrong } {
+    if !is_agent_name(name) { fail Wrong { why: "A name has up to 40 lowercase letters, numbers, and dashes" } }
+    if name == std.text.lower(config.person) { fail Wrong { why: "That is the person's name" } }
+    let key = "ket_agent_${secret()?}"
+    change_store(
+        config.data,
+        "INSERT INTO agents (name, key_hash, reads_only) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET key_hash = excluded.key_hash, reads_only = excluded.reads_only, revoked = 0",
+        [sql_text(name), sql_text(hash_of(key)), .Int(if reads_only { 1 } else { 0 })],
+    )?
+    key
+}
+
+/// Atomically creates an agent key only when no active (non-revoked) key exists for `name`.
+pub fn add_agent_if_absent(config: Config, name: str, reads_only: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Wrong } {
+    if !is_agent_name(name) { fail Wrong { why: "A name has up to 40 lowercase letters, numbers, and dashes" } }
+    if name == std.text.lower(config.person) { fail Wrong { why: "That is the person's name" } }
+    let key = "ket_agent_${secret()?}"
+    let changed = change_store_count(
+        config.data,
+        "INSERT INTO agents (name, key_hash, reads_only) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET key_hash = excluded.key_hash, reads_only = excluded.reads_only, revoked = 0 WHERE agents.revoked = 1",
+        [sql_text(name), sql_text(hash_of(key)), .Int(if reads_only { 1 } else { 0 })],
+    )?
+    if changed == 0 { .None } else { .Some(key) }
+}
+
+pub fn revoke_agent(data: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    change_store(data, "UPDATE agents SET revoked = 1 WHERE name = ?", [sql_text(name)])?
+}

@@ -1,0 +1,112 @@
+/// The daemon's WebSocket connections: TLS that checks the server's certificate and name, or plain TCP to this computer.
+namespace daemon
+
+priv const SECOND: u64 = 1_000_000_000
+/// How long `poll_messages` waits for something to come.
+priv const PATIENCE: u64 = 1_000_000
+/// How long a close waits for the server's own. The next sync waits for it.
+priv const GOODBYE_MS: u64 = 300
+
+pub struct WsPollResult {
+    messages: Vec<str> = []
+    pong_received: bool = false
+    closed: bool = false
+    close_code: u16 = 0
+    error: str = ""
+}
+
+pub linear struct WsClient { priv conn: http.WsConn }
+
+priv layer OwnRoots(authorities: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(authorities)
+        .Pem { bytes }
+    }
+}
+
+/// `wss://app.bwf.chat/u/ws` from `https://app.bwf.chat` and `/u/ws`, and whether it is on this computer.
+priv fn socket_url(base_url: str, path: str) -> Option<(str, bool)> {
+    let parts = std.text.split_once(base_url, "://") ?? return .None
+    let secure = match parts.before {
+        "https" | "wss" => true
+        "http" | "ws" => false
+        _ => return .None
+    }
+    let host = parts.after.split("/")[0].clone()
+    if host.len() == 0 { return .None }
+    let name = if host.starts_with("[") { "${host.split("]")[0]}]" } else { host.split(":")[0].clone() }
+    let here = name == "localhost" || name == "127.0.0.1" || name == "[::1]"
+    .Some(("${if secure { "wss" } else { "ws" }}://${host}${path}", here))
+}
+
+pub struct WsConnectOptions {
+    pub base_url: str
+    pub path: str
+    pub access_token: str = ""
+    pub authorities: str = ""
+}
+
+/// `authorities` are the certificates to trust, as PEM, in place of the system's. Empty for the system's.
+pub fn WsClient.connect(options: WsConnectOptions) -> std.Result<WsClient, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls
+} {
+    let (url, here) = socket_url(options.base_url, options.path) ?? return .Err("Invalid WebSocket URL")
+    let dial = http.WsDialConfig {
+        allow_insecure: here
+        allow_private_ips: here
+        connect_timeout_ms: 5000
+        client: http.WsClientConfig { max_frame_bytes: 4_194_304 }
+    }
+    let bearer = "Bearer ${options.access_token}"
+    let headers: Vec<(str, str)> = if options.access_token.len() > 0 { [("Authorization", bearer)] } else { [] }
+    try {
+        let conn = if options.authorities.len() > 0 {
+            provide { OwnRoots(options.authorities) } { http.WsConn.connect(url, headers[..], .None, dial)? }
+        } else {
+            http.WsConn.connect(url, headers[..], .None, dial)?
+        }
+        .Ok(WsClient { conn: move conn })
+    } catch {
+        err => .Err("${err}")
+    }
+}
+
+pub fn WsClient.send_text(mut ws: WsClient, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    (try ws.conn.send_text(text, std.sys.Clock.now() + 5 * SECOND)) is .Ok(_)
+}
+
+/// Takes what has come, and returns at once when nothing has.
+pub fn WsClient.poll_messages(mut ws: WsClient) -> WsPollResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let out = WsPollResult {}
+    for _ in 0..256 {
+        let event = try { ws.conn.next_event(std.sys.Clock.now() + PATIENCE)? } catch {
+            http.WsConnError.Transport(.Timeout { .. }) => return out
+            err => {
+                out.closed = true
+                out.error = "${err}"
+                return out
+            }
+        }
+        match move event {
+            .Some(.Message(.Text(text))) => out.messages.push(text)
+            .Some(.Pong(_)) => { out.pong_received = true }
+            .Some(.Closed(how)) => {
+                out.closed = true
+                if how is .Clean(.Status { code, .. }) { out.close_code = code }
+                return out
+            }
+            .None => {
+                out.closed = true
+                return out
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn WsClient.close(move ws: WsClient, code: u16 = 1000u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let WsClient { conn } = move ws
+    (move conn).close(.Status { code, reason: "" }, GOODBYE_MS)
+}

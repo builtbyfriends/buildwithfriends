@@ -1,0 +1,351 @@
+/// Two docks for tools: below the app and at its right. Both can be open, and a tab goes from one to the other.
+namespace seven
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum DockSide { Bottom, Right }
+
+pub const DOCK_SIDES: [DockSide; 2] = [.Bottom, .Right]
+
+pub fn DockSide.other(side: DockSide) -> DockSide { match side { .Bottom => .Right, .Right => .Bottom } }
+
+priv fn DockSide.key(side: DockSide) -> str { match side { .Bottom => "bottom", .Right => "right" } }
+
+priv fn DockSide.axis(side: DockSide) -> EdgeAxis { match side { .Bottom => .Horizontal, .Right => .Vertical } }
+
+@derive(std.Json, Eq, Show)
+pub struct DockTab { key: str, side: DockSide }
+
+/// What an app writes down, so that its docks are as they were the next time. They start closed.
+@derive(std.Json, Eq, Show)
+pub struct DocksKept {
+    tabs: Vec<DockTab> = []
+    /// The tab that shows in each.
+    bottom: str = ""
+    right: str = ""
+    high: Option<f32> = .None
+    wide: Option<f32> = .None
+}
+
+priv struct Dock { open: bool = false, shown: str = "", edge: EdgeState }
+
+pub struct Docks {
+    /// In the order they have in their dock.
+    tabs: Vec<DockTab> = []
+    priv bottom: Dock = Dock { edge: EdgeState { min: 200.0, max: 900.0, default: 344.0, invert: true } }
+    priv right: Dock = Dock { edge: EdgeState { min: 340.0, max: 900.0, default: 444.0, invert: true } }
+    hand: Hand = .Empty
+}
+
+/// What a person does with the docks. Give it to `Docks.take`.
+pub enum DocksAct {
+    /// Shows a tab where it is, and opens its dock. With an `id`, the keyboard goes there.
+    Pick { key: str, id: Option<ui.Id> = .None }
+    Move { key: str, side: DockSide }
+    Hide(DockSide)
+    Edge { side: DockSide, act: EdgeAct }
+    /// Where the pointer is in the window with a tab.
+    Carry { key: str, x: f32, y: f32 }
+    Let(Option<DockSide>)
+    Undo
+}
+
+/// The docks as they were written down, with all of `keys`. A new tab starts at the bottom.
+pub fn Docks.restore(kept: DocksKept, keys: [str]) -> Docks {
+    let d = Docks {}
+    for tab in kept.tabs { if keys.any({ x => x == tab.key }) && d.side_of(tab.key) is .None { d.tabs.push(tab.clone()) } }
+    for key in keys { if d.side_of(key) is .None { d.tabs.push(DockTab { key: key.clone(), side: .Bottom }) } }
+    d.bottom.shown = kept.bottom.clone()
+    d.right.shown = kept.right.clone()
+    d.bottom.edge.size = kept.high
+    d.right.edge.size = kept.wide
+    d.settle()
+    d
+}
+
+pub fn Docks.kept(d: Docks) -> DocksKept { DocksKept { tabs: d.tabs.clone(), bottom: d.bottom.shown.clone(), right: d.right.shown.clone(), high: d.bottom.edge.size, wide: d.right.edge.size } }
+
+priv fn Docks.at(d: Docks, side: DockSide) -> Dock { match side { .Bottom => d.bottom.clone(), .Right => d.right.clone() } }
+
+priv fn Docks.put(mut d: Docks, side: DockSide, open: bool, key: str) {
+    match side {
+        .Bottom => {
+            d.bottom.open = open
+            d.bottom.shown = key.clone()
+        }
+        .Right => {
+            d.right.open = open
+            d.right.shown = key.clone()
+        }
+    }
+}
+
+/// The tabs in the head of a dock. Those of a closed dock at the right stay in reach in the one at the bottom.
+priv fn Docks.listed(d: Docks, side: DockSide) -> Vec<str> { [tab.key.clone() for tab in d.tabs if tab.side == side || side is .Bottom && !d.right.open] }
+
+pub fn Docks.keys(d: Docks, side: DockSide) -> Vec<str> { [tab.key.clone() for tab in d.tabs if tab.side == side] }
+
+pub fn Docks.side_of(d: Docks, key: str) -> Option<DockSide> {
+    let at = d.tabs.find_index({ x => x.key == key })?
+    .Some(d.tabs[at].side)
+}
+
+pub fn Docks.is_open(d: Docks, side: DockSide) -> bool { d.at(side).open }
+
+pub fn Docks.shown(d: Docks, side: DockSide) -> str { d.at(side).shown }
+
+/// A person can see this tab.
+pub fn Docks.shows(d: Docks, key: str) -> bool { if d.side_of(key) is .Some(side) { d.is_open(side) && d.shown(side) == key } else { false } }
+
+/// Each dock shows one of its own tabs, and one without tabs is closed.
+priv fn Docks.settle(mut d: Docks) {
+    for side in DOCK_SIDES {
+        let keys = d.keys(side)
+        let dock = d.at(side)
+        if !keys.any({ x => x == dock.shown }) { d.put(side, dock.open && keys.len() > 0, if keys.len() > 0 { keys[0].clone() } else { "" }) }
+    }
+}
+
+pub fn Docks.show(mut d: Docks, key: str) { if d.side_of(key) is .Some(side) { d.put(side, true, key) } }
+
+pub fn Docks.hide(mut d: Docks, side: DockSide) {
+    let key = d.shown(side)
+    d.put(side, false, key)
+}
+
+/// Does what a person did. With an id, the keyboard goes there: give it to `ui.Cmds.focus`.
+pub fn Docks.take(mut d: Docks, move act: DocksAct) -> Option<ui.Id> {
+    match move act {
+        .Pick { key, id } => {
+            d.hand = .Empty
+            d.show(key)
+            return id
+        }
+        .Move { key, side } => d.move_to(key, side)
+        .Hide(side) => d.hide(side)
+        .Edge { side, act: edge_act } => match side { .Bottom => d.bottom.edge.take(edge_act), .Right => d.right.edge.take(edge_act) }
+        .Carry { key, x, y } => if !(d.hand is .Dropped) { d.hand = .Tab { key, x, y } }
+        .Let(to) => {
+            if d.hand is .Tab { key, .. } && to is .Some(side) {
+                let moved = key.clone()
+                d.move_to(moved, side)
+            }
+            d.hand = .Empty
+        }
+        .Undo => d.hand = .Dropped
+    }
+    .None
+}
+
+priv fn Docks.move_to(mut d: Docks, key: str, side: DockSide) {
+    let Some(at) = d.tabs.find_index({ x => x.key == key }) else { return }
+    d.tabs[at].side = side
+    d.settle()
+    d.show(key)
+}
+
+/// The most that a dock takes of a window of this size.
+priv fn most_of(side: DockSide, window: ui.Size) -> f32 { match side { .Bottom => std.f32.max(window.h * 0.75, 180.0), .Right => std.f32.max(window.w * 0.65, 300.0) } }
+
+priv fn Docks.size(d: Docks, side: DockSide, window: ui.Size) -> f32 { d.at(side).edge.current(most_of(side, window)) }
+
+/// What the docks take from the app: at the right, and at the bottom.
+pub fn Docks.room(d: Docks, window: ui.Size) -> (f32, f32) { (if d.right.open { d.size(.Right, window) } else { 0.0 }, if d.bottom.open { d.size(.Bottom, window) } else { 0.0 }) }
+
+/// Where a dock is, or would be. `foot` is what lies below both. The one at the bottom ends where the one at the right begins.
+priv fn Docks.place(d: Docks, side: DockSide, window: ui.Size, foot: f32) -> ui.Rect {
+    let size = d.size(side, window)
+    match side {
+        .Bottom => {
+            let (right, _) = d.room(window)
+            ui.Rect { x: PAGE_GAP, y: window.h - foot - size + PAGE_GAP, w: window.w - right - 2.0 * PAGE_GAP, h: size - PAGE_GAP }
+        }
+        .Right => ui.Rect { x: window.w - size, y: PAGE_GAP, w: size - PAGE_GAP, h: window.h - foot - PAGE_GAP }
+    }
+}
+
+/// How close to the right edge of the window a tab goes there, also from a dock at the bottom.
+priv const RIM: f32 = 96.0
+
+/// The dock that a tab goes to from here, when it isn't there already.
+priv fn Docks.landing(d: Docks, key: str, window: ui.Size, foot: f32, x: f32, y: f32) -> Option<DockSide> {
+    let side: DockSide = if x >= window.w - RIM || d.right.open && inside(d.place(.Right, window, foot), x, y) {
+        .Right
+    } else if d.bottom.open && inside(d.place(.Bottom, window, foot), x, y) {
+        .Bottom
+    } else if x >= window.w * 0.7 {
+        .Right
+    } else if y >= window.h * 0.6 { .Bottom } else { return .None }
+    if d.side_of(key) == .Some(side) { .None } else { .Some(side) }
+}
+
+/// The tab that the pointer carries, and where it is.
+priv fn Docks.carried(d: Docks) -> Option<(str, f32, f32)> { if d.hand is .Tab { key, x, y } { .Some((key.clone(), x, y)) } else { .None } }
+
+/// The id of what a tab holds. `root` is the id of the docks.
+pub fn Docks.body(d: Docks, root: ui.Id, key: str) -> ui.Id { dock_frame(root, d.side_of(key) ?? .Bottom).child("panel").child("body").child(key) }
+
+priv fn dock_frame(root: ui.Id, side: DockSide) -> ui.Id { root.child(side.key()).child("frame") }
+
+/// The pointer that belongs over an edge of a dock.
+pub fn Docks.cursor<Msg>(d: Docks, scene: ui.Scene<Msg>, root: ui.Id) -> Option<ui.PointerCursor> {
+    for side in DOCK_SIDES {
+        if d.is_open(side) && d.at(side).edge.cursor(scene, dock_frame(root, side).child("edge"), side.axis()) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv const DOCK_HEAD: f32 = 40.0
+
+/// Draws the docks that are open over the window. `foot` is the height of what lies below them. `face` says how a tab looks,
+/// `rest` draws what comes after the tabs of the dock at the bottom, and `body` what a tab holds. Both are told their size.
+pub fn docks<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, d: Docks, foot: f32, face: |str| -> Tab, send: |move DocksAct| -> Msg, lead_w: f32, lead: |mut ui.View<Msg>| -> (), rest: |mut ui.View<Msg>, f32| -> (), body: |mut ui.View<Msg>, str, f32, f32| -> ()) {
+    if !d.bottom.open && !d.right.open { return }
+    let window = v.vp()
+    let on = look.page
+    let carried: Option<Tab> = if d.carried() is .Some((moved, _, _)) { .Some(Tab { label: face(moved).label }) } else { .None }
+    v.stack(key, ui.Box.fill()) { v =>
+        if d.hand is .Tab { .. } { v.key(.Escape, ui.Mods {}, send(.Undo)) }
+        for side in DOCK_SIDES {
+            if !d.is_open(side) { continue }
+            let at = d.place(side, window, foot)
+            v.col(side.key(), ui.Box { h: .Fill, pad: insets(at.x, at.y, 0.0, 0.0) }) { v =>
+                v.stack("frame", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { v =>
+                    v.col("panel", ui.Box { style: v.style(ui.Style { bg: .Some(on.fill), radius: look.round(PAGE_RADIUS), border_w: HAIRLINE, border: .Some(on.strong_line), clip_children: true, blocks_input: true }), w: .Fixed(at.w), h: .Fixed(at.h) }) { v =>
+                        dock_head(mut v, look, d, side, foot, at.w, { key => face(key) }, { move act => send(move act) }, lead_w, { v => lead(mut v) }) { v, room => rest(mut v, room) }
+                        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(on.line) }) })
+                        let shown = d.shown(side)
+                        v.stack("body", ui.Box { h: .Fill }) { v => v.stack(shown, ui.Box.fill()) { v => body(mut v, shown, at.w, at.h - DOCK_HEAD - 1.0) } }
+                    }
+                    let label = match side { .Bottom => "Resize the tools at the bottom", .Right => "Resize the tools at the right" } // i18n-scan: ok
+                    resize_edge(mut v, look, "edge", label, side.axis(), d.at(side).edge, most_of(side, window), { move act => send(.Edge { side, act: move act }) }, false)
+                }
+            }
+        }
+        if d.carried() is .Some((moved, x, y)) && carried is .Some(tab) { tab_in_hand(mut v, look, d, window, foot, moved, tab, x, y) }
+    }
+}
+
+/// The room around the name of a tab. The dock at the right is narrow, so there it is less, and its tabs have only their names.
+priv fn tab_pad(side: DockSide) -> f32 { match side { .Bottom => 10.0, .Right => 7.0 } }
+
+priv const HEAD_START: f32 = 6.0
+/// Two buttons, and the room around them.
+priv const HEAD_END: f32 = 28.0 + GAP + 28.0 + 8.0
+
+/// How the tabs of a row look and how wide each is. Without room for the facts there are only names, and then the longest get shorter.
+priv fn dock_faces<Msg>(mut v: ui.View<Msg>, move faces: Vec<Tab>, pad: f32, room: f32) -> (Vec<Tab>, Vec<f32>) {
+    let wide = [dock_width(mut v, x, pad) for x in faces]
+    if tab_width(wide) > room {
+        for i in 0..faces.len() {
+            faces[i].fact = ""
+            faces[i].fact_room = 0.0
+        }
+        wide = [dock_width(mut v, x, pad) for x in faces]
+        let most = tab_most(wide, room)
+        for i in 0..wide.len() { wide[i] = std.f32.min(wide[i], most) }
+    }
+    (move faces, move wide)
+}
+
+priv fn dock_width<Msg>(mut v: ui.View<Msg>, face: Tab, pad: f32) -> f32 {
+    let fact = if face.fact.len() > 0 { v.measure_text(face.fact, Type.Figures.font()) + if face.sign is .Some(_) { 12.0 } else { 0.0 } } else { 0.0 }
+    let fact = std.f32.max(fact, face.fact_room)
+    std.f32.ceil(v.measure_text(face.label, Type.BodyStrong.font()) + if fact > 0.0 { 8.0 + fact } else { 0.0 } + 2.0 * pad) + 1.0
+}
+
+priv fn dock_words<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, face: Tab, pad: f32, strong: bool) {
+    v.row("in", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(pad, 0.0) }) { v =>
+        let ink = if strong { on.ink } else { on.second }
+        // Only a row without room for the facts has names that are cut.
+        if face.fact.len() == 0 { cut_words(mut v, "label", face.label, .BodyStrong, ink) } else { words(mut v, "label", face.label, .BodyStrong, ink) }
+        if face.fact.len() > 0 { v.row("fact", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { v =>
+            if face.sign is .Some(hue) { dot(mut v, look, on, "dot", hue) }
+            words(mut v, "text", face.fact, .Figures, if face.loud is .Some(hue) { look.tone(hue).text } else { on.second })
+        } }
+    }
+}
+
+priv fn dock_head<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, d: Docks, side: DockSide, foot: f32, wide: f32, face: |str| -> Tab, send: |move DocksAct| -> Msg, lead_w: f32, lead: |mut ui.View<Msg>| -> (), rest: |mut ui.View<Msg>, f32| -> ()) {
+    let on = look.page
+    let keys = d.listed(side)
+    let shown = d.shown(side)
+    let faces = [face(key) for key in keys]
+    if side is .Right { for i in 0..faces.len() {
+        faces[i].fact = ""
+        faces[i].fact_room = 0.0
+    } }
+    let lead_take = if lead_w > 0.0 { lead_w + GAP } else { 0.0 }
+    let room = wide - HEAD_START - HEAD_END - GAP - lead_take
+    let (faces, widths) = dock_faces(mut v, move faces, tab_pad(side), room)
+    v.row("head", bar(DOCK_HEAD, GAP, sides(HEAD_START, 8.0))) { v =>
+        if lead_w > 0.0 { lead(mut v) }
+        for i in 0..keys.len() { dock_tab(mut v, look, d, side, keys[i], faces[i], widths[i], foot, { move act => send(move act) }) }
+        v.row("rest", ui.Box { h: .Fill, align: .Center }) { v => if side is .Bottom { rest(mut v, room - tab_width(widths) - GAP) } }
+        let (label, icon): (str, Icon) = match side { .Bottom => ("Move this tab to the right", .Panel), .Right => ("Move this tab to the bottom", .DockBottom) } // i18n-scan: ok
+        icon_button(mut v, look, on, "move", label, icon, .Some(send(.Move { key: shown, side: side.other() })), .Ghost, .Small)
+        icon_button(mut v, look, on, "hide", "Hide the tools", .Close, .Some(send(.Hide(side))), .Ghost, .Small) // i18n-scan: ok
+    }
+}
+
+/// The head of the dock at the bottom while that is closed: the same row at the same place, straight on the ground of the window.
+/// It is as wide as the window. `pick` is what a press on a tab does.
+pub fn dock_bar<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, on: Ground, d: Docks, high: f32, face: |str| -> Tab, pick: |str| -> Msg, lead_w: f32, lead: |mut ui.View<Msg>| -> (), rest: |mut ui.View<Msg>, f32| -> ()) {
+    let keys = [tab.key.clone() for tab in d.tabs]
+    let start = PAGE_GAP + HEAD_START
+    let lead_take = if lead_w > 0.0 { lead_w + GAP } else { 0.0 }
+    let room = v.vp().w - start - PAGE_GAP - 8.0 - lead_take
+    let (faces, widths) = dock_faces(mut v, [face(key) for key in keys], tab_pad(.Bottom), room)
+    v.row("bar", bar(high, GAP, sides(start, PAGE_GAP + 8.0))) { v =>
+        if lead_w > 0.0 { lead(mut v) }
+        for i in 0..keys.len() {
+            let lit = d.shows(keys[i])
+            let shape = Press { fill: if lit { on.pressed } else { ui.Color.clear() }, hover: if lit { on.pressed } else { on.hover }, pressed: on.pressed, radius: 6.0, ring: ui.Color.clear() }
+            v.stack(tab_key(keys[i]), ui.Box { w: .Fixed(widths[i]), h: .Fixed(high - 6.0) }) { v =>
+                press_flat(mut v, look, told(faces[i]), shape, .Some(pick(keys[i])))
+                v.describe(if lit { ui.SELECTED } else { 0u8 }, "")
+                dock_words(mut v, look, on, faces[i], tab_pad(.Bottom), true)
+                ring(mut v, look, v.scope_id().child("press"), on.ink, 6.0, 0.0)
+            }
+        }
+        v.row("rest", ui.Box { h: .Fill, align: .Center }) { v => rest(mut v, room - tab_width(widths) - GAP) }
+    }
+}
+
+/// What a screen reader says for a tab.
+priv fn told(face: Tab) -> str { if face.fact.len() > 0 { "${face.label}, ${face.fact}" } else { face.label.clone() } }
+
+priv fn dock_tab<Msg>(mut v: ui.View<Msg>, look: Look, d: Docks, side: DockSide, key: str, face: Tab, wide: f32, foot: f32, send: |move DocksAct| -> Msg) {
+    let mine = d.keys(side)
+    let now = d.shows(key)
+    let away = if d.hand is .Tab { key: moved, .. } { moved == key } else { false }
+    let window = v.vp()
+    let head = v.scope_id()
+    v.stack(tab_key(key), ui.Box { w: .Fixed(wide), h: .Fixed(TAB), style: v.style(ui.Style { opacity: if away { 0.4 } else { 1.0 } }) }) { v =>
+        let id = v.scope_id().child("press")
+        press_flat(mut v, look, told(face), tab_shape(look, now), .Some(send(.Pick { key: key.clone() })))
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(send(.Pick { key: key.clone() }))
+                .Move => if away || std.f32.abs(ev.dx) >= SLACK || std.f32.abs(ev.dy) >= SLACK { .Some(send(.Carry { key: key.clone(), x: ev.x, y: ev.y })) } else { .None }
+                .End => .Some(send(.Let(if away { d.landing(key, window, foot, ev.x, ev.y) } else { .None })))
+                .Cancel => .Some(send(.Undo))
+            }
+        }
+        v.describe(if now { ui.SELECTED } else { 0u8 }, "")
+        // The arrows stay in this dock: a tab of the other one would take the keyboard away with it.
+        if mine.find_index({ x => x == key }) is .Some(i) {
+            let n = mine.len()
+            for (arrow, to) in [(ui.KeyIn.Left, (i + n - 1) % n), (.Right, (i + 1) % n), (.Home, 0), (.End, n - 1)] {
+                v.on_key(arrow, ui.Mods {}, send(.Pick { key: mine[to].clone(), id: .Some(head.child(tab_key(mine[to])).child("press")) }))
+            }
+        }
+        dock_words(mut v, look, look.page, face, tab_pad(side), now || v.is_hovered(id) || side is .Bottom)
+        ring(mut v, look, id, look.page.ink, CONTROL_RADIUS, RING_OUT)
+    }
+}
+
+/// The tab that the pointer carries, over the dock that it goes to.
+priv fn tab_in_hand<Msg>(mut v: ui.View<Msg>, look: Look, d: Docks, window: ui.Size, foot: f32, key: str, face: Tab, x: f32, y: f32) {
+    if d.landing(key, window, foot, x, y) is .Some(side) { landing_mark(mut v, look, d.place(side, window, foot), false) }
+    tab_away(mut v, look, face, false, natural_width(mut v, face, false, 10.0), x + CARRIED, y + CARRIED)
+}

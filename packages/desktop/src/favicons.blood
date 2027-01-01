@@ -1,0 +1,294 @@
+/// 3-tier ultra-fast favicon & URL metadata cache:
+/// - Tier 0 (0ms): bundled company/domain logos (`assets/logos/*.png`) + local disk cache.
+/// - Tier 1 (speculative on paste / view): authenticated Edge Gateway `/api/unfurl` + `/api/favicon`.
+/// - Tier 2 (fallback): Google S2 raster favicon fallback with dark-mode luminance check.
+namespace desktop
+
+pub struct LoadedFavicon {
+    host: str
+    image: ui.ImageId
+    dark_ink: bool = false
+    local_path: str = ""
+}
+
+pub struct UnfurledUrl {
+    url: str
+    host: str
+    title: str
+}
+
+pub struct FaviconAsk {
+    url: str
+    host: str
+    gateway: str = ""
+    token: str = ""
+    skip_icon: bool = false
+}
+
+pub struct FaviconResult {
+    url: str
+    host: str
+    local_path: str = ""
+    title: str = ""
+    ok: bool = false
+}
+
+pub struct FaviconCache {
+    icons: Vec<LoadedFavicon> = []
+    titles: Vec<UnfurledUrl> = []
+    pending_hosts: Vec<str> = []
+    pending_urls: Vec<str> = []
+    failed_hosts: Vec<str> = []
+    asks: Vec<FaviconAsk> = []
+}
+
+pub fn FaviconCache.icon_of(c: FaviconCache, host: str) -> Option<LoadedFavicon> {
+    let low = std.text.lower(host)
+    for item in c.icons { if item.host == low { return .Some(item.clone()) } }
+    .None
+}
+
+pub fn FaviconCache.title_of(c: FaviconCache, url: str) -> Option<str> {
+    for item in c.titles { if item.url == url && item.title.len() > 0 { return .Some(item.title.clone()) } }
+    .None
+}
+
+/// Extracts the normalized lowercase host (without `www.`) from an `http://` or `https://` URL.
+pub fn url_host(url: str) -> str {
+    let rest = if url.starts_with("https://") { url[8..] } else if url.starts_with("http://") { url[7..] } else { return "" }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' || c == ':' {
+            end = i
+            break
+        }
+    }
+    let host = std.text.lower(rest[..end].clone())
+    if host.starts_with("www.") && host.len() > 4 { host[4..].clone() } else { host }
+}
+
+/// Short readable label for a URL when its `<title>` hasn't arrived yet (e.g. `github.com/builtbyfriends/buildwithfriends`).
+pub fn url_short_label(url: str) -> str {
+    let host = url_host(url)
+    if host.len() == 0 { return url.clone() }
+    let rest = if url.starts_with("https://") { url[8..] } else if url.starts_with("http://") { url[7..] } else { return host }
+    let slash = try std.text.find(rest, "/")
+    let path = match slash {
+        .Ok(i) => rest[i..].clone()
+        .Err(_) => ""
+    }
+    if path.len() <= 1 { return host }
+    let clean = trim_url_tail(path)
+    let combined = "${host}${clean}"
+    if combined.len() <= 38 { combined } else { "${combined[..combined.floor_char_boundary(35)]}…" }
+}
+
+priv fn trim_url_tail(path: str) -> str {
+    let end = path.len()
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '?' || c == '#' {
+            end = i
+            break
+        }
+    }
+    let out = path[..end]
+    if out.len() > 1 && out.byte(out.len() - 1) == '/' { out[..out.len() - 1].clone() } else { out.clone() }
+}
+
+/// Scans `text` for `http://` and `https://` URLs, stripping trailing punctuation.
+pub fn extract_urls(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) != 'h' {
+            i += 1
+            continue
+        }
+        let is_https = text[i..].starts_with("https://")
+        let is_http = !is_https && text[i..].starts_with("http://")
+        if !is_https && !is_http {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < text.len() {
+            let c = text.byte(end)
+            if c <= 32 || c == '"' || c == '\'' || c == '<' || c == '>' || c == ')' || c == ']' { break }
+            end += 1
+        }
+        while end > i {
+            let last = text.byte(end - 1)
+            if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' { end -= 1 } else { break }
+        }
+        let safe_end = text.floor_char_boundary(end)
+        if safe_end > i + 10 {
+            let found = text[i..safe_end].clone()
+            if !has(out, found) { out.push(move found) }
+        }
+        i = if safe_end > i { safe_end } else { i + 1 }
+    }
+    out
+}
+
+/// Tier 0 (0ms): maps common dev & web domains directly to already-uploaded `assets/logos/*.png`.
+pub fn App.domain_logo(s: App, host: str) -> Option<seven.Logo> {
+    let h = std.text.lower(host)
+    let id = if h == "github.com" || h.ends_with(".github.com") || h == "gist.github.com" { "github" }
+        else if h == "linear.app" || h.ends_with(".linear.app") { "linear" }
+        else if h == "vercel.com" || h.ends_with(".vercel.com") || h.ends_with(".vercel.app") { "vercel" }
+        else if h == "cloudflare.com" || h.ends_with(".cloudflare.com") || h == "workers.dev" || h.ends_with(".workers.dev") { "cloudflare" }
+        else if h == "anthropic.com" || h.ends_with(".anthropic.com") || h == "claude.ai" { "anthropic" }
+        else if h == "openai.com" || h.ends_with(".openai.com") || h == "chatgpt.com" { "openai" }
+        else if h == "google.com" || h.ends_with(".google.com") || h == "ai.google.dev" { "google" }
+        else if h == "x.com" || h == "twitter.com" || h == "x.ai" { "xai" }
+        else if h == "deepseek.com" || h.ends_with(".deepseek.com") { "deepseek" }
+        else if h == "meta.com" || h.ends_with(".meta.com") { "meta" }
+        else if h == "mistral.ai" || h.ends_with(".mistral.ai") { "mistral" }
+        else if h == "nvidia.com" || h.ends_with(".nvidia.com") { "nvidia" }
+        else if h == "amazon.com" || h.ends_with(".amazonaws.com") || h == "aws.amazon.com" { "amazon" }
+        else if h == "microsoft.com" || h.ends_with(".microsoft.com") || h == "azure.com" { "microsoft" }
+        else if h == "huggingface.co" || h.ends_with(".huggingface.co") { "huggingface" }
+        else if h == "perplexity.ai" || h.ends_with(".perplexity.ai") { "perplexity" }
+        else if h == "openrouter.ai" { "openrouter" }
+        else if h == "opencode.ai" { "opencode" }
+        else if h == "groq.com" { "groq" }
+        else if h == "together.ai" { "together" }
+        else if h == "fireworks.ai" { "fireworks" }
+        else if h == "cohere.com" { "cohere" }
+        else { "" }
+    if id.len() == 0 { return .None }
+    s.look.logo(id)
+}
+
+/// Queues a speculative favicon + page-title fetch for `url` if not already cached or in flight.
+pub fn App.request_favicon(mut s: App, url: str) {
+    let host = url_host(url)
+    if !has_valid_tld(host) { return }
+    let has_title = s.favicons.title_of(url) is .Some(_)
+    let has_icon = s.domain_logo(host) is .Some(_) || s.favicons.icon_of(host) is .Some(_) || has(s.favicons.failed_hosts, host)
+    if has_title && has_icon { return }
+    if has(s.favicons.pending_urls, url) { return }
+    s.favicons.pending_urls.push(url.clone())
+    if !has_icon && !has(s.favicons.pending_hosts, host) { s.favicons.pending_hosts.push(host.clone()) }
+    s.favicons.asks.push(FaviconAsk { url: url.clone(), host, gateway: s.gateway_url.clone(), token: s.tokens().access_token, skip_icon: has_icon })
+}
+
+priv fn has_valid_tld(host: str) -> bool {
+    if host.len() < 4 { return false }
+    let last_dot = 0u64
+    let found = false
+    for i in 0..host.len() {
+        if host.byte(i) == '.' {
+            last_dot = i
+            found = true
+        }
+    }
+    found && last_dot > 0 && host.len() - last_dot - 1 >= 2
+}
+
+pub fn favicon_cache_dir(home: str) -> str {
+    if home.len() > 0 { "${home}/.cache/buildwithfriends/favicons" } else { "/tmp/bwf-favicons" }
+}
+
+priv fn safe_host_key(host: str) -> str {
+    let out = std.text.replace(std.text.lower(host), "/", "_")
+    out = std.text.replace(out, ":", "_")
+    out = std.text.replace(out, "..", "_")
+    if out.len() == 0 { "site" } else { out }
+}
+
+/// Decodes a downloaded favicon file, computes whether its non-transparent pixels are dark-ink
+/// (so dark mode can place a subtle light plate behind pure-black favicons), and uploads it to GPU.
+pub fn decode_favicon_to_window(path: str, mut window: ui.Window) -> Option<(ui.ImageId, bool)> needs { std.sys.Fs, ui.WindowHost } {
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    let decoded = image.decode(bytes.view_of(), image.Caps {}) ?? return .None
+    let w = decoded.w.to_u64()
+    let h = decoded.h.to_u64()
+    if w == 0 || h == 0 { return .None }
+    let dark_ink = is_dark_rgba(decoded.pixels.view_of())
+    let id = window.upload_image(decoded.pixels.view_of(), w, h)
+    .Some((id, dark_ink))
+}
+
+/// Computes average perceived luminance over opaque pixels (RGBA8); returns true when < 24% brightness.
+priv fn is_dark_rgba(pixels: [u8]) -> bool {
+    let count = 0u64
+    let sum: f64 = 0.0
+    let i = 0u64
+    while i + 3 < pixels.len() {
+        let a = pixels[i + 3]
+        if a > 48u8 {
+            let r = pixels[i].to_f64()
+            let g = pixels[i + 1].to_f64()
+            let b = pixels[i + 2].to_f64()
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            count += 1
+        }
+        i += 4
+    }
+    if count == 0 { return false }
+    (sum / count.to_f64()) < 62.0
+}
+
+priv fn fetch_unfurl_title(gateway: str, token: str, target_url: str) -> str needs { std.sys.Process } {
+    if gateway.len() == 0 || token.len() == 0 { return "" }
+    let req_url = "${gateway}/api/unfurl?url=${escaped(target_url)}"
+    let lines: Vec<str> = [
+        "url = ${quoted(req_url)}"
+        "globoff"
+        "header = ${quoted("Authorization: Bearer ${token}")}"
+    ]
+    let command = std.sys.command("curl")
+    for word in ["-q", "--silent", "--globoff", "--proto", "=https,http", "--connect-timeout", "3", "--max-time", "5", "--config", "-"] {
+        std.sys.arg(mut command, word)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return ""
+    child.write_all(std.bytes.of_str(std.text.join(lines, "\n"))) ?? {
+        (move child).abort()
+        return ""
+    }
+    let done = (move child).close() ?? return ""
+    if done.status != (.Code { code: 0u8 }) { return "" }
+    let parsed = try std.json.decode<std.json.Value>(done.stdout)
+    match parsed {
+        .Ok(val) => text_at(val, ["title"])
+        .Err(_) => ""
+    }
+}
+
+/// Background worker that resolves page titles (`/api/unfurl`) and raster favicons (`/api/favicon`
+/// with Tier 2 Google S2 fallback) into the local disk cache.
+pub fn favicon_worker(home: str, asks: std.sync.Channel<FaviconAsk>, results: std.sync.Channel<FaviconResult>) needs { std.sys.Fs, std.sys.Process } {
+    let dir = favicon_cache_dir(home)
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    while !std.tasks.scope_cancelled() {
+        let ask = asks.recv() ?? return
+        let key = safe_host_key(ask.host)
+        let icon_path = "${dir}/${key}.icon"
+        let title = fetch_unfurl_title(ask.gateway, ask.token, ask.url)
+        if ask.skip_icon {
+            let _ = results.send(FaviconResult { url: ask.url, host: ask.host, local_path: "", title, ok: true })
+            continue
+        }
+        let cached = try std.sys.Fs.read(icon_path)
+        if cached is .Ok(bytes) && bytes.len() >= 16 {
+            let _ = results.send(FaviconResult { url: ask.url, host: ask.host, local_path: icon_path, title, ok: true })
+            continue
+        }
+        let ok = false
+        if ask.gateway.len() > 0 && ask.token.len() > 0 {
+            let gw_icon = "${ask.gateway}/api/favicon?url=${escaped(ask.url)}"
+            let status = authorized_download(gw_icon, ask.token, icon_path)
+            ok = status >= 200 && status < 300
+        }
+        if !ok {
+            let s2 = "https://www.google.com/s2/favicons?domain=${escaped(ask.host)}&sz=64"
+            let status = authorized_download(s2, "", icon_path)
+            ok = status >= 200 && status < 300
+        }
+        if !ok { std.sys.Fs.remove(icon_path) ?? () }
+        let _ = results.send(FaviconResult { url: ask.url, host: ask.host, local_path: if ok { icon_path } else { "" }, title, ok })
+    }
+}

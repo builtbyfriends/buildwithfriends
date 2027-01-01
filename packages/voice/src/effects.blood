@@ -1,0 +1,157 @@
+namespace voice.effects
+
+// ============================================================================
+// Common Value Types & Error Types for Voice Effects
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NetAddr {
+    pub ip_a: u8
+    pub ip_b: u8
+    pub ip_c: u8
+    pub ip_d: u8
+    pub port: u16
+}
+
+pub fn NetAddr.to_ipv4(a: NetAddr) -> voice.proto.Ipv4Addr {
+    voice.proto.Ipv4Addr {
+        a: a.ip_a,
+        b: a.ip_b,
+        c: a.ip_c,
+        d: a.ip_d,
+        port: a.port,
+    }
+}
+
+pub fn NetAddr.from_ipv4(v: voice.proto.Ipv4Addr) -> NetAddr {
+    NetAddr {
+        ip_a: v.a,
+        ip_b: v.b,
+        ip_c: v.c,
+        ip_d: v.d,
+        port: v.port,
+    }
+}
+
+@derive(Eq, Show)
+pub struct UdpPacket {
+    pub src: NetAddr
+    pub dst: NetAddr
+    pub data: Vec<u8>
+    pub received_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct PcmFrame {
+    pub sample_rate: u32 = 48000u32
+    pub channels: u8 = 1u8
+    pub timestamp_ms: u64
+    /// Interleaved 16-bit PCM samples (e.g. 960 samples for 20 ms mono @ 48 kHz).
+    pub samples: Vec<i16>
+}
+
+@derive(Eq, Show)
+pub struct TokenClaims {
+    pub tenant_id: str
+    pub channel_id: str
+    pub participant_id: str
+    pub role: str
+    pub expires_at_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolCallStatus {
+    Pending
+    Committed
+    Aborted
+}
+
+@derive(Eq, Show)
+pub enum AiEvent {
+    AudioChunk { pcm: PcmFrame }
+    SpeakingChanged { speaking: bool }
+    Transcript { speaker_ssrc: u32, text: str }
+    Cancelled { reason: str }
+    SpeculativeBargeIn { turn_epoch: u64, turn_id: u64, phase: voice.proto.BargeInPhase, speaker_ssrc: u32 }
+    InnerThought { turn_epoch: u64, turn_id: u64, text: str, confidence_permille: u16, addressed_ssrc: u32 }
+    RaiseHand { turn_epoch: u64, topic: str, confidence_permille: u16, raised: bool }
+    ToolCall { turn_epoch: u64, call_id: u64, status: ToolCallStatus }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceNetError {
+    Unreachable
+    SocketClosed
+    PacketTooLarge { len: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceAudioError {
+    DeviceUnavailable
+    InvalidFrame { detail: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceCryptoError {
+    AuthFailed
+    InvalidKey { key_id: u32 }
+    InvalidToken
+    EpochMismatch { got: u32, expected: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceAiError {
+    SessionNotFound { session_id: u64 }
+    UpstreamUnavailable
+    RateLimited
+}
+
+// ============================================================================
+// Typed Effect Interfaces (Services)
+// ============================================================================
+
+/// Monotonic virtual or hardware clock for timers, heartbeats, and jitter calculation.
+pub shareable service Clock {
+    fn now_ms() -> u64;
+    fn now_ns() -> u64;
+    fn sleep_ms(ms: u64);
+}
+
+/// Datagram UDP transport with explicit NAT rebinding support.
+/// Datagrams sent via `send_to` MUST be clamped to `voice.proto.MAX_UDP_DATAGRAM_BYTES` (1200 B).
+pub shareable service UdpNet {
+    fn local_addr() -> NetAddr;
+    fn send_to(dst: NetAddr, datagram: [u8]) fails { VoiceNetError };
+    fn recv_from() -> Option<UdpPacket> fails { VoiceNetError };
+    fn rebind_nat(new_addr: NetAddr);
+}
+
+/// 48 kHz / 20 ms PCM audio capture source (hardware mic or fixture stream).
+pub shareable service AudioSource {
+    fn capture_frame() -> Option<PcmFrame> fails { VoiceAudioError };
+    fn sample_rate() -> u32;
+    fn frame_ms() -> u16;
+}
+
+/// 48 kHz / 20 ms PCM audio playout sink (speaker device or test capture).
+pub shareable service AudioSink {
+    fn playout_frame(frame: PcmFrame) fails { VoiceAudioError };
+    fn flush();
+}
+
+/// Cryptographic boundary for SRTP/AEAD, token verification, and DAVE/MLS epochs.
+pub shareable service Crypto {
+    fn aead_seal(key_id: u32, nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { VoiceCryptoError };
+    fn aead_open(key_id: u32, nonce: [u8], aad: [u8], ciphertext: [u8]) -> Vec<u8> fails { VoiceCryptoError };
+    fn verify_token(token: str) -> TokenClaims fails { VoiceCryptoError };
+    fn mls_epoch() -> u32;
+}
+
+/// Streaming bidirectional AI voice provider (S2S or modular STT -> LLM -> TTS).
+pub shareable service AiProvider {
+    fn open_session(channel_id: str, ai_id: str) -> u64 fails { VoiceAiError };
+    fn push_audio(session_id: u64, speaker_ssrc: u32, pcm: PcmFrame) fails { VoiceAiError };
+    fn cancel_response(session_id: u64) fails { VoiceAiError };
+    fn poll_event(session_id: u64) -> Option<AiEvent> fails { VoiceAiError };
+    fn close_session(session_id: u64);
+}

@@ -1,0 +1,434 @@
+/// The changes as a changelog: which of them people notice, what needs someone, and what a person can do about each.
+namespace desktop
+
+/// So many entries show at first, and so many more each time.
+priv const ENTRIES_MOST: u64 = 12
+/// So many changes of one day are shown large. The rest are rows.
+priv const HIGHLIGHTS_MOST: u64 = 3
+priv const HIGHLIGHT_STEPS: u64 = 5
+
+/// How something was, or how it is (`Change.Shown`). `media` is a picture or a film, and without one `missing` says why.
+@derive(Eq)
+pub struct ChangeShown { text: str, media: str, missing: str }
+
+/// A step of a change that is shown large (`Change.SpotlightStep`). `media` is a picture or a `.film`.
+@derive(Eq)
+pub struct ChangeStep { title: str, text: str, media: str }
+
+@derive(Copy, Eq, Show)
+pub enum Audience { People, Docs, Nobody }
+
+/// What the author wrote for the changelog (`Change.Entry`).
+@derive(Eq)
+pub struct ChangeEntry {
+    title: str
+    audience: Audience
+    /// What triggered it, and who said so.
+    words: str
+    who: str
+    link: str
+    /// None when it is new.
+    before: Option<ChangeShown>
+    now: Vec<ChangeShown>
+    /// What was done with it, each with its film, picture or log.
+    tried: Vec<ChangeProof>
+    /// What its author finds worth showing large.
+    spotlight: Vec<ChangeStep> = []
+    /// An earlier change that this entry tells about too, by its id.
+    part_of: str
+}
+
+/// What a person did with an entry.
+pub struct LogLook {
+    change: str
+    /// The step that shows large.
+    step: u64 = 0
+    /// Which of the things that are different shows its picture.
+    point: u64 = 0
+    /// Before and now are one large picture, and so much of it is before.
+    cut: Option<f32> = .None
+}
+
+pub struct ChangeLog {
+    query: ui.TextField = ui.TextField {}
+    finding: bool = false
+    most: u64 = ENTRIES_MOST
+    looks: Vec<LogLook> = []
+    /// The lines that are open, by their key.
+    unfolded: Vec<str> = []
+    /// What the last report was filled with. A new one replaces it unless the person changed it.
+    reported: str = ""
+    /// The changes that are shown large, the best one first.
+    large: Vec<str> = []
+    /// The one of them that moves, and the seconds that its line between before and now did.
+    moves: str = ""
+    swept: f32 = 0.0
+    swept_at: u64 = 0
+    /// Where the pointer holds that line.
+    held: Option<f32> = .None
+    /// The step that has the whole window.
+    watching: Option<(str, u64)> = .None
+}
+
+pub enum LogAct {
+    /// Shows the field that searches the log, or puts it away.
+    Find
+    Search(ui.FieldChange)
+    More
+    Fold(str)
+    /// Shows the picture of one of the things that are different.
+    Point(str, u64)
+    /// Before and now in one picture, or next to each other again without a number.
+    Cut(str, Option<f32>)
+    Highlight(str, seven.HighlightAct)
+    /// Starts an issue about something that isn't right yet.
+    Doubt(str)
+    /// Starts an issue about a change that failed.
+    Report(str)
+    /// Starts a chat that asks for a repair.
+    Fix(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogKind { Large, Entry, Plain, Hood }
+
+/// One part of a day, with its changes by where they are in the list.
+pub struct LogItem { kind: LogKind, day: str, rows: Vec<u64> }
+
+/// All that the page shows. What needs someone is together where the same thing went wrong.
+pub struct LogParts { needs: Vec<Vec<u64>> = [], days: Vec<LogItem> = [], unlanded: Vec<u64> = [] }
+
+pub fn ChangeInfo.name(info: ChangeInfo) -> str { if info.entry is .Some(entry) { entry.title.clone() } else { change_title(info.title) } }
+
+pub fn ChangeLog.look_of(log: ChangeLog, change: str) -> LogLook {
+    if log.looks.find_index({ x => x.change == change }) is .Some(at) { return LogLook { change: change.clone(), step: log.looks[at].step, point: log.looks[at].point, cut: log.looks[at].cut } }
+    LogLook { change: change.clone() }
+}
+
+priv fn ChangeLog.keep(mut log: ChangeLog, move look: LogLook) {
+    log.looks.retain({ x => x.change != look.change })
+    log.looks.push(move look)
+}
+
+/// It is on the main branch.
+priv fn ChangeInfo.landed(info: ChangeInfo) -> bool { info.status is .Merged | .Passed | .Checking | .Fixing | .Failed && info.undone_by.len() == 0 }
+
+/// What needs someone, then each day: the best of what people notice, the rest of it, and what nobody notices.
+pub fn App.log_parts(s: App) -> LogParts {
+    let .Some(list) = s.changes.list else { return LogParts {} }
+    let log = s.changes.log
+    let wanted = std.text.lower(std.text.trim(log.query.value))
+    let told: Vec<str> = [entry.part_of.clone() for x in list.changes if x.entry is .Some(entry) && entry.part_of.len() > 0 && x.landed()]
+    // Ket tells how main is, and it can be broken by a change that counts as landed.
+    let broke: Vec<str> = [x.broken_by.clone() for x in s.mains() if x.status is .Broken && x.broken_by.len() > 0]
+    let parts = LogParts {}
+    let hood: Vec<u64> = []
+    let day = ""
+    for i in 0..list.changes.len() {
+        let info = list.changes[i]
+        // The change that was taken out says so itself, and a later entry tells about its earlier parts.
+        if list.is_undo(info) || has(told, info.id) { continue }
+        if wanted.len() > 0 && !std.text.contains(std.text.lower(searched(info)), wanted) { continue }
+        if list.waits(info, s.now) || has(broke, info.id) && info.landed() {
+            let why = s.went_wrong(info)
+            let at = parts.needs.find_index({ x => list.changes[x[0]].status == info.status && s.went_wrong(list.changes[x[0]]) == why })
+            if at is .Some(k) { parts.needs[k].push(i) } else { parts.needs.push([i]) }
+            continue
+        }
+        if info.status is .Open | .Ready | .Blocked | .Parked | .Closed {
+            parts.unlanded.push(i)
+            continue
+        }
+        let own = day_name(info.updated_at, s.now, s.inbox.zone)
+        if own != day {
+            if hood.len() > 0 { parts.days.push(LogItem { kind: .Hood, day, rows: std.mem.replace(mut hood, []) }) }
+            day = own
+        }
+        let kind: LogKind = if !info.landed() { .Hood } else if info.entry is .Some(entry) { if entry.audience is .Nobody { .Hood } else { .Entry } } else if info.picture is .Some(_) { .Plain } else { .Hood }
+        if kind is .Hood { hood.push(i) } else { parts.days.push(LogItem { kind, day: day.clone(), rows: [i] }) }
+    }
+    if hood.len() > 0 { parts.days.push(LogItem { kind: .Hood, day, rows: hood }) }
+    if wanted.len() == 0 { parts.enlarge(list) }
+    parts
+}
+
+/// Shows the best of the newest day that has something to look at. What has the most steps comes first, then what can be compared.
+priv fn LogParts.enlarge(mut parts: LogParts, list: ChangeList) {
+    let day = ""
+    let best: Vec<(u64, u64)> = []
+    for item in parts.days {
+        if day.len() > 0 && item.day != day { break }
+        if !(item.kind is .Entry) || list.changes[item.rows[0]].steps().len() == 0 { continue }
+        day = item.day.clone()
+        let info = list.changes[item.rows[0]]
+        let steps = info.steps()
+        let rank = (HIGHLIGHT_STEPS - steps.len()) * 2 + if steps[0].before { 0u64 } else { 1u64 }
+        best.push((rank, item.rows[0]))
+    }
+    if best.len() == 0 { return }
+    // The list has the newest one first, and so do those with the same rank.
+    best.sort()
+    let rows: Vec<u64> = [x.1 for x in best.view_of()[..std.num.min(best.len(), HIGHLIGHTS_MOST)]]
+    let first = parts.days.find_index({ x => x.day == day }) ?? 0
+    parts.days.retain({ x => !(x.kind is .Entry) || !rows.any({ y => y == x.rows[0] }) })
+    parts.days.insert(first, LogItem { kind: .Large, day, rows }) ?? return
+}
+
+/// A step as it is drawn: what `log_picture` calls its media, and whether it is before and now in one.
+pub struct ShownStep { which: str, media: str, title: str, text: str, before: bool = false }
+
+/// What can be shown large: before and now, and then what the author picked, or else each picture of what is different.
+pub fn ChangeInfo.steps(info: ChangeInfo) -> Vec<ShownStep> {
+    let steps: Vec<ShownStep> = []
+    let .Some(entry) = info.entry else { return steps }
+    if !(entry.audience is .People) { return steps }
+    let first = entry.now.find_index({ x => media_kind(x.media) == "image" })
+    let compares = entry.before is .Some(before) && media_kind(before.media) == "image"
+    if first is .Some(at) && compares { steps.push(ShownStep { which: "${at}", media: entry.now[at].media.clone(), title: "", text: entry.now[at].text.clone(), before: true }) }
+    if entry.spotlight.len() > 0 {
+        for i in 0..entry.spotlight.len() { steps.push(ShownStep { which: "s${i}", media: entry.spotlight[i].media.clone(), title: entry.spotlight[i].title.clone(), text: entry.spotlight[i].text.clone() }) }
+    } else {
+        for i in 0..entry.now.len() { if media_kind(entry.now[i].media) == "image" && !(compares && first == .Some(i)) { steps.push(ShownStep { which: "${i}", media: entry.now[i].media.clone(), title: "", text: entry.now[i].text.clone() }) } }
+    }
+    steps.truncate(HIGHLIGHT_STEPS)
+    steps
+}
+
+priv fn searched(info: ChangeInfo) -> str {
+    let words = "${info.title}\n${info.author}\n${info.repo}\n${info.branch}"
+    if info.entry is .Some(entry) {
+        words.push("\n${entry.title}\n${entry.words}\n${entry.who}")
+        for x in entry.now { words.push("\n${x.text}") }
+    }
+    words
+}
+
+/// What `media` is: "image", "film" for one that the app plays itself, "video", or a kind of file.
+pub fn media_kind(media: str) -> str { if media.ends_with(".film") { "film" } else { ChangeProof { label: "", url: media.clone() }.kind() } }
+
+/// What a picture of the log is called where the app keeps pictures.
+pub fn log_picture(change: str, which: str) -> str { "log-${change}-${which}" }
+
+/// Asks for the pictures that show now.
+fn App.ask_log(mut s: App) {
+    if s.place != CHANGES { return }
+    let .Some(list) = s.changes.list.clone() else { return }
+    let parts = s.log_parts()
+    s.changes.log.large = []
+    for item in parts.days { if item.kind is .Large { s.changes.log.large = [list.changes[at].id.clone() for at in item.rows] } }
+    if !has(s.changes.log.large, s.changes.log.moves) { s.changes.log.moves = if s.changes.log.large.len() > 0 { s.changes.log.large[0].clone() } else { "" } }
+    for info in list.changes {
+        let look = s.changes.log.look_of(info.id)
+        if has(s.changes.log.large, info.id) {
+            let steps = info.steps()
+            // The next one is there before someone goes to it.
+            for i in 0..steps.len() { if i == look.step || i == (look.step + 1) % steps.len() { s.ask_step(info, steps[i]) } }
+        }
+        if !has(s.changes.log.unfolded, info.id) && !parts.needs.any({ x => list.changes[x[0]].id == info.id }) { continue }
+        if info.entry is .Some(entry) {
+            if entry.before is .Some(before) { s.ask_picture(MediaRef { id: log_picture(info.id, "before"), name: before.text.clone(), url: before.media.clone(), kind: "image" }) }
+            let point = entry.shown_point(look.point)
+            if point < entry.now.len() { s.ask_picture(MediaRef { id: log_picture(info.id, "${point}"), name: entry.now[point].text.clone(), url: entry.now[point].media.clone(), kind: "image" }) }
+        } else if info.picture is .Some(picture) { s.ask_picture(MediaRef { id: log_picture(info.id, "0"), name: picture.label.clone(), url: picture.url.clone(), kind: "image" }) }
+    }
+}
+
+priv fn App.ask_step(mut s: App, info: ChangeInfo, step: ShownStep) {
+    // The end of the name says what kind of file it is.
+    s.request_media(MediaRef { id: log_picture(info.id, step.which), name: file_basename(step.media), url: step.media.clone(), kind: media_kind(step.media) }, false)
+    if step.before && info.entry is .Some(entry) && entry.before is .Some(before) { s.ask_picture(MediaRef { id: log_picture(info.id, "before"), name: before.text.clone(), url: before.media.clone(), kind: "image" }) }
+}
+
+priv fn App.ask_picture(mut s: App, media: MediaRef) {
+    if media.url.len() > 0 && media_kind(media.url) == "image" { s.request_media(media, false) }
+}
+
+// -- What moves -------------------------------------------------------------------------------
+
+/// The changelog is what shows, and nothing covers it.
+priv fn App.sees_log(s: App) -> bool { s.place == CHANGES && s.changes.open.len() == 0 && s.changes.page is .Log && s.gate is .None && s.lightbox is .None }
+
+/// The change that moves now, and its step.
+pub fn App.moving_step(s: App) -> Option<(ChangeInfo, ShownStep)> {
+    if !s.sees_log() { return .None }
+    let log = s.changes.log
+    let (id, step) = if log.watching is .Some((change, at)) { (change.clone(), at) } else { (log.moves.clone(), log.look_of(log.moves).step) }
+    let info = s.change_in_list(id)?
+    let steps = info.steps()
+    if step >= steps.len() { return .None }
+    .Some((info, steps[step].clone()))
+}
+
+/// The film that plays now, as a file on this computer, or nothing. One at a time, so that the page stays calm.
+pub fn App.log_film(s: App) -> str {
+    let .Some((info, step)) = s.moving_step() else { return "" }
+    if media_kind(step.media) != "film" { return "" }
+    if s.media.image_of(log_picture(info.id, step.which)) is .Some(x) { x.local_path } else { "" }
+}
+
+/// Moves the line between before and now. What the pointer is on moves, and else the last one, as long as it can be seen. True when something else shows.
+pub fn App.follow_log(mut s: App, scene: ui.Scene<Msg>, now: u64) -> bool {
+    let passed = if now > s.changes.log.swept_at { std.f32.min((now - s.changes.log.swept_at).to_f32() / 1_000_000_000.0, 0.1) } else { 0.0 }
+    s.changes.log.swept_at = now
+    if !s.sees_log() { return false }
+    let was = s.changes.log.moves.clone()
+    if s.changes.log.watching is .None {
+        let hovered = scene.hovered()
+        for id in s.changes.log.large { if hovered == seven.highlight_media(log_list(s.changes.log).child("large/${id}")).child("large").child("press") { s.changes.log.moves = id.clone() } }
+    }
+    if s.changes.log.moves != was {
+        s.changes.log.swept = 0.0
+        return true
+    }
+    let .Some((info, step)) = s.moving_step() else { return false }
+    if !step.before || s.changes.log.held is .Some(_) || s.compared(info, step) is .None { return false }
+    if s.changes.log.watching is .None {
+        let page = scene.rect_of(OPEN_PAGE.child("changes").child("log")) ?? return false
+        let at = scene.rect_of(seven.highlight_media(log_list(s.changes.log).child("large/${info.id}"))) ?? return false
+        if at.y + at.h < page.y || at.y > page.y + page.h { return false }
+    }
+    let moved = seven.sweeps(s.changes.log.swept)
+    s.changes.log.swept += passed
+    moved
+}
+
+/// The line between before and now is on its way.
+pub fn App.log_sweeps(s: App) -> bool { s.sees_log() && s.changes.log.held is .None && seven.sweeps(s.changes.log.swept) && s.moving_step() is .Some((_, step)) && step.before }
+
+/// The picture of before, once both are there.
+pub fn App.compared(s: App, info: ChangeInfo, step: ShownStep) -> Option<LoadedImage> {
+    if !step.before || s.media.image_of(log_picture(info.id, step.which)) is .None { return .None }
+    s.media.image_of(log_picture(info.id, "before"))
+}
+
+/// The steps of all changes that are shown large, one after the other.
+pub fn App.large_steps(s: App) -> Vec<(str, u64)> {
+    let all: Vec<(str, u64)> = []
+    for id in s.changes.log.large { if s.change_in_list(id) is .Some(info) { for i in 0..info.steps().len() { all.push((id.clone(), i)) } } }
+    all
+}
+
+priv fn App.show_step(mut s: App, change: str, step: u64) {
+    let look = s.changes.log.look_of(change)
+    look.step = step
+    s.changes.log.keep(move look)
+    s.changes.log.moves = change.clone()
+    s.changes.log.swept = 0.0
+    s.changes.log.held = .None
+}
+
+priv fn App.highlight_act(mut s: App, change: str, act: seven.HighlightAct) {
+    match act {
+        .Go(at) => s.show_step(change, at)
+        .Play(on) => s.spotlights.film.still = !on
+        .Hold(cut) => {
+            if cut is .None && s.changes.log.held is .Some(at) { s.changes.log.swept = seven.sweep_from(at) }
+            s.changes.log.held = cut
+            if s.changes.log.watching is .None { s.changes.log.moves = change.clone() }
+        }
+        .Large => {
+            s.changes.log.held = .None
+            s.changes.log.watching = .Some((change.clone(), s.changes.log.look_of(change).step))
+        }
+        .Open => s.fold(change)
+        .Turn(by) => {
+            let .Some(now) = s.changes.log.watching.clone() else { return }
+            let all = s.large_steps()
+            if all.len() == 0 { return }
+            let at = (all.find_index({ x => x == now }) ?? 0).to_i64()
+            let next = all[((at + by + all.len().to_i64()) % all.len().to_i64()).to_u64()].clone()
+            s.show_step(next.0, next.1)
+            s.changes.log.watching = .Some(next)
+        }
+        .Close => s.changes.log.watching = .None
+    }
+}
+
+priv fn App.fold(mut s: App, key: str) { if has(s.changes.log.unfolded, key) { s.changes.log.unfolded.retain({ x => x != key }) } else { s.changes.log.unfolded.push(key.clone()) } }
+
+/// The first one is shown unless only a later one has a picture.
+pub fn ChangeEntry.shown_point(entry: ChangeEntry, picked: u64) -> u64 {
+    if picked > 0 || entry.now.len() == 0 || entry.now[0].media.len() > 0 { return picked }
+    entry.now.find_index({ x => x.media.len() > 0 }) ?? 0
+}
+
+/// Why a change needs someone, in a sentence or two.
+pub fn App.went_wrong(s: App, info: ChangeInfo) -> str {
+    let loc = s.locale
+    match info.status {
+        .Ready => i18n.fmt(loc, .ChangesNeedsReady, [("author", info.author.clone())])
+        .Blocked => i18n.t(loc, .ChangesNeedsBlocked)
+        _ => {
+            let failed = if s.run_info(info.run) is .Some(run) && run.workflows.find_index({ x => x.status is .Failed && !x.ships() }) is .Some(at) { i18n.fmt(loc, .ChangesFailedTitle, [("check", run.workflows[at].name.clone())]) } else { i18n.t(loc, .ChangesFailedUnnamed) }
+            "${failed}. ${i18n.t(loc, if info.undone_by.len() > 0 { .ChangesFailedUndone } else { .ChangesFailedStays })}"
+        }
+    }
+}
+
+pub fn App.log_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: LogAct) {
+    match move act {
+        .Find => {
+            s.changes.log.query.set("")
+            s.changes.log.finding = !s.changes.log.finding
+            if s.changes.log.finding { cmds.focus(log_list(s.changes.log).child("find").child("field").child("box").child("press")) }
+        }
+        .Search(change) => { let _ = s.changes.log.query.apply_change(change) }
+        .More => s.changes.log.most += ENTRIES_MOST
+        .Fold(key) => s.fold(key)
+        .Highlight(change, what) => s.highlight_act(change, what)
+        .Point(change, point) => {
+            let look = s.changes.log.look_of(change)
+            look.point = point
+            s.changes.log.keep(move look)
+        }
+        .Cut(change, cut) => {
+            let look = s.changes.log.look_of(change)
+            // The arrow keys move the line as soon as it shows.
+            if look.cut is .None && cut is .Some(_) { cmds.focus(log_list(s.changes.log).child("change/${change}").child("open").child("compare").child("press")) }
+            look.cut = cut
+            s.changes.log.keep(move look)
+        }
+        .Doubt(id) => if s.change_in_list(id) is .Some(info) {
+            s.start_report(mut cmds, "", i18n.fmt(s.locale, .ChangesDoubtBody, [("title", info.name()), ("when", since(s.locale, info.updated_at, s.now, s.inbox.zone))]), 0)
+        }
+        .Report(id) => if s.change_in_list(id) is .Some(info) {
+            let title = i18n.fmt(s.locale, .ChangesReportTitle, [("title", info.name())])
+            s.start_report(mut cmds, title, "${s.went_wrong(info)}\n\n${info.pointer()}", 2)
+        }
+        .Fix(id) => if s.change_in_list(id) is .Some(info) {
+            let text = i18n.fmt(s.locale, .ChangesFixPrompt, [("title", info.name()), ("why", s.went_wrong(info)), ("change", info.pointer())])
+            s.open_new_chat(mut cmds)
+            let kept = std.text.trim(seven.lines_text(s.main.draft)).clone()
+            seven.set_lines(mut s.main.draft, if kept.len() > 0 { "${kept}\n\n${text}" } else { text })
+        }
+    }
+    s.ask_log()
+}
+
+/// What someone else needs to find it again.
+priv fn ChangeInfo.pointer(info: ChangeInfo) -> str { "${info.repo}, ${info.id}: ${info.title}" }
+
+priv fn App.change_in_list(s: App, id: str) -> Option<ChangeInfo> {
+    let .Some(list) = s.changes.list else { return .None }
+    let at = list.changes.find_index({ x => x.id == id })?
+    .Some(list.changes[at].clone())
+}
+
+/// Opens the window for a new issue as a bug, after what the person had started to write there.
+priv fn App.start_report(mut s: App, mut cmds: ui.Cmds<Msg>, title: str, body: str, priority: u64) {
+    let had = s.has_draft()
+    s.start_issue(mut cmds, "")
+    let issue = s.board.draft.clone()
+    let same = "${seven.lines_text(s.board.draft_title)}\n${seven.lines_text(s.board.draft_body)}" == s.changes.log.reported
+    s.changes.log.reported = "${title}\n${body}"
+    if had && !same {
+        issue.title = seven.lines_text(s.board.draft_title)
+        issue.description = "${std.text.trim(seven.lines_text(s.board.draft_body))}\n\n${title}\n${body}"
+    } else {
+        issue.title = title.clone()
+        issue.description = body.clone()
+        issue.priority = priority
+        if s.issues.labels.find_index({ x => std.text.lower(x.name) == "bug" }) is .Some(at) { issue.label_ids = [s.issues.labels[at].id.clone()] }
+    }
+    s.restore_draft(.Some(move issue))
+}

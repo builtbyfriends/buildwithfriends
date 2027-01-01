@@ -1,0 +1,671 @@
+/// Social socket events, alerts, unread tracking, and chat history methods for `Worker`.
+namespace desktop
+
+fn Worker.leave_voice(mut w: Worker, feeds: Vec<std.sync.Channel<Wire>>) {
+    if w.voice_lease > 0 && w.listeners.find_index({ x => x.lease == w.voice_lease }) is .Some(i) {
+        let _ = feeds[i].send(.Write { lease: w.voice_lease, text: "{\"type\":\"voice.leave\"}" })
+    }
+    w.voice_channel = ""
+    w.voice_lease = 0
+}
+
+fn Worker.write_social(w: Worker, feeds: Vec<std.sync.Channel<Wire>>, text: str) -> bool {
+    if !w.online || w.social == 0 { return false }
+    let i = w.listeners.find_index({ x => x.lease == w.social }) ?? return false
+    feeds[i].try_send(.Write { lease: w.social, text: text.clone() }) is .Ok(_)
+}
+
+fn Worker.clear_unread(mut w: Worker, tenant: str, channel: str) {
+    if w.unreads.find_index({ u => u.tenant == tenant && u.channel == channel }) is .Some(i) {
+        w.unreads[i].count = 0
+        w.unreads[i].mention = false
+    }
+}
+
+fn Worker.set_unread(mut w: Worker, tenant: str, channel: str, count: u64) {
+    if w.unreads.find_index({ u => u.tenant == tenant && u.channel == channel }) is .Some(i) {
+        w.unreads[i].count = count
+        if count == 0 { w.unreads[i].mention = false }
+    } else if count > 0 {
+        w.unreads.push(UnreadEntry { tenant: tenant.clone(), channel: channel.clone(), count })
+    }
+}
+
+fn Worker.bump_unread(mut w: Worker, tenant: str, channel: str, mentioned: bool) {
+    if w.unreads.find_index({ u => u.tenant == tenant && u.channel == channel }) is .Some(i) {
+        w.unreads[i].count += 1
+        if mentioned { w.unreads[i].mention = true }
+    } else {
+        w.unreads.push(UnreadEntry { tenant: tenant.clone(), channel: channel.clone(), count: 1, mention: mentioned })
+    }
+}
+
+fn Worker.resolve_user_name(w: Worker, user_id: str, fallback: str) -> str {
+    if fallback.len() > 0 { return fallback.clone() }
+    if w.people.find_index({ p => p.userID == user_id }) is .Some(i) && w.people[i].name.len() > 0 {
+        return w.people[i].name.clone()
+    }
+    for m in w.history {
+        if m.author.userID == user_id && m.author.name.len() > 0 { return m.author.name.clone() }
+    }
+    user_id.clone()
+}
+
+fn Worker.removed(mut w: Worker, mut db: bsqlite.Database, tenant: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    w.subscriptions_changed = true
+    w.view.spaces.retain({ x => x.place != "shared/${tenant}" })
+    w.heads.retain({ x => x.tenant != tenant })
+    w.unreads.retain({ x => x.tenant != tenant })
+    w.started.retain({ x => x != tenant })
+    w.authorized_tenants.retain({ x => x != tenant })
+    w.prefetch_spaces.retain({ x => x != tenant })
+    w.pages.retain({ x => !x.place.starts_with("shared/${tenant}/") })
+    if w.listeners.find_index({ x => x.tenant == tenant }) is .Some(at) { w.listeners[at].lease = 0 }
+    if tenant == w.tenant {
+        w.clear_page()
+        w.view.removed = true
+        w.social = 0
+        w.online = false
+        w.view.rooms = []
+        w.view.changes = .None
+        w.view.change_detail = .None
+        w.view.change_trouble = ""
+        w.view.change_detail_trouble = ""
+        w.view.issues = .None
+        w.view.issue_detail = .None
+        w.view.issue_stats = []
+        w.view.providers = []
+        w.view.models = []
+        w.view.default_model = .None
+        w.prefetch = []
+        w.prefetch_threads = []
+        w.prefetch_changes = []
+        w.open_change = ""
+        w.people = []
+        w.voice = []
+        w.typers = []
+        w.cursors = []
+        w.read_pending = ""
+        w.voice_hands = []
+        w.voice_thoughts = []
+        w.voice_channel = ""
+        w.voice_lease = 0
+        w.present = []
+        w.tenant = ""
+    }
+    if w.view.mention.starts_with("shared/${tenant}/") { w.view.mention = ""; w.view.notice = "" }
+    desktop.replica.forget(mut db, desktop.replica.ForgetScope { origin: w.owner.origin.clone(), user: w.owner.ticket.user.clone(), tenant: tenant.clone() })?
+}
+
+/// Preserve a space's socket when switching between the sidebar and its timeline.
+fn Worker.watch(mut w: Worker, now: u64, mut lease: u64, feeds: Vec<std.sync.Channel<Wire>>) {
+    let wanted: Vec<str> = []
+    for space in w.view.spaces {
+        if space.kind == "space" && space.place == "shared/${w.tenant}" { wanted.push(w.tenant.clone()) }
+    }
+    for space in w.view.spaces {
+        if space.kind == "space" && wanted.len() < feeds.len() && space.place != "shared/${w.tenant}" { wanted.push(space.place[7..].clone()) }
+    }
+    if w.subscriptions_changed {
+        w.subscriptions_changed = false
+        w.background.retain({ item => !has(wanted, item.tenant) && w.view.spaces.any({ space => space.place == "shared/${item.tenant}" }) })
+        for space in w.view.spaces {
+            if space.kind != "space" || has(wanted, space.place[7..]) { continue }
+            if !w.background.any({ item => item.tenant == space.place[7..] }) {
+                w.background.push(Background { tenant: space.place[7..].clone() })
+            }
+        }
+    }
+    for i in 0..w.listeners.len() {
+        if w.listeners[i].tenant.len() > 0 && !has(wanted, w.listeners[i].tenant) {
+            let _ = feeds[i].send(.Stop)
+            w.listeners[i] = Listener { tenant: "", lease: 0 }
+        }
+    }
+    for tenant in wanted {
+        let i = w.listeners.find_index({ x => x.tenant == tenant }) ?? w.listeners.find_index({ x => x.tenant == "" }) ?? w.listeners.len()
+        if i == w.listeners.len() { w.listeners.push(Listener { tenant: "", lease: 0 }) }
+        if w.listeners[i].lease == 0 || w.listeners[i].reconnect > 0 && now >= w.listeners[i].reconnect {
+            lease += 1
+            w.listeners[i] = Listener { tenant: tenant.clone(), lease }
+            let _ = feeds[i].send(.Bind(Listen { lease, origin: w.owner.origin.clone(), path: "/t/${tenant}/social/ws", access: w.owner.ticket.access.clone() }))
+        }
+        if tenant == w.tenant && w.social != w.listeners[i].lease {
+            w.social = w.listeners[i].lease
+            w.online = w.listeners[i].online
+            if w.online {
+                let _ = feeds[i].send(.Write { lease: w.social, text: "{\"type\":\"sync.check\"}" })
+                if w.cursor_page.len() > 0 {
+                    let _ = feeds[i].send(.Write { lease: w.social, text: "{\"type\":\"cursor.page\",\"page\":${std.json.encode(w.cursor_page)}}" })
+                }
+            }
+        }
+    }
+}
+
+/// Check spaces beyond the socket budget without changing their presence.
+/// One request per second at most, and at least 15 seconds between visits.
+fn Worker.check_background(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { Server, std.sys.Fs } fails { SyncFailure, bsqlite.Error } {
+    let i = w.background.find_index({ item => item.due <= now }) ?? return
+    let item = w.background.remove(i) ?? return
+    let tenant = item.tenant.clone()
+    w.background.push(Background { tenant: tenant.clone(), due: now + 15_000 })
+    w.background_due = now + 1000
+    let response = try { w.owner.request("/t/${tenant}/social/heads")? } catch {
+        SyncFailure { status, denied_read } => {
+            if status == 401 { fail SyncFailure { status } }
+            if denied_read {
+                w.account_due = 0
+                w.removed(mut db, tenant)?
+            }
+            return
+        }
+    }
+    let event = parsed(response.body) ?? return
+    if text_at(event, ["tenantID"]) != tenant || text_at(event, ["userID"]) != w.owner.ticket.user || !array_at(event, "channels") { return }
+    w.alerts(tenant, "sync.heads", event)
+}
+
+fn Worker.events(mut w: Worker, mut db: bsqlite.Database, tenant: str, text: str, now: u64, mut changes: Vec<desktop.replica.Message>) needs { Server, std.sys.Fs } fails { bsqlite.Error } {
+    let json = parsed(text) ?? return
+    for event in list_at(json, ["events"]) {
+        let channel = text_at(event, ["channelID"])
+        let kind = text_at(event, ["type"])
+        if kind == "chat.message" || kind == "sync.heads" { w.alerts(tenant, kind, event) }
+        if kind == "read.state" {
+            for item in list_at(event, ["channels"]) {
+                let ch = text_at(item, ["channelID"])
+                let cnt = number_at(item, "unreadCount")
+                if ch.len() == 0 { continue }
+                if tenant == w.tenant && ch == w.resource {
+                    w.clear_unread(tenant, ch)
+                } else {
+                    w.set_unread(tenant, ch, cnt)
+                }
+            }
+            continue
+        }
+        if kind == "read.updated" {
+            let cnt = number_at(event, "unreadCount")
+            if channel.len() > 0 {
+                if tenant == w.tenant && channel == w.resource { w.clear_unread(tenant, channel) }
+                else { w.set_unread(tenant, channel, cnt) }
+            }
+            continue
+        }
+        if tenant != w.tenant { continue }
+        if changes.len() > 0 && (kind == "chat.updated" || kind == "chat.deleted" || kind == "chat.reaction") {
+            if now < w.page_due && !w.append_chat(mut db, changes)? { w.page_due = 0 }
+            changes = []
+        }
+        match kind {
+            "inventory.changed" | "channel.created" | "channel.updated" | "channel.deleted" | "channel.session_bound" => { w.inventory_due = 0 }
+            "issues.changed" => {
+                w.issues_due = 0
+                w.stats_due = std.num.min(w.stats_due, now + STATS_WAIT)
+                let id = text_at(event, ["issueID"])
+                if id.len() == 0 || id == w.open_issue { w.open_issue_due = 0 }
+            }
+            "linear.changed" => { w.view.linear_changes += 1 }
+            "project.changed" => if text_at(event, ["projectID"]) == w.resource { w.page_due = 0 }
+            "presence.updated" => {
+                w.present = []
+                for id in list_at(event, ["onlineUserIDs"]) { w.present.push(id.as_str() ?? "") }
+                if w.resource.len() == 0 { w.page_due = 0 }
+                if w.online { w.view.status = "" }
+            }
+            "sync.heads" => {
+                // A heartbeat replaces all voice rosters, but an unchanged chat
+                // head needs no extra round trip through the gateway and Postgres.
+                w.voice = []
+                if w.view.rooms.any({ room => room.place == w.view.place && room.kind == "voice" }) { w.page_due = 0 }
+            }
+            "voice.roster" => {
+                w.view.roster_updates.push(channel.clone())
+                let epoch = number_at(event, "epoch")
+                let people: Vec<desktop.replica.Author> = []
+                for p in list_at(event, ["participants"]) { people.push(desktop.replica.Author { userID: text_at(p, ["userID"]), name: text_at(p, ["name"]) }) }
+                let meta: Vec<VoiceParticipantMeta> = []
+                for m in list_at(event, ["participantMeta"]) {
+                    let uid = text_at(m, ["userID"])
+                    if uid.len() == 0 { continue }
+                    let is_ai = json_bool_at(m, "isAI")
+                    let resolved = if people.find_index({ x => x.userID == uid }) is .Some(i) {
+                        people[i].name.clone()
+                    } else if w.people.find_index({ x => x.userID == uid }) is .Some(i) {
+                        w.people[i].name.clone()
+                    } else if is_ai { "" } else { uid.clone() }
+                    meta.push(VoiceParticipantMeta {
+                        user_id: uid
+                        name: resolved
+                        is_ai
+                        push_to_address: json_bool_at(m, "pushToAddress")
+                    })
+                }
+                let ai_raised_hand = json_bool_at(event, "aiRaisedHand")
+                if !ai_raised_hand { w.voice_hands.retain({ h => h.channel_id != channel }) } else if !w.voice_hands.any({ h => h.channel_id == channel }) && meta.find_index({ m => m.is_ai }) is .Some(i) {
+                    // It was raised before this app connected.
+                    w.voice_hands.push(VoiceAiHand { channel_id: channel.clone(), ai_id: meta[i].user_id.clone(), topic: text_at(event, ["aiRaisedTopic"]) })
+                }
+                w.voice.retain({ r => r.channel != channel })
+                w.voice.push(Roster {
+                    channel: channel.clone()
+                    people
+                    epoch
+                    floor_state: parse_voice_floor_state(text_at(event, ["floorState"]))
+                    floor_holder_user_id: text_at(event, ["floorHolderUserID"])
+                    ai_raised_hand
+                    meta
+                })
+                if w.resource == channel { w.page_due = 0 }
+            }
+            "typing.updated" => {
+                let uid = text_at(event, ["userID"])
+                let is_typing = if event.get_view("typing") is .Some(.Bool(b)) { b } else { false }
+                if uid.len() > 0 && uid != w.owner.ticket.user {
+                    w.typers.retain({ t => !(t.channel == channel && t.user_id == uid) })
+                    if is_typing {
+                        let name = w.resolve_user_name(uid, text_at(event, ["name"]))
+                        w.typers.push(Typer { channel: channel.clone(), user_id: uid, name, expires: now + 6000 })
+                    }
+                }
+            }
+            "cursor.updated" => {
+                let uid = text_at(event, ["userID"])
+                let page = text_at(event, ["page"])
+                if uid.len() > 0 && page.len() > 0 && uid != w.owner.ticket.user {
+                    let name = w.resolve_user_name(uid, text_at(event, ["name"]))
+                    let x_fp = std.f64.round(float_at(event, "x") * 10_000.0).to_i64()
+                    let y_fp = std.f64.round(float_at(event, "y") * 10_000.0).to_i64()
+                    let anchor = text_at(event, ["anchor"])
+                    let ax_fp = std.f64.round(float_at(event, "ax") * 10_000.0).to_i64()
+                    let ay_fp = std.f64.round(float_at(event, "ay") * 10_000.0).to_i64()
+                    w.cursors.retain({ c => c.user_id != uid })
+                    w.cursors.push(RemoteCursor { user_id: uid, name, page, x_fp, y_fp, anchor, ax_fp, ay_fp, updated_at: now })
+                }
+            }
+            "cursor.left" => {
+                let uid = text_at(event, ["userID"])
+                let page = text_at(event, ["page"])
+                if uid.len() > 0 {
+                    w.cursors.retain({ c => !(c.user_id == uid && (page.len() == 0 || c.page == page)) })
+                }
+            }
+            "voice.floor" => {
+                let epoch = number_at(event, "epoch")
+                let floor_state = parse_voice_floor_state(text_at(event, ["floorState"]))
+                let holder_user_id = text_at(event, ["holderUserID"])
+                let ai_raised_hand = json_bool_at(event, "aiRaisedHand")
+                if w.voice.find_index({ r => r.channel == channel }) is .Some(at) {
+                    if epoch > 0 { w.voice[at].epoch = epoch }
+                    w.voice[at].floor_state = floor_state
+                    w.voice[at].floor_holder_user_id = holder_user_id
+                    w.voice[at].ai_raised_hand = ai_raised_hand
+                } else {
+                    w.voice.push(Roster {
+                        channel: channel.clone()
+                        people: []
+                        epoch
+                        floor_state
+                        floor_holder_user_id: holder_user_id
+                        ai_raised_hand
+                    })
+                }
+                if !ai_raised_hand { w.voice_hands.retain({ h => h.channel_id != channel }) }
+                if w.resource == channel { w.page_due = 0 }
+            }
+            "voice.ai_thought" => {
+                let thought = VoiceAiThought {
+                    channel_id: channel.clone()
+                    ai_id: text_at(event, ["aiID"])
+                    turn_epoch: number_at(event, "turnEpoch")
+                    turn_id: number_at(event, "turnID")
+                    text: text_at(event, ["thoughtText"])
+                    timestamp_ms: number_at(event, "timestampMs").to_i64()
+                }
+                let known = w.voice_thoughts.any({ t => t.channel_id == thought.channel_id && t.ai_id == thought.ai_id && t.turn_epoch == thought.turn_epoch && t.turn_id == thought.turn_id })
+                if thought.text.len() == 0 || known { continue }
+                w.voice_thoughts.push(move thought)
+                if w.voice_thoughts.len() > MOST_THOUGHTS { w.voice_thoughts.drop_front(w.voice_thoughts.len() - MOST_THOUGHTS) }
+            }
+            "voice.ai_hand" => {
+                let raised = json_bool_at(event, "raised")
+                w.voice_hands.retain({ h => h.channel_id != channel })
+                if raised {
+                    w.voice_hands.push(VoiceAiHand { channel_id: channel.clone(), ai_id: text_at(event, ["aiID"]), topic: text_at(event, ["topic"]) })
+                }
+                if w.voice.find_index({ r => r.channel == channel }) is .Some(at) {
+                    w.voice[at].ai_raised_hand = raised
+                }
+            }
+            "voice.push_to_address" => {
+                let uid = text_at(event, ["userID"])
+                if uid == w.view.user_id { w.view.roster_updates.push(channel.clone()) }
+                let active = json_bool_at(event, "active")
+                let epoch = number_at(event, "epoch")
+                if w.voice.find_index({ r => r.channel == channel }) is .Some(at) {
+                    if epoch > 0 { w.voice[at].epoch = epoch }
+                    for mi in 0..w.voice[at].meta.len() {
+                        if w.voice[at].meta[mi].user_id == uid {
+                            w.voice[at].meta[mi].push_to_address = active
+                        }
+                    }
+                }
+            }
+            "chat.message" => {
+                let id = text_at(event, ["message", "channelID"])
+                let uid = text_at(event, ["message", "author", "userID"])
+                if uid.len() > 0 { w.typers.retain({ t => !(t.channel == id && t.user_id == uid) }) }
+                if id != w.resource {
+                    if event.get_view("position") is .Some(position) && event.get_view("message") is .Some(message) {
+                        if (try std.json.decode<desktop.replica.Message>(std.json.encode(message.to_owned()))).ok() is .Some(row) {
+                            w.append_other_channel(mut db, tenant, id, text_at(position, ["epoch"]), number_at(position, "head"), row)?
+                        }
+                    }
+                    continue
+                }
+                if w.page_due == 0 { continue }
+                let .Some(cursor) = desktop.replica.checkpoint(w.view.position) else { w.page_due = 0; continue }
+                let .Some(position) = event.get_view("position") else { w.page_due = 0; continue }
+                if text_at(position, ["epoch"]) != cursor.0 || number_at(position, "head") != cursor.1 + changes.len() + 1 {
+                    w.page_due = 0
+                    continue
+                }
+                let message = event.get_view("message") ?? continue
+                let row = std.json.decode<desktop.replica.Message>(std.json.encode(message.to_owned())) ?? { w.page_due = 0; continue }
+                changes.push(move row)
+            }
+            "chat.updated" => {
+                if event.get_view("message") is .Some(msg_val) {
+                    if (try std.json.decode<desktop.replica.Message>(std.json.encode(msg_val.to_owned()))).ok() is .Some(msg) && msg.tenantID == tenant {
+                        let scope = w.owner.query(tenant, msg.channelID, "chat")
+                        desktop.replica.update_message(mut db, scope, msg)?
+                        if msg.channelID == w.resource {
+                            if w.history.find_index({ m => m.id == msg.id }) is .Some(i) { w.history[i] = msg.clone() }
+                            if w.earlier.find_index({ m => m.id == msg.id }) is .Some(i) { w.earlier[i] = msg.clone() }
+                            w.chat_rows()
+                        }
+                    }
+                }
+            }
+            "chat.deleted" => {
+                let mid = text_at(event, ["messageID"])
+                if channel.len() > 0 && mid.len() > 0 {
+                    let scope = w.owner.query(tenant, channel, "chat")
+                    desktop.replica.delete_message(mut db, scope, mid)?
+                    if channel == w.resource {
+                        w.history.retain({ m => m.id != mid })
+                        w.earlier.retain({ m => m.id != mid })
+                        w.chat_rows()
+                    }
+                }
+            }
+            "chat.reaction" => {
+                let mid = text_at(event, ["messageID"])
+                let emoji = text_at(event, ["emoji"])
+                let uid = text_at(event, ["userID"])
+                let added = if event.get_view("added") is .Some(.Bool(b)) { b } else { false }
+                if channel.len() > 0 && mid.len() > 0 && emoji.len() > 0 && uid.len() > 0 {
+                    let scope = w.owner.query(tenant, channel, "chat")
+                    desktop.replica.apply_reaction(mut db, scope, mid, emoji, uid, added)?
+                    if channel == w.resource {
+                        if w.history.find_index({ m => m.id == mid }) is .Some(i) {
+                            desktop.replica.mutate_reactions(mut w.history[i].reactions, emoji, uid, added)
+                        }
+                        if w.earlier.find_index({ m => m.id == mid }) is .Some(i) {
+                            desktop.replica.mutate_reactions(mut w.earlier[i].reactions, emoji, uid, added)
+                        }
+                        w.chat_rows()
+                    }
+                }
+            }
+            "chat.error" => if channel == w.resource {
+                w.view.notice = text_at(event, ["message"])
+                let id = text_at(event, ["clientMessageID"])
+                if id.len() == 0 {
+                    w.view.rejected_change = true
+                    w.page_due = 0
+                }
+                if w.pending.any({ x => x.id == id }) {
+                    w.pending.retain({ x => x.id != id })
+                    w.view.rejected.push(id.clone())
+                    w.view.failed = true
+                    w.account_due = 0
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// A new connection first establishes a baseline. A later head can cover a lost
+/// live frame. Only replay the missing commit range, never historical mentions.
+fn Worker.alerts(mut w: Worker, tenant: str, kind: str, event: std.json.Value) needs { Server } {
+    let baseline = !has(w.started, tenant)
+    let heads = list_at(event, ["channels"])
+    if kind == "chat.message" && event.get_view("position") is .Some(position) { heads.push(position.to_owned()) }
+    for position in heads {
+        let id = if kind == "chat.message" { text_at(event, ["message", "channelID"]) } else { text_at(position, ["channelID"]) }
+        let epoch = text_at(position, ["epoch"])
+        let head = number_at(position, "head")
+        if kind == "sync.heads" && tenant == w.tenant && id == w.resource && w.view.position != "${epoch}:${head}" { w.page_due = 0 }
+        let at = w.heads.find_index({ x => x.tenant == tenant && x.channel == id }) ?? w.heads.len()
+        if at == w.heads.len() { w.heads.push(Head { tenant: tenant.clone(), channel: id.clone(), epoch: epoch.clone(), head: 0 }) }
+        let previous = w.heads[at].head
+        if w.heads[at].epoch != epoch || baseline && kind == "sync.heads" {
+            w.heads[at].epoch = epoch.clone()
+            w.heads[at].head = head
+            continue
+        }
+        if head <= previous { continue }
+        if tenant != w.tenant || id != w.resource {
+            if head == previous + 1 && kind == "chat.message" {
+                if event.get_view("message") is .Some(message) { w.alert(tenant, id, message) }
+            } else {
+                let response = w.owner.request("/t/${tenant}/social/sync/${id}?after=${epoch}:${previous}&alertsThrough=${head}") ?? continue
+                let batch = parsed(response.body) ?? continue
+                if text_at(batch, ["kind"]) != "alerts" || text_at(batch, ["channelID"]) != id || text_at(batch, ["tenantID"]) != tenant ||
+                    text_at(batch, ["userID"]) != w.owner.ticket.user || text_at(batch, ["epoch"]) != epoch || number_at(batch, "head") != head { continue }
+                for message in list_at(batch, ["messages"]) { w.alert(tenant, id, message) }
+            }
+        }
+        w.heads[at].head = head
+    }
+    if baseline && kind == "sync.heads" { w.started.push(tenant.clone()) }
+}
+
+fn Worker.alert(mut w: Worker, tenant: str, channel: str, message: std.json.Value) {
+    if text_at(message, ["author", "userID"]) == w.owner.ticket.user { return }
+    let space = w.view.spaces.find_index({ x => x.place == "shared/${tenant}" }) ?? return
+    let name = text_at(message, ["author", "name"])
+    let mentions = list_at(message, ["mentions"])
+    let mentioned = mentions.any({ p => text_at(p, ["userID"]) == w.owner.ticket.user })
+    // The person reads it in the open channel.
+    if tenant == w.tenant && channel == w.resource { w.read_pending = channel.clone() } else { w.bump_unread(tenant, channel, mentioned) }
+    if !mentioned && w.view.mention.len() > 0 { return }
+    let verb = if mentioned { "mentioned you" } else { "wrote" }
+    if mentioned { w.view.mention = "shared/${tenant}/${channel}" }
+    let where = if w.view.rooms.find_index({ r => r.place == "shared/${tenant}/${channel}" }) is .Some(at) { w.view.rooms[at].name.clone() } else { w.view.spaces[space].name.clone() }
+    w.view.notice = "${name} ${verb} in ${where}"
+}
+
+@derive(std.Json)
+priv struct Earlier { messages: Vec<desktop.replica.Message>, more: bool }
+
+fn Worker.flush_outbox(mut w: Worker, mut db: bsqlite.Database, feeds: Vec<std.sync.Channel<Wire>>, now: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !w.online || w.social == 0 || w.tenant.len() == 0 || w.resource.len() == 0 { return }
+    let scope = w.owner.query(w.tenant, w.resource, "chat")
+    let queued = desktop.replica.list_outbox(mut db, scope)?
+    for item in queued {
+        if w.history.any({ m => m.clientMessageID == item.id && m.author.userID == w.owner.ticket.user }) {
+            desktop.replica.ack_outbox(mut db, w.owner.origin, w.owner.ticket.user, item.id)?
+            continue
+        }
+        if !w.write_social(feeds, item.payload) { break }
+        if !w.pending.any({ p => p.id == item.id }) {
+            w.pending.push(Flight { id: item.id.clone(), place: item.place.clone(), text: item.body.clone(), expires: now + 12_000 })
+        }
+    }
+}
+
+fn Worker.reject_pending(mut w: Worker) {
+    for item in mut w.pending {
+        if item.expires == 0 { continue }
+        item.expires = 0
+        w.view.rejected.push(item.id.clone())
+    }
+}
+
+fn Worker.receipts(mut w: Worker) {
+    for item in w.pending {
+        let confirmed = if w.view.talk.session.len() > 0 {
+            w.view.talk.rows.any({ row => row.receipt == item.id }) || w.view.thread.rows.any({ row => row.receipt == item.id })
+        } else {
+            w.history.any({ m => m.clientMessageID == item.id && m.author.userID == w.owner.ticket.user && m.body == item.text })
+        }
+        if !confirmed { continue }
+        w.view.delivered.push(item.id.clone())
+        w.view.sent = item.text.clone()
+    }
+    w.pending.retain({ item => !has(w.view.delivered, item.id) })
+}
+
+/// Persists a live message for a non-active channel in SQLite whenever its stored cursor is contiguous.
+fn Worker.append_other_channel(w: Worker, mut db: bsqlite.Database, tenant: str, channel: str, epoch: str, head: u64, row: desktop.replica.Message) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if channel.len() == 0 || head == 0 { return }
+    let scope = w.owner.query(tenant, channel, "chat")
+    let batch = desktop.replica.Batch {
+        kind: "changes", epoch: epoch.clone(), head
+        userID: scope.user.clone(), tenantID: scope.tenant.clone(), channelID: scope.resource.clone()
+        messages: [row.clone()]
+    }
+    let _ = desktop.replica.apply_chat_batch(mut db, scope, batch)?
+}
+
+fn Worker.append_chat(mut w: Worker, mut db: bsqlite.Database, changes: Vec<desktop.replica.Message>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cursor) = desktop.replica.checkpoint(w.view.position) else { return false }
+    let scope = w.owner.query(w.tenant, w.resource, "chat")
+    let batch = desktop.replica.Batch {
+        kind: "changes", epoch: cursor.0.clone(), head: cursor.1 + changes.len()
+        userID: scope.user.clone(), tenantID: scope.tenant.clone(), channelID: scope.resource.clone()
+        messages: changes.clone()
+    }
+    let .Some((position, first_id)) = desktop.replica.apply_chat_batch(mut db, scope, batch)? else { return false }
+    w.owner.note(SyncEventRow { at_ms: wall_ms(), kind: "SQL", source: "database", detail: "Saved ${plural(changes.len(), "message", "messages")}", payload: "{\"channel\":\"${w.resource}\",\"before\":\"${w.view.position}\",\"after\":\"${position}\"}" })
+    let rows = w.history.clone()
+    for m in changes {
+        if rows.find_index({ existing => existing.id == m.id }) is .Some(at) {
+            rows[at] = m.clone()
+        } else {
+            rows.push(m.clone())
+        }
+    }
+    rows.sort_by(desktop.replica.order)
+    if rows.len() > 2048 {
+        let kept: Vec<desktop.replica.Message> = []
+        for m in rows[rows.len() - 2048..] { kept.push(m.clone()) }
+        rows = move kept
+    }
+    if first_id.len() > 0 { w.oldest = first_id } else if w.oldest.len() == 0 && rows.len() > 0 { w.oldest = rows[0].id.clone() }
+    w.keep_history(move rows)
+    w.view.position = position
+    w.chat_rows()
+    true
+}
+
+fn Worker.chat(mut w: Worker, mut db: bsqlite.Database, action: str) needs { Server, std.sys.Fs } fails { SyncFailure, bsqlite.Error } {
+    if action != "earlier" {
+        // Edits, reactions and non-final deletions don't advance the insert sequence.
+        let timeline = w.owner.timeline(mut db, w.tenant, w.resource, w.replace_history)?
+        if w.earlier.len() > 0 && (w.replace_history || w.view.position.split(":")[0] != timeline.1.split(":")[0]) {
+            // Older pages belong to the previous history and may contain deleted rows.
+            w.earlier = []
+            w.more = true
+            w.showing = PAGE
+        }
+        w.keep_history(move timeline.0)
+        w.replace_history = false
+        w.view.position = move timeline.1
+        w.oldest = move timeline.2
+    } else if w.showing < w.earlier.len() + w.history.len() { w.showing += PAGE } else if !w.online {
+        w.view.notice = "Older messages show when you’re connected again"
+    } else if w.history.len() > 0 {
+        let first = if w.earlier.len() > 0 { w.earlier[0].clone() } else { w.history[0].clone() }
+        let response = w.owner.request("/t/${w.tenant}/social/messages/${w.resource}?before=${first.createdAt}&beforeID=${escaped(first.id)}&limit=${PAGE}")?
+        let page = std.json.decode<Earlier>(response.body) ?? fail SyncFailure { status: 502 }
+        if page.messages.len() > PAGE || page.more && page.messages.len() == 0 { fail SyncFailure { status: 502 } }
+        let ids = Set.new<str>()
+        for i in 0..page.messages.len() {
+            let m = page.messages[i]
+            if m.channelID != w.resource || m.tenantID != w.tenant || !m.id.starts_with("msg_") ||
+                !ids.insert_str_view(m.id) || !(desktop.replica.order(m, first) is .Less) ||
+                i > 0 && !(desktop.replica.order(page.messages[i - 1], m) is .Less) { fail SyncFailure { status: 502 } }
+        }
+        w.more = page.more
+        let before = page.messages.clone()
+        for m in w.earlier { before.push(m.clone()) }
+        w.earlier = move before
+        w.showing += PAGE
+    }
+    w.chat_rows()
+}
+
+/// The window of the newest messages moves on. Those that leave it go to the older ones while these show, so that nothing is missing between them.
+fn Worker.keep_history(mut w: Worker, move rows: Vec<desktop.replica.Message>) {
+    let from = if rows.len() > 0 { w.history.find_index({ m => m.id == rows[0].id }) ?? 0 } else { 0 }
+    if w.earlier.len() > 0 { for m in w.history[..from] { w.earlier.push(m.clone()) } }
+    w.history = move rows
+}
+
+fn Worker.chat_rows(mut w: Worker) {
+    let all = w.earlier.len() + w.history.len()
+    let start = all.saturating_sub(w.showing)
+    w.view.talk.rows = []
+    for i in start..all {
+        let m = if i < w.earlier.len() { w.earlier[i].clone() } else { w.history[i - w.earlier.len()].clone() }
+        if i == start { w.view.talk.more = start > 0 || w.more && m.id != w.oldest }
+        w.view.talk.rows.push(SharedRow {
+            receipt: if m.author.userID == w.owner.ticket.user { m.clientMessageID.clone() } else { "" }
+            id: m.id.clone()
+            author_id: m.author.userID.clone()
+            name: m.author.name.clone()
+            text: m.body.clone()
+            created_at: m.createdAt
+            edited_at: m.editedAt
+            attachments: m.attachments.clone()
+            reactions: m.reactions.clone()
+            mentions: m.mentions.clone()
+            editable: true
+        })
+    }
+    if all == 0 { w.view.talk.more = false }
+    w.receipts()
+}
+
+fn Worker.send_social(w: Worker, feeds: Vec<std.sync.Channel<Wire>>, move text: str) {
+    if !w.online || w.social == 0 || text.len() == 0 { return }
+    if w.listeners.find_index({ x => x.lease == w.social }) is .Some(i) {
+        let _ = feeds[i].try_send(.Write { lease: w.social, text })
+    }
+}
+
+pub fn encode_voice_push_to_address(channel_id: str, active: bool, expected_epoch: u64 = 0) -> str {
+    let active_str = if active { "true" } else { "false" }
+    let epoch_field = if expected_epoch > 0 { ",\"expectedEpoch\":${expected_epoch}" } else { "" }
+    "{\"type\":\"voice.push_to_address\",\"channelID\":${std.json.encode(channel_id)},\"active\":${active_str}${epoch_field}}"
+}
+
+pub fn encode_voice_ai_invite(channel_id: str, ai_id: str, expected_epoch: u64 = 0, model: str = "") -> str {
+    let model_field = if model.len() > 0 { ",\"model\":${std.json.encode(model)}" } else { "" }
+    let epoch_field = if expected_epoch > 0 { ",\"expectedEpoch\":${expected_epoch}" } else { "" }
+    "{\"type\":\"voice.ai.invite\",\"channelID\":${std.json.encode(channel_id)},\"aiID\":${std.json.encode(ai_id)}${model_field}${epoch_field}}"
+}
+
+pub fn encode_voice_ai_dismiss(channel_id: str, ai_id: str, expected_epoch: u64 = 0) -> str {
+    let epoch_field = if expected_epoch > 0 { ",\"expectedEpoch\":${expected_epoch}" } else { "" }
+    "{\"type\":\"voice.ai.dismiss\",\"channelID\":${std.json.encode(channel_id)},\"aiID\":${std.json.encode(ai_id)}${epoch_field}}"
+}
+
+priv fn json_bool_at(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(val) { val.as_bool() ?? false } else { false }
+}

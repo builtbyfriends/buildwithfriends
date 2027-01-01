@@ -1,0 +1,241 @@
+/// A stretch of the rewind as files that someone else can read: a summary, every place of every part, and small drawings.
+namespace desktop
+
+priv const TILES: u64 = 12
+priv const COLUMNS: u64 = 4
+priv const TILE: f32 = 320.0
+priv const BETWEEN: u64 = 8
+/// How many lines a list in the summary has at most.
+priv const LINES: u64 = 12
+
+/// How a shot reads in the summary.
+priv fn place_text(x: Shot) -> str { "${whole(x.x)}, ${whole(x.y)}, ${whole(x.w)} × ${whole(x.h)}" }
+
+priv fn whole(x: f32) -> i64 { std.f32.round(x).to_i64() }
+
+priv fn hundredths(x: f32) -> str {
+    let all = std.f32.round(x.abs() * 100.0).to_u64()
+    let rest = all % 100
+    "${if x < 0.0 { "-" } else { "" }}${all / 100}.${if rest < 10 { "0" } else { "" }}${rest}"
+}
+
+/// What a part did in one frame, in a few words.
+pub fn Rewind.move_text(r: Rewind, m: Move, loc: i18n.Locale = .En) -> str {
+    let name = r.tape.parts[m.part.to_u64()].name.clone()
+    match (m.before, m.after) {
+        (.Some(a), .Some(b)) => {
+            let words: Vec<str> = []
+            if whole(b.x - a.x) != 0 || whole(b.y - a.y) != 0 { words.push(i18n.fmt(loc, .RewindMoveMoved, [("dx", signed(b.x - a.x)), ("dy", signed(b.y - a.y))])) }
+            if whole(b.w - a.w) != 0 || whole(b.h - a.h) != 0 { words.push(i18n.fmt(loc, .RewindMoveSize, [("dw", signed(b.w - a.w)), ("dh", signed(b.h - a.h))])) }
+            if words.len() == 0 { words.push(if (b.alpha - a.alpha).abs() >= 0.01 { i18n.fmt(loc, .RewindMoveFaded, [("percent", "${whole(b.alpha * 100.0)}")]) } else { i18n.t(loc, .RewindMoveTiny) }) }
+            "${name} ${std.text.join(words, ", ")}"
+        }
+        (.None, _) => i18n.fmt(loc, .RewindMoveAppeared, [("name", name)])
+        _ => i18n.fmt(loc, .RewindMoveLeft, [("name", name)])
+    }
+}
+
+priv fn signed(x: f32) -> str { "${if whole(x) > 0 { "+" } else { "" }}${whole(x)}" }
+
+/// What happened in an event, in a few words.
+pub fn Rewind.event_text(r: Rewind, x: Event, loc: i18n.Locale) -> str {
+    let late = "${whole(x.late)} ms"
+    if x.parts == 0 { return i18n.fmt(loc, .RewindEventLate, [("ms", late)]) }
+    let peak = x.peak - r.tape.gone
+    let name = r.tape.parts[x.part.to_u64()].name.clone()
+    let who = if x.parts > 1 { i18n.fmt(loc, .RewindEventParts, [("name", name.clone()), ("count", "${x.parts - 1}")]) } else { name }
+    let at = move_of(r.tape.taken[peak], x.part) ?? return who
+    let said = match (at.before, at.after) {
+        (.None, _) => i18n.fmt(loc, .RewindMoveAppeared, [("name", who)])
+        (_, .None) => i18n.fmt(loc, .RewindMoveLeft, [("name", who)])
+        (.Some(a), .Some(b)) => {
+            // Where it was before the event and after it says more than one frame of the way.
+            let (from, to) = (a, b)
+            for i in x.from - r.tape.gone..peak { if move_of(r.tape.taken[i], x.part) is .Some(m) && m.before is .Some(y) {
+                from = y
+                break
+            } }
+            for i in peak + 1..x.to - r.tape.gone + 1 { if move_of(r.tape.taken[i], x.part) is .Some(m) && m.after is .Some(y) { to = y } }
+            let back = apart(from, to) < 1.0 && apart(a, b) >= 1.0
+            if back || x.kind is .Jumped {
+                from = a
+                to = b
+            }
+            let (dx, dy) = (to.x - from.x, to.y - from.y)
+            let far = if dx.abs() > dy.abs() { dx } else { dy }
+            if whole(far) == 0 {
+                if whole(to.w - from.w) != 0 || whole(to.h - from.h) != 0 { i18n.fmt(loc, if to.w * to.h > from.w * from.h { .RewindEventGrew } else { .RewindEventShrank }, [("name", who)]) } else { i18n.fmt(loc, .RewindEventFaded, [("name", who)]) }
+            } else {
+                let way = if dx.abs() > dy.abs() { if dx > 0.0 { i18n.t(loc, .RewindWayRight) } else { i18n.t(loc, .RewindWayLeft) } } else if dy > 0.0 { i18n.t(loc, .RewindWayDown) } else { i18n.t(loc, .RewindWayUp) }
+                let words = [("name", who), ("far", "${whole(far.abs())}"), ("way", way)]
+                if back { i18n.fmt(loc, .RewindEventJumpedBack, words) } else if x.kind is .Jumped { i18n.fmt(loc, .RewindEventJumped, words) } else { i18n.fmt(loc, .RewindEventMoved, words) }
+            }
+        }
+    }
+    if x.late > 0.0 { i18n.fmt(loc, .RewindEventWithLate, [("what", said), ("ms", late)]) } else { said }
+}
+
+pub fn Rewind.summary(r: Rewind) -> str {
+    let (from, to) = r.clip()
+    let lines: Vec<str> = ["Replay clip"]
+    let note = std.text.trim(r.scrub.note.value)
+    if note.len() > 0 { lines.push("\n${note}") }
+    let taken = r.tape.taken[to]
+    lines.push("\nFrames ${from + 1} to ${to + 1} of ${r.tape.taken.len()}, ${hundredths(r.time(from))} s to ${hundredths(r.time(to))} s. Window ${whole(taken.w)} × ${whole(taken.h)}.")
+    let jumps: Vec<str> = []
+    let most: Vec<(u32, f32, u64, str)> = []
+    for i in from..to + 1 {
+        for m in r.moves_at(i) {
+            if r.is_jump(i, m.part) {
+                if jumps.len() < LINES { jumps.push("- Frame ${i + 1}: ${r.move_text(m)}") }
+                continue
+            }
+            let far = m.far()
+            if far == 0.0 { continue }
+            if most.find_index({ x => x.0 == m.part }) is .Some(at) {
+                if far > most[at].1 { most[at] = (m.part, far, i, r.move_text(m)) }
+            } else { most.push((m.part, far, i, r.move_text(m))) }
+        }
+    }
+    if jumps.len() > 0 { lines.push("\nJumped, which is much further in one frame than in the ones around it:\n\n${std.text.join(jumps, "\n")}") }
+    most.sort_by({ a, b => falling(a.1, b.1) })
+    let list = [("- Frame ${x.2 + 1}: ${x.3}") for x in most[..std.num.min(most.len(), LINES)]]
+    if list.len() > 0 { lines.push("\n${if jumps.len() > 0 { "Other things that moved" } else { "Moved the most" }}:\n\n${std.text.join(list, "\n")}") }
+    std.text.join(lines, "\n")
+}
+
+/// One line for each frame: `m` names the parts, `e` has their places and `g` who left.
+priv fn Rewind.trace(r: Rewind) -> str {
+    let (from, to) = r.clip()
+    let first = r.tape.taken[from]
+    let lines: Vec<str> = ["{\"type\":\"header\",\"launch\":\"bwf-rewind\",\"width\":${whole(first.w)},\"height\":${whole(first.h)},\"hz\":60,\"scale\":1,\"platform\":\"blood\",\"units\":\"pt\",\"clock\":\"wall\"}"]
+    let state = r.state_at(from)
+    let named = std.Vec.filled(r.tape.parts.len(), false)
+    for i in from..to + 1 {
+        let taken = r.tape.taken[i]
+        let names: Vec<str> = []
+        let places: Vec<str> = []
+        let gone: Vec<str> = []
+        let parts: Vec<(u32, Option<Shot>)> = []
+        if i == from {
+            for at in 0..state.len() { if state[at] is .Some(x) { parts.push((at.to_u32(), .Some(x))) } }
+        } else { for m in taken.moves { parts.push((m.part, m.after)) } }
+        for (part, shot) in parts {
+            let ix = part.to_u64()
+            match shot {
+                .Some(x) => {
+                    if !named[ix] {
+                        named[ix] = true
+                        names.push("{\"id\":${ix + 1},\"cls\":\"blood\",\"nm\":${std.json.encode(r.tape.parts[ix].name)},\"host\":\"blood\"}")
+                    }
+                    places.push("[${ix + 1},${x.x},${x.y},${x.w},${x.h},${x.alpha},0,0]")
+                }
+                .None => gone.push("${ix + 1}")
+            }
+        }
+        let line = "{\"t\":${(taken.at - first.at) / 1_000_000},\"n\":1"
+        if names.len() > 0 { line = "${line},\"m\":[${std.text.join(names, ",")}]" }
+        if places.len() > 0 { line = "${line},\"e\":[${std.text.join(places, ",")}]" }
+        if gone.len() > 0 { line = "${line},\"g\":[${std.text.join(gone, ",")}]" }
+        lines.push("${line}}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Where everything is in a frame that may not be the one that shows.
+priv fn Rewind.state_at(r: Rewind, at: u64) -> Vec<Option<Shot>> {
+    let state = r.scrub.state.clone()
+    for i in at..r.scrub.at {
+        for m in r.tape.taken[at + r.scrub.at - i].moves { state[m.part.to_u64()] = m.before }
+    }
+    for i in r.scrub.at..at { for m in r.tape.taken[i + 1].moves { state[m.part.to_u64()] = m.after } }
+    state
+}
+
+/// The frames that are drawn: every jump, then the ones in which the most happened, in the order of time.
+priv fn Rewind.tiles(r: Rewind) -> Vec<u64> {
+    let (from, to) = r.clip()
+    let all: Vec<u64> = []
+    for i in from..to + 1 { if r.tape.activity[i] > 0.0 || r.tape.jumps[i].len() > 0 { all.push(i) } }
+    all.sort_by({ a, b => falling(weight(r, a), weight(r, b)) })
+    all.truncate(TILES)
+    if all.len() == 0 { all.push(to) }
+    all.sort()
+    all
+}
+
+priv fn weight(r: Rewind, at: u64) -> f32 { r.tape.activity[at] + if r.tape.jumps[at].len() > 0 { 1_000_000.0 } else { 0.0 } }
+
+/// A sheet of drawings: gray for what was there, yellow for what moved, red for what jumped.
+priv fn Rewind.sheet(r: Rewind, look: seven.Look) -> Vec<u8> {
+    let tiles = r.tiles()
+    let size = r.tape.taken[tiles[0]]
+    let scale = TILE / std.f32.max(size.w, 1.0)
+    let (wide, high) = (TILE.to_u64(), std.f32.round(size.h * scale).to_u64())
+    let columns = std.num.min(COLUMNS, tiles.len())
+    let rows = (tiles.len() + columns - 1) / columns
+    let sheet = Sheet.new(columns * (wide + BETWEEN) + BETWEEN, rows * (high + BETWEEN) + BETWEEN, look.tray.fill)
+    for n in 0..tiles.len() {
+        let at = tiles[n]
+        let (x, y) = ((n % columns) * (wide + BETWEEN) + BETWEEN, (n / columns) * (high + BETWEEN) + BETWEEN)
+        let frame = ui.Rect.new(x.to_f32(), y.to_f32(), wide.to_f32(), high.to_f32())
+        sheet.fill(frame, look.page.fill)
+        for shot in r.state_at(at) { if shot is .Some(s) { sheet.outline(frame, scale, s, look.page.fourth) } }
+        let moves = r.moves_at(at)
+        moves.reverse()
+        for m in moves {
+            let ink = look.tone(if r.is_jump(at, m.part) { .Red } else { .Yellow }).mark
+            if m.before is .Some(s) && m.after is .Some(_) { sheet.outline(frame, scale, s, ui.Color.over_srgb(look.page.fill, ink, 0.45)) }
+            if m.after is .Some(s) { sheet.outline(frame, scale, s, ink) } else if m.before is .Some(s) { sheet.outline(frame, scale, s, ink) }
+        }
+    }
+    image.png_encode(image.Image { w: sheet.w.to_u32(), h: sheet.h.to_u32(), pixels: sheet.pixels.clone() }) ?? []
+}
+
+priv struct Sheet { w: u64, h: u64, pixels: Vec<u8> }
+
+priv fn Sheet.new(w: u64, h: u64, ground: ui.Color) -> Sheet {
+    let sheet = Sheet { w, h, pixels: std.Vec.filled(w * h * 4, 255) }
+    sheet.fill(ui.Rect.new(0.0, 0.0, w.to_f32(), h.to_f32()), ground)
+    sheet
+}
+
+/// Only whole pixels, and only what is on the sheet.
+priv fn Sheet.fill(mut s: Sheet, box: ui.Rect, ink: ui.Color) {
+    let (left, top) = (std.f32.max(box.x, 0.0).to_u64(), std.f32.max(box.y, 0.0).to_u64())
+    let right = std.num.min(std.f32.max(box.x + box.w, 0.0).to_u64(), s.w)
+    let bottom = std.num.min(std.f32.max(box.y + box.h, 0.0).to_u64(), s.h)
+    let (r, g, b) = (ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b))
+    for y in top..std.num.max(bottom, top) {
+        for x in left..std.num.max(right, left) {
+            let at = (y * s.w + x) * 4
+            s.pixels[at] = r
+            s.pixels[at + 1] = g
+            s.pixels[at + 2] = b
+        }
+    }
+}
+
+priv fn Sheet.outline(mut s: Sheet, frame: ui.Rect, scale: f32, shot: Shot, ink: ui.Color) {
+    let left = std.f32.max(frame.x + std.f32.round(shot.x * scale), frame.x)
+    let top = std.f32.max(frame.y + std.f32.round(shot.y * scale), frame.y)
+    let right = std.f32.min(frame.x + std.f32.round((shot.x + shot.w) * scale), frame.x + frame.w)
+    let bottom = std.f32.min(frame.y + std.f32.round((shot.y + shot.h) * scale), frame.y + frame.h)
+    if right <= left || bottom <= top { return }
+    s.fill(ui.Rect.new(left, top, right - left, 1.0), ink)
+    s.fill(ui.Rect.new(left, bottom - 1.0, right - left, 1.0), ink)
+    s.fill(ui.Rect.new(left, top, 1.0, bottom - top), ink)
+    s.fill(ui.Rect.new(right - 1.0, top, 1.0, bottom - top), ink)
+}
+
+/// The event that shows as a folder for the downloads.
+pub fn App.rewind_clip(s: App, r: Rewind) -> Export {
+    Export {
+        name: "buildwithfriends-replay-${s.now / 1000}"
+        files: [
+            ExportFile { name: "summary.md", bytes: std.bytes.of_str(r.summary()) }
+            ExportFile { name: "trace.jsonl", bytes: std.bytes.of_str(r.trace()) }
+            ExportFile { name: "contact.png", bytes: r.sheet(s.look.own) }
+        ]
+    }
+}

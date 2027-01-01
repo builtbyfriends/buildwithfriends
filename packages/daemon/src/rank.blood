@@ -1,0 +1,292 @@
+/// Deterministic attention urgency ranking, teammate boost, and fractional drag-to-place ordering.
+namespace daemon
+
+pub const URGENCY_LOW: i64 = 2
+pub const URGENCY_MEDIUM: i64 = 5
+pub const URGENCY_HIGH: i64 = 7
+pub const URGENCY_URGENT: i64 = 9
+pub const URGENT_THRESHOLD: i64 = 9
+pub const RANK_STEP: f64 = 100.0
+
+@derive(std.Json, Eq)
+pub struct PlaceUpdate {
+    id: str
+    placed_score: f64
+}
+
+@derive(Copy, Eq)
+pub struct UrgencyResolution {
+    urgency: i64
+    human_urgency_override: bool
+}
+
+pub fn is_urgent(urgency: i64) -> bool {
+    urgency >= URGENT_THRESHOLD
+}
+
+/// Bumps a non-urgent level by one step for teammate asks/mentions, capped at `high` (7).
+pub fn one_level_up(urgency: i64) -> i64 {
+    if urgency == URGENCY_LOW { return URGENCY_MEDIUM }
+    if urgency == URGENCY_MEDIUM { return URGENCY_HIGH }
+    urgency
+}
+
+/// Resolves the next urgency and human-override flag.
+/// Human writes always win; agent writes never downgrade a human-overridden urgency.
+pub fn resolve_urgency(
+    current: Option<UrgencyResolution>,
+    incoming: i64,
+    actor: str,
+    teammate_boost: bool = false,
+) -> UrgencyResolution {
+    if actor == "human" {
+        return UrgencyResolution {
+            urgency: incoming
+            human_urgency_override: true
+        }
+    }
+    let candidate = if teammate_boost { one_level_up(incoming) } else { incoming }
+    if current is .Some(prev) && prev.human_urgency_override {
+        return UrgencyResolution {
+            urgency: if candidate > prev.urgency { candidate } else { prev.urgency }
+            human_urgency_override: true
+        }
+    }
+    UrgencyResolution {
+        urgency: candidate
+        human_urgency_override: false
+    }
+}
+
+pub fn effective_score(urgency: i64, placed_score: Option<f64>) -> f64 {
+    match placed_score {
+        .Some(score) => score
+        .None => urgency.to_f64() * RANK_STEP
+    }
+}
+
+/// Deterministic inbox comparator:
+/// 1. Urgent (`>= 9`) always preempts non-urgent, even above manually placed rows.
+/// 2. Effective score (`placed_score ?? urgency * 100`) descending.
+/// 3. Urgency descending.
+/// 4. `updated_at` descending.
+/// 5. `id` ascending.
+pub fn compare_attention(a: AttentionRecord, b: AttentionRecord) -> i64 {
+    let a_urgent = is_urgent(a.urgency)
+    let b_urgent = is_urgent(b.urgency)
+    if a_urgent != b_urgent {
+        return if a_urgent { -1 } else { 1 }
+    }
+    let a_score = effective_score(a.urgency, a.placed_score)
+    let b_score = effective_score(b.urgency, b.placed_score)
+    if b_score > a_score { return 1 }
+    if b_score < a_score { return -1 }
+    if b.urgency != a.urgency {
+        return if b.urgency > a.urgency { 1 } else { -1 }
+    }
+    if b.updated_at != a.updated_at {
+        return if b.updated_at > a.updated_at { 1 } else { -1 }
+    }
+    if a.id < b.id { return -1 }
+    if a.id > b.id { return 1 }
+    0
+}
+
+priv fn merge_attention(left: [AttentionRecord], right: [AttentionRecord]) -> Vec<AttentionRecord> {
+    let out: Vec<AttentionRecord> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        if compare_attention(left[i], right[j]) <= 0 {
+            out.push(left[i].clone())
+            i += 1
+        } else {
+            out.push(right[j].clone())
+            j += 1
+        }
+    }
+    while i < left.len() {
+        out.push(left[i].clone())
+        i += 1
+    }
+    while j < right.len() {
+        out.push(right[j].clone())
+        j += 1
+    }
+    out
+}
+
+pub fn sort_attention_items(items: [AttentionRecord]) -> Vec<AttentionRecord> {
+    if items.len() <= 1 {
+        let out: Vec<AttentionRecord> = []
+        for item in items {
+            out.push(item.clone())
+        }
+        return out
+    }
+    let mid = items.len() / 2
+    let left = sort_attention_items(items[0..mid])
+    let right = sort_attention_items(items[mid..])
+    merge_attention(left[..], right[..])
+}
+
+priv fn compute_strict_descending_scores(upper: f64, lower: f64, count: u64) -> Option<Vec<f64>> {
+    if !(upper > lower) { return .None }
+    let step = (upper - lower) / (count + 1).to_f64()
+    if !(step > 0.0) { return .None }
+    let scores: Vec<f64> = []
+    for i in 0..count {
+        let score = upper - step * (i + 1).to_f64()
+        if !(score < upper && score > lower) { return .None }
+        if i > 0 && !(score < scores[i - 1]) { return .None }
+        scores.push(score)
+    }
+    .Some(scores)
+}
+
+priv fn find_band_index(band: [AttentionRecord], target_id: str) -> i64 {
+    if target_id.len() == 0 { return -1 }
+    for i in 0..band.len() {
+        if band[i].id == target_id {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Computes fractional `placed_score` updates when dragging `item_id` between `before_id` (above)
+/// and `after_id` (below) in a sorted list.
+pub fn drop_places(
+    items: [AttentionRecord],
+    item_id: str,
+    before_id: str = "",
+    after_id: str = "",
+) -> Vec<PlaceUpdate> {
+    let found_target = false
+    let target_urgent = false
+    for entry in items {
+        if entry.id == item_id {
+            found_target = true
+            target_urgent = is_urgent(entry.urgency)
+            break
+        }
+    }
+    if !found_target { return [] }
+
+    let band_raw: Vec<AttentionRecord> = []
+    for entry in items {
+        if entry.id != item_id && is_urgent(entry.urgency) == target_urgent {
+            band_raw.push(entry.clone())
+        }
+    }
+    let band = sort_attention_items(band_raw[..])
+
+    let clean_before = if before_id.len() > 0 && before_id != item_id { before_id.clone() } else { "" }
+    let clean_after = if after_id.len() > 0 && after_id != item_id { after_id.clone() } else { "" }
+
+    let before_idx = find_band_index(band[..], clean_before)
+    let after_idx = find_band_index(band[..], clean_after)
+
+    if before_idx < 0 && after_idx < 0 {
+        return []
+    }
+
+    if before_idx < 0 && after_idx >= 0 {
+        if after_idx == 0 {
+            let top = effective_score(band[0].urgency, band[0].placed_score)
+            return [PlaceUpdate { id: item_id.clone(), placed_score: top + RANK_STEP }]
+        }
+        before_idx = after_idx - 1
+    }
+
+    if before_idx >= 0 && after_idx < 0 {
+        let last_idx = band.len().to_i64() - 1
+        if before_idx == last_idx {
+            let bottom = effective_score(band[before_idx.to_u64()].urgency, band[before_idx.to_u64()].placed_score)
+            return [PlaceUpdate { id: item_id.clone(), placed_score: bottom - RANK_STEP }]
+        }
+        after_idx = before_idx + 1
+    }
+
+    let b_u = before_idx.to_u64()
+    let a_u = after_idx.to_u64()
+    let hi = effective_score(band[b_u].urgency, band[b_u].placed_score)
+    let lo = effective_score(band[a_u].urgency, band[a_u].placed_score)
+
+    if hi > lo {
+        let mid = (hi + lo) / 2.0
+        if mid < hi && mid > lo {
+            return [PlaceUpdate { id: item_id.clone(), placed_score: mid }]
+        }
+    }
+
+    let run_start: u64 = if b_u < a_u { b_u } else { a_u }
+    let run_end: u64 = if b_u > a_u { b_u } else { a_u }
+
+    while run_start > 0 {
+        let prev_s = effective_score(band[run_start - 1].urgency, band[run_start - 1].placed_score)
+        let cur_s = effective_score(band[run_start].urgency, band[run_start].placed_score)
+        if prev_s == cur_s {
+            run_start -= 1
+        } else {
+            break
+        }
+    }
+    while run_end + 1 < band.len() {
+        let next_s = effective_score(band[run_end + 1].urgency, band[run_end + 1].placed_score)
+        let cur_s = effective_score(band[run_end].urgency, band[run_end].placed_score)
+        if next_s == cur_s {
+            run_end += 1
+        } else {
+            break
+        }
+    }
+
+    while true {
+        let upper = if run_start > 0 {
+            effective_score(band[run_start - 1].urgency, band[run_start - 1].placed_score)
+        } else {
+            effective_score(band[run_start].urgency, band[run_start].placed_score) + RANK_STEP
+        }
+        let lower = if run_end + 1 < band.len() {
+            effective_score(band[run_end + 1].urgency, band[run_end + 1].placed_score)
+        } else {
+            effective_score(band[run_end].urgency, band[run_end].placed_score) - RANK_STEP
+        }
+
+        let combined_ids: Vec<str> = []
+        let split_end = b_u + 1
+        for i in run_start..split_end {
+            combined_ids.push(band[i].id.clone())
+        }
+        combined_ids.push(item_id.clone())
+        for i in split_end..(run_end + 1) {
+            combined_ids.push(band[i].id.clone())
+        }
+
+        if compute_strict_descending_scores(upper, lower, combined_ids.len()) is .Some(scores) {
+            let updates: Vec<PlaceUpdate> = []
+            for i in 0..combined_ids.len() {
+                updates.push(PlaceUpdate { id: combined_ids[i].clone(), placed_score: scores[i] })
+            }
+            return updates
+        }
+
+        let can_expand_left = run_start > 0
+        let can_expand_right = run_end + 1 < band.len()
+        if !can_expand_left && !can_expand_right {
+            let top_score = effective_score(band[0].urgency, band[0].placed_score) + RANK_STEP
+            let updates: Vec<PlaceUpdate> = []
+            for i in 0..combined_ids.len() {
+                updates.push(PlaceUpdate {
+                    id: combined_ids[i].clone()
+                    placed_score: top_score - i.to_f64() * RANK_STEP
+                })
+            }
+            return updates
+        }
+        if can_expand_left { run_start -= 1 }
+        if can_expand_right { run_end += 1 }
+    }
+    []
+}

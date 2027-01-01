@@ -1,0 +1,65 @@
+/// Who someone is: a card that hangs from their name.
+namespace desktop
+
+priv const PERSON_WIDTH: f32 = 260.0
+/// About how high it gets, to keep it in the window.
+priv const PERSON_HEIGHT: f32 = 244.0
+
+/// The card that is open. It hangs from what was pressed, and `at` is where that is.
+pub struct PersonCard { user: str, from: ui.Id, at: ui.Rect = ui.Rect.zero() }
+
+pub enum PersonAct {
+    Show { user: str, from: ui.Id }
+    Close
+    Mention
+    EditProfile
+}
+
+pub fn App.person_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: PersonAct) {
+    let open = std.mem.replace(mut s.person_card, .None)
+    match move act {
+        .Show { user, from } => s.person_card = .Some(PersonCard { user, from })
+        .Close => if open is .Some(card) { cmds.focus(card.from) }
+        .Mention => if open is .Some(card) && s.person(card.user) is .Some(who) {
+            s.mention_person(who)
+            cmds.focus(s.chat_field())
+        }
+        .EditProfile => {
+            s.go("Settings")
+            s.open_setting("Profiles")
+        }
+    }
+}
+
+/// Keeps the card at its name, also when the chat moves. True when it went somewhere else.
+pub fn App.follow_person(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let .Some(card) = std.mem.replace(mut s.person_card, .None) else { return false }
+    // What it hangs from is gone.
+    let .Some(at) = scene.rect_of(card.from) else { return true }
+    let moved = at != card.at
+    s.person_card = .Some(PersonCard { at, ..card })
+    moved
+}
+
+pub fn person_menu(mut v: ui.View<Msg>, s: App) {
+    let .Some(card) = s.person_card else { return }
+    let .Some(who) = s.person(card.user) else { return }
+    if card.at.w == 0.0 { return }
+    let look = s.look.own
+    let loc = s.locale
+    let size = s.free(v.vp())
+    let below = card.at.y + card.at.h + 6.0
+    let me = who.userID == s.multiplayer.view.user_id
+    let since = if who.createdAt > 0 { i18n.fmt(loc, .PersonJoined, [("date", month_name(who.createdAt.to_i64(), s.inbox.zone))]) } else { "" }
+    let up = below + PERSON_HEIGHT > size.h && card.at.y > PERSON_HEIGHT
+    v.stack("person", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true }), ..ui.Box.fill() }) { v =>
+        v.key(.Escape, ui.Mods {}, .Person(.Close))
+        v.rect("beside", ui.Box.fill())
+        v.on_click(.Person(.Close))
+        let place = if up { ui.Box { w: .Hug, h: .Fixed(card.at.y - 6.0), justify: .End, pad: insets(card.at.x, 0.0, 0.0, 0.0) } } else { ui.Box { w: .Hug, pad: insets(card.at.x, std.f32.max(below, SIDES), 0.0, 0.0) } }
+        v.col("place", place) { v => seven.base(mut v, look, "card", PERSON_WIDTH) { v =>
+            seven.person_panel(mut v, look, s.person_face(who), who.name, who.about, since)
+            if me { seven.button(mut v, look, look.base, "edit", i18n.t(loc, .PersonEditProfile), seven.Button { size: .Large, wide: true, on_tray: true }, .Some(.Person(.EditProfile))) } else if s.can_send(s.main) { seven.button(mut v, look, look.base, "mention", i18n.t(loc, .PersonMention), seven.Button { size: .Large, wide: true, on_tray: true }, .Some(.Person(.Mention))) }
+        } }
+    }
+}

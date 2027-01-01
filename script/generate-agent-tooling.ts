@@ -1,0 +1,205 @@
+#!/usr/bin/env bun
+
+// Generates `.agents/skills/bwf-tooling/SKILL.md` from the live MCP tool catalog
+// (`packages/core/src/mcp/catalog.ts`), internal `bwf_*` tool registrations (`services/ai/src/*.ts`),
+// and the `bwf` CLI help definitions (`packages/cli/src/main.blood`).
+// Run `bun run generate:agent-tooling` after adding or changing tools; pass `--check` to fail on drift.
+
+import { format } from "oxfmt"
+import path from "node:path"
+import { McpCatalog } from "../packages/core/src/mcp/catalog.ts"
+
+const ROOT = path.resolve(import.meta.dir, "..")
+const OUTPUT_PATH = path.join(ROOT, ".agents/skills/bwf-tooling/SKILL.md")
+const CLI_MAIN_PATH = path.join(ROOT, "packages/cli/src/main.blood")
+
+const INTERNAL_TOOL_SOURCES = [
+  { group: "Issues", file: "services/ai/src/issues.ts" },
+  { group: "Repository (Read-Only)", file: "services/ai/src/coordinator.ts" },
+  { group: "Project Room", file: "services/ai/src/hearth.ts" },
+  { group: "Decisions & Side Queries", file: "services/ai/src/decisions.ts" },
+  { group: "Threads", file: "services/ai/src/threads.ts" },
+  { group: "Memory", file: "services/ai/src/memory.ts" },
+  { group: "Secrets", file: "services/ai/src/secrets.ts" },
+  { group: "Parent Callback", file: "services/ai/src/parent-callback.ts" },
+] as const
+
+interface ExtractedTool {
+  readonly name: string
+  readonly description: string
+}
+
+function unescapeStringLiteral(raw: string): string {
+  return raw
+    .replaceAll(String.raw`\n`, " ")
+    .replaceAll(String.raw`\"`, '"')
+    .replaceAll(String.raw`\'`, "'")
+    .replaceAll("\\`", "`")
+    .replaceAll(/\s+/gu, " ")
+    .trim()
+}
+
+function extractInternalTools(source: string): ReadonlyArray<ExtractedTool> {
+  const results: Array<ExtractedTool> = []
+  const pattern = /name:\s*"(bwf_[a-z_]+)"\s*,\s*description:\s*([\s\S]*?),\s*input:/gu
+  for (const match of source.matchAll(pattern)) {
+    const name = match[1]
+    const rawExpr = match[2]
+    if (!name || !rawExpr) continue
+    const literals = Array.from(rawExpr.matchAll(/(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`)/gu))
+      .map((part) => part[1] ?? part[2] ?? part[3] ?? "")
+      .join("")
+    results.push({ name, description: unescapeStringLiteral(literals) })
+  }
+  return results
+}
+
+function renderMcpRows(tools: ReadonlyArray<McpCatalog.McpToolDefinition>): ReadonlyArray<string> {
+  return tools.map((tool) => {
+    const schema = tool.inputSchema as { readonly required?: ReadonlyArray<string> }
+    const required =
+      schema.required && schema.required.length > 0 ? schema.required.map((r) => `\`${r}\``).join(", ") : "—"
+    const flags = McpCatalog.formatToolMode(tool.annotations)
+    return `| \`${tool.name}\` | ${flags} | ${required} | ${tool.description} |`
+  })
+}
+
+function extractCliCommands(source: string): ReadonlyArray<ExtractedTool> {
+  const helpMatch = /const HELP:\s*str\s*=\s*\n?\s*"((?:\\.|[^"\\])*)"/u.exec(source)
+  const rawHelp = helpMatch?.[1]
+  if (!rawHelp) return []
+  return rawHelp
+    .split(String.raw`\n`)
+    .map((line) => /^\s{2}([a-z][a-z0-9-]*)\s{2,}(.+)$/u.exec(line))
+    .filter((match): match is RegExpExecArray => match !== null)
+    .map((match) => ({
+      name: match[1] ?? "",
+      description: unescapeStringLiteral(match[2] ?? ""),
+    }))
+    .filter((entry) => entry.name.length > 0)
+}
+
+async function render(): Promise<string> {
+  const surfaceRows = renderMcpRows(McpCatalog.MCP_SURFACE_TOOLS)
+  const domainSections = McpCatalog.MCP_DOMAINS.map((domain) => {
+    const tools = McpCatalog.MCP_CATALOG_TOOLS.filter((tool) => tool.domain === domain.id)
+    return [
+      `#### ${domain.title} (\`${domain.id}\`)`,
+      "",
+      domain.summary,
+      "",
+      "| Tool | Mode | Required args | Description |",
+      "| --- | --- | --- | --- |",
+      ...renderMcpRows(tools),
+    ].join("\n")
+  })
+
+  const internalSections = await Promise.all(
+    INTERNAL_TOOL_SOURCES.map(async (entry) => {
+      const content = await Bun.file(path.join(ROOT, entry.file)).text()
+      const tools = extractInternalTools(content)
+      if (tools.length === 0) return ""
+      const rows = tools.map((tool) => `| \`${tool.name}\` | ${tool.description} |`)
+      return [`### ${entry.group} (\`${entry.file}\`)`, "", "| Tool | Description |", "| --- | --- |", ...rows].join(
+        "\n",
+      )
+    }),
+  )
+
+  const cliSource = await Bun.file(CLI_MAIN_PATH).text()
+  const cliRows = extractCliCommands(cliSource).map((cmd) => `| \`bwf ${cmd.name}\` | ${cmd.description} |`)
+
+  return [
+    "---",
+    "name: bwf-tooling",
+    "description: Reference for the `bwf` CLI, Blood CLI & dev tools (`bgrep`, `bfd`, `bjq`, `blood map/show/guide/profile/lint/rewrite`), hosted MCP (/api/mcp), internal `bwf_*` coordinator/thread tools, and local dev endpoints. Generated from code via `bun run generate:agent-tooling`.",
+    "---",
+    "",
+    "<!-- Generated by `bun run generate:agent-tooling`. Do not edit by hand. -->",
+    "",
+    "# BWF Agent Tooling, CLI & MCP",
+    "",
+    "## BWF CLI (`packages/cli`)",
+    "",
+    "Prefer `bwf` for auth, issues, Attention Inbox, checks, verification, screenshots, and landing:",
+    "",
+    "| Command | Description |",
+    "| --- | --- |",
+    ...cliRows,
+    "",
+    "- Install locally or in sandboxes: `sh packages/cli/tools/install.sh` (or `curl -fsSL https://raw.githubusercontent.com/builtbyfriends/buildwithfriends/main/packages/cli/tools/install.sh | sh`).",
+    "- Detailed subcommands: `bwf <command> --help` (add `--json` for machine-readable output).",
+    "",
+    "## Blood CLI & Dev Tools",
+    "",
+    "Prefer Blood's CLI app suite (`blood-tools`) when installed on `PATH`, falling back to standard POSIX/Rust tools only if unavailable:",
+    "",
+    "- **Search & files:** `bgrep` (over `rg`/`grep`), `bfd` (over `fd`/`find`), `bbat` (over `cat`), `bdiff` (over `diff`), `blood-loc`, `bdu`.",
+    "- **Data & text edits:** `bjq` (over `jq`), `btoml`, `blood-sd` (over `sd`/`sed`), `bsed`, `bawk2`, `bcsv`, `bsqlite`.",
+    "- **Code navigation & docs:** `blood map <dir> --docs`, `blood map --sig 'std.*<kw>*'`, `blood pkg search <kw>`, `blood show --sig --callers <sym>`, `blood guide <topic>` (`overview`, `std`, `ownership`, `effects`, `ui`, `perf`, `style`, `traps`).",
+    "- **Build, hygiene & perf:** `blood check`, `blood lint --dead` (configured via root `blood-lint.json`), `blood test --guard --seed <n>`, `blood profile --samply|--alloc|--compare`, `blood bench --compare`, `blood rewrite --to <ver> --apply`, `@budget(max_heap_allocs: 0)` on per-frame hot paths.",
+    "- **Verification & simulation:** `@anomaly/tear` for deterministic TS concurrency/restart models; `anomalyco/browse` (MCP + Chromium extension) when authenticated real-browser automation is needed; `./app --inspect-socket` + `--motion-trace` for offscreen desktop inspection.",
+    "",
+    "## Hosted MCP Endpoint (`POST /api/mcp`)",
+    "",
+    "- **Transport:** JSON-RPC 2.0 over Streamable HTTP (`POST /api/mcp`), supporting `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`.",
+    "- **Auth:** `Authorization: Bearer bwf_agent_<token>`.",
+    "- **Token management:** Mint scoped tokens with `POST /api/mcp/tokens`, list with `GET /api/mcp/tokens`, revoke with `DELETE /api/mcp/tokens/:tokenID`.",
+    "- **Set up your agent (OpenCode / Ket / Claude / Cursor):**",
+    "",
+    "```json",
+    "{",
+    '  "type": "remote",',
+    '  "url": "https://<bwf-gateway-host>/api/mcp",',
+    '  "headers": {',
+    '    "Authorization": "Bearer bwf_agent_<token>"',
+    "  }",
+    "}",
+    "```",
+    "",
+    "### External MCP Surface (`packages/core/src/mcp/catalog.ts`)",
+    "",
+    "Uses progressive disclosure: `tools/list` returns only `discover_tools` and `call_tool` to keep agent context small. Call `discover_tools` to browse domains or load full schemas on demand, then invoke via `call_tool` (or directly via `tools/call`).",
+    "",
+    "| Tool | Mode | Required args | Description |",
+    "| --- | --- | --- | --- |",
+    ...surfaceRows,
+    "",
+    "### External MCP Catalog (by Domain)",
+    "",
+    ...domainSections.flatMap((section) => [section, ""]),
+    "## Internal Coordinator & Thread Tools (`services/ai/src/`)",
+    "",
+    "Registered by `makeCoordinatorPlugin` in `services/ai/src/coordinator.ts`. Read-only threads deny mutating room, thread, issue, and memory tools (`THREAD_READONLY_DENIED_TOOL_PATTERNS`).",
+    "",
+    ...internalSections.filter(Boolean).flatMap((section) => [section, ""]),
+    "## BWF CLI Reference (`packages/cli`)",
+    "",
+    "- Auth & Workspace commands: `bwf login [--local|--token|--email]`, `bwf logout`, `bwf status`, `bwf mcp <tools|discover|call|serve>`, `bwf account <emails|link|verify|alias|primary|unlink>`, `bwf space list`, `bwf project <list|get|create|update|delete>`, `bwf issue <list|get|save|comment|delete>`, `bwf changes [id]`, `bwf runs [id] [--log <workflow>]`, `bwf decision <post|poll>`, `bwf checklist update`, `bwf prefs`, `bwf secret <doctor|find|generate|create|share|compare|rotate|audit|import-1password|run>`.",
+    "- Repo workflows: `bwf setup`, `bwf validate`, `bwf dev <backend|app|code|desktop|watch>`, `bwf check [all|ts|lint|hygiene|changed|effect|codegen|blood|desktop|voice|ket|cli]`, `bwf verify <suite> [--local]`, `bwf snap <state> [--dark|--light] [--local] [--upload]`, `bwf land [--template] [--proof <file>...] [--dry-run]`, `bwf deploy [service...] [--dry-run] [--migrate-only]`, `bwf feedback <log|audit>`.",
+    "",
+    "## Local Dev Endpoints (`script/dev-backend.sh`)",
+    "",
+    "- `script/dev-backend.sh` — starts local Postgres (`54329`), auth (`http://localhost:5173`), HTTPS gateway (`https://localhost:8787`, self-signed cert in `.cloudflare/dev-backend/tls.crt`), user hub, social, bot, and voice services.",
+    "- `script/dev-backend.sh app` — launches `packages/desktop/app` pointed at the local gateway.",
+    "- `script/dev-backend.sh code` — prints the latest 6-digit local sign-in code.",
+    "- Local MCP endpoint: `POST https://localhost:8787/api/mcp` (pass `--cacert .cloudflare/dev-backend/tls.crt` with `curl`).",
+    "",
+  ].join("\n")
+}
+
+const next = (await format(OUTPUT_PATH, await render())).code
+const checkOnly = process.argv.includes("--check")
+
+if (checkOnly) {
+  const existing = (await Bun.file(OUTPUT_PATH).exists()) ? await Bun.file(OUTPUT_PATH).text() : ""
+  if (existing !== next) {
+    console.error("Stale generated file: .agents/skills/bwf-tooling/SKILL.md. Run `bun run generate:agent-tooling`.")
+    process.exit(1)
+  }
+  console.log("OK: .agents/skills/bwf-tooling/SKILL.md is up to date.")
+  process.exit(0)
+}
+
+await Bun.write(OUTPUT_PATH, next)
+console.log(`Wrote ${path.relative(ROOT, OUTPUT_PATH)} (${next.length} bytes)`)

@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1280px;
+        height: 720px;
+        overflow: hidden;
+        background: #f2f1ec;
+      }
+      canvas {
+        display: block;
+        width: 1280px;
+        height: 720px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c" width="2560" height="1440"></canvas>
+    <script>
+      const canvas = document.getElementById("c")
+      const ctx = canvas.getContext("2d")
+      const W = 1280,
+        H = 720
+      ctx.scale(2, 2)
+
+      const SANS = '"Helvetica Neue", -apple-system, BlinkMacSystemFont, "Inter", sans-serif'
+      const MONO = '"SF Mono", "JetBrains Mono", ui-monospace, monospace'
+
+      // Braun / Dieter Rams palette
+      const BG = "#F2F1EC"
+      const SURFACE = "#FAF9F6"
+      const RECESS = "#E7E4DC"
+      const INK = "#181816"
+      const MUTED = "#6E6C66"
+      const LINE = "#CFCBC1"
+      const LINE_STRONG = "#A8A397"
+      const ORANGE = "#E85A24" // Braun signal orange
+      const GREEN = "#2B7A4B" // functional green
+      const RED = "#C9382B" // functional alert red
+      const YELLOW = "#D49B1A" // HITL amber
+
+      const clamp = (v, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v))
+      const easeOut = (t) => 1 - Math.pow(1 - clamp(t), 3)
+      const easeInOut = (t) => {
+        t = clamp(t)
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2
+      }
+      const seg = (t, a, b) => clamp((t - a) / (b - a))
+
+      function rr(x, y, w, h, r = 6) {
+        ctx.beginPath()
+        ctx.roundRect(x, y, w, h, r)
+      }
+
+      function drawPanel(x, y, w, h, { fill = SURFACE, stroke = LINE, lineWidth = 1.25, radius = 6, alpha = 1 } = {}) {
+        ctx.save()
+        ctx.globalAlpha *= alpha
+        rr(x, y, w, h, radius)
+        ctx.fillStyle = fill
+        ctx.fill()
+        ctx.lineWidth = lineWidth
+        ctx.strokeStyle = stroke
+        ctx.stroke()
+        ctx.restore()
+      }
+
+      function drawLed(x, y, color, radius = 4.5, active = true) {
+        ctx.save()
+        ctx.beginPath()
+        ctx.arc(x, y, radius, 0, Math.PI * 2)
+        ctx.fillStyle = active ? color : "#D6D2C9"
+        ctx.fill()
+        if (!active) {
+          ctx.lineWidth = 1
+          ctx.strokeStyle = LINE_STRONG
+          ctx.stroke()
+        }
+        ctx.restore()
+      }
+
+      function drawTag(
+        x,
+        y,
+        text,
+        { bg = RECESS, fg = INK, border = LINE, font = `600 11px ${MONO}`, px = 9, h = 22 } = {},
+      ) {
+        ctx.save()
+        ctx.font = font
+        const w = ctx.measureText(text).width + px * 2
+        rr(x, y, w, h, 3)
+        ctx.fillStyle = bg
+        ctx.fill()
+        ctx.lineWidth = 1
+        ctx.strokeStyle = border
+        ctx.stroke()
+        ctx.fillStyle = fg
+        ctx.textAlign = "left"
+        ctx.textBaseline = "middle"
+        ctx.fillText(text, x + px, y + h / 2 + 0.5)
+        ctx.restore()
+        return w
+      }
+
+      // Crisp orthogonal schematic trace with moving signal pip
+      function drawTrace(points, progress, color, { showPip = true } = {}) {
+        ctx.save()
+        ctx.lineCap = "square"
+        ctx.lineJoin = "round"
+
+        // Base inactive rail
+        ctx.beginPath()
+        points.forEach((p, i) => (i === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])))
+        ctx.strokeStyle = LINE
+        ctx.lineWidth = 1.75
+        ctx.stroke()
+
+        if (progress > 0) {
+          // Compute total length
+          let total = 0
+          const lens = []
+          for (let i = 1; i < points.length; i++) {
+            const d = Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1])
+            lens.push(d)
+            total += d
+          }
+          const target = total * clamp(progress)
+          let acc = 0
+          let tip = points[0]
+
+          ctx.beginPath()
+          ctx.moveTo(points[0][0], points[0][1])
+          for (let i = 1; i < points.length; i++) {
+            const segLen = lens[i - 1]
+            if (acc + segLen <= target) {
+              ctx.lineTo(points[i][0], points[i][1])
+              tip = points[i]
+              acc += segLen
+            } else {
+              const u = segLen > 0 ? (target - acc) / segLen : 0
+              const nx = points[i - 1][0] + (points[i][0] - points[i - 1][0]) * u
+              const ny = points[i - 1][1] + (points[i][1] - points[i - 1][1]) * u
+              ctx.lineTo(nx, ny)
+              tip = [nx, ny]
+              break
+            }
+          }
+          ctx.strokeStyle = color
+          ctx.lineWidth = 2.25
+          ctx.stroke()
+
+          if (showPip && progress > 0.02 && progress < 0.99) {
+            ctx.beginPath()
+            ctx.arc(tip[0], tip[1], 4.5, 0, Math.PI * 2)
+            ctx.fillStyle = color
+            ctx.fill()
+          }
+        }
+        ctx.restore()
+      }
+
+      function drawBar(x, y, w, h, p, color) {
+        rr(x, y, w, h, 2)
+        ctx.fillStyle = RECESS
+        ctx.fill()
+        if (p > 0) {
+          rr(x, y, Math.max(4, w * clamp(p)), h, 2)
+          ctx.fillStyle = color
+          ctx.fill()
+        }
+      }
+
+      function drawChassis(activeStep) {
+        ctx.fillStyle = BG
+        ctx.fillRect(0, 0, W, H)
+
+        // Outer industrial bezel hairline
+        ctx.strokeStyle = LINE
+        ctx.lineWidth = 1
+        ctx.strokeRect(28, 24, W - 56, H - 48)
+
+        // Header rule
+        ctx.beginPath()
+        ctx.moveTo(28, 76)
+        ctx.lineTo(W - 28, 76)
+        ctx.stroke()
+
+        // Left: Braun-style wordmark + model number
+        ctx.textAlign = "left"
+        ctx.textBaseline = "middle"
+        ctx.font = `700 18px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("disci / ket", 48, 50)
+
+        ctx.font = `500 11px ${MONO}`
+        ctx.fillStyle = MUTED
+        ctx.fillText("CI-01", 160, 51)
+
+        // Right: 3 mechanical step indicators
+        if (activeStep <= 3) {
+          const steps = ["01  DISTRIBUTE", "02  LEDGER", "03  LKGR"]
+          let rx = W - 48
+          for (let i = steps.length - 1; i >= 0; i--) {
+            const label = steps[i]
+            ctx.font = `600 11px ${MONO}`
+            const tw = ctx.measureText(label).width
+            rx -= tw
+            const isAct = activeStep === i + 1
+            const isDone = activeStep > i + 1
+            ctx.fillStyle = isAct ? INK : MUTED
+            ctx.fillText(label, rx, 51)
+            rx -= 14
+            drawLed(rx, 50, isAct ? ORANGE : isDone ? GREEN : "#CFCBC1", 4, isAct || isDone)
+            rx -= 24
+          }
+        }
+
+        // Subtle Braun speaker-grid perforation in bottom-left margin
+        ctx.fillStyle = "#D5D1C8"
+        for (let row = 0; row < 2; row++) {
+          for (let col = 0; col < 10; col++) {
+            ctx.beginPath()
+            ctx.arc(52 + col * 9, H - 42 + row * 9, 1.5, 0, Math.PI * 2)
+            ctx.fill()
+          }
+        }
+      }
+
+      function drawTitle(stepNum, headline, sub, alpha) {
+        ctx.save()
+        ctx.globalAlpha *= alpha
+        ctx.textAlign = "left"
+        ctx.textBaseline = "top"
+
+        ctx.font = `600 12px ${MONO}`
+        ctx.fillStyle = ORANGE
+        ctx.fillText(stepNum, 56, 102)
+
+        ctx.font = `600 34px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText(headline, 56, 122)
+
+        ctx.font = `400 16px ${SANS}`
+        ctx.fillStyle = MUTED
+        ctx.fillText(sub, 56, 166)
+        ctx.restore()
+      }
+
+      // =========================================================
+      // SCENE 1: Distribute CI (0.0 - 4.7s)
+      // =========================================================
+      function renderScene1(lt, alpha) {
+        drawTitle(
+          "01 / DISTRIBUTED EXECUTION",
+          "Run CI across every machine you have.",
+          "Farm free sandbox compute before merging. Route OS builds automatically.",
+          alpha,
+        )
+
+        ctx.save()
+        ctx.globalAlpha *= alpha
+
+        const sbX = 56,
+          sbY = 232,
+          sbW = 350,
+          sbH = 380
+        const localProg = easeInOut(seg(lt, 0.7, 2.2))
+        const localDone = localProg >= 0.99
+
+        drawPanel(sbX, sbY, sbW, sbH, { stroke: localDone ? GREEN : LINE_STRONG, lineWidth: 1.5 })
+        drawLed(sbX + 24, sbY + 28, localDone ? GREEN : ORANGE, 5, true)
+        ctx.font = `600 11px ${MONO}`
+        ctx.fillStyle = MUTED
+        ctx.textBaseline = "middle"
+        ctx.fillText("AGENT SANDBOX  /  FREE COMPUTE", sbX + 38, sbY + 28)
+
+        ctx.font = `600 22px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("Claude / Codex", sbX + 24, sbY + 64)
+
+        // Recessed terminal strip (matte graphite Braun LCD)
+        drawPanel(sbX + 24, sbY + 94, sbW - 48, 44, { fill: "#22221F", stroke: "#22221F", radius: 4 })
+        ctx.font = `500 13px ${MONO}`
+        ctx.fillStyle = "#F2F1EC"
+        ctx.fillText("$ disci run ci.yml --dirty", sbX + 38, sbY + 117)
+
+        // Local matched job inside sandbox
+        drawPanel(sbX + 24, sbY + 162, sbW - 48, 190, { fill: RECESS, stroke: LINE, radius: 4 })
+        drawTag(sbX + 40, sbY + 178, "LOCAL MATCH", { bg: SURFACE, fg: GREEN, border: GREEN })
+        ctx.font = `600 17px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("test-linux", sbX + 40, sbY + 224)
+        ctx.font = `400 13px ${MONO}`
+        ctx.fillStyle = MUTED
+        ctx.fillText("runs-on: ubuntu-latest", sbX + 40, sbY + 248)
+        ctx.fillText("executes here, zero setup", sbX + 40, sbY + 270)
+
+        drawBar(sbX + 40, sbY + 300, sbW - 150, 8, localProg, localDone ? GREEN : ORANGE)
+        ctx.font = `600 12px ${MONO}`
+        ctx.fillStyle = localDone ? GREEN : MUTED
+        ctx.fillText(localDone ? "PASS 1.4s" : "RUNNING", sbX + sbW - 96, sbY + 305)
+
+        // Center Hub module
+        const hX = 548,
+          hY = 352,
+          hW = 164,
+          hH = 140
+        const toHub = easeInOut(seg(lt, 0.55, 1.35))
+        drawTrace(
+          [
+            [sbX + sbW, 422],
+            [hX, 422],
+          ],
+          toHub,
+          ORANGE,
+        )
+
+        drawPanel(hX, hY, hW, hH, { fill: "#22221F", stroke: "#22221F", radius: 6 })
+        drawLed(hX + 20, hY + 24, ORANGE, 4.5, true)
+        ctx.font = `600 11px ${MONO}`
+        ctx.fillStyle = "#A8A397"
+        ctx.fillText("ROUTER", hX + 34, hY + 24)
+        ctx.font = `700 20px ${MONO}`
+        ctx.fillStyle = "#FAF9F6"
+        ctx.fillText("disci hub", hX + 20, hY + 66)
+        ctx.font = `400 12px ${MONO}`
+        ctx.fillStyle = "#A8A397"
+        ctx.fillText("match runs-on", hX + 20, hY + 96)
+        ctx.fillText("stream logs", hX + 20, hY + 114)
+
+        // Right: 3 physical fleet machines
+        const nodes = [
+          { y: 232, name: "Windows PC", label: "windows-latest", job: "build-win.exe", t0: 1.25, t1: 2.0, t2: 3.3 },
+          { y: 364, name: "MacBook Pro", label: "macos-arm64", job: "build-mac.dmg", t0: 1.4, t1: 2.15, t2: 3.45 },
+          { y: 496, name: "Build Node", label: "macos / linux", job: "e2e-suite", t0: 1.55, t1: 2.3, t2: 3.6 },
+        ]
+        const nX = 856,
+          nW = 368,
+          nH = 116
+        for (const n of nodes) {
+          const midY = n.y + nH / 2
+          const rP = easeInOut(seg(lt, n.t0, n.t0 + 0.7))
+          const jP = easeInOut(seg(lt, n.t1, n.t2))
+          const done = jP >= 0.99
+
+          drawTrace(
+            [
+              [hX + hW, 422],
+              [784, 422],
+              [784, midY],
+              [nX, midY],
+            ],
+            rP,
+            done ? GREEN : ORANGE,
+          )
+          drawPanel(nX, n.y, nW, nH, { stroke: done ? GREEN : rP > 0.8 ? LINE_STRONG : LINE })
+
+          drawLed(nX + 20, n.y + 28, done ? GREEN : rP > 0.8 ? ORANGE : "#CFCBC1", 4.5, rP > 0.8)
+          ctx.font = `600 18px ${SANS}`
+          ctx.fillStyle = INK
+          ctx.fillText(n.name, nX + 34, n.y + 28)
+          drawTag(nX + 190, n.y + 17, n.label)
+
+          ctx.font = `500 13px ${MONO}`
+          ctx.fillStyle = MUTED
+          ctx.fillText(n.job, nX + 20, n.y + 62)
+
+          drawBar(nX + 20, n.y + 84, nW - 104, 7, jP, done ? GREEN : ORANGE)
+          ctx.font = `600 12px ${MONO}`
+          ctx.fillStyle = done ? GREEN : MUTED
+          ctx.fillText(done ? "PASS" : jP > 0 ? "RUN" : "IDLE", nX + nW - 64, n.y + 88)
+        }
+        ctx.restore()
+      }
+
+      // =========================================================
+      // SCENE 2: Immutable Ledger & Merge (4.7 - 9.0s)
+      // =========================================================
+      function renderScene2(lt, alpha) {
+        drawTitle(
+          "02 / ADMISSION LEDGER",
+          "Upload receipts. Merge immediately.",
+          "Signed check receipts and proof stamp an append-only ledger before landing.",
+          alpha,
+        )
+
+        ctx.save()
+        ctx.globalAlpha *= alpha
+
+        const receipts = [
+          { y: 244, name: "test-linux", hash: "sha256:9f4a…21c  sandbox" },
+          { y: 356, name: "build-win", hash: "sha256:3b8e…77a  win-pc" },
+          { y: 468, name: "build-mac", hash: "sha256:7d1c…e04  macbook" },
+        ]
+        const rX = 56,
+          rW = 310,
+          rH = 92
+        const gX = 468,
+          gY = 244,
+          gW = 356,
+          gH = 316
+
+        for (let i = 0; i < receipts.length; i++) {
+          const r = receipts[i]
+          const midY = r.y + rH / 2
+          const flow = easeInOut(seg(lt, 0.35 + i * 0.16, 1.25 + i * 0.16))
+          drawTrace(
+            [
+              [rX + rW, midY],
+              [418, midY],
+              [418, 402],
+              [gX, 402],
+            ],
+            flow,
+            GREEN,
+          )
+          drawPanel(rX, r.y, rW, rH)
+          drawLed(rX + 20, r.y + 30, GREEN, 4.5, true)
+          ctx.font = `600 16px ${MONO}`
+          ctx.fillStyle = INK
+          ctx.fillText(r.name, rX + 34, r.y + 30)
+          ctx.font = `400 12px ${MONO}`
+          ctx.fillStyle = MUTED
+          ctx.fillText(r.hash, rX + 20, r.y + 62)
+        }
+
+        // Central Ledger unit
+        const stamped = seg(lt, 1.4, 2.0)
+        drawPanel(gX, gY, gW, gH, { stroke: stamped > 0.7 ? GREEN : INK, lineWidth: 1.5 })
+        drawLed(gX + 22, gY + 28, stamped > 0.7 ? GREEN : ORANGE, 5, true)
+        ctx.font = `600 11px ${MONO}`
+        ctx.fillStyle = MUTED
+        ctx.fillText("KET GATE  /  APPEND-ONLY LEDGER", gX + 36, gY + 28)
+
+        ctx.font = `600 21px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("Receipt Verification", gX + 22, gY + 66)
+
+        const rows = [
+          { k: "COMMIT", v: "44089630a", ok: stamped > 0.1 },
+          { k: "RECEIPTS", v: "3 / 3 SIGNED", ok: stamped > 0.35 },
+          { k: "PROOF", v: "LOG + DIFF ATTACHED", ok: stamped > 0.6 },
+          { k: "VERDICT", v: stamped > 0.8 ? "ADMITTED" : "CHECKING", ok: stamped > 0.8 },
+        ]
+        for (let i = 0; i < rows.length; i++) {
+          const ry = gY + 104 + i * 48
+          drawPanel(gX + 22, ry, gW - 44, 38, {
+            fill: i === 3 && rows[i].ok ? "#22221F" : RECESS,
+            stroke: LINE,
+            radius: 4,
+          })
+          ctx.font = `500 12px ${MONO}`
+          ctx.fillStyle = i === 3 && rows[i].ok ? "#A8A397" : MUTED
+          ctx.textAlign = "left"
+          ctx.fillText(rows[i].k, gX + 34, ry + 20)
+          ctx.fillStyle = i === 3 && rows[i].ok ? "#6EE7B7" : rows[i].ok ? GREEN : INK
+          ctx.textAlign = "right"
+          ctx.fillText(rows[i].v, gX + gW - 34, ry + 20)
+          ctx.textAlign = "left"
+        }
+
+        // Right: main branch
+        const mergeFlow = easeInOut(seg(lt, 1.95, 2.85))
+        const mX = 924,
+          mY = 278,
+          mW = 300,
+          mH = 248
+        drawTrace(
+          [
+            [gX + gW, 402],
+            [mX, 402],
+          ],
+          mergeFlow,
+          GREEN,
+        )
+
+        const landed = mergeFlow >= 0.95
+        drawPanel(mX, mY, mW, mH, { stroke: landed ? GREEN : LINE_STRONG, lineWidth: 1.5 })
+        drawTag(mX + 22, mY + 22, "BRANCH: main", { bg: RECESS, fg: INK })
+        ctx.font = `600 20px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText(landed ? "Landed on main" : "shadow-main → main", mX + 22, mY + 74)
+
+        const cy = mY + 144
+        ctx.strokeStyle = LINE_STRONG
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.moveTo(mX + 32, cy)
+        ctx.lineTo(mX + mW - 32, cy)
+        ctx.stroke()
+
+        for (const dx of [mX + 46, mX + 108, mX + 170]) {
+          drawLed(dx, cy, GREEN, 7, true)
+        }
+        if (landed) {
+          const p = easeOut(seg(lt, 2.8, 3.2))
+          drawLed(mX + 236, cy, ORANGE, 8.5 * p, true)
+        }
+
+        ctx.font = `400 13px ${MONO}`
+        ctx.fillStyle = MUTED
+        ctx.fillText("Zero merge queue stalls", mX + 22, mY + 206)
+        ctx.restore()
+      }
+
+      // =========================================================
+      // SCENE 3: LKGR Coordinator + Subagent + HITL (9.0 - 13.5s)
+      // =========================================================
+      function renderScene3(lt, alpha) {
+        drawTitle(
+          "03 / LKGR COORDINATOR",
+          "Auto-heal main, or pull and tag HITL.",
+          "One coordinator checks main against LKGR. Subagent fixes it — or reverts to the queue.",
+          alpha,
+        )
+
+        ctx.save()
+        ctx.globalAlpha *= alpha
+
+        const barX = 56,
+          barY = 220,
+          barW = 1168,
+          barH = 96
+        const broke = lt > 0.65
+        const pulled = lt > 2.9
+
+        drawPanel(barX, barY, barW, barH, { stroke: broke && !pulled ? RED : LINE_STRONG, lineWidth: 1.5 })
+        drawTag(barX + 22, barY + 37, "main", { bg: "#22221F", fg: "#FAF9F6", border: "#22221F" })
+
+        const lineY = barY + 48
+        ctx.strokeStyle = LINE_STRONG
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.moveTo(barX + 116, lineY)
+        ctx.lineTo(barX + 980, lineY)
+        ctx.stroke()
+
+        for (const offset of [190, 320, 450, 580, 710]) {
+          drawLed(barX + offset, lineY, GREEN, 8, true)
+        }
+        drawTag(barX + 684, barY + 10, "LKGR", { bg: GREEN, fg: "#FAF9F6", border: GREEN, h: 20, px: 8 })
+
+        const badX = barX + 870
+        drawLed(badX, lineY, broke ? (pulled ? "#E5C6C2" : RED) : GREEN, 10, true)
+        if (broke) {
+          ctx.font = `600 11px ${MONO}`
+          ctx.fillStyle = pulled ? MUTED : RED
+          ctx.textAlign = "center"
+          ctx.fillText(pulled ? "PULLED / REVERTED" : "FAILING CHECK", badX, barY + 78)
+          ctx.textAlign = "left"
+        }
+
+        // Coordinator panel
+        const coX = 56,
+          coY = 376,
+          coW = 340,
+          coH = 220
+        const detFlow = easeInOut(seg(lt, 0.7, 1.4))
+        drawTrace(
+          [
+            [badX, barY + barH],
+            [badX, 346],
+            [coX + 170, 346],
+            [coX + 170, coY],
+          ],
+          detFlow,
+          RED,
+        )
+
+        drawPanel(coX, coY, coW, coH, { fill: "#22221F", stroke: "#22221F" })
+        drawLed(coX + 22, coY + 28, ORANGE, 5, true)
+        ctx.font = `600 11px ${MONO}`
+        ctx.fillStyle = "#A8A397"
+        ctx.fillText("SINGLE COORDINATOR", coX + 36, coY + 28)
+        ctx.font = `600 22px ${SANS}`
+        ctx.fillStyle = "#FAF9F6"
+        ctx.fillText("LKGR Watchdog", coX + 22, coY + 68)
+
+        ctx.font = `400 13px ${MONO}`
+        ctx.fillStyle = "#CFCBC1"
+        ctx.fillText("01  Verify main periodically", coX + 22, coY + 114)
+        ctx.fillText("02  Bisect to exact commit", coX + 22, coY + 142)
+        ctx.fillText("03  Fix or pull cleanly", coX + 22, coY + 170)
+
+        // Path A: Subagent auto-fix
+        const fX = 536,
+          fY = 376,
+          fW = 688,
+          fH = 100
+        const fixFlow = easeInOut(seg(lt, 1.45, 2.25))
+        drawTrace(
+          [
+            [coX + coW, 434],
+            [468, 434],
+            [468, fY + fH / 2],
+            [fX, fY + fH / 2],
+          ],
+          fixFlow,
+          GREEN,
+        )
+
+        drawPanel(fX, fY, fW, fH, { stroke: fixFlow > 0.8 ? GREEN : LINE })
+        drawTag(fX + 20, fY + 18, "A  /  AUTO-FIX", { bg: RECESS, fg: GREEN, border: GREEN })
+        ctx.font = `600 19px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("Spawn subagent → patch regression → main stays green", fX + 20, fY + 68)
+
+        // Path B: Pull & tag HITL
+        const hX = 536,
+          hY = 496,
+          hW = 688,
+          hH = 100
+        const hitlFlow = easeInOut(seg(lt, 2.15, 3.0))
+        drawTrace(
+          [
+            [coX + coW, 536],
+            [468, 536],
+            [468, hY + hH / 2],
+            [hX, hY + hH / 2],
+          ],
+          hitlFlow,
+          ORANGE,
+        )
+
+        drawPanel(hX, hY, hW, hH, { stroke: hitlFlow > 0.8 ? ORANGE : LINE })
+        const w1 = drawTag(hX + 20, hY + 18, "B  /  IF UNFIXABLE", { bg: RECESS, fg: RED, border: RED })
+        drawTag(hX + 30 + w1, hY + 18, "HITL", { bg: YELLOW, fg: "#181816", border: YELLOW })
+        ctx.font = `600 19px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("Pull bad commit & throw back into the queue for a human", hX + 20, hY + 68)
+
+        ctx.restore()
+      }
+
+      // =========================================================
+      // SCENE 4: Braun Outro (13.5 - 15.0s)
+      // =========================================================
+      function renderScene4(lt, alpha) {
+        ctx.save()
+        ctx.globalAlpha *= alpha
+        const pop = easeOut(seg(lt, 0, 0.4))
+
+        ctx.textAlign = "center"
+        ctx.textBaseline = "middle"
+
+        // Iconic Braun 3-dot signal bar
+        const dy = H / 2 - 96
+        drawLed(W / 2 - 22, dy, ORANGE, 5.5, true)
+        drawLed(W / 2, dy, GREEN, 5.5, true)
+        drawLed(W / 2 + 22, dy, INK, 5.5, true)
+
+        ctx.font = `700 58px ${SANS}`
+        ctx.fillStyle = INK
+        ctx.fillText("disci + ket", W / 2, H / 2 - 28 + (1 - pop) * 10)
+
+        ctx.font = `400 20px ${SANS}`
+        ctx.fillStyle = MUTED
+        ctx.fillText("Distribute CI. Stamp receipts. Self-heal main.", W / 2, H / 2 + 28 + (1 - pop) * 8)
+
+        const repo = "github.com/builtbyfriends/buildwithfriends"
+        ctx.font = `500 14px ${MONO}`
+        const rw = ctx.measureText(repo).width + 32
+        drawTag((W - rw) / 2, H / 2 + 66, repo, {
+          bg: "#22221F",
+          fg: "#FAF9F6",
+          border: "#22221F",
+          font: `500 14px ${MONO}`,
+          px: 16,
+          h: 34,
+        })
+        ctx.restore()
+      }
+
+      window.renderFrame = function (t) {
+        const s1End = 4.7,
+          s2End = 9.0,
+          s3End = 13.5
+        let activeStep = 1
+        if (t >= s1End && t < s2End) activeStep = 2
+        else if (t >= s2End && t < s3End) activeStep = 3
+        else if (t >= s3End) activeStep = 4
+
+        drawChassis(activeStep)
+
+        const fade = 0.25
+        if (t < s1End) {
+          const a = Math.min(seg(t, 0, fade), 1 - seg(t, s1End - fade, s1End))
+          renderScene1(t, a)
+        } else if (t < s2End) {
+          const lt = t - s1End
+          const a = Math.min(seg(lt, 0, fade), 1 - seg(t, s2End - fade, s2End))
+          renderScene2(lt, a)
+        } else if (t < s3End) {
+          const lt = t - s2End
+          const a = Math.min(seg(lt, 0, fade), 1 - seg(t, s3End - fade, s3End))
+          renderScene3(lt, a)
+        } else {
+          const lt = t - s3End
+          const a = seg(lt, 0, fade)
+          renderScene4(lt, a)
+        }
+        return canvas.toDataURL("image/png")
+      }
+
+      window.renderFrame(0)
+    </script>
+  </body>
+</html>

@@ -1,0 +1,386 @@
+/// Where people write a message.
+namespace seven
+
+/// The room for the text: `COMPOSER_LINE` for one line, and at most `COMPOSER_MOST`. Then the text scrolls.
+pub const COMPOSER_LINE: f32 = 22.0
+pub const COMPOSER_MOST: f32 = 192.0
+
+/// One line is a pill. The corners stay as round when the text takes more lines.
+pub fn composer_radius(look: Look) -> f32 { (COMPOSER_LINE + around_text(look)) / 2.0 }
+
+/// The buttons are circles, as far from the end of the pill as from its top and its bottom.
+pub fn composer_button_size(look: Look) -> f32 { look.fit(28.0, 40.0) }
+priv fn rim(look: Look) -> f32 { composer_radius(look) - composer_button_size(look) / 2.0 }
+
+/// Above and below the text, together.
+priv fn around_text(look: Look) -> f32 { look.fit(22.0, 26.0) }
+
+/// Next to the text is a gap, and then a button. Without one there is only the padding.
+priv const BESIDE: f32 = 8.0
+priv const NO_BUTTON: f32 = 18.0
+
+priv fn start_of_text(look: Look, adds: bool) -> f32 { if adds { composer_end(look) + BESIDE } else { NO_BUTTON } }
+
+priv fn end_of_text(look: Look, end: f32) -> f32 { BESIDE + composer_end(look) + if end > 0.0 { end + GAP } else { 0.0 } }
+
+/// What a row for the buttons adds, under text that would run into them.
+priv fn under(look: Look) -> f32 { 6.0 + composer_end(look) - around_text(look) / 2.0 }
+
+/// How much of its end the button that sends takes. What `end` draws stops `GAP` before that.
+pub fn composer_end(look: Look) -> f32 { rim(look) + composer_button_size(look) }
+
+/// Where a composer stands.
+@derive(Copy, Eq, Show)
+pub enum ComposerPlace {
+    /// It floats over the end of a chat.
+    Floating
+    /// It lies in a `composer_tray`, which has the frame.
+    InTray
+    /// Nobody can write here.
+    Disabled
+}
+
+/// What is behind a composer. A tray around it needs the same.
+@derive(Copy, Eq, Show)
+pub enum Behind {
+    /// Only the page.
+    Page
+    /// Words that scroll. On a Mac it is glass then, and it lies in the layer of what floats.
+    Words
+    /// The same, but a menu or a dialog is open, which can't blur what is glass. So it is solid, and looks as it does over
+    /// an empty page.
+    Covered
+}
+
+@derive(Copy)
+pub struct Composer {
+    place: ComposerPlace = .Floating
+    /// Where the text is. `composer_room` says it.
+    text: ComposerText = ComposerText {}
+    has_files: bool = false
+    /// Whether it has the button that adds something. Leave it out where nothing can ever be added.
+    adds: bool = true
+    /// How wide what `end` draws is.
+    end: f32 = 0.0
+    /// A bot answers now, so the button stops it instead of sending.
+    stops: bool = false
+    /// When > 0, fills a grace-period ring (0.0..1.0) around the Send button before auto-sending.
+    grace: f32 = 0.0
+    behind: Behind = .Page
+}
+
+/// Without `send` there is nothing to send yet, and the button is quiet. Without `attach` nothing can be added now.
+/// `files` draws a `file_chip` with `in_composer` for each file, above the field.
+/// `field` draws a `composer_field`.
+/// `end` draws what is 28 high after it, such as a `model_button` or a `composer_button`.
+@inline
+pub fn composer<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: Composer, move attach: Option<Msg>, move send: Option<Msg>, files: |mut ui.View<Msg>| -> (), end: |mut ui.View<Msg>| -> (), field: |mut ui.View<Msg>| -> ()) {
+    let place = shape.place
+    let disabled = place is .Disabled
+    let radius = composer_radius(look)
+    let (size, rim) = (composer_button_size(look), rim(look))
+    let line = composer_height(look, shape.text)
+    let whole = line + if shape.has_files { FILES } else { 0.0 }
+    let on = if disabled { look.tray } else { look.card }
+    v.stack(key, ui.Box { h: .Fixed(whole), style: v.style(composer_surface(look, place, shape.behind)) }) { v =>
+        let id = v.scope_id()
+        v.col("body", ui.Box { h: .Fill }) { v =>
+            if shape.has_files { v.row("files", ui.Box { h: .Fixed(FILES), gap: GAP, align: .End, pad: sides(rim, rim) }) { v => files(mut v) } }
+            let bottom = around_text(look) / 2.0 + if shape.text.under { under(look) } else { 0.0 }
+            let (left, right) = if shape.text.over { (NO_BUTTON, NO_BUTTON) } else { (start_of_text(look, shape.adds), end_of_text(look, shape.end)) }
+            v.stack("in", ui.Box { h: .Fixed(line) }) { v =>
+                v.stack("field", ui.Box { h: .Fill, pad: insets(left, around_text(look) / 2.0, right, bottom) }) { v => field(mut v) }
+                v.col("at", ui.Box { h: .Fill, justify: .End }) { v =>
+                    v.row("buttons", ui.Box { h: .Fixed(size + rim), gap: GAP, align: .End, pad: insets(rim, 0.0, rim, 0.0) }) { v =>
+                        if shape.adds {
+                            v.col("start", ui.Box { w: .Fixed(size), h: .Fill }) { v => composer_button(mut v, look, "attach", i18n.t(look.locale, .UiActionAdd), .Add, move attach) }
+                        }
+                        v.row("room", ui.Box {}) { _ => () }
+                        if shape.end > 0.0 { v.row("end", ui.Box { w: .Fixed(shape.end), h: .Fill, align: .Center, pad: insets(0.0, 0.0, 0.0, rim) }) { v => end(mut v) } }
+                        v.stack("last", ui.Box { w: .Fixed(size), h: .Fill }) { v =>
+                            if send is .Some(_) {
+                                let full = Press { fill: look.solid.fill, hover: look.solid.hover, pressed: look.solid.pressed, radius: size / 2.0, ring: on.ink, shrink: 0.92 }
+                                press(mut v, look, "send", if shape.stops { i18n.t(look.locale, .UiActionStop) } else { i18n.t(look.locale, .UiActionSend) }, full, .Fixed(size), .Fixed(size), middle(), move send) { v, _ => icon(mut v, "icon", if shape.stops { .Stop } else { .Send }, look.solid.ink) }
+                                if shape.grace > 0.0 && !shape.stops { grace_ring(mut v, look, size, shape.grace) }
+                            } else {
+                                // Nothing to send is not the same as not allowed, so it isn't see-through.
+                                let fill = ui.Color.over_srgb(on.fill, on.ink, if disabled { 0.1 } else { 0.4 })
+                                v.row("nothing", ui.Box { style: v.style(ui.Style { bg: .Some(fill), radius: size / 2.0 }), w: .Fixed(size), h: .Fixed(size), ..middle() }) { v => icon(mut v, "icon", .Send, if disabled { on.third } else { look.solid.ink }) }
+                                v.describe(ui.DISABLED, i18n.t(look.locale, .UiActionSend))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The ring goes around all of it, and the text in it is what has the keyboard.
+        if look.live.focus == composer_text(id) {
+            let beside = if shape.text.over { 2.0 * NO_BUTTON } else { start_of_text(look, shape.adds) + end_of_text(look, shape.end) }
+            glow(mut v, look, look.live.w + beside, whole, on.ink.with_alpha(0.5), even(radius), RING_IN)
+        }
+    }
+}
+
+/// A round button in a composer that shows only an icon. A `lit` one is on.
+pub fn composer_button<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, which: Icon, move msg: Option<Msg>, lit: bool = false) {
+    let on = look.card
+    let (size, tone) = (composer_button_size(look), look.tone(.Accent))
+    let quiet = Press { hover: on.hover, pressed: on.pressed, radius: size / 2.0, ring: on.ink, shrink: 0.92 }
+    let shape = if lit { Press { fill: look.wash(on, .Accent, 0.14), hover: look.wash(on, .Accent, 0.22), pressed: look.wash(on, .Accent, 0.3), ..quiet } } else { quiet }
+    press(mut v, look, key, label, shape, .Fixed(size), .Fixed(size), middle(), move msg) { v, over => icon(mut v, "icon", which, if lit { tone.text } else if over { on.ink } else { on.second }) }
+}
+
+/// Goes around the button that sends, from its top, while `part` grows to 1.
+priv fn grace_ring<Msg>(mut v: ui.View<Msg>, look: Look, size: f32, part: f32) {
+    let ink = look.tone(.Orange).mark
+    v.canvas("ring", ui.Size { w: size, h: size }) { c, _ =>
+        let (middle, far, turn) = (size / 2.0, size / 2.0 + 3.0, 6.2831853f32)
+        for i in 0u64..(std.f32.clamp(part, 0.0, 1.0) * 40.0).to_u64() {
+            let (from, to) = (turn * (i.to_f32() / 40.0 - 0.25), turn * ((i + 1).to_f32() / 40.0 - 0.25))
+            c.line(
+                ui.canvas.Pt.new(middle + far * std.f32.cos(from), middle + far * std.f32.sin(from))
+                ui.canvas.Pt.new(middle + far * std.f32.cos(to), middle + far * std.f32.sin(to))
+                ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+            )
+        }
+    }
+    v.decorative()
+}
+
+/// The room for the files above the text: a `file_chip`, and what is above it.
+priv const FILES: f32 = 40.0
+
+/// The surface of a composer.
+priv fn composer_surface(look: Look, place: ComposerPlace, behind: Behind) -> ui.Style {
+    let radius = composer_radius(look)
+    if place is .Disabled { return ui.Style { bg: .Some(look.tray.fill), radius, border_w: HAIRLINE, border: .Some(look.tray.line) } }
+    if place is .InTray { return ui.Style { radius, ..panel_over(look, behind) } }
+    let glass = behind is .Words && look.glass
+    let fill = if !look.glass || behind is .Page { look.card.fill } else if glass { laid(look.over.base, look.over.panel) } else { laid(base_over(look, behind), look.over.panel) }
+    ui.Style {
+        overlay: glass, frost: if glass { 1.0 } else { 0.0 }
+        bg: .Some(fill), radius, border_w: 1.0, border: .Some(look.card_line)
+        shadow_blur: look.menu_shadow.blur, shadow_dy: look.menu_shadow.dy, shadow_alpha: look.menu_shadow.alpha
+    }
+}
+
+/// The base of what floats over a page.
+priv fn base_over(look: Look, behind: Behind) -> ui.Color {
+    if !look.glass { return ui.Color.over_srgb(look.page.fill, look.base.fill, 0.75) }
+    if behind is .Words { look.over.base } else { laid(look.page.fill, look.over.base) }
+}
+
+/// A panel on that base.
+priv fn panel_over(look: Look, behind: Behind) -> ui.Style {
+    if !look.glass || behind is .Page { return raised(look, PANEL_RADIUS) }
+    if behind is .Words { return floating_panel(look) }
+    ui.Style { bg: .Some(laid(base_over(look, behind), look.over.panel)), ..floating_panel(look) }
+}
+
+/// The one color that `top` has over `under`, which lets as much through as both. `ui` mixes light, so this does too.
+fn laid(under: ui.Color, top: ui.Color) -> ui.Color {
+    let rest = under.a * (1.0 - top.a)
+    let a = top.a + rest
+    ui.Color { r: (top.r * top.a + under.r * rest) / a, g: (top.g * top.a + under.g * rest) / a, b: (top.b * top.a + under.b * rest) / a, a }
+}
+
+/// Hides what scrolls in the strip between a composer and the end of the window, and nothing above that: it is clear at
+/// the composer, and the page from half way down.
+pub fn composer_edge<Msg>(mut v: ui.View<Msg>, look: Look, key: str, height: f32) {
+    let page = look.page.fill
+    v.col(key, ui.Box { h: .Fixed(height) }) { v =>
+        v.rect("soft", ui.Box { style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: page.with_alpha(0.0), to: page, vertical: true }) }), h: .Fill })
+        v.rect("solid", ui.Box { style: v.style(ui.Style { bg: .Some(page) }), h: .Fill })
+    }
+    v.decorative()
+}
+
+/// Around a composer that is `InTray`, with the same gap everywhere.
+fn composer_tray_radius(look: Look) -> f32 { composer_radius(look) + GAP }
+
+/// A composer with a `composer_note` or `composer_files` drawer above it, sliding up behind the pill.
+/// A `hue` colors all of it, and then there is no line around it. `behind` is that of the composer. With a `voice`, the tray
+/// is the waveform of it, in light, which is the only color then. The `composer_note` has to be above the composer then.
+@inline
+pub fn composer_tray<Msg>(mut v: ui.View<Msg>, look: Look, key: str, hue: Option<Hue> = .None, behind: Behind = .Page, move voice: Option<TrayVoice> = .None, body: |mut ui.View<Msg>| -> ()) {
+    let style = ui.Style {
+        radius: composer_tray_radius(look)
+        fade_enter: true
+        ..tray_style(look, note_part(hue), hue, behind)
+    }
+    v.stack(key, ui.Box { style: v.style(style) }) { v =>
+        if voice is .Some(heard) { voice_light(mut v, look, look.tone(.Orange).mark, heard) }
+        v.col("in", ui.Box { pad: ui.Insets.all(GAP) }) { v => body(mut v) }
+    }
+}
+
+/// Height of the `composer_files` attachment drawer row inside a `composer_tray`.
+pub const COMPOSER_FILES_HEIGHT: f32 = 40.0
+
+/// A row of `file_chip` attachments inside a `composer_tray` drawer above the oval composer.
+@inline
+pub fn composer_files<Msg>(mut v: ui.View<Msg>, look: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let _ = look
+    let style = v.style(ui.Style { fade_enter: true })
+    v.row(key, ui.Box { style, h: .Fixed(COMPOSER_FILES_HEIGHT), gap: GAP, align: .Center, pad: insets(6.0, 0.0, 6.0, GAP) }) { v =>
+        body(mut v)
+    }
+}
+
+/// What a tray heard, for its waveform.
+@derive(Copy)
+pub struct TrayVoice {
+    /// How loud it was, from 0 to 1, the newest last. One every `VOICE_MILLIS`.
+    levels: [f32]
+    /// How much of the next one is over, from 0 to 1.
+    part: f32 = 0.0
+    /// How wide the tray is.
+    width: f32
+}
+
+pub const VOICE_MILLIS: i64 = 50
+
+/// How wide one level is, and with that how fast the waveform grows.
+priv const VOICE_STEP: f32 = 4.0
+/// How high the light can be: the note, and the gap around it.
+priv const VOICE_HIGH: f32 = 36.0 + GAP
+/// How far the light of now reaches back until half of it is gone, and how far it reaches ahead.
+priv const VOICE_BACK: f32 = 44.0
+priv const VOICE_AHEAD: f32 = 44.0
+/// How many levels on each side one is made even with.
+priv const VOICE_EVEN: i64 = 3
+
+/// The waveform grows from the left with the voice, and moves on once it is full. What is heard now is always the brightest,
+/// also in a pause, and what was heard before stays behind it, dim.
+priv fn voice_light<Msg>(mut v: ui.View<Msg>, look: Look, ink: ui.Color, voice: TrayVoice) {
+    // One level jumps with every sound, and the brightest place has to stay calm.
+    let last = v.spring("now", if voice.levels.len() > 0 { voice.levels[voice.levels.len() - 1] } else { 0.0 }, motion.SWIFT)
+    let now = (voice.levels.len().to_f32() + std.f32.clamp(voice.part, 0.0, 1.0)) * VOICE_STEP
+    let gone = std.f32.max(now - voice.width + VOICE_AHEAD, 0.0)
+    let radius = composer_tray_radius(look)
+    v.col("light", ui.Box { h: .Fill, style: v.style(ui.Style { radius, clip_children: true }) }) { v =>
+        v.row("wave", ui.Box { h: .Fixed(VOICE_HIGH), align: .End }) { v =>
+            for i in 0..(voice.width / VOICE_STEP).to_u64() {
+                let x = (i.to_f32() + 0.5) * VOICE_STEP + gone
+                let loud = loudness(voice.levels, x / VOICE_STEP, last)
+                let gradient = ui.Gradient { from: ink.with_alpha(0.0), to: ink.with_alpha(voice_strength(look, now - x, loud)), vertical: true }
+                v.rect("${i}", ui.Box { style: v.style(ui.Style { gradient: .Some(gradient) }), w: .Fixed(VOICE_STEP), h: .Fixed(VOICE_HIGH * (0.3 + 0.7 * loud)) })
+            }
+        }
+        // Around the composer it only shows as an edge, so wide parts do.
+        v.row("edge", ui.Box { h: .Fill }) { v =>
+            let wide = 4.0 * VOICE_STEP
+            for i in 0..(voice.width / wide).to_u64() + 1 {
+                let x = i.to_f32() * wide + gone
+                let from = voice_strength(look, now - x, loudness(voice.levels, x / VOICE_STEP, last))
+                let to = voice_strength(look, now - x - wide, loudness(voice.levels, (x + wide) / VOICE_STEP, last))
+                v.rect("${i}", ui.Box { style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink.with_alpha(from), to: ink.with_alpha(to) }) }), w: .Fixed(wide), h: .Fill })
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// The level at a place between two of them, even enough that the light has soft hills and no spikes.
+priv fn loudness(levels: [f32], at: f32, last: f32) -> f32 {
+    let i = std.f32.floor(at - 0.5).to_i64()
+    let part = at - 0.5 - i.to_f32()
+    std.f32.clamp(even_level(levels, i, last) * (1.0 - part) + even_level(levels, i + 1, last) * part, 0.0, 1.0)
+}
+
+priv fn even_level(levels: [f32], i: i64, last: f32) -> f32 {
+    let sum: f32 = 0.0
+    for far in -VOICE_EVEN..VOICE_EVEN + 1 { sum += level_at(levels, i + far, last) * ((VOICE_EVEN + 1).to_f32() - std.f32.abs(far.to_f32())) }
+    sum / ((VOICE_EVEN + 1) * (VOICE_EVEN + 1)).to_f32()
+}
+
+priv fn level_at(levels: [f32], i: i64, last: f32) -> f32 { if i < 0 { 0.0 } else if i.to_u64() < levels.len() { levels[i.to_u64()] } else { last } }
+
+/// How strong the light is this long before now. After now it ends soon.
+priv fn voice_strength(look: Look, back: f32, loud: f32) -> f32 {
+    let near = if back >= 0.0 { 0.18 + 0.82 / (1.0 + (back / VOICE_BACK) * (back / VOICE_BACK)) } else {
+        let far = std.f32.min(-back / VOICE_AHEAD, 1.0)
+        (1.0 - far * far) * (1.0 - far * far)
+    }
+    (if look.dark { 0.75 } else { 1.0 }) * near * (0.6 + 0.4 * loud)
+}
+
+/// How strong a color is in a tray. Yellow is so light that it needs more.
+priv fn note_part(hue: Option<Hue>) -> f32 { if hue is .Some(.Yellow) { 0.16 } else { 0.12 } }
+
+/// One with a color stays solid, because the color says something.
+fn tray_style(look: Look, part: f32, hue: Option<Hue>, behind: Behind) -> ui.Style {
+    let glass = behind is .Words && look.glass
+    let fill = if hue is .None && !(behind is .Page) { base_over(look, behind) } else { look.tinted_tray(hue, part).fill }
+    let line = if hue is .Some(_) { fill } else { look.tray_line }
+    ui.Style { overlay: glass, frost: if glass { 1.0 } else { 0.0 }, bg: .Some(fill), radius: look.round(BASE_RADIUS), border_w: HAIRLINE, border: .Some(line) }
+}
+
+pub struct Note {
+    /// Without an icon and a face it has the spinner.
+    icon: Option<Icon> = .None
+    /// The bot that the line is about.
+    face: Option<Face> = .None
+    text: str
+    /// The same as the hue of its tray, or that of the light of a `voice`.
+    hue: Option<Hue> = .None
+    /// The words of a link at the end. Without them, a message puts a button there that takes the line away.
+    action: str = ""
+    /// The tray has a `voice`, whose light the words have to stand out from.
+    lit: bool = false
+}
+
+/// A line of a `composer_tray`.
+pub fn composer_note<Msg>(mut v: ui.View<Msg>, look: Look, key: str, note: Note, move msg: Option<Msg>) {
+    let on = look.tinted_tray(note.hue, note_part(note.hue))
+    let own: Option<ui.Color> = if note.lit { .Some(on.ink) } else if note.hue is .Some(hue) { .Some(look.tone(hue).text) } else { .None }
+    v.row(key, bar(36.0, 8.0, sides(14.0, 6.0))) { v =>
+        if note.face is .Some(who) { avatar(mut v, look, on, "face", who, 16.0) } else if note.icon is .Some(sign) { icon(mut v, "icon", sign, own ?? on.second) } else { spinner(mut v, look, "icon", own ?? on.second) }
+        cut_words(mut v, "text", note.text, .Body, own ?? on.ink)
+        if note.action.len() > 0 {
+            v.row("link", tight(24.0, 0.0, sides(0.0, 8.0))) { v => link(mut v, look, "act", note.action, .MetaStrong, own ?? on.ink, move msg) }
+        } else if msg is .Some(_) {
+            icon_button(mut v, look, on, "close", i18n.t(look.locale, .UiActionClose), .Close, move msg, .Ghost, .Small)
+        }
+    }
+}
+
+/// Where the text of a composer is.
+@derive(Copy)
+pub struct ComposerText {
+    /// Where its lines break, for `composer_field`.
+    width: f32 = 0.0
+    /// How high all lines in sight are.
+    height: f32 = COMPOSER_LINE
+    /// It is more than fits beside the buttons, so the lines run over them, from one side to the other.
+    over: bool = false
+    /// The buttons have a row of their own under it, because the last line would run into them.
+    under: bool = false
+}
+
+/// The room for this text in a composer of this width. `end` and `adds` are those of the composer.
+pub fn composer_room<Msg>(mut v: ui.View<Msg>, look: Look, value: ui.TextField, width: f32, end: f32 = 0.0, adds: bool = true, pills: Vec<InlinePill> = []) -> ComposerText {
+    let beside = composer_text_width(look, width, end, adds)
+    let kind = look.kind(.Message)
+    if lines_in(mut v, value, kind, beside, pills).count == 1 { return ComposerText { width: beside } }
+    let wide = width - 2.0 * NO_BUTTON
+    let lines = lines_in(mut v, value, kind, wide, pills)
+    // Text that scrolls has any of its lines at the end.
+    ComposerText { width: wide, height: kind.line() * lines.shown().to_f32(), over: true, under: adds || lines.count > lines.shown() || lines.last > beside }
+}
+
+/// The room for one line beside the buttons.
+fn composer_text_width(look: Look, width: f32, end: f32 = 0.0, adds: bool = true) -> f32 { width - start_of_text(look, adds) - end_of_text(look, end) }
+
+/// The height of a composer with this text, without files.
+pub fn composer_height(look: Look, text: ComposerText) -> f32 {
+    std.f32.clamp(text.height, COMPOSER_LINE, COMPOSER_MOST) + around_text(look) + if text.under { under(look) } else { 0.0 }
+}
+
+/// The field in a composer with this id. An app needs it to know which text the caret is in.
+pub fn composer_text(composer: ui.Id) -> ui.Id { composer.child("body").child("in").child("field").child("text") }
+
+/// What the person writes, in as many lines as it takes. `width` is that of the `composer_room`. Enter sends. `keys` are those of `lines_field`.
+pub fn composer_field<Msg>(mut v: ui.View<Msg>, look: Look, hint: str, value: ui.TextField, width: f32, move enter: Option<Msg>, send: |move LinesEdit| -> Msg, move keys: Vec<(ui.KeyIn, Msg)> = [], pills: Vec<InlinePill> = []) {
+    lines_field(mut v, look, look.card, "text", hint, value, look.kind(.Message), width, move enter, send, move keys, MOST_LINES, pills)
+}

@@ -1,0 +1,270 @@
+namespace glorb
+
+/// How many units one width of the acting body takes.
+priv const UNIT: f32 = 111.0
+priv const PARTS: u64 = 20
+
+/// How much wider than the body the blobs of each layer are, in body widths, from back to front.
+priv const GROW: [f32; 3] = [0.045, 0.0, -0.015]
+/// How many units the edge of each layer then moves in.
+priv const INSET: [f32; 3] = [0.0, 0.0, 5.0]
+/// How far the blobs of each layer drift by themselves, in body widths, so that the layers come apart like liquids.
+priv const DRIFT: [f32; 3] = [0.085, 0.06, 0.07]
+/// The blobs of the whole body, and only those that come free of it or follow a finger.
+const ALL: [u64; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+const FREE: [u64; 5] = [11, 12, 13, 15, 18]
+
+/// How the body stands at one tick, as flat shapes need it.
+struct Stance {
+    /// Per blob: x, y and the inverse squared radii, then height, slant, softness and half a spine.
+    rig: [f32; 80],
+    form: [f32; 80],
+    turn: f32,
+    size: f32,
+    acting: f32,
+    time: f32,
+    /// From the picture to the traced outline: two columns and where its middle is.
+    back: [f32; 4],
+    forth: [f32; 4],
+    x: f32,
+    y: f32,
+    look: Look,
+}
+
+/// What the face does.
+@derive(Copy)
+struct Look {
+    /// The middle of the face while it acts a shape.
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    /// 0 is shut, 1 open, more is a stare.
+    open: f32 = 1.0,
+    /// 1 smiles with both eyes.
+    joy: f32 = 0.0,
+    /// Positive frowns, negative worries.
+    brow: f32 = 0.0,
+    /// How much more the right eye opens than the left one.
+    uneven: f32 = 0.0,
+    /// How a shut eye bends, and how low it sits.
+    curve: f32 = 0.0,
+    level: f32 = 0.0,
+    gaze_x: f32 = 0.0,
+    gaze_y: f32 = 0.0,
+}
+
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let u = std.num.max(0.0, std.num.min(1.0, (x - a) / (b - a)))
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Only what goes beyond `least`.
+priv fn past(x: f32, least: f32) -> f32 {
+    let more = std.num.max(0.0, abs(x) - least)
+    if x < 0.0 { -more } else { more }
+}
+
+priv fn abs(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+/// The spread of a resting body, so that the outline is as wide and tall as it was traced.
+priv const CALM: f64 = 0.2
+
+fn Stance.of(b: glorb.sim.Body, acting: f32, recorded: f32) -> Stance {
+    let p = b.pose
+    let rig = [0.0f32; 80]
+    let form = [0.0f32; 80]
+    for i in 0..80 {
+        rig[i] = p.rig[i].to_f32()
+        form[i] = p.shape[i].to_f32()
+    }
+    let turn = -p.center[2].to_f32()
+    let size = p.face[0].to_f32()
+    let free = 1.0 - recorded
+    // The outline stretches like the body does: by the root of its spread.
+    let w = b.weight()
+    let root = (w[2] * w[4] - w[3] * w[3]).max(0.0).sqrt()
+    let down = 1.0 / ((w[2] + w[4] + 2.0 * root).max(0.0001).sqrt() * CALM)
+    // Behind an acted shape the outline keeps its own proportions, and stays near the face.
+    let gain = 1.35 * free * (1.0 - acting)
+    let a = 1.0 + (((w[2] + root) * down).to_f32() - 1.0) * gain
+    let d = 1.0 + (((w[4] + root) * down).to_f32() - 1.0) * gain
+    let s = -(w[3] * down).to_f32() * gain
+    let (sn, cs) = ((turn * 0.75 * free).sin(), (turn * 0.75 * free).cos())
+    // A little smaller than it was recorded, so that it can stretch without leaving its picture.
+    let fit = 0.86 + 0.14 * recorded
+    let forth = [fit * (cs * a - sn * s), fit * (cs * s - sn * d), fit * (sn * a + cs * s), fit * (sn * s + cs * d)]
+    let det = std.num.max(0.2, forth[0] * forth[3] - forth[1] * forth[2])
+    let look = Look {
+        open: p.eyes[2].to_f32(), joy: smooth(0.24, 0.88, p.eyes[3].to_f32()),
+        brow: past((p.face[1] + 1.5 * p.lids[0]).to_f32(), 0.13), uneven: p.lids[1].to_f32(),
+        level: p.lids[2].to_f32(), curve: p.lids[3].to_f32(),
+        gaze_x: p.face[2].to_f32(), gaze_y: -p.face[3].to_f32(),
+    }
+    let (tn, tc) = (turn.sin(), turn.cos())
+    let (ex, ey) = (p.eyes[0].to_f32() * size * UNIT, -p.eyes[1].to_f32() * size * UNIT)
+    look.x = MIDDLE + ex * tc - ey * tn
+    look.y = MIDDLE + ex * tn + ey * tc
+    let (home_x, home_y) = (MIDDLE + w[0].to_f32() * UNIT * free, MIDDLE - w[1].to_f32() * UNIT * free)
+    Stance {
+        rig, form, turn, size, acting, time: (b.time % 1000.0).to_f32(), look, forth,
+        back: [forth[3] / det, -forth[1] / det, -forth[2] / det, forth[0] / det],
+        x: toward(home_x, toward(home_x, look.x, 0.25), acting), y: toward(home_y, toward(home_y, look.y, 0.25), acting),
+    }
+}
+
+/// The same with a larger outline, for a picture with few pixels. Shapes it acts already fill theirs.
+fn Stance.grown(s: Stance, small: f32) -> Stance {
+    let k = 1.0 + 0.15 * small * (1.0 - s.acting)
+    let (forth, back) = (s.forth, s.back)
+    for i in 0..4 {
+        forth[i] = forth[i] * k
+        back[i] = back[i] / k
+    }
+    Stance { forth, back, ..s }
+}
+
+/// Where a point of the traced outline is in the picture.
+fn Stance.place(s: Stance, x: f32, y: f32) -> (f32, f32) {
+    let (dx, dy) = (x - MIDDLE, y - MIDDLE)
+    (s.x + dx * s.forth[0] + dy * s.forth[1], s.y + dx * s.forth[2] + dy * s.forth[3])
+}
+
+/// Whether a drop is free or a finger pulls, which a traced outline doesn't show by itself.
+fn Stance.reaching(s: Stance) -> bool {
+    for i in FREE { if s.form[i * 4] > 0.0006 { return true } }
+    false
+}
+
+/// A blob made wider or narrower all around. A tiny one keeps a third of itself.
+priv fn resize(curve: f32, deep: f32, grow: f32) -> f32 {
+    let radius = (deep / std.num.max(0.000001, curve)).sqrt()
+    let next = std.num.max(radius * 0.35, radius + grow * smooth(0.01, 0.06, radius))
+    deep / std.num.max(0.0000001, next * next)
+}
+
+/// Writes the outline of these blobs as distances on a grid of `size` by `size` over `SPAN` units.
+fn Stance.outline(s: Stance, blobs: [u64], layer: u64, size: u64, mut out: [f32]) {
+    let grow = GROW[layer]
+    let wide = [0.0f32; 20]
+    let tall = [0.0f32; 20]
+    let at = [0.0f32; 40]
+    // A drop that is nearly gone would stay as a speck.
+    let gone = [false; 20]
+    for i in FREE { gone[i] = s.form[i * 4] < 0.0001 }
+    for i in 0..PARTS {
+        let deep = s.form[i * 4]
+        wide[i] = resize(s.rig[i * 4 + 2], deep, grow)
+        tall[i] = resize(s.rig[i * 4 + 3], deep, grow)
+        // Small blobs hardly drift, or a finger would come off.
+        let far = DRIFT[layer] * smooth(0.0, 0.07, deep)
+        let phase = i.to_f32() * 2.4 + layer.to_f32() * 2.1
+        at[i * 2] = s.rig[i * 4] + far * (s.time * 2.2 + phase).sin()
+        at[i * 2 + 1] = s.rig[i * 4 + 1] + far * (s.time * 2.7 + phase * 1.6).sin()
+    }
+    let cell = SPAN / size.to_f32()
+    let scale = s.size * UNIT
+    let (sn, cs) = (s.turn.sin() / scale, s.turn.cos() / scale)
+    for row in 0..size {
+        let py = (row.to_f32() + 0.5) * cell - SPAN * 0.5
+        for column in 0..size {
+            let px = (column.to_f32() + 0.5) * cell - SPAN * 0.5
+            let x = px * cs + py * sn
+            let y = px * sn - py * cs
+            // How high the surface stands here, and how steep. Where it reaches zero is the edge.
+            let h: f32 = -2.0
+            let hx: f32 = 0.0
+            let hy: f32 = 0.0
+            for i in blobs {
+                if gone[i] { continue }
+                let j = i * 4
+                let slant = s.form[j + 1]
+                let spine = s.form[j + 3]
+                let dy = y - at[i * 2 + 1]
+                let dx = x - at[i * 2] - slant * dy
+                let along = if spine > 0.0 { smooth(0.0, 0.043, spine) * slant / (1.0 + slant * slant) } else { 0.0 }
+                let v = dy + dx * along
+                let end = if spine > 0.0 { v - std.num.max(-spine, std.num.min(spine, v)) } else { v }
+                let gx = dx * wide[i]
+                let gy = end * tall[i]
+                let z = s.form[j] + std.num.min(0.0, spine) - dx * gx - end * gy
+                let soft = s.form[j + 2]
+                let above = z - h
+                if above <= -soft { continue }
+                let sx = gx + gy * along
+                let sy = gy - sx * slant
+                let u = std.num.min(1.0, 0.5 + 0.5 * above / soft)
+                let f = u * (1.0 - u)
+                let t = u * u * (3.0 - 2.0 * u)
+                h += above * t + 3.0 * soft * f * f
+                hx += (sx - hx) * t
+                hy += (sy - hy) * t
+            }
+            let steep = 2.0 * (hx * hx + hy * hy).sqrt()
+            let away = -h / std.num.max(0.02, steep) * scale
+            out[row * size + column] = std.num.max(-FAR, std.num.min(FAR, away))
+        }
+    }
+    if INSET[layer] > 0.0 { inset(mut out, size, cell, INSET[layer]) }
+}
+
+/// Moves an edge in by `by` units. How high the surface stands says too little here: where two blobs meet it dips, and
+/// the edge would tear. So this measures from the edge itself, two cells far to both sides.
+priv fn inset(mut out: [f32], size: u64, cell: f32, by: f32) {
+    let old = out.to_vec()
+    let most = 2.0 * cell
+    for i in 0..size * size { out[i] = most * most }
+    for row in 0..size - 1 {
+        for column in 0..size - 1 {
+            let at = row * size + column
+            let corner = [old[at], old[at + 1], old[at + size + 1], old[at + size]]
+            let xs = [0.0f32; 4]
+            let ys = [0.0f32; 4]
+            let n: u64 = 0
+            for k in 0..4 {
+                let (a, b) = (corner[k], corner[(k + 1) % 4])
+                if (a < 0.0) == (b < 0.0) { continue }
+                let t = a / (a - b)
+                xs[n] = match k { 0 => t, 1 => 1.0, 2 => 1.0 - t, _ => 0.0 }
+                ys[n] = match k { 0 => 0.0, 1 => t, 2 => 1.0, _ => 1.0 - t }
+                n += 1
+            }
+            let from: u64 = 0
+            while from + 1 < n {
+                let (ex, ey) = (xs[from + 1] - xs[from], ys[from + 1] - ys[from])
+                for r in std.num.max(row, 2) - 2..std.num.min(size, row + 4) {
+                    for c in std.num.max(column, 2) - 2..std.num.min(size, column + 4) {
+                        let (px, py) = (c.to_f32() - column.to_f32() - xs[from], r.to_f32() - row.to_f32() - ys[from])
+                        let k = std.num.max(0.0, std.num.min(1.0, (px * ex + py * ey) / (ex * ex + ey * ey + 0.000001)))
+                        let (dx, dy) = ((px - ex * k) * cell, (py - ey * k) * cell)
+                        out[r * size + c] = std.num.min(out[r * size + c], dx * dx + dy * dy)
+                    }
+                }
+                from += 2
+            }
+        }
+    }
+    for i in 0..size * size {
+        let far = out[i].sqrt()
+        out[i] = (if old[i] < 0.0 { -far } else { far }) + by
+    }
+}
+
+/// The eye on the left (-1) or right (1) as this face shows it, around its own middle.
+fn Look.eye(l: Look, rest: Eye, side: f32) -> Eye {
+    let open = std.num.max(0.0, std.num.min(1.34, l.open + 0.6 * side * l.uneven * smooth(0.05, 0.51, l.open)))
+    let stare = smooth(0.98, 1.33, open)
+    let shut = 1.0 - smooth(0.07, 0.33, open)
+    let closed = std.num.max(shut, l.joy)
+    let line = std.num.max(3.4, rest.w * 0.47)
+    let h = rest.h * (0.3 + 0.7 * std.num.min(1.0, open)) * (1.0 + 0.28 * stare)
+    let w = rest.w * (1.0 + 0.3 * stare + std.num.min(0.3, abs(l.brow)))
+    let lash = std.num.max(12.0, rest.w * 1.5)
+    let bend = toward(5.5 * l.curve, 7.0, l.joy) * closed
+    // The far eye turns away a little when it looks to one side.
+    let near = 1.0 + 0.10 * side * l.gaze_x
+    Eye {
+        x: l.gaze_x * 7.5, y: l.gaze_y * 6.5 - l.level * (1.0 - std.num.min(1.0, open)) * 7.0,
+        w: toward(w * near, lash, closed), h: toward(h, line, closed),
+        turn: -side * l.brow * 0.35 * closed,
+        bend, brow: side * l.brow * (1.0 - closed),
+    }
+}

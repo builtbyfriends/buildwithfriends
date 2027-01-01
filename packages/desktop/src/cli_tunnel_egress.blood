@@ -1,0 +1,258 @@
+/// Laptop-side multiplexed TCP egress relay for the CLI tunnel (`cli_tunnel.blood`).
+///
+/// Allows CLIs running inside the cloud container (`agy`, `claude`, `codex`) to route their
+/// outbound internet traffic through this laptop's IP without installing or running the CLIs
+/// locally. Rejects all private, loopback, link-local, multicast, and reserved IP targets.
+namespace desktop
+
+priv const MAX_EGRESS_CONNS: u64 = 32
+
+priv linear struct ActiveEgressConn {
+    id: str
+    fd: std.os.Fd
+}
+
+priv fn is_public_ipv4(ip: std.sys.Ipv4Addr) -> bool {
+    let a = ip.addr
+    let o1 = (a >> 24u32) & 0xffu32
+    let o2 = (a >> 16u32) & 0xffu32
+    if o1 == 0u32 || o1 == 10u32 || o1 == 127u32 { return false }
+    if o1 == 100u32 && o2 >= 64u32 && o2 <= 127u32 { return false }
+    if o1 == 169u32 && o2 == 254u32 { return false }
+    if o1 == 172u32 && o2 >= 16u32 && o2 <= 31u32 { return false }
+    if o1 == 192u32 && o2 == 168u32 { return false }
+    if o1 >= 224u32 { return false }
+    true
+}
+
+priv fn is_public_ipv6(ip: std.sys.Ipv6Addr) -> bool {
+    if ip.hi == 0u64 && ip.lo == 0u64 { return false }
+    if ip.hi == 0u64 && ip.lo == 1u64 { return false }
+    if ip.hi == 0u64 && (ip.lo >> 32u64) == 0xffffu64 {
+        return is_public_ipv4(std.sys.Ipv4Addr { addr: (ip.lo & 0xffff_ffffu64).to_u32() })
+    }
+    let top8 = (ip.hi >> 56u64) & 0xffu64
+    if (top8 & 0xfeu64) == 0xfcu64 { return false }
+    let top10 = (ip.hi >> 54u64) & 0x3ffu64
+    if top10 == 0x3fau64 { return false }
+    if top8 == 0xffu64 { return false }
+    true
+}
+
+priv fn is_public_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_public_ipv4(v4)
+        .V6(v6) => is_public_ipv6(v6)
+    }
+}
+
+priv fn socket_addr_for_ip(ip: std.sys.IpAddr, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4(v4) => .V4 { ip: v4, port }
+        .V6(v6) => .V6 { ip: v6, port, scope_id: 0u32 }
+    }
+}
+
+priv fn resolve_public_target(host: str, port: u16) -> std.Result<std.sys.SocketAddr, str> needs { std.sys.Dns } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) {
+        if !is_public_ip(ip) { return .Err("Private or loopback IP blocked") }
+        return .Ok(socket_addr_for_ip(ip, port))
+    }
+    let resolved = std.sys.Dns.resolve(host) catch {
+        _ => return .Err("DNS resolution failed for ${host}")
+    }
+    let fallback: Option<std.sys.IpAddr> = .None
+    let saw_any = false
+    for entry in resolved {
+        if (try std.sys.IpAddr.parse(entry)) is .Ok(ip) {
+            saw_any = true
+            if !is_public_ip(ip) { continue }
+            if ip is .V4(_) {
+                return .Ok(socket_addr_for_ip(ip, port))
+            }
+            if fallback is .None {
+                fallback = .Some(ip)
+            }
+        }
+    }
+    if fallback is .Some(ip) {
+        return .Ok(socket_addr_for_ip(ip, port))
+    }
+    if saw_any {
+        return .Err("Target resolves to private address")
+    }
+    .Err("No valid IP addresses resolved for ${host}")
+}
+
+priv fn encode_tcp_opened(id: str) -> str {
+    "{\"type\":\"tcp_opened\",\"id\":${std.json.encode(id)}}"
+}
+
+priv fn encode_tcp_data(id: str, b64: str) -> str {
+    "{\"type\":\"tcp_data\",\"id\":${std.json.encode(id)},\"data\":${std.json.encode(b64)}}"
+}
+
+priv fn encode_tcp_close(id: str, error: str) -> str {
+    if error.len() > 0 {
+        return "{\"type\":\"tcp_close\",\"id\":${std.json.encode(id)},\"error\":${std.json.encode(error)}}"
+    }
+    "{\"type\":\"tcp_close\",\"id\":${std.json.encode(id)}}"
+}
+
+priv fn handle_egress_open(
+    id: str,
+    host: str,
+    port: u64,
+    mut conns: Vec<ActiveEgressConn>,
+    mut outbound: Vec<str>,
+    mut handled: u64,
+) needs { std.sys.Net, std.sys.Dns } {
+    if id.len() == 0 { return }
+    if host.len() == 0 || port == 0 || port > 65535 {
+        outbound.push(encode_tcp_close(id, "Invalid egress host or port"))
+        return
+    }
+    if conns.len() >= MAX_EGRESS_CONNS {
+        outbound.push(encode_tcp_close(id, "Too many concurrent egress connections"))
+        return
+    }
+    let addr = match resolve_public_target(host, port.to_u16()) {
+        .Ok(a) => a
+        .Err(why) => {
+            outbound.push(encode_tcp_close(id, why))
+            return
+        }
+    }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 8, nsec: 0 })) catch {
+        std.sys.IoError { .. } => {
+            outbound.push(encode_tcp_close(id, "TCP connect failed"))
+            return
+        }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    conns.push_linear(ActiveEgressConn { id: id.clone(), fd: move fd })
+    handled += 1
+    outbound.push(encode_tcp_opened(id))
+}
+
+priv fn close_egress_conn(move conn: ActiveEgressConn) needs { std.sys.Net } {
+    let ActiveEgressConn { id: _, fd } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn handle_egress_data(
+    id: str,
+    b64: str,
+    mut conns: Vec<ActiveEgressConn>,
+    mut outbound: Vec<str>,
+) needs { std.sys.Net, std.sys.Clock } {
+    if id.len() == 0 || b64.len() == 0 { return }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        std.Malformed { .. } => return
+    }
+    let old = std.mem.replace(mut conns, Vec.new_linear<ActiveEgressConn>())
+    let kept = Vec.new_linear<ActiveEgressConn>()
+    old.drain_with { move conn =>
+        if conn.id != id {
+            kept.push_linear(move conn)
+        } else {
+            let ok = write_egress_all(conn.fd, bytes.view_of())
+            if ok {
+                kept.push_linear(move conn)
+            } else {
+                let cid = conn.id.clone()
+                close_egress_conn(move conn)
+                outbound.push(encode_tcp_close(cid, "TCP write failed"))
+            }
+        }
+    }
+    cleanup_egress_conns(std.mem.replace(mut conns, move kept))
+}
+
+priv fn write_egress_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let offset: u64 = 0
+    let timer = std.time.Timer.start()
+    while offset < tx.len() {
+        let written = std.sys.Net.send_from(fd, tx, offset) catch {
+            err => if err.kind is .WouldBlock || err.kind is .TimedOut {
+                if timer.elapsed_ns() >= 5_000_000_000 { return false }
+                std.time.sleep(std.time.millis(5))
+                continue
+            } else {
+                return false
+            }
+        }
+        if written == 0 { return false }
+        offset += written
+    }
+    true
+}
+
+priv fn handle_egress_close(id: str, mut conns: Vec<ActiveEgressConn>) needs { std.sys.Net } {
+    if id.len() == 0 { return }
+    let old = std.mem.replace(mut conns, Vec.new_linear<ActiveEgressConn>())
+    let kept = Vec.new_linear<ActiveEgressConn>()
+    old.drain_with { move conn =>
+        if conn.id == id {
+            close_egress_conn(move conn)
+        } else {
+            kept.push_linear(move conn)
+        }
+    }
+    cleanup_egress_conns(std.mem.replace(mut conns, move kept))
+}
+
+priv fn pump_egress_conns(
+    mut conns: Vec<ActiveEgressConn>,
+    mut outbound: Vec<str>,
+) needs { std.sys.Net } {
+    if conns.len() == 0 { return }
+    let old = std.mem.replace(mut conns, Vec.new_linear<ActiveEgressConn>())
+    let kept = Vec.new_linear<ActiveEgressConn>()
+    let buf = std.bytes.Bytes.new()
+    old.drain_with { move conn =>
+        let alive = true
+        let close_err = ""
+        let rounds: u64 = 0
+        while rounds < 4 {
+            rounds += 1
+            buf.clear()
+            let read_res = try { std.sys.Net.recv_upto(conn.fd, mut buf, 16_384)? }
+            match read_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        alive = false
+                        break
+                    }
+                    let encoded = std.enc.base64_str(buf.view_of(), .Standard)
+                    outbound.push(encode_tcp_data(conn.id, encoded))
+                    if n < 16_384 { break }
+                }
+                .Err(err) => {
+                    if err.kind is .WouldBlock || err.kind is .TimedOut {
+                        break
+                    }
+                    alive = false
+                    close_err = "TCP read failed"
+                    break
+                }
+            }
+        }
+        if alive {
+            kept.push_linear(move conn)
+        } else {
+            let cid = conn.id.clone()
+            close_egress_conn(move conn)
+            outbound.push(encode_tcp_close(cid, close_err))
+        }
+    }
+    cleanup_egress_conns(std.mem.replace(mut conns, move kept))
+}
+
+priv fn cleanup_egress_conns(move conns: Vec<ActiveEgressConn>) needs { std.sys.Net } {
+    conns.drain_with { move conn =>
+        close_egress_conn(move conn)
+    }
+}

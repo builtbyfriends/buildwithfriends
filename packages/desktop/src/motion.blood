@@ -1,0 +1,113 @@
+/// Watches what the window shows for motion that looks broken, and writes each case into the log.
+/// It says what kind of part it was and where, never what is written on it.
+namespace desktop
+
+/// Frames that are kept to judge the newest one by, and that a finding shows.
+priv const WATCHED: u64 = 24
+/// A part that came this few frames ago has just appeared.
+priv const FRESH: u64 = 4
+priv const PER_MINUTE: u64 = 20
+priv const MINUTE: u64 = 60_000_000_000
+/// So much later than the last frame, what stopped has stopped.
+priv const RESTS: u64 = 120_000_000
+priv const KEPT: u64 = 50
+
+@derive(std.Json)
+pub struct Glitch {
+    /// jump, there and back, appeared then jumped, or twice.
+    kind: str
+    part: str
+    /// What it is in, the outermost first.
+    path: str
+    /// Milliseconds since the app began to watch.
+    at: u64
+    by: f32
+    from: InspectRect
+    to: InspectRect
+}
+
+pub struct MotionWatch {
+    on: bool = false
+    tape: Tape = Tape {}
+    began: u64 = 0
+    last: u64 = 0
+    rested: bool = true
+    /// The turn of the tape in which each part was new.
+    born: Map<u32, u64> = Map.new()
+    minute: u64 = 0
+    written: u64 = 0
+    found: Vec<Glitch> = []
+    /// Parts that were there twice already.
+    doubled: Vec<u32> = []
+}
+
+@derive(Copy)
+pub struct MotionFrame {
+    drew: bool
+    input: bool
+}
+
+pub fn MotionWatch.frame(mut m: MotionWatch, scene: ui.Scene<Msg>, frame: MotionFrame, now: u64) needs { std.Log } {
+    if m.began == 0 { m.began = now }
+    if frame.input { m.tape.pressed = true }
+    if frame.drew {
+        m.tape.record(scene, now)
+        m.last = now
+        m.rested = false
+        let n = m.tape.taken.len()
+        for x in m.tape.taken[n - 1].moves { if x.before is .None { let _ = m.born.insert(x.part, m.tape.turn) } }
+        for part in m.tape.twice {
+            if m.doubled.any({ d => d == part }) { continue }
+            m.doubled.push(part)
+            let place = m.tape.now[part.to_u64()] ?? continue
+            m.tell("twice", part, 0.0, place, place, now)
+        }
+    } else if !m.rested && now - m.last > RESTS {
+        // Nothing moved since, which is a frame of its own for what jumped in the last one.
+        let size = scene.vp()
+        m.tape.turn += 1
+        m.tape.taken.push(Taken { at: now, w: size.w, h: size.h, moves: [] })
+        m.rested = true
+    } else { return }
+    let extra = m.tape.taken.len()
+    if extra > WATCHED {
+        for i in 0..extra - WATCHED { m.tape.moves -= m.tape.taken[i].moves.len() }
+        m.tape.taken.drop_front(extra - WATCHED)
+    }
+    let n = m.tape.taken.len()
+    if n < 3 { return }
+    let turn = m.tape.turn - 1
+    for part in jumps_in(m.tape, n - 2) {
+        let step = move_of(m.tape.taken[n - 2], part) ?? continue
+        if step.before is .Some(from) && step.after is .Some(to) {
+            let back = if move_of(m.tape.taken[n - 1], part) is .Some(next) && next.after is .Some(end) { apart(from, end) < 0.5 } else { false }
+            let fresh = turn - (m.born.lookup(part) ?? 0) <= FRESH
+            m.tell(if back { "there and back" } else if fresh { "appeared then jumped" } else { "jump" }, part, step.far(), from, to, now)
+        }
+    }
+}
+
+priv fn MotionWatch.tell(mut m: MotionWatch, kind: str, part: u32, by: f32, from: Shot, to: Shot, now: u64) needs { std.Log } {
+    if now / MINUTE != m.minute {
+        m.minute = now / MINUTE
+        m.written = 0
+    }
+    m.written += 1
+    if m.written > PER_MINUTE { return }
+    let names: Vec<str> = []
+    let up = m.tape.parts[part.to_u64()].parent
+    while up is .Some(p) {
+        names.push(m.tape.parts[p.to_u64()].kind.clone())
+        up = m.tape.parts[p.to_u64()].parent
+    }
+    names.reverse()
+    let glitch = Glitch { kind: kind.clone(), part: m.tape.parts[part.to_u64()].kind.clone(), path: std.text.join(names, " > "), at: (now - m.began) / 1_000_000, by, from: rect_of(from), to: rect_of(to) }
+    let (went, came) = (corners(from), corners(to))
+    std.Log.warn("motion", [.Str("kind", kind), .Str("part", glitch.part), .Str("path", glitch.path), .Str("from", went), .Str("to", came)])
+    m.found.push(move glitch)
+    if m.found.len() > KEPT { m.found.drop_front(1) }
+}
+
+priv fn rect_of(s: Shot) -> InspectRect { InspectRect { x: s.x, y: s.y, w: s.w, h: s.h } }
+
+priv fn corners(s: Shot) -> str { "${neat(s.x)} ${neat(s.y)} ${neat(s.w)} ${neat(s.h)}" }

@@ -1,0 +1,189 @@
+namespace seven
+
+test "code has the colors of its language and all of its text" {
+    let code = Code.new("rust", "let a = 1; // é\n\tb")
+    assert code.rows.len() == 2 && text_at(code.rows, 1) == "    b"
+    let .Line(first) = code.rows[0] else { assert false; return }
+    assert first.bits[0].shade is .Keyword
+    let .Line(go) = Code.new("go", "func a() {").rows[0] else { assert false; return }
+    assert go.bits.len() > 1
+}
+
+test "text that is being written has colors on every line, whatever parts its lines" {
+    let text = "SELECT 1 -- one\u{2063}FROM é"
+    let bits = bits_of("sql", text, "\u{2063}")
+    assert bits.any({ b => b.shade is .Keyword && text[b.from..b.to] == "FROM " })
+    assert bits[bits.len() - 1].to == text.len()
+}
+
+/// The lines of code as they are drawn.
+priv fn drawn(language: str, source: str, most: u64) -> str {
+    let code = Code.new(language, source.clone())
+    let out: Vec<str> = []
+    for one in code.rows {
+        let .Line(row) = one else { continue }
+        for part in fit_line(row.text, row.quoted, row.note, code.layout, most) {
+            let line = ""
+            for _ in 0..part.indent { line.push(" ") }
+            line.push(row.text[part.from..part.to])
+            out.push(line)
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+test "a long line of code opens at its brackets" {
+    assert drawn("rust", "let a = f(1, 2);", 40) == "let a = f(1, 2);"
+    assert drawn("blood", "pub fn streak(days: [Day], today: Day) -> u64 { days.rev().take_while({ d => d.done }).count() } // of done days", 60) == "// of done days\npub fn streak(days: [Day], today: Day) -> u64 {\n    days.rev().take_while({ d => d.done }).count()\n}"
+    assert drawn("json", "{\"name\": \"a, b\", \"sizes\": [1, 2], \"on\": true}", 30) == "{\n  \"name\": \"a, b\",\n  \"sizes\": [1, 2],\n  \"on\": true\n}"
+    assert drawn("rust", "fn f(map: HashMap<String, u64>, other: u64) {", 30) == "fn f(\n    map: HashMap<String, u64>,\n    other: u64\n) {"
+    assert drawn("ts", "if (user.isReady && user.name.length > 3 && !user.blocked) {", 40) == "if (\n  user.isReady\n    && user.name.length > 3\n    && !user.blocked\n) {"
+    assert drawn("blood", "items.each({ item => total += item.price * item.count })", 40) == "items.each({ item =>\n    total += item.price * item.count\n})"
+    assert drawn("js", "const a = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]", 30) == "const a = [\n  10, 20, 30, 40, 50, 60, 70,\n  80, 90, 100\n]"
+    assert drawn("rust", "let names = threads.iter().filter(is_open).map(title).collect();", 40) == "let names = threads.iter()\n    .filter(is_open)\n    .map(title)\n    .collect();"
+    assert drawn("sql", "SELECT id, title FROM threads LEFT JOIN notes ON notes.id = threads.id WHERE state = 'a from b'", 40) == "SELECT id, title\nFROM threads\nLEFT JOIN notes ON notes.id = threads.id\nWHERE state = 'a from b'"
+}
+
+test "a long line without brackets breaks between words" {
+    assert drawn("sh", "docker run --rm --name web -p 80:80 nginx", 24) == "docker run --rm\n  --name web\n  -p 80:80 nginx"
+    assert drawn("", "one two three", 9) == "one two\n  three"
+    assert drawn("", "abcdefghijkl", 5) == "abcde\n  fgh\n  ijk\n  l"
+    assert drawn("", "ééééé", 2) == "éé\néé\né"
+    assert drawn("rust", "// one two three four", 12) == "// one two\n   three\n   four"
+}
+
+test "a line of code that still arrives has the lines it will have" {
+    let row = Code.new("json", "{\"name\": \"habit\", \"sizes\": [1, 2], \"on\": tr")
+    let .Line(line) = row.rows[0] else { assert false; return }
+    let parts = fit_line(line.text, line.quoted, line.note, row.layout, 30, true)
+    assert [part.indent for part in parts] == [0u64, 2, 2, 2]
+}
+
+test "code loses the room it doesn't need" {
+    assert drawn("rust", "\n    a {\n        b  \n\n\n    }\n\n", 40) == "a {\n    b\n\n}"
+    assert Code.new("rust", "\n  a").text == "\n  a"
+}
+
+test "laying out code keeps every sign, at any width" {
+    let source = "x = foo(a, { b: \"(é, \", c: [1, 2, 3] }, d => (d || e) && f), g[h] }) ) <T, U> // é note, (long)"
+    for language in ["", "ts", "sh", "python", "json", "blood"] {
+        let row = Code.new(language, source.clone())
+        let .Line(line) = row.rows[0] else { assert false; return }
+        for most in 1..100u64 {
+            let taken: Vec<bool> = Vec.filled(source.len(), false)
+            for part in fit_line(line.text, line.quoted, line.note, row.layout, most, most % 2 == 0) {
+                for at in part.from..part.to { assert !taken[at]; taken[at] = true }
+            }
+            for at in 0..source.len() { assert taken[at] || source.byte(at) == ' ' }
+        }
+    }
+}
+
+test "a patch gets the numbers of its lines, what lies between its hunks and the words that differ" {
+    let rows = read_patch("@@ -3,2 +3,2 @@ fn a\n one\n-let a = 1\n+let a = 2\n@@ -9 +9,2 @@\n x\n+\ty\n\\ No newline at end of file\n… cut off here", "notes")
+    assert rows.len() == 7
+    assert rows[0] is .Unchanged(2)
+    assert rows[4] is .Unchanged(4)
+    let .Line(gone) = rows[2] else { assert false; return }
+    assert gone.old == 4 && gone.changed == [(8, 9)] && gone.mate == 4
+    let .Line(come) = rows[6] else { assert false; return }
+    assert come.new == 10 && come.text == "    y"
+}
+
+test "the lines of a patch have the colors of the file's language, before the change and after it" {
+    let rows = read_patch("@@ -1,2 +1,3 @@\n-let a = 1\n+/* one\n+two */\n let b = 2", "src/a.ts")
+    let .Line(gone) = rows[0] else { assert false; return }
+    assert gone.bits[0].shade == .Keyword && gone.bits[0].from == 0
+    let .Line(inside) = rows[2] else { assert false; return }
+    assert inside.bits.len() == 1 && inside.bits[0].shade == .Comment
+    let .Line(same) = rows[3] else { assert false; return }
+    assert same.bits[0].shade == .Keyword
+    let .Line(plain) = read_patch("@@ -1 +1 @@\n+let a = 1", "LICENSE")[0] else { assert false; return }
+    assert plain.bits.len() == 0
+}
+
+test "lines of a change find the line they take the place of, and the words that differ" {
+    // Only the last of three new lines is the old one, changed.
+    let rows = read_patch("@@ -1,2 +1,4 @@\n-  return late\n-}\n+  // first\n+  late.sort()\n+  return late.slice(0, limit)\n+}", "a.ts")
+    let .Line(old) = rows[0] else { assert false; return }
+    let .Line(new) = rows[4] else { assert false; return }
+    assert old.mate == 3 && new.mate == 1
+    assert old.changed.len() == 0 && new.changed == [(13, 29)]
+    let .Line(first) = rows[2] else { assert false; return }
+    assert first.mate == 0
+    // Words with one space between them are one mark.
+    let (was, is) = differs("let one = old value + 1", "let one = new thing + 1")
+    assert was == [(10, 19)] && is == [(10, 19)]
+    assert differs("é a", "é b").0 == [(3, 4)]
+}
+
+test "a patch with its head has only the lines of the file" {
+    let code = Code.changed(read_patch("diff --git a/x.ts b/x.ts\nindex 1..2 100644\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1,2 @@\n-a\n+b\n+c\n", "x.ts"))
+    let (added, removed) = code.size()
+    assert added == 2 && removed == 1 && code.rows.len() == 3
+    assert read_patch("diff --git a/x.ts b/y.ts\nsimilarity index 100%\nrename from x.ts\nrename to y.ts", "y.ts").len() == 0
+}
+
+test "both sides of a change take as many lines" {
+    let rows = read_patch("@@ -1,3 +1,4 @@\n a\n-  return late\n+  // first\n+  return late.slice(0, limit)\n z", "a.ts")
+    let (left, right) = split_sheets(rows, CodeFit { layout: layout_of(rows), most: 60, line: 20.0 })
+    assert left.strips.len() == 4 && right.strips.len() == 4
+    assert left.strips[1].kind is .Blank && left.strips[2].row == 1 && right.strips[2].row == 3
+}
+
+test "a diff in a message has its files, and one without hunks has no numbers" {
+    let written = Code.new("diff", "--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-let a = 1\n+let a = 2")
+    assert written.rows[0] is .File(path) && path == "x.ts"
+    let .Line(line) = written.rows[1] else { assert false; return }
+    assert line.edit is .Removed && line.old == 1 && line.bits.len() > 1
+    let .Line(bare) = Code.new("diff", "-a\n+b\nc").rows[2] else { assert false; return }
+    assert bare.edit is .Same && bare.text == "c" && bare.new == 0
+}
+
+test "a folded sheet hides bodies, and a place on it leads back to the code" {
+    let code = Code.new("ts", "import a from \"a\"\n\nfunction one(x: number) {\n  const y = x\n  return y + 1\n}\n\ntype B = { c: string }")
+    let room = CodeFit { layout: code.layout, most: 60, line: 20.0 }
+    let all = Sheet.of(code.rows, code.folds, Vec.filled(code.folds.len(), false), room, false)
+    assert all.strips.len() == 8
+    let shut = Sheet.of(code.rows, code.folds, Vec.filled(code.folds.len(), true), room, false)
+    assert shut.strips.len() < 5
+    let place = all.place_at(code.rows, 0, 8, 65.0, 4.2)
+    assert place == .Some(CodePlace { row: 3, at: 4 })
+    // Below the end it is the end.
+    assert all.place_at(code.rows, 0, 8, 999.0, 0.0) == .Some(CodePlace { row: 7, at: 22 })
+}
+
+test "what is picked copies as it is in the file, on its own side of a change" {
+    let rows = read_patch("@@ -1,2 +1,2 @@\n one\n-two\n+three", "")
+    let pick = CodePick { block: ui.key("a"), hand: ui.key("a"), from: CodePlace { row: 2, at: 2 }, to: CodePlace { row: 0, at: 1 } }
+    assert pick.text(rows) == "ne\ntwo\nth"
+    assert CodePick { side: .After, ..pick }.text(rows) == "ne\nth"
+    assert CodePick { grain: .Line, ..pick }.text(rows) == "one\ntwo\nthree"
+    assert CodePick { grain: .Word, from: CodePlace { row: 1, at: 1 }, to: CodePlace { row: 1, at: 1 }, ..pick }.text(rows) == "two"
+}
+
+test "hands remember what was folded, and let go when the keyboard goes elsewhere" {
+    let hands = CodeHands {}
+    let block = ui.key("a")
+    assert hands.closed(block, 2, true) == [true, true]
+    let _ = hands.take(CodeAct { block, does: .Turn(1) })
+    assert hands.closed(block, 2, true) == [true, false]
+    let _ = hands.take(CodeAct { block, does: .Whole(true) })
+    assert hands.closed(block, 2, true) == [false, false]
+    let pick = CodePick { block, hand: block.child("run"), from: CodePlace { row: 0, at: 0 }, to: CodePlace { row: 0, at: 0 } }
+    let _ = hands.take(CodeAct { block, does: .Pick(pick) })
+    let _ = hands.take(CodeAct { block, does: .Reach(CodePlace { row: 0, at: 3 }) })
+    let _ = hands.take(CodeAct { block, does: .Release })
+    assert !hands.follow(block.child("run"), ui.Id.none()) && !hands.follow(copy_id(block.child("run")), ui.Id.none())
+    assert hands.follow(ui.key("other"), ui.Id.none()) && hands.pick is .None
+}
+
+test "deep code with numbers keeps room for its words, and moves sideways" {
+    let code = Code.new("ts", "{\n                    const total = answered + waiting + invited + blocked + gone").numbered(1)
+    let room = CodeFit { layout: code.layout, most: 40, line: 20.0 }
+    let narrow = Sheet.of(code.rows, [], [], room, false)
+    let kept = Sheet.of(code.rows, [], [], CodeFit { after: 36, ..room }, false)
+    assert narrow.longest <= 40
+    assert kept.longest > 40 && kept.longest <= 56
+    assert kept.strips.len() < narrow.strips.len()
+}

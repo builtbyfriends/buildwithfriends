@@ -1,0 +1,526 @@
+/// Normalized WAL-mode SQLite store for multiplayer sync.
+/// Single writer (sync worker) commits messages, cursors, and documents atomically;
+/// UI thread opens short-lived read-only connections for synchronous Frame-0 reads.
+namespace desktop.replica
+
+pub struct Scope { origin: str, user: str, tenant: str, resource: str, query: str }
+pub struct Window { position: str = "", data: str = "" }
+pub struct ChatCursor { position: str = "", first_id: str = "" }
+pub struct SearchHit { id: str, channel: str, name: str, text: str }
+pub struct OutboxItem { id: str, tenant: str, resource: str, place: str, body: str, payload: str, created_at: u64 }
+
+pub fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(2000))
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let _ = db.exec("DROP TABLE IF EXISTS windows")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS documents (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, account TEXT NOT NULL, tenant TEXT NOT NULL, resource TEXT NOT NULL, query TEXT NOT NULL, position TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(origin, account, tenant, resource, query))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS chat_cursors (origin TEXT NOT NULL, account TEXT NOT NULL, tenant TEXT NOT NULL, channel TEXT NOT NULL, position TEXT NOT NULL, first_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (origin, account, tenant, channel))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS chat_messages (origin TEXT NOT NULL, account TEXT NOT NULL, tenant TEXT NOT NULL, channel TEXT NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL, edited_at INTEGER NOT NULL DEFAULT 0, author_id TEXT NOT NULL, author_name TEXT NOT NULL, body TEXT NOT NULL, client_message_id TEXT NOT NULL DEFAULT '', mentions TEXT NOT NULL DEFAULT '[]', attachments TEXT NOT NULL DEFAULT '[]', reactions TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (origin, account, tenant, channel, id))")?
+    let cols = db.query("PRAGMA table_info(chat_messages)")?
+    let has_attachments = false
+    for i in 0..cols.len() {
+        if cols.cell(i, 1) is .Some(v) && (v.as_str() ?? "") == "attachments" {
+            has_attachments = true
+        }
+    }
+    if !has_attachments {
+        let _ = db.exec("ALTER TABLE chat_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")?
+        let _ = db.exec("DELETE FROM chat_cursors")?
+    }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS chat_messages_order_idx ON chat_messages (origin, account, tenant, channel, created_at, id)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS pending_outbox (origin TEXT NOT NULL, account TEXT NOT NULL, tenant TEXT NOT NULL, resource TEXT NOT NULL, id TEXT NOT NULL, place TEXT NOT NULL, body TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (origin, account, id))")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS pending_outbox_scope_idx ON pending_outbox (origin, account, tenant, resource, created_at)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let fts_ver = db.query("SELECT value FROM fts_meta WHERE key='v' LIMIT 1")?
+    let has_v3 = if fts_ver.cell(0, 0) is .Some(v) { (v.as_str() ?? "") == "3" } else { false }
+    if !has_v3 {
+        let _ = db.exec("DROP TRIGGER IF EXISTS chat_messages_fts_ai")?
+        let _ = db.exec("DROP TRIGGER IF EXISTS chat_messages_fts_ad")?
+        let _ = db.exec("DROP TRIGGER IF EXISTS chat_messages_fts_au")?
+        let _ = db.exec("DROP TABLE IF EXISTS chat_messages_fts")?
+    }
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(author_name, body, content='chat_messages', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2')")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ai AFTER INSERT ON chat_messages BEGIN INSERT INTO chat_messages_fts(rowid, author_name, body) VALUES (new.rowid, new.author_name, substr(new.body, 1, 32768)); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ad AFTER DELETE ON chat_messages BEGIN INSERT INTO chat_messages_fts(chat_messages_fts, rowid, author_name, body) VALUES ('delete', old.rowid, old.author_name, substr(old.body, 1, 32768)); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS chat_messages_fts_au AFTER UPDATE ON chat_messages BEGIN INSERT INTO chat_messages_fts(chat_messages_fts, rowid, author_name, body) VALUES ('delete', old.rowid, old.author_name, substr(old.body, 1, 32768)); INSERT INTO chat_messages_fts(rowid, author_name, body) VALUES (new.rowid, new.author_name, substr(new.body, 1, 32768)); END")?
+    if !has_v3 {
+        let _ = db.exec("INSERT INTO chat_messages_fts(rowid, author_name, body) SELECT rowid, author_name, substr(body, 1, 32768) FROM chat_messages")?
+        let _ = db.exec("INSERT OR REPLACE INTO fts_meta(key, value) VALUES('v', '3')")?
+    }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS cleanup (id INTEGER PRIMARY KEY)")?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    compact(mut db)?
+}
+
+pub fn load(mut db: bsqlite.Database, scope: Scope) -> Window needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT position,data FROM documents WHERE origin=? AND account=? AND tenant=? AND resource=? AND query=?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(scope.query)])?
+    if rows.cell(0, 0) is .Some(pos) && rows.cell(0, 1) is .Some(data) {
+        return Window { position: pos.as_str() ?? "", data: data.as_str() ?? "" }
+    }
+    Window {}
+}
+
+pub fn commit(mut db: bsqlite.Database, scope: Scope, window: Window) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let _ = db.exec_params("INSERT OR REPLACE INTO documents(origin,account,tenant,resource,query,position,data) VALUES(?,?,?,?,?,?,?)",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(scope.query), .text(window.position), .text(window.data)])?
+    let _ = db.exec("COMMIT")?
+    committed = true
+}
+
+pub fn load_chat_cursor(mut db: bsqlite.Database, scope: Scope) -> ChatCursor needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT position,first_id FROM chat_cursors WHERE origin=? AND account=? AND tenant=? AND channel=?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+    if rows.cell(0, 0) is .Some(pos) && rows.cell(0, 1) is .Some(first) {
+        return ChatCursor { position: pos.as_str() ?? "", first_id: first.as_str() ?? "" }
+    }
+    ChatCursor {}
+}
+
+priv fn decode_message_row(rows: bsqlite.RowSet, i: u64, tenant: str, channel: str) -> Option<Message> {
+    let id = rows.cell(i, 0)?.as_str()?
+    let created_at = (rows.cell(i, 1)?.as_i64() ?? 0).to_u64()
+    let edited_at = (rows.cell(i, 2)?.as_i64() ?? 0).to_u64()
+    let author_id = rows.cell(i, 3)?.as_str() ?? ""
+    let author_name = rows.cell(i, 4)?.as_str() ?? ""
+    let body = rows.cell(i, 5)?.as_str() ?? ""
+    let client_id = rows.cell(i, 6)?.as_str() ?? ""
+    let mentions_json = rows.cell(i, 7)?.as_str() ?? "[]"
+    let attachments_json = rows.cell(i, 8)?.as_str() ?? "[]"
+    let reactions_json = rows.cell(i, 9)?.as_str() ?? "[]"
+    let mentions = std.json.decode<Vec<Author>>(mentions_json) ?? []
+    let attachments = std.json.decode<Vec<Attachment>>(attachments_json) ?? []
+    let reactions = std.json.decode<Vec<ReactionGroup>>(reactions_json) ?? []
+    .Some(Message {
+        id
+        channelID: channel.clone()
+        tenantID: tenant.clone()
+        createdAt: created_at
+        editedAt: edited_at
+        author: Author { userID: author_id, name: author_name }
+        body
+        clientMessageID: client_id
+        mentions
+        attachments
+        reactions
+    })
+}
+
+/// Loads all stored messages for a channel in display order `(created_at, id)`, plus its cursor.
+pub fn load_chat(mut db: bsqlite.Database, scope: Scope) -> (Vec<Message>, str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = load_chat_cursor(mut db, scope)?
+    if checkpoint(cur.position) is .None { return ([], "", "") }
+    let rows = db.query_params("SELECT id,created_at,edited_at,author_id,author_name,body,client_message_id,mentions,attachments,reactions FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=? ORDER BY created_at ASC, id ASC",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+    let out: Vec<Message> = []
+    for i in 0..rows.len() {
+        if decode_message_row(rows, i, scope.tenant, scope.resource) is .Some(m) { out.push(move m) }
+    }
+    (out, cur.position, cur.first_id)
+}
+
+/// Fast bounded read of the newest `limit` messages for synchronous Frame-0 UI hydration.
+/// Returns `(messages_asc, position, first_id, has_older_in_db)`.
+pub fn load_chat_tail(mut db: bsqlite.Database, scope: Scope, limit: u64) -> (Vec<Message>, str, str, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = load_chat_cursor(mut db, scope)?
+    if checkpoint(cur.position) is .None { return ([], "", "", false) }
+    let ask = (limit + 1).to_i64()
+    let rows = db.query_params("SELECT id,created_at,edited_at,author_id,author_name,body,client_message_id,mentions,attachments,reactions FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=? ORDER BY created_at DESC, id DESC LIMIT ?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .Int(ask)])?
+    let has_older = rows.len() > limit
+    let take = std.num.min(rows.len(), limit)
+    let out: Vec<Message> = []
+    for i in 0..take {
+        if decode_message_row(rows, i, scope.tenant, scope.resource) is .Some(m) { out.push(move m) }
+    }
+    out.reverse()
+    (out, cur.position, cur.first_id, has_older)
+}
+
+/// Builds a safe FTS5 prefix MATCH expression (`"tok1"* "tok2"*`) from alphanumeric words.
+fn fts_query_for(wanted: str) -> str {
+    let tokens: Vec<str> = []
+    let bytes = std.bytes.of_str(wanted)
+    let n = bytes.len()
+    let start = 0u64
+    let in_word = false
+    for i in 0..n {
+        let b = bytes[i]
+        let is_alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+        if is_alnum {
+            if !in_word { start = i; in_word = true }
+        } else if in_word {
+            let word = wanted[start..i].clone()
+            if word.len() > 0 { tokens.push("\"${word}\"*") }
+            in_word = false
+            if tokens.len() >= 10 { break }
+        }
+    }
+    if in_word && tokens.len() < 10 {
+        let word = wanted[start..n].clone()
+        if word.len() > 0 { tokens.push("\"${word}\"*") }
+    }
+    std.text.join(tokens, " ")
+}
+
+pub struct AccountScope { origin: str, user: str, tenant: str }
+pub struct ForgetScope { origin: str, user: str, tenant: str = "", resource: str = "" }
+
+/// Searches synced chat messages across the active space using FTS5 (falling back to substring match for emoji/punctuation).
+pub fn search_messages(mut db: bsqlite.Database, scope: AccountScope, wanted: str, limit: u64) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fts_q = fts_query_for(wanted)
+    let rows = if fts_q.len() > 0 {
+        let fts_rows = db.query_params("SELECT m.id,m.channel,m.author_name,m.body FROM chat_messages_fts f JOIN chat_messages m ON m.rowid = f.rowid WHERE chat_messages_fts MATCH ? AND m.origin=? AND m.account=? AND m.tenant=? ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+            [bsqlite.OwnedVal.text(fts_q), .text(scope.origin), .text(scope.user), .text(scope.tenant), .Int(limit.to_i64())])?
+        if fts_rows.len() > 0 {
+            fts_rows
+        } else {
+            db.query_params("SELECT id,channel,author_name,body FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND (instr(lower(body), lower(?)) > 0 OR instr(lower(author_name), lower(?)) > 0) ORDER BY created_at DESC, id DESC LIMIT ?",
+                [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(wanted), .text(wanted), .Int(limit.to_i64())])?
+        }
+    } else {
+        db.query_params("SELECT id,channel,author_name,body FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND (instr(lower(body), lower(?)) > 0 OR instr(lower(author_name), lower(?)) > 0) ORDER BY created_at DESC, id DESC LIMIT ?",
+            [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(wanted), .text(wanted), .Int(limit.to_i64())])?
+    }
+    let hits: Vec<SearchHit> = []
+    for i in 0..rows.len() {
+        let .Some(a) = rows.cell(i, 0) else { continue }
+        let .Some(b) = rows.cell(i, 1) else { continue }
+        let .Some(c) = rows.cell(i, 2) else { continue }
+        let .Some(d) = rows.cell(i, 3) else { continue }
+        hits.push(SearchHit { id: a.as_str() ?? "", channel: b.as_str() ?? "", name: c.as_str() ?? "", text: d.as_str() ?? "" })
+    }
+    hits
+}
+
+/// Empty tenant means sign-out; empty resource means loss of membership.
+pub fn forget(mut db: bsqlite.Database, scope: ForgetScope) needs { std.sys.Fs } fails { bsqlite.Error } {
+    purge(mut db, scope.origin, scope.user, [Removal { tenant: scope.tenant.clone(), resource: scope.resource.clone() }])?
+}
+
+priv struct Removal { tenant: str, resource: str }
+
+priv fn delete_removals(mut db: bsqlite.Database, origin: str, user: str, removals: Vec<Removal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let removed = 0i64
+    for item in removals {
+        removed += db.exec_params("DELETE FROM documents WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3) AND (?4='' OR resource=?4)",
+            [bsqlite.OwnedVal.text(origin), .text(user), .text(item.tenant), .text(item.resource)])?
+        removed += db.exec_params("DELETE FROM chat_messages WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3) AND (?4='' OR channel=?4)",
+            [bsqlite.OwnedVal.text(origin), .text(user), .text(item.tenant), .text(item.resource)])?
+        removed += db.exec_params("DELETE FROM chat_cursors WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3) AND (?4='' OR channel=?4)",
+            [bsqlite.OwnedVal.text(origin), .text(user), .text(item.tenant), .text(item.resource)])?
+        removed += db.exec_params("DELETE FROM pending_outbox WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3) AND (?4='' OR resource=?4)",
+            [bsqlite.OwnedVal.text(origin), .text(user), .text(item.tenant), .text(item.resource)])?
+    }
+    if removed > 0 { let _ = db.exec("INSERT OR IGNORE INTO cleanup VALUES(1)")? }
+}
+
+/// Reconcile a whole inventory in one transaction and at most one file rewrite.
+priv fn purge(mut db: bsqlite.Database, origin: str, user: str, removals: Vec<Removal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if removals.len() == 0 { return }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    delete_removals(mut db, origin, user, removals)?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    compact(mut db)?
+}
+
+/// A DELETE leaves message text on free pages and in WAL frames. Rewrite live
+/// pages and truncate the WAL so revoked space content cannot linger on disk.
+priv fn compact(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("SELECT id FROM cleanup LIMIT 1")?.is_empty() { return }
+    let _ = db.exec("VACUUM MAIN")?
+    let _ = db.exec("DELETE FROM cleanup")?
+}
+
+pub struct OutboxEntry {
+    id: str
+    place: str
+    body: str
+    payload: str
+    created_at: u64
+}
+
+pub fn enqueue_outbox(mut db: bsqlite.Database, scope: Scope, entry: OutboxEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO pending_outbox(origin,account,tenant,resource,id,place,body,payload,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(entry.id), .text(entry.place), .text(entry.body), .text(entry.payload), .Int(entry.created_at.to_i64())])?
+}
+
+pub fn list_outbox(mut db: bsqlite.Database, scope: Scope) -> Vec<OutboxItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id,tenant,resource,place,body,payload,created_at FROM pending_outbox WHERE origin=? AND account=? AND tenant=? AND resource=? ORDER BY created_at ASC, id ASC",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+    let out: Vec<OutboxItem> = []
+    for i in 0..rows.len() {
+        let .Some(id) = rows.cell(i, 0) else { continue }
+        let .Some(tenant) = rows.cell(i, 1) else { continue }
+        let .Some(resource) = rows.cell(i, 2) else { continue }
+        let .Some(place) = rows.cell(i, 3) else { continue }
+        let .Some(body) = rows.cell(i, 4) else { continue }
+        let .Some(payload) = rows.cell(i, 5) else { continue }
+        let created = if rows.cell(i, 6) is .Some(c) { (c.as_i64() ?? 0).to_u64() } else { 0u64 }
+        out.push(OutboxItem {
+            id: id.as_str() ?? ""
+            tenant: tenant.as_str() ?? ""
+            resource: resource.as_str() ?? ""
+            place: place.as_str() ?? ""
+            body: body.as_str() ?? ""
+            payload: payload.as_str() ?? ""
+            created_at: created
+        })
+    }
+    out
+}
+
+pub fn ack_outbox(mut db: bsqlite.Database, origin: str, user: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM pending_outbox WHERE origin=? AND account=? AND id=?",
+        [bsqlite.OwnedVal.text(origin), .text(user), .text(id)])?
+}
+
+/// Account and inventory snapshots also reconcile removals that happened while the app
+/// was closed. The SQLite owner is the space for inventory, the channel/project otherwise.
+pub fn retain(mut db: bsqlite.Database, origin: str, user: str, tenant: str, allowed: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let removals: Vec<Removal> = []
+    let doc_rows = db.query_params("SELECT DISTINCT tenant,resource FROM documents WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3)",
+        [bsqlite.OwnedVal.text(origin), .text(user), .text(tenant)])?
+    for i in 0..doc_rows.len() {
+        let .Some(a) = doc_rows.cell(i, 0) else { continue }
+        let .Some(b) = doc_rows.cell(i, 1) else { continue }
+        let space = a.as_str() ?? continue
+        let resource = b.as_str() ?? continue
+        if tenant == "" {
+            if !desktop.has(allowed, "shared/${space}") && !removals.any({ x => x.tenant == space }) {
+                removals.push(Removal { tenant: space.clone(), resource: "" })
+            }
+        } else if resource != "inventory" && resource != "changes" && resource != "issues" && resource != "members" && resource != "providers" && resource != "models" && !desktop.has(allowed, "shared/${space}/${resource}") {
+            removals.push(Removal { tenant: space.clone(), resource: resource.clone() })
+        }
+    }
+    let chat_rows = db.query_params("SELECT DISTINCT tenant,channel FROM chat_cursors WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3)",
+        [bsqlite.OwnedVal.text(origin), .text(user), .text(tenant)])?
+    for i in 0..chat_rows.len() {
+        let .Some(a) = chat_rows.cell(i, 0) else { continue }
+        let .Some(b) = chat_rows.cell(i, 1) else { continue }
+        let space = a.as_str() ?? continue
+        let channel = b.as_str() ?? continue
+        if tenant == "" {
+            if !desktop.has(allowed, "shared/${space}") && !removals.any({ x => x.tenant == space }) {
+                removals.push(Removal { tenant: space.clone(), resource: "" })
+            }
+        } else if !desktop.has(allowed, "shared/${space}/${channel}") && !removals.any({ x => x.tenant == space && x.resource == channel }) {
+            removals.push(Removal { tenant: space.clone(), resource: channel.clone() })
+        }
+    }
+    let outbox_rows = db.query_params("SELECT DISTINCT tenant,resource FROM pending_outbox WHERE origin=?1 AND account=?2 AND (?3='' OR tenant=?3)",
+        [bsqlite.OwnedVal.text(origin), .text(user), .text(tenant)])?
+    for i in 0..outbox_rows.len() {
+        let .Some(a) = outbox_rows.cell(i, 0) else { continue }
+        let .Some(b) = outbox_rows.cell(i, 1) else { continue }
+        let space = a.as_str() ?? continue
+        let resource = b.as_str() ?? continue
+        if tenant == "" {
+            if !desktop.has(allowed, "shared/${space}") && !removals.any({ x => x.tenant == space }) {
+                removals.push(Removal { tenant: space.clone(), resource: "" })
+            }
+        } else if !desktop.has(allowed, "shared/${space}/${resource}") && !removals.any({ x => x.tenant == space && x.resource == resource }) {
+            removals.push(Removal { tenant: space.clone(), resource: resource.clone() })
+        }
+    }
+    let had_removals = removals.len() > 0
+    if had_removals {
+        delete_removals(mut db, origin, user, removals)?
+    }
+    let _ = db.exec("COMMIT")?
+    committed = true
+    if had_removals { compact(mut db)? }
+}
+
+@derive(std.Json, Eq)
+pub struct Author {
+    userID: str
+    name: str
+    /// The rest only comes with the list of the people of a space, for how they look there.
+    about: str = ""
+    picture: str = ""
+    hue: Option<u64> = .None
+    createdAt: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct ReactionGroup { emoji: str, userIDs: Vec<str> = [] }
+
+@derive(std.Json, Eq)
+pub struct Attachment {
+    id: str
+    name: str
+    mimeType: str
+    size: u64 = 0
+    kind: str = "file"
+    url: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    durationMs: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct Message {
+    id: str
+    channelID: str
+    tenantID: str
+    createdAt: u64
+    editedAt: u64 = 0
+    author: Author
+    body: str
+    clientMessageID: str = ""
+    mentions: Vec<Author> = []
+    attachments: Vec<Attachment> = []
+    reactions: Vec<ReactionGroup> = []
+}
+
+@derive(std.Json)
+pub struct Batch {
+    kind: str
+    epoch: str
+    head: u64
+    userID: str
+    tenantID: str
+    channelID: str
+    messages: Vec<Message>
+    firstID: str = ""
+    vanished: Vec<str> = []
+    fromHead: u64 = 0
+}
+
+pub fn order(a: Message, b: Message) -> std.Ordering {
+    if a.createdAt == b.createdAt { std.bytes.cmp(std.bytes.of_str(a.id), std.bytes.of_str(b.id)) } else { a.createdAt.cmp(b.createdAt) }
+}
+
+/// A malformed stored cursor would otherwise cause a permanent HTTP 400 loop.
+pub fn checkpoint(position: str) -> Option<(str, u64)> {
+    let parts = position.split(":")
+    if parts.len() != 2 || parts[0].len() != 32 || parts[1].len() > 16 { return .None }
+    for b in std.bytes.of_str(parts[0]).view_of() {
+        if !(b >= 48u8 && b <= 57u8 || b >= 97u8 && b <= 102u8) { return .None }
+    }
+    let head = std.text.parse_u64(parts[1]) ?? return .None
+    if head > 9007199254740991 || parts[1] != "${head}" { return .None }
+    .Some((parts[0].clone(), head))
+}
+
+priv fn insert_message(mut db: bsqlite.Database, scope: Scope, m: Message) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Delete first instead of INSERT OR REPLACE so AFTER DELETE fires and keeps chat_messages_fts in sync.
+    let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=? AND id=?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(m.id)])?
+    let _ = db.exec_params("INSERT INTO chat_messages(origin,account,tenant,channel,id,created_at,edited_at,author_id,author_name,body,client_message_id,mentions,attachments,reactions) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource),
+            .text(m.id), .Int(m.createdAt.to_i64()), .Int(m.editedAt.to_i64()),
+            .text(m.author.userID), .text(m.author.name), .text(m.body), .text(m.clientMessageID),
+            .text(std.json.encode(m.mentions)), .text(std.json.encode(m.attachments)), .text(std.json.encode(m.reactions))])?
+}
+
+/// Validates and atomically commits a chat snapshot or contiguous delta batch directly into
+/// `chat_messages` and `chat_cursors`. Returns `(position, first_id)` on success.
+pub fn apply_chat_batch(mut db: bsqlite.Database, scope: Scope, batch: Batch) -> Option<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let position = "${batch.epoch}:${batch.head}"
+    if batch.userID != scope.user || batch.tenantID != scope.tenant || batch.channelID != scope.resource ||
+        checkpoint(position) is .None || batch.messages.len() > 2048 || batch.messages.len() > batch.head && batch.kind == "changes" { return .None }
+    if batch.kind != "changes" && batch.kind != "snapshot" { return .None }
+    let ids = Set.new<str>()
+    for m in batch.messages {
+        if m.channelID != scope.resource || m.tenantID != scope.tenant || !m.id.starts_with("msg_") || !ids.insert_str_view(m.id) { return .None }
+    }
+    if batch.kind == "changes" {
+        if batch.vanished.len() > 0 && batch.fromHead > batch.head { return .None }
+        for vanished_id in batch.vanished {
+            if !vanished_id.starts_with("msg_") { return .None }
+        }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let old = load_chat_cursor(mut db, scope)?
+    let first_id = if batch.firstID.len() > 0 { batch.firstID.clone() } else { old.first_id.clone() }
+    if batch.kind == "changes" {
+        let expected_from = if batch.vanished.len() > 0 { batch.fromHead } else { batch.head - batch.messages.len() }
+        if old.position != "${batch.epoch}:${expected_from}" { return .None }
+        if batch.messages.len() == 0 && batch.vanished.len() == 0 {
+            let _ = db.exec("COMMIT")?
+            committed = true
+            return .Some((old.position, first_id))
+        }
+        if first_id.len() == 0 && batch.messages.len() > 0 { first_id = batch.messages[0].id.clone() }
+        for m in batch.messages { insert_message(mut db, scope, m)? }
+        for vanished_id in batch.vanished { delete_message(mut db, scope, vanished_id)? }
+        let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=?1 AND account=?2 AND tenant=?3 AND channel=?4 AND id NOT IN (SELECT id FROM chat_messages WHERE origin=?1 AND account=?2 AND tenant=?3 AND channel=?4 ORDER BY created_at DESC, id DESC LIMIT 2048)",
+            [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+        let _ = db.exec_params("INSERT OR REPLACE INTO chat_cursors(origin,account,tenant,channel,position,first_id) VALUES(?,?,?,?,?,?)",
+            [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(position), .text(first_id)])?
+        let _ = db.exec("COMMIT")?
+        committed = true
+        return .Some((position, first_id))
+    }
+    if first_id.len() == 0 && batch.messages.len() > 0 && batch.messages.len() < 2048 {
+        let sorted = batch.messages.clone()
+        sorted.sort_by(order)
+        first_id = sorted[0].id.clone()
+    }
+    let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+    for m in batch.messages { insert_message(mut db, scope, m)? }
+    let _ = db.exec_params("INSERT OR REPLACE INTO chat_cursors(origin,account,tenant,channel,position,first_id) VALUES(?,?,?,?,?,?)",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(position), .text(first_id)])?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    .Some((position, first_id))
+}
+
+pub fn mutate_reactions(mut list: Vec<ReactionGroup>, emoji: str, user_id: str, added: bool) {
+    if added {
+        if list.find_index({ g => g.emoji == emoji }) is .Some(i) {
+            if !list[i].userIDs.any({ u => u == user_id }) { list[i].userIDs.push(user_id.clone()) }
+        } else {
+            list.push(ReactionGroup { emoji: emoji.clone(), userIDs: [user_id.clone()] })
+        }
+    } else if list.find_index({ g => g.emoji == emoji }) is .Some(i) {
+        list[i].userIDs.retain({ u => u != user_id })
+        if list[i].userIDs.len() == 0 { list.retain({ g => g.userIDs.len() > 0 }) }
+    }
+}
+
+pub fn update_message(mut db: bsqlite.Database, scope: Scope, msg: Message) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE chat_messages SET edited_at=?,body=?,mentions=?,attachments=?,reactions=? WHERE origin=? AND account=? AND tenant=? AND channel=? AND id=?",
+        [bsqlite.OwnedVal.Int(msg.editedAt.to_i64()), .text(msg.body), .text(std.json.encode(msg.mentions)), .text(std.json.encode(msg.attachments)), .text(std.json.encode(msg.reactions)),
+            .text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(msg.id)])?
+}
+
+pub fn delete_message(mut db: bsqlite.Database, scope: Scope, message_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=? AND id=?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(message_id)])?
+}
+
+pub fn apply_reaction(mut db: bsqlite.Database, scope: Scope, message_id: str, emoji: str, user_id: str, added: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let rows = db.query_params("SELECT reactions FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=? AND id=?",
+        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(message_id)])?
+    let .Some(cell) = rows.cell(0, 0) else { return }
+    let reactions = std.json.decode<Vec<ReactionGroup>>(cell.as_str() ?? "[]") ?? []
+    mutate_reactions(mut reactions, emoji, user_id, added)
+    let _ = db.exec_params("UPDATE chat_messages SET reactions=? WHERE origin=? AND account=? AND tenant=? AND channel=? AND id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(reactions)),
+            .text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(message_id)])?
+    let _ = db.exec("COMMIT")?
+    committed = true
+}

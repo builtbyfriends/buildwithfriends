@@ -1,0 +1,279 @@
+/// OS memory telemetry and pressure classification for the memory-pressure gate.
+namespace daemon
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.text.parse_u64(s)?)
+    } catch {
+        std.Overflow { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn split_once_opt(s: str, sep: str) -> Option<(str, str)> {
+    try {
+        let sp = std.text.split_once(s, sep)?
+        .Some((sp.before.clone(), sp.after.clone()))
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn parse_meminfo_kb_line(line: str, prefix: str) -> Option<i64> {
+    if !line.starts_with(prefix) { return .None }
+    let rest = std.text.trim(line[prefix.len()..])
+    let parts = rest.split(" ")
+    for part in parts {
+        let tok = std.text.trim(part)
+        if tok.len() == 0 { continue }
+        if parse_u64_opt(tok) is .Some(n) {
+            return .Some(n.to_i64())
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_psi_some_avg10(text: str) -> Option<f64> {
+    for raw_line in text.split("\n") {
+        let line = std.text.trim(raw_line)
+        if !line.starts_with("some ") { continue }
+        for part in line.split(" ") {
+            if part.starts_with("avg10=") {
+                let val_str = std.text.trim(part[6..])
+                return parse_f64_opt(val_str)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_vm_stat_count(line: str, prefix: str) -> Option<i64> {
+    if !line.starts_with(prefix) { return .None }
+    let rest = std.text.trim(line[prefix.len()..])
+    let clean = std.text.replace(rest, ".", "")
+    if parse_u64_opt(std.text.trim(clean)) is .Some(n) {
+        return .Some(n.to_i64())
+    }
+    .None
+}
+
+priv fn classify_pressure(
+    readable: bool,
+    mem_available_mb: i64,
+    psi_some_avg10: f64,
+    cfg: MemoryGateConfig,
+) -> str {
+    if !readable { return "unknown" }
+    let critical_mb = if cfg.min_available_mb / 3 > 512 { 512 } else { cfg.min_available_mb / 3 }
+    let critical_floor = if critical_mb > 0 { critical_mb } else { 512 }
+    if mem_available_mb < critical_floor || psi_some_avg10 >= 50.0 {
+        return "critical"
+    }
+    if mem_available_mb < cfg.min_available_mb || psi_some_avg10 >= cfg.psi_threshold {
+        return "high"
+    }
+    if mem_available_mb < cfg.min_available_mb * 2 || psi_some_avg10 >= 5.0 {
+        return "elevated"
+    }
+    "normal"
+}
+
+priv fn read_macos_telemetry(cfg: MemoryGateConfig) -> MemoryTelemetry needs { std.sys.Process } {
+    let vm_cmd = std.sys.command("vm_stat")
+    let out = try {
+        std.sys.Process.run(vm_cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return MemoryTelemetry {
+                readable: false
+                pressure: "unknown"
+            }
+        }
+        std.sys.Nonzero { .. } => {
+            return MemoryTelemetry {
+                readable: false
+                pressure: "unknown"
+            }
+        }
+    }
+    let page_size: i64 = 4096
+    let free_pages: i64 = 0
+    let inactive_pages: i64 = 0
+    let speculative_pages: i64 = 0
+    let purgeable_pages: i64 = 0
+    let found_any = false
+    for raw_line in out.stdout.split("\n") {
+        let line = std.text.trim(raw_line)
+        if line.contains("page size of ") {
+            if split_once_opt(line, "page size of ") is .Some((_, after)) {
+                let num_parts = after.split(" ")
+                if num_parts.len() > 0 {
+                    if parse_u64_opt(num_parts[0]) is .Some(ps) {
+                        page_size = ps.to_i64()
+                    }
+                }
+            }
+        }
+        if parse_vm_stat_count(line, "Pages free:") is .Some(v) {
+            free_pages = v
+            found_any = true
+        }
+        if parse_vm_stat_count(line, "Pages inactive:") is .Some(v) {
+            inactive_pages = v
+            found_any = true
+        }
+        if parse_vm_stat_count(line, "Pages speculative:") is .Some(v) {
+            speculative_pages = v
+            found_any = true
+        }
+        if parse_vm_stat_count(line, "Pages purgeable:") is .Some(v) {
+            purgeable_pages = v
+            found_any = true
+        }
+    }
+    if !found_any {
+        return MemoryTelemetry {
+            readable: false
+            pressure: "unknown"
+        }
+    }
+    let avail_bytes = (free_pages + inactive_pages + speculative_pages + purgeable_pages) * page_size
+    let avail_mb = avail_bytes / (1024 * 1024)
+    let psi_avg: f64 = 0.0
+    let mp_cmd = std.sys.command("memory_pressure")
+    std.sys.arg(mut mp_cmd, "-Q")
+    let mp_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(mp_cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    if mp_opt is .Some(mp_out) {
+        for raw_line in mp_out.stdout.split("\n") {
+            if raw_line.contains("System-wide memory free percentage:") {
+                if split_once_opt(raw_line, ":") is .Some((_, after)) {
+                    let pct_str = std.text.trim(std.text.replace(after, "%", ""))
+                    if parse_f64_opt(pct_str) is .Some(free_pct) {
+                        if free_pct < 100.0 {
+                            psi_avg = 100.0 - free_pct
+                        }
+                    }
+                }
+            }
+        }
+    }
+    MemoryTelemetry {
+        readable: true
+        mem_available_mb: avail_mb
+        mem_total_mb: 0
+        psi_some_avg10: psi_avg
+        pressure: classify_pressure(true, avail_mb, psi_avg, cfg)
+    }
+}
+
+pub fn read_os_telemetry(config: MemoryGateConfig) -> MemoryTelemetry needs { std.sys.Fs, std.sys.Process } {
+    if std.os.macos() && !config.meminfo_explicit {
+        return read_macos_telemetry(config)
+    }
+    let mem_text = try {
+        std.sys.Fs.read_text(config.meminfo_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return MemoryTelemetry {
+                readable: false
+                pressure: "unknown"
+            }
+        }
+        std.Malformed { .. } => {
+            return MemoryTelemetry {
+                readable: false
+                pressure: "unknown"
+            }
+        }
+    }
+    let has_avail = false
+    let mem_avail_kb: i64 = 0
+    let mem_total_kb: i64 = 0
+    let mem_free_kb: i64 = 0
+    let has_free = false
+    let buffers_kb: i64 = 0
+    let cached_kb: i64 = 0
+    for raw_line in mem_text.split("\n") {
+        let line = std.text.trim(raw_line)
+        if parse_meminfo_kb_line(line, "MemAvailable:") is .Some(v) {
+            mem_avail_kb = v
+            has_avail = true
+        } else if parse_meminfo_kb_line(line, "MemTotal:") is .Some(v) {
+            mem_total_kb = v
+        } else if parse_meminfo_kb_line(line, "MemFree:") is .Some(v) {
+            mem_free_kb = v
+            has_free = true
+        } else if parse_meminfo_kb_line(line, "Buffers:") is .Some(v) {
+            buffers_kb = v
+        } else if parse_meminfo_kb_line(line, "Cached:") is .Some(v) {
+            cached_kb = v
+        }
+    }
+    if !has_avail && !has_free {
+        return MemoryTelemetry {
+            readable: false
+            pressure: "unknown"
+        }
+    }
+    let effective_kb = if has_avail { mem_avail_kb } else { mem_free_kb + buffers_kb + cached_kb }
+    let mem_available_mb = effective_kb / 1024
+    let mem_total_mb = mem_total_kb / 1024
+
+    let psi_some_avg10: f64 = 0.0
+    if config.psi_path.len() > 0 {
+        let psi_text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(config.psi_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if psi_text_opt is .Some(psi_text) {
+            if parse_psi_some_avg10(psi_text) is .Some(avg) {
+                psi_some_avg10 = avg
+            }
+        }
+    }
+
+    MemoryTelemetry {
+        readable: true
+        mem_available_mb
+        mem_total_mb
+        psi_some_avg10
+        pressure: classify_pressure(true, mem_available_mb, psi_some_avg10, config)
+    }
+}
+
+pub fn read_process_rss_mb(pid: u32) -> i64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0 }
+    let status_text = try {
+        std.sys.Fs.read_text("/proc/${pid}/status")?
+    } catch {
+        std.sys.IoError { .. } => return 0
+        std.Malformed { .. } => return 0
+    }
+    let vm_rss_kb: i64 = 0
+    for raw_line in status_text.split("\n") {
+        let line = std.text.trim(raw_line)
+        if parse_meminfo_kb_line(line, "VmHWM:") is .Some(v) {
+            return v / 1024
+        }
+        if parse_meminfo_kb_line(line, "VmRSS:") is .Some(v) {
+            vm_rss_kb = v
+        }
+    }
+    vm_rss_kb / 1024
+}

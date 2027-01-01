@@ -1,0 +1,262 @@
+/// The switches of the app for whoever works on it: what each does, what is changed, and what they are when the app starts.
+/// Each stands for a variable or a word of the Terminal, and what the Terminal says wins. No key or token is one of them.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum FlagId { TestLanguages, Warnings, Agents, MotionLog, Usage, Spotlights, Updates, Relaunch, Signature, Servers, Daemon }
+
+@derive(Copy, Eq)
+pub enum FlagGroup { App, Updates, Connections, Servers }
+
+pub const FLAG_GROUPS: [FlagGroup; 4] = [.App, .Updates, .Connections, .Servers]
+
+pub fn FlagGroup.label(group: FlagGroup) -> str { match group { .App => "This app", .Updates => "Updates", .Connections => "Connections", .Servers => "On the servers" } }
+
+pub struct Flag {
+    id: FlagId
+    group: FlagGroup
+    name: str
+    about: str
+    /// The variable or the word that does the same.
+    code: str
+    /// What it is when nobody changes it.
+    usual: bool = true
+    /// It works at once, and otherwise after a restart.
+    at_once: bool = false
+    /// Only the Terminal can change it.
+    fixed: bool = false
+}
+
+pub fn flags() -> Vec<Flag> {
+    [
+        Flag { id: .TestLanguages, group: .App, name: "Test languages", about: "Adds made-up languages, to find text that isn’t translated", code: "BWF_PSEUDO_LOCALE", usual: false, at_once: true }
+        Flag { id: .Warnings, group: .App, name: "Slow warnings", about: "Says when frames are late or memory grows", code: "", at_once: true }
+        Flag { id: .Agents, group: .App, name: "Agents can look inside", about: "Opens the socket that Claude and the tests use", code: "--inspect-socket" }
+        Flag { id: .MotionLog, group: .App, name: "Motion log", about: "Writes everything that moves to the log. Always on while agents can look inside", code: "--motion-log", usual: false }
+        Flag { id: .Usage, group: .App, name: "Usage data", about: "Sends errors and timings to Axiom", code: "BWF_TELEMETRY_DISABLED" }
+        Flag { id: .Spotlights, group: .App, name: "Spotlights open by themselves", about: "What’s new and the like, once for each person. Off when the Terminal opens the socket, to stay out of films", code: SPOTLIGHTS_CODE, at_once: true }
+        Flag { id: .Updates, group: .Updates, name: "Look for updates", about: "Every 4 hours, only in the installed app", code: "BWF_UPDATES_DISABLED" }
+        Flag { id: .Relaunch, group: .Updates, name: "Restart after an update", about: "Opens the app again when the new one is in place", code: "BWF_UPDATE_NO_RELAUNCH" }
+        Flag { id: .Signature, group: .Updates, name: "Check the signature", about: "Can only be turned off from the Terminal", code: "BWF_UPDATE_SKIP_CODESIGN", fixed: true }
+        Flag { id: .Servers, group: .Connections, name: "Servers", about: "The ones here come from script/dev-backend.sh and have their own sign-in", code: SERVERS_CODE }
+        Flag { id: .Daemon, group: .Connections, name: "Daemon", about: "Can only be changed from the Terminal", code: "BWF_DAEMON_URL", fixed: true }
+    ]
+}
+
+/// A flag of our servers, as the files here have it.
+pub struct ServerFlag { key: str, about: str, on: bool }
+
+/// What the tab shows at the left.
+@derive(Copy, Eq)
+pub enum FlagPlace { All, Changed, Group(FlagGroup) }
+
+/// What is in the file. `open` is for one start: the tab shows again after the restart it asked for.
+@derive(std.Json, Eq)
+priv struct FlagsFile { changed: Vec<str> = [], open: bool = false }
+
+pub struct Flags {
+    /// The app runs for whoever works on it, as with `--dev`.
+    dev: bool = false
+    /// The code of each that isn't as usual, now and when the app started.
+    changed: Vec<str> = []
+    started: Vec<str> = []
+    /// What the Terminal set, and to what.
+    set: Vec<(str, bool)> = []
+    daemon: str = ""
+    servers: Vec<ServerFlag> = []
+    /// Where they are kept. Empty without a file.
+    path: str = ""
+    /// It has to be written, by the window's loop.
+    fresh: bool = false
+    open: bool = false
+    /// The window closes, and the app starts again.
+    again: bool = false
+    place: FlagPlace = .All
+    menu: bool = false
+    search: ui.TextField = ui.TextField {}
+}
+
+pub enum FlagAct {
+    Turn(FlagId)
+    ResetAll
+    Restart
+    Place(FlagPlace)
+    Menu(bool)
+    Search(ui.FieldChange)
+}
+
+priv fn Flags.set_to(f: Flags, code: str) -> Option<bool> { if f.set.find_index({ x => x.0 == code }) is .Some(i) { .Some(f.set[i].1) } else { .None } }
+
+pub fn Flags.is_set(f: Flags, flag: Flag) -> bool { f.set_to(flag.code) is .Some(_) }
+
+/// What it is when nobody changes it. Agents look only into an app that was started for that.
+priv fn Flags.usual(f: Flags, flag: Flag) -> bool {
+    match flag.id {
+        .Agents => f.dev
+        .Spotlights => f.set_to("--inspect-socket") != .Some(true)
+        _ => flag.usual
+    }
+}
+
+/// What it is, or will be after a restart.
+pub fn Flags.value(f: Flags, flag: Flag) -> bool { f.set_to(flag.code) ?? (f.usual(flag) != has(f.changed, flag.code)) }
+
+pub fn Flags.is_on(f: Flags, id: FlagId) -> bool { flags().any({ x => x.id == id && f.value(x) }) }
+
+pub fn Flags.is_changed(f: Flags, flag: Flag) -> bool { has(f.changed, flag.code) && !f.is_set(flag) }
+
+/// It is changed since the app started, and works only after a restart.
+pub fn Flags.waits(f: Flags, flag: Flag) -> bool { !flag.at_once && !f.is_set(flag) && has(f.changed, flag.code) != has(f.started, flag.code) }
+
+pub fn Flags.waiting(f: Flags) -> u64 { flags().count({ x => f.waits(x) }) }
+
+/// The app that runs talks to servers on this computer.
+pub fn Flags.is_local(f: Flags) -> bool { if f.set_to(SERVERS_CODE) is .Some(usual) { !usual } else { has(f.started, SERVERS_CODE) } }
+
+priv const SPOTLIGHTS_CODE: str = "BWF_SPOTLIGHTS"
+
+/// It stands for `BWF_AUTH_URL` too.
+priv const SERVERS_CODE: str = "BWF_GATEWAY_URL"
+
+pub fn App.flag_is(s: App, flag: Flag) -> bool { if flag.id is .Warnings { !s.alarm.quiet } else { s.flags.value(flag) } }
+
+/// How many aren't as usual.
+pub fn App.flags_changed(s: App) -> u64 { flags().count({ x => s.is_flag_changed(x) }) }
+
+pub fn App.is_flag_changed(s: App, flag: Flag) -> bool { if flag.id is .Warnings { s.alarm.quiet } else { s.flags.is_changed(flag) } }
+
+pub fn App.flag_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: FlagAct) {
+    match move act {
+        .Turn(id) => for flag in flags() { if flag.id == id { s.turn_flag(mut cmds, flag) } }
+        .ResetAll => for flag in flags() { if s.is_flag_changed(flag) { s.turn_flag(mut cmds, flag) } }
+        .Restart => {
+            s.flags.open = true
+            s.flags.again = true
+            s.flags.fresh = true
+            s.wants_restart = true
+        }
+        .Place(place) => {
+            s.flags.place = place
+            s.flags.menu = false
+        }
+        .Menu(open) => { s.flags.menu = open }
+        .Search(change) => { let _ = s.flags.search.apply_change(change) }
+    }
+}
+
+priv fn App.turn_flag(mut s: App, mut cmds: ui.Cmds<Msg>, flag: Flag) {
+    if flag.fixed || s.flags.is_set(flag) { return }
+    if flag.id is .Warnings { return s.alarm_act(mut cmds, .Switch) }
+    if has(s.flags.changed, flag.code) { s.flags.changed.retain({ x => x != flag.code }) } else { s.flags.changed.push(flag.code.clone()) }
+    if flag.id is .TestLanguages { s.show_pseudo_locales = s.flags.value(flag) }
+    s.flags.fresh = true
+}
+
+/// The variables of this process. They are only changed before anything else runs.
+pub extern service EnvSys {
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv"
+}
+
+priv fn put_env(name: str, value: str) needs { EnvSys } {
+    if std.os.target() is .Windows { return }
+    provide { std.mem.Arena } {
+        let key = std.ffi.CStr.from_str(name) ?? return
+        let text = std.ffi.CStr.from_str(value) ?? return
+        let _ = EnvSys.setenv(key, text, 1)
+    }
+}
+
+/// Reads the flags before the app starts, and gives them to it as the variables that the Terminal would set.
+/// Without a source to work on there are none, so an installed app never has any.
+pub fn read_flags(args: [str]) -> Flags needs { std.sys.Env, std.sys.Fs, std.sys.Process, EnvSys } {
+    let f = Flags {}
+    f.dev = args.any({ x => x == "--dev" }) || (std.sys.Env.var("BWF_DEV") ?? "") == "1"
+    if !f.dev && !is_from_source() || args.any({ x => x == "--headless-render" || x == "--show" || x == "--tree" }) { return f }
+    let folder = "${std.sys.state_dir() ?? return f}/buildwithfriends"
+    f.path = "${folder}/flags.json"
+    // What the Terminal says about each.
+    for (code, value) in [("BWF_PSEUDO_LOCALE", "1"), (SPOTLIGHTS_CODE, "1"), ("BWF_TELEMETRY_DISABLED", "1"), ("BWF_UPDATES_DISABLED", "1"), ("BWF_UPDATE_NO_RELAUNCH", "1"), ("BWF_UPDATE_SKIP_CODESIGN", "1")] {
+        if std.sys.Env.var_non_empty(code) is .Some(now) { f.set.push((code.clone(), (now == value) == (code == "BWF_PSEUDO_LOCALE" || code == SPOTLIGHTS_CODE))) }
+    }
+    if args.any({ x => x == "--no-inspect" }) { f.set.push(("--inspect-socket", false)) } else if args.any({ x => x == "--inspect-socket" }) || std.sys.Env.var_non_empty("BWF_INSPECT_SOCKET") is .Some(_) { f.set.push(("--inspect-socket", true)) }
+    if args.any({ x => x == "--motion-log" }) { f.set.push(("--motion-log", true)) }
+    if std.sys.Env.var_non_empty("BWF_GATEWAY_URL") is .Some(url) { f.set.push((SERVERS_CODE, url == GATEWAY)) }
+    f.daemon = std.sys.Env.var_non_empty("BWF_DAEMON_URL") ?? ""
+    let kept = std.json.decode<FlagsFile>(std.sys.Fs.read_text(f.path) ?? "") ?? FlagsFile {}
+    f.changed = [flag.code.clone() for flag in flags() if !flag.fixed && has(kept.changed, flag.code)]
+    f.started = f.changed.clone()
+    f.open = kept.open
+    f.fresh = kept.open
+    f.servers = server_flags(f.is_local())
+    for flag in flags() { if f.is_changed(flag) { match flag.id {
+        .Spotlights => ()
+        .TestLanguages | .Usage | .Updates | .Relaunch => put_env(flag.code, "1")
+        .Servers => {
+            let root = repo_folder()
+            let home = "${root}/.cloudflare/dev-backend"
+            // The same as `script/dev-backend.sh app`, with a place of its own for what the app keeps.
+            for (name, value) in [("BWF_GATEWAY_URL", LOCAL_GATEWAY), ("BWF_AUTH_URL", LOCAL_AUTH), ("SSL_CERT_FILE", "${home}/tls.crt"), ("CURL_CA_BUNDLE", "${home}/tls.crt"), ("XDG_STATE_HOME", "${home}/app")] { put_env(name, value) }
+        }
+        .Warnings | .Agents | .MotionLog | .Signature | .Daemon => ()
+    } } }
+    f
+}
+
+/// The app that runs from its source is started in `packages/desktop`.
+priv fn repo_folder() -> str needs { std.sys.Process } {
+    let command = std.sys.command("/bin/pwd")
+    std.sys.in_dir(mut command, "../..")
+    let out = std.sys.Process.run(command) ?? return "../.."
+    std.text.trim(out.stdout)
+}
+
+/// What this process got from `read_flags`, which the next one has to read again.
+priv const FROM_FLAGS: str = "BWF_PSEUDO_LOCALE BWF_TELEMETRY_DISABLED BWF_UPDATES_DISABLED BWF_UPDATE_NO_RELAUNCH"
+priv const FROM_SERVERS: str = "BWF_GATEWAY_URL BWF_AUTH_URL SSL_CERT_FILE CURL_CA_BUNDLE XDG_STATE_HOME"
+
+/// Where `script/dev-backend.sh` starts its servers.
+priv const LOCAL_GATEWAY: str = "https://localhost:8787"
+priv const LOCAL_AUTH: str = "http://localhost:5173"
+
+pub fn App.write_flags(mut s: App) needs { std.sys.Fs } {
+    if !s.flags.fresh { return }
+    s.flags.fresh = false
+    if s.flags.path.len() > 0 { write_saved(s.flags.path, std.json.encode(FlagsFile { changed: s.flags.changed.clone(), open: s.flags.open })) }
+}
+
+/// Starts the app again with the same words, once this one has closed. It keeps the Terminal it came from.
+pub fn App.start_again(s: App, self_path: str, args: [str]) needs { std.sys.Process } {
+    if !s.flags.again || self_path.len() == 0 { return }
+    let drops = [code.clone() for code in FROM_FLAGS.split(" ") if has(s.flags.started, code) && s.flags.set_to(code) is .None]
+    if has(s.flags.started, SERVERS_CODE) && s.flags.set_to(SERVERS_CODE) is .None { for name in FROM_SERVERS.split(" ") { drops.push(name.clone()) } }
+    let command = std.sys.command("/bin/sh")
+    for word in ["-c", "left=300; while kill -0 $$PPID 2>/dev/null && [ $$left -gt 0 ]; do sleep 0.1; left=$$((left - 1)); done; for name in $$1; do unset $$name; done; shift; exec \"$$@\"", "again", std.text.join(drops, " "), self_path.clone()] { std.sys.arg(mut command, word) }
+    for word in args { std.sys.arg(mut command, word) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true }) ?? return
+    let_go(move child)
+}
+
+/// The flags of our servers: their names and what they do from the code, and whether the next deploy has them on.
+priv fn server_flags(local: bool) -> Vec<ServerFlag> needs { std.sys.Fs } {
+    let known = std.sys.Fs.read_text("../core/src/flag/flags.ts") ?? return []
+    let start = std.text.find(known, "registry = {") ?? return []
+    let rest = known[start..].clone()
+    let end = std.text.find(rest, "} as const") ?? return []
+    let on: Vec<str> = []
+    for service in ["auth", "api"] {
+        let text = std.sys.Fs.read_text("../../services/${service}/cloudflare.config.ts") ?? continue
+        let parts = text.split("BWF_FLAGS: bindings.text(\"")
+        if parts.len() < 2 { continue }
+        for word in parts[1].split("\"")[0].split(",") { on.push(std.text.trim(word)) }
+    }
+    let out: Vec<ServerFlag> = []
+    let lines = rest[..end].clone().split("\n")
+    for line in lines {
+        // `"key": "What it does.",`
+        let words = line.split("\"")
+        if words.len() < 5 { continue }
+        let key = words[1].clone()
+        out.push(ServerFlag { on: local || has(on, key) || has(on, "all") && !has(on, "-${key}"), key, about: words[3].clone() })
+    }
+    out
+}

@@ -1,0 +1,257 @@
+/// Sixteen flat characters made of three see-through layers, moved by the springs of `glorb.sim`:
+///
+///     let art = glorb.Art.load(std.sys.Fs.read("packages/glorb/data/characters.bin")?)?
+///     let bot = glorb.Character.new(.Fish, .Working)
+///     bot.advance(1.0 / 60.0)
+///     let pixels = bot.picture(art, 96)   // 96 by 96, straight RGBA
+namespace glorb
+
+/// What a character keeps doing until it is told otherwise. `Recorded` plays its loop exactly as it was recorded.
+@derive(Copy, Eq)
+pub enum State { Idle, Listening, Thinking, Working, Waiting, NeedsYou, Done, Asleep, Recorded }
+
+/// Something a character does once, and then goes back to its state.
+@derive(Copy, Eq)
+pub enum Reaction { Joy, Sad, Frustrated, Curious, Startled, Drowsy, Love, HighFive }
+
+priv fn State.cue(s: State) -> glorb.sim.Cue {
+    match s {
+        .Idle | .Recorded => .Ready,
+        .Listening => .Listening,
+        .Thinking => .Thinking,
+        .Working => .Working,
+        .Waiting => .Waiting,
+        .NeedsYou => .NeedsYou,
+        .Done => .Done,
+        .Asleep => .Asleep,
+    }
+}
+
+priv fn Reaction.cue(r: Reaction) -> glorb.sim.Cue {
+    match r {
+        .Joy => .Joy,
+        .Sad => .Sad,
+        .Frustrated => .Frustrated,
+        .Curious => .Curious,
+        .Startled => .Startled,
+        .Drowsy => .Drowsy,
+        .Love => .Love,
+        .HighFive => .HighFive,
+    }
+}
+
+pub struct Character {
+    priv kind: Kind,
+    priv state: State,
+    /// Moves the character: weight, springs, face.
+    priv body: glorb.sim.Body,
+    /// Time not yet spent on a tick.
+    priv owed: f64 = 0.0,
+    /// Where it is in its loop.
+    priv loop_at: f64,
+    /// How far the body has left its own outline for the shape it acts, from 0 to 1.
+    priv acting: f32 = 0.0,
+    /// How much of its own back layer shows behind an activity, so that a fish at work is still a fish.
+    priv keep: f32 = 0.0,
+    /// 1 plays the recording as it is.
+    priv recorded: f32 = 0.0,
+    /// The last ticks. The front layer shows the newest, the ones behind it follow later.
+    priv past: Vec<Stance>,
+    priv tick: u64 = 0,
+    priv grids: [Vec<f32>; 3],
+    priv shapes: [Vec<f32>; 3],
+    priv limbs: [Vec<f32>; 3],
+    /// The recorded outlines of the eyes.
+    priv lids: [Vec<f32>; 2],
+    priv bytes: Vec<u8> = [],
+    priv side: u64 = 0,
+    priv stale: bool = true,
+}
+
+/// How far the face of a resting body moves when it looks all the way to a side, and up or down, in units.
+priv const GLANCE: [f32; 2] = [20.0, 17.0]
+/// The middle of the body, in units.
+const MIDDLE: f32 = 132.0
+priv const TICK: f64 = 0.016666666666666666
+/// How many ticks each layer is behind, from back to front.
+priv const LATE: [u64; 3] = [7, 3, 0]
+priv const PAST: u64 = 8
+
+/// How far a kind may leave its resting outline outside its recording. A ring falls apart halfway, so those stay close.
+priv fn Kind.freedom(k: Kind) -> f32 { match k { .Halo => 0.1, .Planet => 0.2, .Ghost | .Leaf => 0.75, _ => 1.0 } }
+
+/// `phase` is how many seconds into its life it wakes, so that two of a kind don't move as one.
+pub fn Character.new(kind: Kind, state: State = .Idle, phase: f64 = 0.0) -> Character {
+    let body = glorb.sim.Body.new(state.cue(), phase)
+    let recorded: f32 = if state == .Recorded { 1.0 } else { 0.0 }
+    let acting: f32 = if state.cue() == .Ready { 0.0 } else { 1.0 }
+    let now = Stance.of(body, acting, recorded)
+    let past: Vec<Stance> = []
+    for _ in 0..PAST { past.push(now.clone()) }
+    Character {
+        kind, state, body, acting, recorded, past,
+        loop_at: phase,
+        grids: [Vec.filled(CELLS, 0.0f32), Vec.filled(CELLS, 0.0f32), Vec.filled(CELLS, 0.0f32)],
+        shapes: [[], [], []],
+        limbs: [[], [], []],
+        lids: [Vec.filled(EYE_CELLS, 0.0f32), Vec.filled(EYE_CELLS, 0.0f32)],
+    }
+}
+
+pub fn Character.kind(c: Character) -> Kind { c.kind }
+
+pub fn Character.state(c: Character) -> State { c.state }
+
+/// True while a reaction plays.
+pub fn Character.reacting(c: Character) -> bool { c.body.gesture is .Some(_) }
+
+pub fn Character.set_state(mut c: Character, state: State) {
+    if state == c.state && !c.reacting() { return }
+    c.state = state
+    c.body.cue(state.cue())
+}
+
+/// True while its eyes are wide enough open for a still picture of it, so not in a blink.
+pub fn Character.is_looking(c: Character) -> bool { c.body.pose.eyes[2] > 0.8 }
+
+/// Asking for a high five while its hand is up meets it.
+pub fn Character.react(mut c: Character, reaction: Reaction) { c.body.cue(reaction.cue()) }
+
+/// Lets it answer strokes, tickles, rushes and neighbours by itself, and doze off `nap_after`
+/// seconds after the last touch. 0 keeps it awake.
+pub fn Character.enliven(mut c: Character, nap_after: f64 = 45.0) {
+    c.body.lively = true
+    c.body.nap_after = nap_after
+}
+
+/// Looks toward a point. Both run from -1 to 1 across the picture, with down positive, here and in all that follow.
+pub fn Character.look(mut c: Character, x: f64, y: f64) { c.body.touch(.Look, x, -y) }
+
+pub fn Character.look_away(mut c: Character) { c.body.touch(.Release) }
+
+/// Pokes it, or meets a raised hand.
+pub fn Character.tap(mut c: Character, x: f64 = 0.0, y: f64 = 0.0) { c.body.touch(.Tap, x, -y) }
+
+/// Takes hold of it and pulls. It stretches after the hand until `release`.
+pub fn Character.pull(mut c: Character, x: f64, y: f64) { c.body.touch(.Grab, x, -y) }
+
+pub fn Character.release(mut c: Character) { c.body.touch(.Release) }
+
+/// Something happened `x`, `y` widths away. A lively character looks over after `delay` seconds.
+pub fn Character.notice(mut c: Character, x: f64, y: f64, delay: f64 = 0.0) { c.body.notice(x, -y, delay) }
+
+/// Live sound while it listens: the whole signal, then six bands from low to high, each from 0 to 1.
+pub fn Character.hear(mut c: Character, levels: Option<[f64; 7]>) { c.body.voice = levels }
+
+/// Moves time forward. The motion always runs 60 ticks a second, however often this is called.
+pub fn Character.advance(mut c: Character, seconds: f64) {
+    if !(seconds > 0.0 && seconds < 3600.0) { return }
+    c.owed += seconds
+    while c.owed >= TICK - 0.000000001 {
+        c.owed -= TICK
+        c.step()
+        c.stale = true
+    }
+}
+
+priv fn toward(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+priv fn Character.step(mut c: Character) {
+    c.body.advance(TICK)
+    let action = c.body.gesture ?? c.body.task
+    let recording = c.state == .Recorded && action == .Ready
+    c.recorded = toward(c.recorded, if recording { 1.0 } else { 0.0 }, 0.12)
+    // It lets go of its own outline quickly and takes its time to find it again.
+    let own = action == .Ready
+    c.acting = toward(c.acting, if own { 0.0 } else { 1.0 }, if own { 0.13 } else { 0.24 })
+    let busy = !own && c.body.gesture is .None
+    c.keep = toward(c.keep, if busy { 1.0 } else { 0.0 }, 0.1)
+    c.loop_at += TICK * toward(0.85, 1.0, c.recorded).to_f64()
+    c.tick += 1
+    c.past[c.tick % PAST] = Stance.of(c.body, c.acting, c.recorded)
+}
+
+priv fn Character.stance(c: Character, layer: u64) -> Stance { c.past[(c.tick + PAST - LATE[layer]) % PAST].clone() }
+
+/// Draws the character as it is now: `side` by `side` pixels of straight RGBA on a see-through ground.
+/// `reach` is how many units the picture shows. A raised hand or a wide wave needs all of it.
+pub fn Character.picture(mut c: Character, art: Art, side: u64, reach: f32 = 264.0) -> [u8] {
+    if side == 0 { return c.bytes[..0] }
+    if !c.stale && c.side == side { return c.bytes[..] }
+    if c.side != side {
+        c.bytes = Vec.filled(side * side * 4, 0u8)
+        c.side = side
+    }
+    c.stale = false
+    let small = smallness(side) * (1.0 - c.recorded)
+    let stances = [c.stance(0).grown(small), c.stance(1).grown(small), c.stance(2).grown(small)]
+    let grid = std.num.min(64, std.num.max(30, side))
+    let loose = c.loose(small)
+    let keeps = [c.keep, 0.0, 0.0]
+    let colors = c.kind.colors()
+    for k in 0..3 {
+        if stances[k].acting < 0.995 || keeps[k] > 0.005 { art.outline(c.kind, k, c.loop_at, loose, mut c.grids[k][..]) }
+        if c.shapes[k].len() != grid * grid {
+            c.shapes[k] = Vec.filled(grid * grid, 0.0f32)
+            c.limbs[k] = Vec.filled(grid * grid, 0.0f32)
+        }
+        if stances[k].acting > 0.005 { stances[k].outline(ALL[..], k, grid, mut c.shapes[k][..]) }
+        if stances[k].reaching() { stances[k].outline(FREE[..], k, grid, mut c.limbs[k][..]) }
+    }
+    if c.recorded > 0.001 { for eye in 0..2 { art.lid(c.kind, eye, c.loop_at, mut c.lids[eye][..]) } }
+    let sheet = Sheets {
+        side, reach, grid, stances,
+        colors: [paint(colors[0]), paint(colors[1]), paint(colors[2])],
+        eyes: [c.eye(art, 0, small), c.eye(art, 1, small)],
+        recorded: c.recorded, keeps, small,
+    }
+    sheet.draw(c.grids, c.shapes, c.limbs, c.lids, mut c.bytes[..])
+    c.bytes[..]
+}
+
+/// 1 for a picture with few pixels, 0 for one with plenty. A small character keeps closer to its own outline, fills more
+/// of its picture and has larger eyes, so that it can still be told from the others.
+priv fn smallness(side: u64) -> f32 { 1.0 - smooth(60.0, 130.0, side.to_f32()) }
+
+/// How much of the recorded loop shows in the outline.
+priv fn Character.loose(c: Character, small: f32) -> f32 {
+    let t = c.body.time
+    let mine = (0.62 + 0.2 * (t * 0.9).sin() + 0.12 * (t * 2.1 + 1.0).sin()).to_f32() * c.kind.freedom() * (1.0 - 0.45 * small)
+    toward(mine, 1.0, c.recorded)
+}
+
+/// How much room the body leaves an eye at a point of its outline: 1 well inside, 0 at the edge.
+priv fn Character.room(c: Character, x: f32, y: f32) -> f32 {
+    let cell = SPAN / GRID.to_f32()
+    let (far, _) = sample(c.grids[1][..], GRID, x / cell - 0.5, y / cell - 0.5)
+    1.0 - smooth(-19.0, -8.0, far)
+}
+
+/// The eye of one side, in units of the picture.
+priv fn Character.eye(c: Character, art: Art, side: u64, small: f32) -> Eye {
+    let (rest, taken) = art.eyes(c.kind, side, c.loop_at)
+    let (other, taken_too) = art.eyes(c.kind, 1 - side, c.loop_at)
+    let loose = c.loose(small)
+    let s = c.stance(2).grown(small)
+    let own_x = toward(rest.x, taken.0, loose)
+    let own_y = toward(rest.y, taken.1, loose)
+    let middle_x = (own_x + toward(other.x, taken_too.0, loose)) * 0.5
+    let middle_y = (own_y + toward(other.y, taken_too.1, loose)) * 0.5
+    // The middle of the face rides on the outline, or on the shape it acts. The eyes only move together when the body
+    // gets narrow, and look around less on an outline, where the face can be close to the edge.
+    let look = s.look
+    let (aside_x, aside_y) = (look.gaze_x * GLANCE[0] * (1.0 - c.recorded), look.gaze_y * GLANCE[1] * (1.0 - c.recorded))
+    let half = abs(own_x - middle_x)
+    let room = std.num.min(c.room(middle_x + aside_x - half, middle_y + aside_y), c.room(middle_x + aside_x + half, middle_y + aside_y))
+    let (home_x, home_y) = s.place(middle_x + aside_x * room, middle_y + aside_y * room)
+    let face_x = toward(home_x, look.x, s.acting)
+    let face_y = toward(home_y, look.y, s.acting)
+    let narrow = std.num.max(0.75, std.num.min(1.0, (s.forth[0] * s.forth[0] + s.forth[2] * s.forth[2]).sqrt() * 1.1))
+    let large = 1.0 + 0.2 * small
+    let apart = (rest.x - other.x) * 0.5 * toward(narrow, 1.0, s.acting) * toward(large, 1.0, s.acting)
+    let e = look.eye(rest, if side == 0 { -1.0 } else { 1.0 })
+    let (sn, cs) = (s.turn.sin(), s.turn.cos())
+    let x = apart + e.x * (0.6 + 0.4 * s.acting)
+    let mine = Eye { x: face_x + x * cs - e.y * sn, y: face_y + x * sn + e.y * cs, turn: e.turn + s.turn, w: e.w * large, h: e.h * large, ..e }
+    Eye { x: toward(mine.x, taken.0, c.recorded), y: toward(mine.y, taken.1, c.recorded), ..mine }
+}

@@ -1,0 +1,572 @@
+/// The commands of the message box. After "/" they hang over it, and Enter runs the one that is chosen.
+namespace desktop
+
+pub struct Slash {
+    /// The row that Enter takes, from the top.
+    pick: u64 = 0
+    /// The person closed the list, and it stays away until the "/" is gone.
+    closed: bool = false
+    /// Another row was chosen, and the window brings it into sight.
+    moved: bool = false
+    /// How far the person went through the menus of the models.
+    models: ModelStep = .Start
+}
+
+/// Models come from a source, and there from a company.
+@derive(Eq)
+pub enum ModelStep { Start, Source(str), Company { source: str, company: str } }
+
+@derive(Copy)
+pub enum SlashAct { Move(i64), Take(u64), TakePicked, Complete, Close }
+
+/// A command or a skill of the bots. `name` is what the person writes and what opencode calls it.
+@derive(Eq)
+pub struct BotCommand { name: str, about: str = "", hint: str = "", skill: bool = false }
+
+/// The words behind a command, with what they are.
+priv enum Words {
+    None
+    Maybe(str)
+    Needs(str)
+    /// Only some fit, and the list shows them.
+    OneOf
+}
+
+priv enum Runs {
+    /// The same as a press somewhere in the app.
+    Press(Msg)
+    /// `App.run_words` does it.
+    Here
+    /// It goes to the bot.
+    Bot
+}
+
+pub struct SlashCommand {
+    group: str
+    name: str
+    /// What people call it in other apps.
+    also: Vec<str> = []
+    icon: seven.Icon
+    about: str
+    keys: str = ""
+    words: Words = .None
+    runs: Runs = .Here
+}
+
+priv enum SlashPick { Command(SlashCommand), Choice(Msg), Ready(SlashCommand), Models(ModelStep) }
+
+/// One row of the list, and what comes of it.
+pub struct SlashRow { shown: seven.CommandRow, takes: SlashPick }
+
+/// A command in a text: its name, and the words behind it.
+pub fn slash_parts(text: str) -> Option<(str, str)> {
+    if !text.starts_with("/") { return .None }
+    let at = 1u64
+    while at < text.len() && text.byte(at) != ' ' && text.byte(at) != '\n' { at += 1 }
+    if at == 1 { return .None }
+    .Some((text[1..at].clone(), std.text.trim(text[at..]).clone()))
+}
+
+/// The command or the skill of the bots that a text starts with, and the words behind it.
+pub fn App.bot_run(s: App, text: str) -> Option<(BotCommand, str)> {
+    let (name, words) = slash_parts(text)?
+    let at = s.bot_commands.find_index({ x => x.name == name })?
+    .Some((s.bot_commands[at].clone(), words))
+}
+
+/// What the answers to `GET /api/command` and `GET /api/skill` hold.
+pub fn commands_in(commands: std.json.Value, skills: std.json.Value) -> Vec<BotCommand> {
+    let all: Vec<BotCommand> = []
+    for x in list_at(commands, ["data"]) {
+        let name = text_at(x, ["name"])
+        // These are about tools on the server, and what they answer doesn't show in a talk.
+        if name.len() == 0 || name.starts_with("cli-") || name.ends_with("-login") { continue }
+        all.push(match name {
+            "init" => BotCommand { name, about: "Write a guide to the project for the bots, AGENTS.md" }
+            "review" => BotCommand { name, about: "Review the changes to the code", hint: "commit, branch or pull request" }
+            "goal" => BotCommand { name, about: "Keep working until something is reached", hint: "what to reach, or pause, resume, clear" }
+            "automation" => BotCommand { name, about: "Make something run by itself, again and again", hint: "what to do, and when" }
+            _ => told(name, text_at(x, ["description"]))
+        })
+    }
+    for x in list_at(skills, ["data"]) {
+        let id = text_at(x, ["id"])
+        // The first one reports bugs of OpenCode, and the second one needs the browser of its app.
+        if id.len() == 0 || id == "report" || id == "browser" || all.any({ y => y.name == id }) { continue }
+        all.push(match id {
+            "opencode" => BotCommand { name: id, about: "Ask how OpenCode works", hint: "question", skill: true }
+            _ => BotCommand { skill: true, ..told(id, text_at(x, ["description"])) }
+        })
+    }
+    all
+}
+
+/// Its first sentence. What stands in brackets there are the words that it takes.
+priv fn told(move name: str, about: str) -> BotCommand {
+    let line = std.text.trim(std.text.trim(about).split("\n")[0].split(". ")[0]).clone()
+    let hint = ""
+    let parts = line.split("[")
+    if parts.len() == 2 && std.text.contains(parts[1], "]") {
+        hint = parts[1].split("]")[0].clone()
+        line = "${std.text.trim_end(parts[0])}${parts[1][hint.len() + 1..]}"
+    }
+    if line.len() > 0 && line.is_char_boundary(1) { line = "${std.text.upper(line[..1])}${line[1..]}" }
+    BotCommand { name, about: line, hint }
+}
+
+/// A bot answers in this talk, and hears what is written now.
+priv fn App.has_bot(s: App, t: Talk) -> bool {
+    if s.shared_room() { t.view.session.len() > 0 && s.can_send(t) } else { s.in_chat() && s.online }
+}
+
+priv fn bot_cmd_about(loc: i18n.Locale, x: BotCommand) -> str {
+    match x.name {
+        "init" => i18n.t(loc, .SlashBotInitAbout)
+        "review" => i18n.t(loc, .SlashBotReviewAbout)
+        "goal" => i18n.t(loc, .SlashBotGoalAbout)
+        "automation" => i18n.t(loc, .SlashBotAutomationAbout)
+        "opencode" => i18n.t(loc, .SlashBotOpencodeAbout)
+        _ => x.about.clone()
+    }
+}
+
+priv fn bot_cmd_hint(loc: i18n.Locale, x: BotCommand) -> str {
+    match x.name {
+        "review" => i18n.t(loc, .SlashBotReviewHint)
+        "goal" => i18n.t(loc, .SlashBotGoalHint)
+        "automation" => i18n.t(loc, .SlashBotAutomationHint)
+        "opencode" => i18n.t(loc, .SlashHintQuestion)
+        _ => x.hint.clone()
+    }
+}
+
+/// What works in this talk now.
+priv fn App.commands(s: App, t: Talk) -> Vec<SlashCommand> {
+    let loc = s.locale
+    let all: Vec<SlashCommand> = []
+    let (bot, thread, shared) = (s.has_bot(t), t.is_thread(), s.shared_room())
+    let here = if thread { i18n.t(loc, .SlashGroupThisThread) } else if s.is_text_channel() { i18n.t(loc, .SlashGroupThisChannel) } else { i18n.t(loc, .SlashGroupThisChat) }
+    if if shared { bot && t.bot_works() } else { s.open_turns().len() > 0 } { all.push(SlashCommand { group: here.clone(), name: "stop", also: ["cancel", "interrupt"], icon: .Stop, about: i18n.t(loc, .SlashCmdStop), runs: .Press(t.does(.Stop)) }) }
+    let written = if shared { t.view.rows.len() > 0 } else { s.sent.any({ x => x.place == s.place }) }
+    if bot && written { all.push(SlashCommand { group: here.clone(), name: "compact", also: ["summarize"], icon: .Collapse, about: i18n.t(loc, .SlashCmdCompact) }) }
+    if s.last_sent() is .Some(_) { all.push(SlashCommand { group: here.clone(), name: "undo", also: ["revert"], icon: .Back, about: i18n.t(loc, .SlashCmdUndo) }) }
+    let answer = s.answer_in(t)
+    if answer.len() > 0 { all.push(SlashCommand { group: here.clone(), name: "copy", icon: .Copy, about: i18n.t(loc, .SlashCmdCopy), runs: .Press(.Copy(answer)) }) }
+    if written { all.push(SlashCommand { group: here.clone(), name: "export", also: ["save", "download"], icon: .Download, about: i18n.t(loc, .SlashCmdExport) }) }
+    if thread {
+        if s.main.view.writable || t.view.writable {
+            if s.entry_of(s.thread_open) is .Some(x) {
+                all.push(SlashCommand { group: here.clone(), name: "btw", also: ["aside"], icon: .Help, about: i18n.t(loc, .SlashCmdBtw), words: .Needs(i18n.t(loc, .SlashHintQuestion)) })
+                let over = x.state is .Resolved
+                all.push(SlashCommand { group: here.clone(), name: if over { "reopen" } else { "resolve" }, also: ["done", "close"], icon: if over { .Reload } else { .Check }, about: if over { i18n.t(loc, .SlashCmdReopen) } else { i18n.t(loc, .SlashCmdResolve) }, runs: .Press(.Project(.Resolve(x.id.clone(), !over))) })
+            }
+        }
+    } else {
+        if s.nameable() is .Some(_) { all.push(SlashCommand { group: here.clone(), name: "rename", also: ["title"], icon: .Edit, about: i18n.t(loc, .SlashCmdRename), words: .Maybe(i18n.t(loc, .SlashHintNewName)) }) }
+        if s.chat_at(s.place) is .Some(_) { all.push(SlashCommand { group: here.clone(), name: "delete", also: ["remove"], icon: .Trash, about: i18n.t(loc, .SlashCmdDelete), runs: .Press(.AskDelete) }) }
+        if s.models.len() > 0 && if shared { bot && s.builds(t) } else { true } {
+            let about = if s.model_here() is .Some(m) { i18n.fmt(loc, .SlashCmdModelCurrent, [("model", m.name.clone())]) } else { i18n.t(loc, .SlashCmdModel) }
+            all.push(SlashCommand { group: here.clone(), name: "model", also: ["llm"], icon: .Bot, about, words: .OneOf })
+        }
+        if is_project_place(s.place) && s.main.view.writable {
+            all.push(SlashCommand { group: i18n.t(loc, .SlashGroupProject), name: "threads", also: ["board"], icon: .List, about: i18n.t(loc, .SlashCmdThreads), runs: .Press(.Project(.Tab(.Threads))) })
+            all.push(SlashCommand { group: i18n.t(loc, .SlashGroupProject), name: "context", also: ["memory"], icon: .Book, about: i18n.t(loc, .SlashCmdContext), runs: .Press(.Project(.Tab(.Context))) })
+        }
+    }
+    if bot {
+        let bot_group = i18n.t(loc, .SlashGroupBot)
+        for x in s.bot_commands {
+            if x.skill || all.any({ y => y.name == x.name }) { continue }
+            let hint = bot_cmd_hint(loc, x)
+            all.push(SlashCommand { group: bot_group.clone(), name: x.name.clone(), icon: match x.name { "init" => .Book, "review" => .Search, "goal" => .Star, "automation" => .Clock, _ => .Bolt }, about: bot_cmd_about(loc, x), words: if x.name == "goal" { .Needs(hint) } else if hint.len() > 0 { .Maybe(hint) } else { .Maybe(i18n.t(loc, .SlashHintAnythingToAdd)) }, runs: .Bot })
+        }
+        let skills_group = i18n.t(loc, .SlashGroupSkills)
+        for x in s.bot_commands {
+            if x.skill && !all.any({ y => y.name == x.name }) {
+                let hint = bot_cmd_hint(loc, x)
+                all.push(SlashCommand { group: skills_group.clone(), name: x.name.clone(), icon: .Bolt, about: bot_cmd_about(loc, x), words: .Maybe(if hint.len() > 0 { hint } else { i18n.t(loc, .SlashHintWhatToDo) }), runs: .Bot })
+            }
+        }
+    }
+    let call_group = i18n.t(loc, .SlashGroupCall)
+    if s.voice is .Connected { muted, deafened, .. } {
+        all.push(SlashCommand { group: call_group.clone(), name: if muted { "unmute" } else { "mute" }, also: ["mic"], icon: if muted { .Mic } else { .MicOff }, about: if muted { i18n.t(loc, .SlashCmdUnmute) } else { i18n.t(loc, .SlashCmdMute) }, runs: .Press(.Voice(.ToggleMute)) })
+        all.push(SlashCommand { group: call_group.clone(), name: if deafened { "undeafen" } else { "deafen" }, icon: if deafened { .Headphones } else { .HeadphonesOff }, about: if deafened { i18n.t(loc, .SlashCmdUndeafen) } else { i18n.t(loc, .SlashCmdDeafen) }, runs: .Press(.Voice(.ToggleDeafen)) })
+    }
+    if s.voice is .Connecting | .Connected {
+        all.push(SlashCommand { group: call_group.clone(), name: "leave", also: ["hangup"], icon: .HangUp, about: i18n.t(loc, .SlashCmdLeave), runs: .Press(.Voice(.Leave)) })
+    }
+    let go_group = i18n.t(loc, .SlashGroupGoTo)
+    all.push(SlashCommand { group: go_group.clone(), name: "new", also: ["clear", "chat"], icon: .NewChat, about: i18n.t(loc, .SlashCmdNew), keys: "${primary_mod_label()}N", runs: .Press(.NewChat) })
+    all.push(SlashCommand { group: go_group.clone(), name: "search", also: ["find", "open"], icon: .Search, about: i18n.t(loc, .SlashCmdSearch), keys: "${primary_mod_label()}K", runs: .Press(.Search(true)) })
+    all.push(SlashCommand { group: go_group.clone(), name: "inbox", icon: .Inbox, about: i18n.t(loc, .SlashCmdInbox), runs: .Press(.Go(INBOX_PLACE)) })
+    if s.has_changes() { all.push(SlashCommand { group: go_group.clone(), name: "changes", also: ["diff"], icon: .PullRequest, about: i18n.t(loc, .SlashCmdChanges), runs: .Press(.Go(CHANGES)) }) }
+    if s.has_issues() { all.push(SlashCommand { group: go_group.clone(), name: "issues", also: ["tasks", "board"], icon: .Issues, about: i18n.t(loc, .SlashCmdIssues), keys: "${primary_mod_label()}⇧I", runs: .Press(.Go(ISSUES_PLACE)) }) }
+    all.push(SlashCommand { group: go_group.clone(), name: "connect", also: ["login", "provider", "account"], icon: .Add, about: i18n.t(loc, .SlashCmdConnect), runs: .Press(.Connect(.Open)) })
+    all.push(SlashCommand { group: go_group.clone(), name: "models", also: ["status"], icon: .Bot, about: i18n.t(loc, .SlashCmdModels), runs: .Press(.ModelSettings) })
+    all.push(SlashCommand { group: go_group.clone(), name: "settings", also: ["config", "preferences"], icon: .Settings, about: i18n.t(loc, .SlashCmdSettings), runs: .Press(.Go("Settings")) })
+    if s.can_invite() {
+        let space_group = i18n.t(loc, .SlashGroupSpace)
+        all.push(SlashCommand { group: space_group.clone(), name: "invite", icon: .PersonAdd, about: i18n.t(loc, .SlashCmdInvite), runs: .Press(.Invite(.Open)) })
+        all.push(SlashCommand { group: space_group.clone(), name: "channel", icon: .Channel, about: i18n.t(loc, .SlashCmdChannel), words: .Maybe(i18n.t(loc, .SlashHintName)) })
+        all.push(SlashCommand { group: space_group.clone(), name: "project", icon: .Board, about: i18n.t(loc, .SlashCmdProject), words: .Maybe(i18n.t(loc, .SlashHintName)) })
+    }
+    let look_group = i18n.t(loc, .SlashGroupLook)
+    all.push(SlashCommand { group: look_group.clone(), name: "theme", also: ["dark", "light"], icon: .Moon, about: i18n.t(loc, .SlashCmdTheme), words: .OneOf })
+    all.push(SlashCommand { group: look_group.clone(), name: "readable", also: ["font"], icon: .Book, about: if s.readable { i18n.t(loc, .SlashCmdReadableOff) } else { i18n.t(loc, .SlashCmdReadableOn) }, runs: .Press(.Readable) })
+    all.push(SlashCommand { group: look_group.clone(), name: "cursors", also: ["pointer", "presence"], icon: .Person, about: if s.show_cursors { i18n.t(loc, .SlashCmdCursorsOff) } else { i18n.t(loc, .SlashCmdCursorsOn) }, runs: .Press(.ToggleCursors) })
+    all.push(SlashCommand { group: look_group.clone(), name: "fold", also: ["code", "signatures"], icon: .Collapse, about: if s.folded_code { i18n.t(loc, .SlashCmdFoldOff) } else { i18n.t(loc, .SlashCmdFoldOn) }, runs: .Press(.FoldedCode) })
+    all
+}
+
+/// The text of the newest answer.
+priv fn App.answer_in(s: App, t: Talk) -> str {
+    if !s.shared_room() { return s.last_answer() }
+    let last = ""
+    for row in t.view.rows { if row.answer { last = row.text.clone() } }
+    last
+}
+
+/// The last message of the open chat that a bot is done with.
+priv fn App.last_sent(s: App) -> Option<u64> {
+    if !s.in_chat() || !s.online { return .None }
+    let last: Option<u64> = .None
+    for i in 0..s.sent.len() { if s.sent[i].place == s.place { last = .Some(i) } }
+    let at = last?
+    let r = s.sent[at].reply?
+    if r.is_open() || r.stage is .Waiting { .None } else { .Some(at) }
+}
+
+/// The open page, when its name can change.
+priv fn App.nameable(s: App) -> Option<Naming> {
+    if s.chat_at(s.place) is .Some(at) { return .Some(.Chat(s.chats[at].id)) }
+    if !s.shared_room() || !s.main.view.writable { return .None }
+    if s.active_channel() is .Some(ch) { return .Some(.Channel(ch.id.clone())) }
+    if is_project_place(s.place) && s.active_project() is .Some(p) { return .Some(.Project(p.id.clone())) }
+    .None
+}
+
+/// What the message box has when a command is written in it: the name so far, and the words once there is a space.
+priv fn begun(t: Talk) -> Option<(str, Option<str>)> {
+    if t.draft.selection.anchor != t.draft.selection.caret { return .None }
+    let text = seven.lines_text(t.draft)
+    if !text.starts_with("/") { return .None }
+    let at = 1u64
+    while at < text.len() && text.byte(at) != ' ' && text.byte(at) != '\n' { at += 1 }
+    .Some((text[1..at].lower(), if at < text.len() { .Some(std.text.trim(text[at..]).clone()) } else { .None }))
+}
+
+priv fn SlashCommand.is_called(c: SlashCommand, name: str) -> bool { c.name == name || c.also.any({ x => x == name }) }
+
+/// How well a command fits what was written: its name before another name for it, and what it does last. 0 is not at all.
+priv fn SlashCommand.fits(c: SlashCommand, query: str) -> u64 {
+    if c.name.starts_with(query) { return 5 }
+    if c.also.any({ x => x.starts_with(query) }) { return 4 }
+    if std.text.contains(c.name, query) { return 3 }
+    if query.len() > 2 && std.text.contains(std.text.lower(" ${c.about}"), " ${query}") { return 2 }
+    0
+}
+
+/// What hangs over the message box now, or nothing when no command is written there.
+pub fn App.slash_menu(s: App, t: Talk) -> Option<Vec<SlashRow>> {
+    if t.slash.closed || !(s.model_menu is .Closed) { return .None }
+    let (query, words) = begun(t)?
+    let all = s.commands(t)
+    let rows: Vec<SlashRow> = []
+    if words is .Some(said) {
+        let c = all[all.find_index({ x => x.is_called(query) })?].clone()
+        match c.words {
+            .None => return .None
+            .OneOf => rows = s.choices(c, said.lower(), t.slash.models)
+            .Maybe(hint) => rows.push(ready(c, "[${hint}]"))
+            .Needs(hint) => rows.push(ready(c, hint))
+        }
+    } else if query.len() == 0 { for c in all { rows.push(listed(c, true)) } } else {
+        for rank in [5u64, 4, 3, 2] {
+            // Only when no name fits, because many say "the".
+            if rank == 2 && rows.len() > 0 { break }
+            for c in all { if c.fits(query) == rank { rows.push(listed(c, false)) } }
+        }
+    }
+    if rows.len() == 0 { .None } else { .Some(rows) }
+}
+
+priv fn listed(c: SlashCommand, grouped: bool) -> SlashRow {
+    SlashRow { shown: seven.CommandRow { group: if grouped { c.group.clone() } else { "" }, icon: c.icon, label: "/${c.name}", about: c.about.clone(), keys: c.keys.clone() }, takes: .Command(c.clone()) }
+}
+
+/// The command is there, and the person writes the words for it.
+priv fn ready(c: SlashCommand, hint: str) -> SlashRow {
+    SlashRow { shown: seven.CommandRow { icon: c.icon, label: "/${c.name}", hint: hint.clone(), about: c.about.clone(), keys: if is_macos() { "↩" } else { "Enter" } }, takes: .Ready(c.clone()) }
+}
+
+priv fn App.choices(s: App, c: SlashCommand, said: str, step: ModelStep) -> Vec<SlashRow> {
+    let rows: Vec<SlashRow> = []
+    if c.name == "theme" {
+        for (name, about, theme) in [("light", "", Theme.Light), ("dark", "", Theme.Dark), ("system", i18n.t(s.locale, .SlashThemeSystem), Theme.System)] {
+            if name.starts_with(said) { rows.push(SlashRow { shown: seven.CommandRow { icon: if theme is .System { .Computer } else { .Moon }, label: name.clone(), about: about.clone(), checked: s.theme == theme }, takes: .Choice(.Theme(theme)) }) }
+        }
+        return rows
+    }
+    s.model_choices(said, step)
+}
+
+/// First the models that most people look for, and then where they come from. From there it goes on to who made them.
+priv fn App.model_choices(s: App, said: str, step: ModelStep) -> Vec<SlashRow> {
+    let loc = s.locale
+    let rows: Vec<SlashRow> = []
+    match step {
+        .Start => {
+            if said.len() > 0 {
+                for m in s.models_with(said) { rows.push(s.model_choice(m, "", s.provider_name(m.provider_id))) }
+                return rows
+            }
+            let first = s.suggest()
+            let suggested = i18n.t(loc, .SlashModelsSuggested)
+            for m in first { rows.push(s.model_choice(m, suggested, s.told_apart(first, m))) }
+            if first.len() >= s.models.len() { return rows }
+            let all_models = i18n.t(loc, .SlashModelsAll)
+            for id in s.sources_in_order() {
+                let count: u64 = 0
+                for x in s.shown_from(id, "") { count += x.models.len() }
+                if count > 0 { rows.push(leads_to(loc, all_models, s.provider_name(id), s.look.provider_logo(id), count, .Source(id.clone()))) }
+            }
+        }
+        .Source(source) => {
+            rows.push(leads_back(s.provider_name(source), .Start))
+            let made = s.shown_from(source, said)
+            if said.len() == 0 && made.len() > 1 {
+                for x in made { rows.push(leads_to(loc, "", company_name(x.company), s.look.logo(x.company), x.models.len(), .Company { source: source.clone(), company: x.company.clone() })) }
+            } else { for x in made { for i in x.models { rows.push(s.model_choice(s.models[i], "", "")) } } }
+        }
+        .Company { source, company } => {
+            rows.push(leads_back("${s.provider_name(source)} › ${company_name(company)}", .Source(source.clone())))
+            for x in s.shown_from(source, said) { if x.company == company { for i in x.models { rows.push(s.model_choice(s.models[i], "", "")) } } }
+        }
+    }
+    rows
+}
+
+priv fn App.model_choice(s: App, m: ModelItem, group: str, about: str) -> SlashRow {
+    let picked = if s.model_here() is .Some(x) { x.key() == m.key() } else { false }
+    SlashRow { shown: seven.CommandRow { group: group.clone(), icon: .Bot, logo: s.look.logo(m.company), label: m.name.clone(), about: about.clone(), checked: picked }, takes: .Choice(.Model(.Pick(m.clone()))) }
+}
+
+priv fn leads_to(loc: i18n.Locale, group: str, label: str, logo: Option<seven.Logo>, count: u64, move step: ModelStep) -> SlashRow {
+    SlashRow { shown: seven.CommandRow { group: group.clone(), icon: .Bot, logo, label: label.clone(), about: i18n.plural(loc, .SlashModelsCount, count), opens: true }, takes: .Models(move step) }
+}
+
+/// The first row says where the person is, and goes back from there.
+priv fn leads_back(label: str, move step: ModelStep) -> SlashRow {
+    SlashRow { shown: seven.CommandRow { icon: .ChevronLeft, label: label.clone(), keys: "Esc", back: true }, takes: .Models(move step) }
+}
+
+/// The keys go through the list while the person goes on writing. With one row they stay with the text.
+pub fn slash_keys(t: Talk, rows: Vec<SlashRow>) -> Vec<(ui.KeyIn, Msg)> {
+    let keys: Vec<(ui.KeyIn, Msg)> = [(.Enter, t.does(.Slash(.TakePicked))), (.Tab, t.does(.Slash(.Complete))), (.Escape, t.does(.Slash(.Close)))]
+    if rows.len() > 1 {
+        keys.push((.Up, t.does(.Slash(.Move(-1)))))
+        keys.push((.Down, t.does(.Slash(.Move(1)))))
+    }
+    keys
+}
+
+/// The person wrote something, so another list hangs there.
+fn App.follow_slash(mut s: App) {
+    let text = seven.lines_text(s.main.draft)
+    if !text.starts_with("/") {
+        s.main.slash = Slash {}
+        return
+    }
+    // Without the space behind the name, the person goes back one step.
+    if s.main.slash.models.before() is .Some(step) && !text.starts_with("/model ") {
+        if text == "/model" { return s.open_models(step) }
+        s.main.slash.models = .Start
+    }
+    s.main.slash.pick = s.main.slash.models.first()
+    s.main.slash.moved = true
+    // A notice hangs where the list opens.
+    if text == "/" { s.hush() }
+    // The server can have others by now.
+    if text == "/" && s.has_bot(s.main) { s.asks.push(.Commands) }
+}
+
+pub fn App.slash_act(mut s: App, mut cmds: ui.Cmds<Msg>, act: SlashAct) {
+    let rows = s.slash_menu(s.main) ?? return
+    let count = rows.len().to_i64()
+    let picked = std.num.min(s.main.slash.pick, rows.len() - 1)
+    match act {
+        .Move(by) => {
+            s.main.slash.pick = ((picked.to_i64() + by + count) % count).to_u64()
+            s.main.slash.moved = true
+        }
+        .Close => if s.main.slash.models.before() is .Some(step) { s.open_models(step) } else { s.main.slash.closed = true }
+        .Take(at) => {
+            cmds.focus(s.chat_field())
+            if at < rows.len() { s.take_slash(mut cmds, rows[at].takes, false) }
+        }
+        .TakePicked => s.take_slash(mut cmds, rows[picked].takes, false)
+        .Complete => s.take_slash(mut cmds, rows[picked].takes, true)
+    }
+}
+
+/// `only` puts the name into the message box, and doesn't run it yet.
+priv fn App.take_slash(mut s: App, mut cmds: ui.Cmds<Msg>, what: SlashPick, only: bool) {
+    match what {
+        .Command(c) => if !only && c.words is .None { s.run_slash(mut cmds, c, "") } else { s.write_command(c) }
+        .Models(step) => s.open_models(step)
+        .Choice(msg) => {
+            s.main.draft.set("")
+            s.main.slash = Slash {}
+            s.then.push(msg.clone())
+        }
+        .Ready(c) => {
+            let words = if begun(s.main) is .Some((_, .Some(said))) { said.clone() } else { "" }
+            if !only && !(c.words is .Needs(_) && words.len() == 0) { s.run_slash(mut cmds, c, words) }
+        }
+    }
+}
+
+/// Shows another menu of the models. What was looked for in the last one is gone.
+priv fn App.open_models(mut s: App, step: ModelStep) {
+    let from = s.main.slash.models.clone()
+    seven.set_lines(mut s.main.draft, "/model ")
+    s.main.slash = Slash { pick: step.first(), moved: true, models: step.clone() }
+    // On the way back, the row that led further is the chosen one again.
+    if s.slash_menu(s.main) is .Some(rows) && rows.find_index({ x => !x.shown.back && x.takes.leads(from) }) is .Some(at) { s.main.slash.pick = at }
+}
+
+priv fn SlashPick.leads(pick: SlashPick, step: ModelStep) -> bool { if pick is .Models(to) { to == step } else { false } }
+
+/// The menu before this one, or nothing for the first.
+priv fn ModelStep.before(step: ModelStep) -> Option<ModelStep> {
+    match step { .Start => .None, .Source(_) => .Some(.Start), .Company { source, .. } => .Some(.Source(source.clone())) }
+}
+
+/// The row that Enter takes. The one that goes back is above it.
+priv fn ModelStep.first(step: ModelStep) -> u64 { if step is .Start { 0 } else { 1 } }
+
+priv fn App.write_command(mut s: App, c: SlashCommand) {
+    seven.set_lines(mut s.main.draft, if c.words is .None { "/${c.name}" } else { "/${c.name} " })
+    s.main.slash = Slash { moved: true }
+}
+
+/// These come and go with the talk, so someone may write one where it does nothing.
+priv const SOMETIMES: [str; 19] = ["stop", "compact", "undo", "copy", "export", "btw", "resolve", "reopen", "rename", "delete", "model", "thread", "threads", "context", "mute", "unmute", "deafen", "undeafen", "leave"]
+
+/// Sends a command that was written out, also when its list is closed. False when the text is a message like any other.
+pub fn App.send_slash(mut s: App, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some((name, words)) = slash_parts(std.text.trim(seven.lines_text(s.main.draft))) else { return false }
+    let all = s.commands(s.main)
+    let .Some(at) = all.find_index({ x => x.is_called(name) }) else {
+        // A bot or a whole channel would get it as a message otherwise.
+        let known = words.len() == 0 && SOMETIMES.find_index({ x => x == name }) is .Some(_)
+        if known { s.say(mut cmds, i18n.fmt(s.locale, .SlashNoticeUnavailable, [("name", name.clone())])) }
+        return known
+    }
+    let c = all[at].clone()
+    match c.words {
+        // What stands behind it is lost otherwise.
+        .None => if words.len() > 0 { return false }
+        .Maybe(_) => ()
+        .Needs(_) => if words.len() == 0 {
+            s.write_command(c)
+            return true
+        }
+        .OneOf => {
+            let rows = s.choices(c, words.lower(), .Start)
+            if words.len() == 0 || rows.len() == 0 { s.write_command(c) } else { s.take_slash(mut cmds, rows[0].takes, false) }
+            return true
+        }
+    }
+    s.run_slash(mut cmds, c, words)
+    true
+}
+
+priv fn App.run_slash(mut s: App, mut cmds: ui.Cmds<Msg>, c: SlashCommand, words: str) {
+    s.main.draft.set("")
+    s.main.slash = Slash {}
+    match c.runs {
+        .Press(msg) => s.then.push(msg.clone())
+        .Here => s.run_words(mut cmds, c.name, words)
+        .Bot => {
+            let text = if words.len() > 0 { "/${c.name} ${words}" } else { "/${c.name}" }
+            if s.shared_room() { s.submit_shared(text) } else { s.post(mut cmds, text) }
+        }
+    }
+}
+
+priv fn App.run_words(mut s: App, mut cmds: ui.Cmds<Msg>, name: str, words: str) {
+    match name {
+        "compact" => {
+            if s.shared_room() { s.command("bot/compact", "") } else {
+                let session = s.session_for(s.place, ASSISTANT)
+                if session.len() == 0 { return }
+                s.asks.push(.Compact { session })
+            }
+            s.say(mut cmds, i18n.t(s.locale, .SlashNoticeSummarizing))
+        }
+        "undo" => s.undo_message()
+        "export" => s.export_talk()
+        "rename" => if s.nameable() is .Some(what) { s.name_it(mut cmds, what, words) }
+        "channel" => s.name_it(mut cmds, .NewChannel(.Text), words)
+        "project" => s.name_it(mut cmds, .NewProject, words)
+        "btw" => {
+            let .Some(entry) = s.entry_of(s.thread_open) else { return }
+            // The answer comes below the name of the thread.
+            s.workspace.open_thread = entry.id.clone()
+            s.workspace.active_thread_session = s.thread_open.clone()
+            s.workspace.thread_action = .SideQuery
+            s.workspace.thread_input.set(words)
+            s.show_thread_words()
+            s.then.push(.Project(.SubmitThreadAction))
+        }
+        _ => ()
+    }
+}
+
+/// Takes back the last message with its answer, and puts it into the message box again.
+priv fn App.undo_message(mut s: App) {
+    let at = s.last_sent() ?? return
+    let gone = s.sent.remove(at) ?? return
+    if gone.reply is .Some(r) {
+        let turn = r.turn
+        s.shown.retain({ x => x.turn != turn })
+        if r.session.len() > 0 && r.message.len() > 0 { s.asks.push(.Undo { session: r.session.clone(), message: r.message.clone() }) }
+    }
+    seven.set_lines(mut s.main.draft, gone.text)
+    s.main.slash.closed = true
+    s.main.to_end = true
+}
+
+/// Puts what was said here into the person's downloads.
+priv fn App.export_talk(mut s: App) {
+    let title = if s.shared_room() { s.main.view.title.clone() } else if s.chat_at(s.place) is .Some(at) { s.chats[at].title.clone() } else { NEW_CHAT.clone() }
+    let text = "# ${title}\n"
+    if s.shared_room() {
+        if s.main.view.more { text.push("\n*${i18n.t(s.locale, .SlashExportTruncatedNote)}*\n") }
+        for row in s.main.view.rows {
+            if row.event { text.push("\n---\n\n*${row.text}*\n\n---\n") } else if row.text.len() > 0 { text.push("\n**${if row.answer { s.model_author(row.model_id, row.provider_id).name } else { row.name.clone() }}** · ${day_name(row.created_at.to_i64(), s.now, s.inbox.zone)}, ${time_of_day(row.created_at.to_i64(), s.inbox.zone)}\n\n${row.text}\n") }
+        }
+    } else {
+        for x in s.sent {
+            if x.place != s.place { continue }
+            text.push("\n**${s.me()}**\n\n${x.text}\n")
+            if x.reply is .Some(r) && r.text().len() > 0 { text.push("\n**${s.reply_author(r).name}**\n\n${r.text()}\n") }
+        }
+    }
+    let name = project_slug(title)
+    s.exports.push(Export.one("${if name.len() > 0 { name } else { "chat" }}.md", text))
+}
+
+/// How wide the commands with their descriptions get.
+priv const COMMANDS_WIDTH: f32 = 440.0
+
+/// At the start of the message box, right above it.
+pub fn command_menu(mut v: ui.View<Msg>, s: App, t: Talk, rows: Vec<SlashRow>, width: f32) {
+    let wide = std.f32.min(s.dock_width(t, width), COMMANDS_WIDTH)
+    let shown = [x.shown.clone() for x in rows]
+    v.row("commands", ui.Box { pad: insets((width - s.dock_width(t, width)) / 2.0, 0.0, 0.0, 4.0) }) { v =>
+        seven.command_menu(mut v, s.look.own, "menu", shown, std.num.min(t.slash.pick, rows.len() - 1), wide) { i => t.does(.Slash(.Take(i))) }
+    }
+}

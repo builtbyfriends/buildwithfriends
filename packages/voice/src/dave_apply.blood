@@ -1,0 +1,635 @@
+namespace voice.dave
+
+/// Applies a verified `Commit` on an existing group member, verifying `parent_hash`es,
+/// `tree_hash`, `roster_hash`, and decrypting the copath `PathSecretBox` for our node.
+pub fn Group.apply_commit(
+    mut g: Group,
+    commit: Commit,
+    now_ms: u64,
+    grace_window_ms: u64,
+) needs { Crypto } fails { DaveError } {
+    if commit.group_id != g.group_id {
+        fail DaveError.RosterMismatch
+    }
+    if commit.epoch != g.epoch + 1u32 {
+        fail DaveError.InvalidEpoch {
+            got: commit.epoch,
+            expected: g.epoch + 1u32,
+        }
+    }
+    if commit.committer_leaf_index == g.local_leaf_index {
+        fail DaveError.CommitNotAddressedToSelf
+    }
+
+    let committer_pub: Option<[u8; 32]> = .None
+    for m in g.members {
+        if m.leaf_index == commit.committer_leaf_index {
+            committer_pub = .Some(m.identity.identity_pub)
+        }
+    }
+    let .Some(c_pub) = committer_pub else {
+        fail DaveError.MemberNotFound
+    }
+
+    let c_tbs = commit_tbs(
+        commit.group_id,
+        commit.epoch,
+        commit.committer_leaf_index,
+        commit.committer_new_leaf_pub,
+        commit.direct_path_pubs,
+        commit.path_parent_hashes,
+        commit.tree_hash,
+        commit.roster_hash,
+        commit.transcript_hash,
+        commit.encrypted_path_secrets,
+    )
+    if !Crypto.ed25519_verify(c_pub, c_tbs, commit.signature) {
+        fail DaveError.InvalidSignature
+    }
+
+    let next_members: Vec<GroupMember> = Vec.with_capacity<GroupMember>(g.members.len() + 1u64)
+    let next_leaf_idx = g.next_leaf_index
+    let next_tree = clone_tree(g.tree)
+
+    match commit.action {
+        .Add { member, key_package } => {
+            verify_key_package(key_package)?
+            if member.identity.participant_id != key_package.identity.participant_id
+                || member.identity.ssrc != key_package.identity.ssrc
+                || member.identity.identity_pub != key_package.identity.identity_pub
+                || member.leaf_pub != key_package.init_pub
+                || member.joined_epoch != commit.epoch
+            {
+                fail DaveError.RosterMismatch
+            }
+            for m in g.members {
+                if m.identity.participant_id == member.identity.participant_id
+                    || m.identity.ssrc == member.identity.ssrc
+                    || m.identity.identity_pub == member.identity.identity_pub
+                {
+                    fail DaveError.MemberAlreadyExists
+                }
+                if m.leaf_index == commit.committer_leaf_index {
+                    next_members.push(GroupMember {
+                        leaf_index: m.leaf_index,
+                        identity: clone_identity(m.identity),
+                        leaf_pub: commit.committer_new_leaf_pub,
+                        joined_epoch: m.joined_epoch,
+                        key_package_sig: m.key_package_sig,
+                    })
+                } else {
+                    next_members.push(clone_member(m))
+                }
+            }
+            next_members.push(clone_member(member))
+            if member.leaf_index + 1u32 > next_leaf_idx {
+                next_leaf_idx = member.leaf_index + 1u32
+            }
+            let needed = (2u32 * next_leaf_idx - 1u32).to_u64()
+            if next_tree.len() < needed {
+                next_tree.reserve(needed - next_tree.len())
+                while next_tree.len() < needed {
+                    next_tree.push(TreeNode.Blank)
+                }
+            }
+            let new_leaf_node = 2u32 * member.leaf_index
+            match next_tree[new_leaf_node.to_u64()] {
+                .Blank => {}
+                _ => fail DaveError.MemberAlreadyExists,
+            }
+            next_tree[new_leaf_node.to_u64()] = TreeNode.Leaf {
+                identity: clone_identity(member.identity),
+                leaf_pub: member.leaf_pub,
+                joined_epoch: member.joined_epoch,
+                key_package_sig: member.key_package_sig,
+            }
+
+            let n_leaves = tree_num_leaves(next_tree.len())
+            let c_path = direct_path(2u32 * commit.committer_leaf_index, n_leaves)
+            let j_path = direct_path(new_leaf_node, n_leaves)
+            let .Some(lca_node) = find_lca(c_path, j_path) else {
+                fail DaveError.DhFailed
+            }
+            for jp in j_path {
+                if jp == lca_node {
+                    break
+                }
+                let jp_u64 = jp.to_u64()
+                match next_tree[jp_u64] {
+                    .Parent { node_pub, parent_hash, unmerged_leaves } => {
+                        let next_ul = clone_u32_vec(unmerged_leaves)
+                        if !contains_u32(next_ul, member.leaf_index) {
+                            next_ul.push(member.leaf_index)
+                        }
+                        next_tree[jp_u64] = TreeNode.Parent {
+                            node_pub,
+                            parent_hash,
+                            unmerged_leaves: move next_ul,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Remove { participant_id: _, leaf_index } => {
+            if leaf_index == commit.committer_leaf_index {
+                fail DaveError.RosterMismatch
+            }
+            let found_target = false
+            for m in g.members {
+                if m.leaf_index == leaf_index {
+                    found_target = true
+                } else if m.leaf_index == commit.committer_leaf_index {
+                    next_members.push(GroupMember {
+                        leaf_index: m.leaf_index,
+                        identity: clone_identity(m.identity),
+                        leaf_pub: commit.committer_new_leaf_pub,
+                        joined_epoch: m.joined_epoch,
+                        key_package_sig: m.key_package_sig,
+                    })
+                } else {
+                    next_members.push(clone_member(m))
+                }
+            }
+            if !found_target {
+                fail DaveError.MemberNotFound
+            }
+            let n_leaves = tree_num_leaves(next_tree.len())
+            let removed_node = 2u32 * leaf_index
+            next_tree[removed_node.to_u64()] = TreeNode.Blank
+            for rp in direct_path(removed_node, n_leaves) {
+                next_tree[rp.to_u64()] = TreeNode.Blank
+            }
+            for i in 0..next_tree.len() {
+                match next_tree[i] {
+                    .Parent { node_pub, parent_hash, unmerged_leaves } => {
+                        if contains_u32(unmerged_leaves, leaf_index) {
+                            next_tree[i] = TreeNode.Parent {
+                                node_pub,
+                                parent_hash,
+                                unmerged_leaves: remove_u32_from(unmerged_leaves, leaf_index),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Update => {
+            for m in g.members {
+                if m.leaf_index == commit.committer_leaf_index {
+                    next_members.push(GroupMember {
+                        leaf_index: m.leaf_index,
+                        identity: clone_identity(m.identity),
+                        leaf_pub: commit.committer_new_leaf_pub,
+                        joined_epoch: m.joined_epoch,
+                        key_package_sig: m.key_package_sig,
+                    })
+                } else {
+                    next_members.push(clone_member(m))
+                }
+            }
+        }
+    }
+
+    // Update committer's leaf in next_tree.
+    let committer_node = 2u32 * commit.committer_leaf_index
+    match next_tree[committer_node.to_u64()] {
+        .Leaf { identity, joined_epoch, key_package_sig, .. } => {
+            next_tree[committer_node.to_u64()] = TreeNode.Leaf {
+                identity: clone_identity(identity),
+                leaf_pub: commit.committer_new_leaf_pub,
+                joined_epoch,
+                key_package_sig,
+            }
+        }
+        _ => fail DaveError.MemberNotFound,
+    }
+
+    let n_leaves = tree_num_leaves(next_tree.len())
+    let c_path = direct_path(committer_node, n_leaves)
+    if commit.direct_path_pubs.len() != c_path.len() || commit.path_parent_hashes.len() != c_path.len() {
+        fail DaveError.ParentHashMismatch
+    }
+    for i in 0..c_path.len() {
+        let p_idx = c_path[i]
+        next_tree[p_idx.to_u64()] = TreeNode.Parent {
+            node_pub: commit.direct_path_pubs[i],
+            parent_hash: [0u8; 32],
+            unmerged_leaves: [],
+        }
+    }
+
+    let computed_phs = compute_and_apply_parent_hashes(
+        mut next_tree,
+        commit.committer_leaf_index,
+        c_path,
+        n_leaves,
+    )?
+    for i in 0..c_path.len() {
+        if computed_phs[i] != commit.path_parent_hashes[i] {
+            fail DaveError.ParentHashMismatch
+        }
+    }
+
+    let expected_tree_hash = compute_tree_hash(next_tree)
+    if expected_tree_hash != commit.tree_hash {
+        fail DaveError.TreeHashMismatch
+    }
+
+    let expected_roster_hash = compute_roster_hash(next_members)
+    if expected_roster_hash != commit.roster_hash {
+        fail DaveError.RosterMismatch
+    }
+    let expected_transcript = compute_transcript_hash(
+        g.transcript_hash,
+        g.group_id,
+        commit.epoch,
+        commit.committer_leaf_index,
+        commit.committer_new_leaf_pub,
+        expected_tree_hash,
+        expected_roster_hash,
+    )
+    if expected_transcript != commit.transcript_hash {
+        fail DaveError.RosterMismatch
+    }
+
+    // Decrypt the copath PathSecretBox addressed to one of our owned node secrets.
+    let matched_box: Option<(u64, u64)> = .None
+    for bi in 0..commit.encrypted_path_secrets.len() {
+        let bx = commit.encrypted_path_secrets[bi]
+        if find_node_secret(g.node_secrets, bx.recipient_node_index) is .Some(_) {
+            for pi in 0..c_path.len() {
+                if c_path[pi] == bx.path_node_index {
+                    matched_box = .Some((bi, pi))
+                    break
+                }
+            }
+        }
+        if matched_box is .Some(_) {
+            break
+        }
+    }
+    let .Some((bidx, start_pos)) = matched_box else {
+        fail DaveError.CommitNotAddressedToSelf
+    }
+    let bx = commit.encrypted_path_secrets[bidx]
+    let .Some(my_secret_entry) = find_node_secret(g.node_secrets, bx.recipient_node_index) else {
+        fail DaveError.CommitNotAddressedToSelf
+    }
+
+    let path_aad = std.bytes.Bytes.with_capacity(64u64)
+    path_aad.push_str("bwf-dave-path-v2")
+    path_aad.push_u32_be(commit.epoch)
+    path_aad.push_u32_be(commit.committer_leaf_index)
+    let cur_ps = hpke_open_32(
+        my_secret_entry.secret,
+        my_secret_entry.pub_key,
+        bx.ephemeral_pub,
+        path_aad.view_of(),
+        bx.ciphertext,
+        bx.auth_tag,
+    )?
+
+    let new_ancestors: Vec<NodeSecretEntry> = Vec.with_capacity<NodeSecretEntry>(c_path.len())
+    for j in start_pos..c_path.len() {
+        let p_idx = c_path[j]
+        let node_sk = derive_node_secret(cur_ps, p_idx)?
+        let node_pk = Crypto.x25519_base(node_sk)?
+        if node_pk != commit.direct_path_pubs[j] {
+            fail DaveError.DecryptFailed
+        }
+        new_ancestors.push(NodeSecretEntry {
+            node_index: p_idx,
+            secret: node_sk,
+            pub_key: node_pk,
+        })
+        cur_ps = derive_next_path_secret(cur_ps, p_idx)?
+    }
+
+    let commit_secret = derive_commit_secret(
+        cur_ps,
+        commit.epoch,
+        commit.tree_hash,
+        commit.roster_hash,
+    )?
+    let joiner_secret = Crypto.hkdf_extract(g.init_secret, commit_secret)
+    let derived = derive_epoch_secrets(
+        joiner_secret,
+        commit.epoch,
+        commit.tree_hash,
+        commit.roster_hash,
+        commit.transcript_hash,
+        next_members,
+        g.local_leaf_index,
+    )?
+
+    rotate_grace_window(mut g, now_ms, grace_window_ms)
+    prune_blank_node_secrets(mut g.node_secrets, next_tree)
+    for ns in new_ancestors {
+        upsert_node_secret(mut g.node_secrets, ns.node_index, ns.secret, ns.pub_key)
+    }
+
+    g.epoch = commit.epoch
+    g.next_leaf_index = next_leaf_idx
+    g.members = next_members
+    g.tree = next_tree
+    g.tree_hash = commit.tree_hash
+    g.roster_hash = commit.roster_hash
+    g.transcript_hash = commit.transcript_hash
+    g.init_secret = derived.next_init_secret
+    g.epoch_secret = derived.epoch_secret
+    g.local_sender_slot = derived.local_sender_slot
+    g.current_senders = derived.sender_slots
+}
+
+priv fn in_str_list(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Joins an existing MLS group from a signed `Welcome` message with strict roster
+/// and ratchet-tree validation against the authoritative `TenantSocialDO` roster.
+pub fn Group.from_welcome(
+    welcome: Welcome,
+    local_identity: MemberIdentity,
+    local_identity_secret: [u8; 64],
+    local_init_secret: [u8; 32],
+    expected_group_id: str,
+    expected_roster_ids: [str],
+) -> Group needs { Crypto } fails { DaveError } {
+    if welcome.group_id.is_empty() || expected_group_id.is_empty() || welcome.group_id != expected_group_id {
+        fail DaveError.RosterMismatch
+    }
+    if welcome.epoch == 0u32 {
+        fail DaveError.InvalidEpoch {
+            got: 0u32,
+            expected: 1u32,
+        }
+    }
+    if welcome.members.is_empty() || welcome.tree.is_empty() {
+        fail DaveError.RosterMismatch
+    }
+    if (welcome.tree.len() % 2u64) == 0u64 {
+        fail DaveError.TreeHashMismatch
+    }
+    if welcome.committer_leaf_index == welcome.recipient_leaf_index {
+        fail DaveError.RosterMismatch
+    }
+
+    let committer_pub: Option<[u8; 32]> = .None
+    let self_member: Option<GroupMember> = .None
+    let max_leaf: u32 = 0u32
+    let n_leaves = tree_num_leaves(welcome.tree.len())
+
+    for i in 0..welcome.members.len() {
+        let m = welcome.members[i]
+        if m.identity.participant_id.is_empty() || m.identity.ssrc == 0u32 {
+            fail DaveError.RosterMismatch
+        }
+        if m.identity.kind == MemberKind.Ai && m.identity.model.is_empty() {
+            fail DaveError.AiModelRequired
+        }
+        if !in_str_list(expected_roster_ids, m.identity.participant_id) {
+            fail DaveError.UnauthorizedWelcomeRoster
+        }
+        if m.leaf_index >= n_leaves {
+            fail DaveError.RosterMismatch
+        }
+        for j in (i + 1u64)..welcome.members.len() {
+            let other = welcome.members[j]
+            if m.leaf_index == other.leaf_index
+                || m.identity.participant_id == other.identity.participant_id
+                || m.identity.ssrc == other.identity.ssrc
+                || m.identity.identity_pub == other.identity.identity_pub
+            {
+                fail DaveError.RosterMismatch
+            }
+        }
+        // Verify tree leaf at 2 * m.leaf_index matches GroupMember entry.
+        let leaf_node_idx = (2u32 * m.leaf_index).to_u64()
+        match welcome.tree[leaf_node_idx] {
+            .Leaf { identity, leaf_pub, joined_epoch, .. } => {
+                if identity.participant_id != m.identity.participant_id
+                    || identity.ssrc != m.identity.ssrc
+                    || identity.kind != m.identity.kind
+                    || identity.model != m.identity.model
+                    || identity.identity_pub != m.identity.identity_pub
+                    || leaf_pub != m.leaf_pub
+                    || joined_epoch != m.joined_epoch
+                {
+                    fail DaveError.TreeHashMismatch
+                }
+            }
+            _ => fail DaveError.TreeHashMismatch,
+        }
+
+        if m.leaf_index >= max_leaf {
+            max_leaf = m.leaf_index + 1u32
+        }
+        if m.leaf_index == welcome.committer_leaf_index {
+            committer_pub = .Some(m.identity.identity_pub)
+        }
+        if m.leaf_index == welcome.recipient_leaf_index {
+            self_member = .Some(clone_member(m))
+        }
+    }
+
+    // Ensure every non-blank Leaf in welcome.tree appears in welcome.members.
+    for l in 0..n_leaves {
+        let leaf_node_idx = (2u32 * l).to_u64()
+        match welcome.tree[leaf_node_idx] {
+            .Leaf { identity, .. } => {
+                let in_members = false
+                for m in welcome.members {
+                    if m.leaf_index == l && m.identity.participant_id == identity.participant_id {
+                        in_members = true
+                    }
+                }
+                if !in_members {
+                    fail DaveError.TreeHashMismatch
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let .Some(self_m) = self_member else {
+        fail DaveError.WelcomeNotAddressedToSelf
+    }
+    if self_m.identity.participant_id != local_identity.participant_id
+        || self_m.identity.ssrc != local_identity.ssrc
+        || self_m.identity.kind != local_identity.kind
+        || self_m.identity.model != local_identity.model
+        || self_m.identity.identity_pub != local_identity.identity_pub
+    {
+        fail DaveError.WelcomeNotAddressedToSelf
+    }
+
+    let .Some(c_pub) = committer_pub else {
+        fail DaveError.MemberNotFound
+    }
+
+    let computed_roster = compute_roster_hash(welcome.members)
+    if computed_roster != welcome.roster_hash {
+        fail DaveError.RosterMismatch
+    }
+    let computed_tree_hash = compute_tree_hash(welcome.tree)
+    if computed_tree_hash != welcome.tree_hash {
+        fail DaveError.TreeHashMismatch
+    }
+
+    // Verify parent_hash chain down the committer's direct path in welcome.tree.
+    let c_path = direct_path(2u32 * welcome.committer_leaf_index, n_leaves)
+    if c_path.len() > 0u64 {
+        let verify_tree = clone_tree(welcome.tree)
+        let expected_phs = compute_and_apply_parent_hashes(
+            mut verify_tree,
+            welcome.committer_leaf_index,
+            c_path,
+            n_leaves,
+        )?
+        for i in 0..c_path.len() {
+            let p_idx = c_path[i].to_u64()
+            match welcome.tree[p_idx] {
+                .Parent { parent_hash, .. } => {
+                    if parent_hash != expected_phs[i] {
+                        fail DaveError.ParentHashMismatch
+                    }
+                }
+                _ => fail DaveError.ParentHashMismatch,
+            }
+        }
+    }
+
+    let w_tbs = welcome_tbs(
+        welcome.group_id,
+        welcome.epoch,
+        welcome.committer_leaf_index,
+        welcome.recipient_leaf_index,
+        welcome.tree_hash,
+        welcome.roster_hash,
+        welcome.transcript_hash,
+        welcome.ephemeral_pub,
+        welcome.encrypted_joiner_secret,
+        welcome.auth_tag,
+        welcome.lca_node_index,
+        welcome.lca_ephemeral_pub,
+        welcome.encrypted_lca_path_secret,
+        welcome.lca_auth_tag,
+    )
+    if !Crypto.ed25519_verify(c_pub, w_tbs, welcome.signature) {
+        fail DaveError.InvalidSignature
+    }
+
+    let my_init_pub = Crypto.x25519_base(local_init_secret)?
+    if self_m.leaf_pub != my_init_pub {
+        fail DaveError.WelcomeNotAddressedToSelf
+    }
+
+    let welcome_aad = std.bytes.Bytes.with_capacity(112u64)
+    welcome_aad.push_str("bwf-dave-welcome-v2")
+    welcome_aad.push_u32_be(welcome.epoch)
+    welcome_aad.push_bytes(welcome.tree_hash)
+    welcome_aad.push_bytes(welcome.roster_hash)
+    let welcome_aad_view = welcome_aad.view_of()
+
+    let joiner_secret = hpke_open_32(
+        local_init_secret,
+        my_init_pub,
+        welcome.ephemeral_pub,
+        welcome_aad_view,
+        welcome.encrypted_joiner_secret,
+        welcome.auth_tag,
+    )?
+
+    let lca_ps = hpke_open_32(
+        local_init_secret,
+        my_init_pub,
+        welcome.lca_ephemeral_pub,
+        welcome_aad_view,
+        welcome.encrypted_lca_path_secret,
+        welcome.lca_auth_tag,
+    )?
+
+    // Reconstruct and verify ancestor node secrets from LCA up to root.
+    let j_path = direct_path(2u32 * welcome.recipient_leaf_index, n_leaves)
+    let lca_pos: Option<u64> = .None
+    for i in 0..j_path.len() {
+        if j_path[i] == welcome.lca_node_index {
+            lca_pos = .Some(i)
+        }
+    }
+    let .Some(start_pos) = lca_pos else {
+        fail DaveError.TreeHashMismatch
+    }
+    if !contains_u32(c_path, welcome.lca_node_index) {
+        fail DaveError.TreeHashMismatch
+    }
+
+    let node_secrets: Vec<NodeSecretEntry> = []
+    node_secrets.push(NodeSecretEntry {
+        node_index: 2u32 * welcome.recipient_leaf_index,
+        secret: local_init_secret,
+        pub_key: my_init_pub,
+    })
+
+    let cur_ps = lca_ps
+    for i in start_pos..j_path.len() {
+        let p_idx = j_path[i]
+        let node_sk = derive_node_secret(cur_ps, p_idx)?
+        let node_pk = Crypto.x25519_base(node_sk)?
+        match welcome.tree[p_idx.to_u64()] {
+            .Parent { node_pub, .. } => {
+                if node_pub != node_pk {
+                    fail DaveError.DecryptFailed
+                }
+            }
+            _ => fail DaveError.TreeHashMismatch,
+        }
+        node_secrets.push(NodeSecretEntry {
+            node_index: p_idx,
+            secret: node_sk,
+            pub_key: node_pk,
+        })
+        cur_ps = derive_next_path_secret(cur_ps, p_idx)?
+    }
+
+    let derived = derive_epoch_secrets(
+        joiner_secret,
+        welcome.epoch,
+        welcome.tree_hash,
+        welcome.roster_hash,
+        welcome.transcript_hash,
+        welcome.members,
+        welcome.recipient_leaf_index,
+    )?
+
+    Group {
+        group_id: welcome.group_id.clone(),
+        epoch: welcome.epoch,
+        next_leaf_index: if max_leaf > n_leaves { max_leaf } else { n_leaves },
+        local_leaf_index: welcome.recipient_leaf_index,
+        local_identity: clone_identity(local_identity),
+        local_identity_secret,
+        local_leaf_secret: local_init_secret,
+        members: clone_members(welcome.members),
+        tree: clone_tree(welcome.tree),
+        tree_hash: welcome.tree_hash,
+        roster_hash: welcome.roster_hash,
+        transcript_hash: welcome.transcript_hash,
+        init_secret: derived.next_init_secret,
+        epoch_secret: derived.epoch_secret,
+        node_secrets,
+        local_sender_slot: derived.local_sender_slot,
+        current_senders: derived.sender_slots,
+        previous_epoch: 0u32,
+        previous_expires_at_ms: 0u64,
+        previous_senders: [],
+        pending_transitions: [],
+    }
+}

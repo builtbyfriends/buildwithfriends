@@ -1,0 +1,51 @@
+namespace glorb.sim
+
+@derive(Copy, Eq)
+pub enum Touch { Look, Grab, Move, Release, Tap }
+
+/// A hand on the character, or near it. `x` and `y` are in the character's own widths, with up positive.
+pub fn Body.touch(mut b: Body, kind: Touch, x: f64 = 0.0, y: f64 = 0.0) {
+    if b.lively { b.sense(kind, x, y) }
+    match kind {
+        .Look => if b.gesture != .Some(.Pearl) { b.aim(x, y) },
+        .Grab => b.grab(x, y),
+        .Move => b.drag(x, y),
+        .Release => {
+            b.release()
+            b.aim(0.0, 0.0, false)
+        }
+        .Tap => b.tap(x, y),
+    }
+}
+
+/// Where the weight is and how it is spread, without the drops that come free and the parts that follow a finger:
+/// x, y, and then the spread across, slanted and up.
+pub fn Body.weight(b: Body) -> [f64; 5] {
+    let sum = 0.0f64
+    let x = 0.0f64
+    let y = 0.0f64
+    for i in 0..PARTS {
+        if is_loose(i) || is_drag(i) { continue }
+        let n = b.nodes[i].at
+        let m = max(0.0, n[2] * n[3] * n[4])
+        sum += m
+        x += m * n[0]
+        y += m * n[1]
+    }
+    let share = 1.0 / max(0.000001, sum)
+    x *= share
+    y *= share
+    let xx = 0.0f64
+    let xy = 0.0f64
+    let yy = 0.0f64
+    for i in 0..PARTS {
+        if is_loose(i) || is_drag(i) { continue }
+        let n = b.nodes[i].at
+        let m = max(0.0, n[2] * n[3] * n[4]) * share
+        let (dx, dy, tall) = (n[0] - x, n[1] - y, n[3] * n[3] * 0.25)
+        xx += m * (dx * dx + n[2] * n[2] * 0.25 + n[5] * n[5] * tall)
+        xy += m * (dx * dy + n[5] * tall)
+        yy += m * (dy * dy + tall)
+    }
+    [x, y, xx, xy, yy]
+}

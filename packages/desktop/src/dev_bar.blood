@@ -1,0 +1,195 @@
+/// The row of the tools at the bottom of the window in development builds: each tool with one fact, a sentence when something needs
+/// a look, and at the right where the person is and which build runs. It is the head of the dock at the bottom too.
+namespace desktop
+
+pub const DEV_BAR_HEIGHT: f32 = 30.0
+/// How often the figures in it change.
+priv const GLANCE: u64 = 1_000_000_000
+/// Pictures and fonts load at first, so what happens then says nothing.
+priv const SETTLED: u64 = 4_000_000_000
+
+/// What the row says about the app itself, as it was at the last look.
+@derive(Eq)
+pub struct Glance {
+    /// The slowest frame of the last half minute, in milliseconds, and the memory in megabytes.
+    slowest: u64 = 0
+    resident: u64 = 0
+    /// When the slowest frame was done, if it was late, and what took most of it.
+    late: Option<(u64, str)> = .None
+    /// How many megabytes came on top in the last minute, if it grew all the time.
+    grown: Option<u64> = .None
+    /// How old the build is.
+    age: str = ""
+}
+
+/// The height reserved at the bottom for the bar in development builds. While the dock above it is open, that has the row.
+pub fn App.dev_bar_room(s: App) -> f32 {
+    if s.has_dev_bar() && !s.tools.docks.is_open(.Bottom) { DEV_BAR_HEIGHT } else { 0.0 }
+}
+
+priv fn App.has_dev_bar(s: App) -> bool { s.developing && s.tools.bar_open && s.gate is .None }
+
+/// Somebody looks at how fast the app is, or is told about it.
+pub fn App.measures(s: App) -> bool { s.perf.open || s.alarm.is_on() || s.has_dev_bar() }
+
+/// Looks at the figures once a second. True when the row has something new to show.
+pub fn App.glance(mut s: App, now: u64) -> bool {
+    if !s.developing || !s.has_dev_bar() && !s.tools.docks.is_open(.Bottom) { return false }
+    if s.tools.began == 0 { s.tools.began = now }
+    if now < s.tools.look_at { return false }
+    s.tools.look_at = now + GLANCE
+    if s.perf.run is .Live { s.perf.sample(now) }
+    let next = Glance {}
+    let worst = Stages {}
+    let at = 0u64
+    for frame in s.perf.frames {
+        if now - frame.at >= FRAMES_KEPT || frame.at < s.tools.began + SETTLED || frame.stages.work() <= worst.work() { continue }
+        worst = frame.stages
+        at = frame.at
+    }
+    next.slowest = (worst.work() + 999_999) / 1_000_000
+    if worst.work() > FRAME_BUDGET { next.late = .Some((at, late_part(worst))) }
+    let memory = s.perf.memory
+    if memory.len() > 0 { next.resident = memory[memory.len() - 1].resident / 1_048_576 }
+    if s.perf.grows() { next.grown = .Some((memory[memory.len() - 1].resident - memory[0].resident) / 1_048_576) }
+    next.age = age_text(s.now - s.tools.build.made)
+    if next == s.tools.glance { return false }
+    s.tools.glance = move next
+    true
+}
+
+/// The part that took the most of it, as the Performance tab calls it.
+priv fn late_part(stages: Stages) -> str {
+    let most = 0u64
+    for i in 0..SUBMIT { if stages.at(i) > stages.at(most) { most = i } }
+    STAGES[most].clone()
+}
+
+priv fn age_text(ms: i64) -> str {
+    let minutes = ms / 60_000
+    if minutes < 1 { "just now" } else if minutes < 60 { "${minutes} min ago" } else if minutes < 48 * 60 { "${minutes / 60} h ago" } else { "${minutes / 1440} days ago" }
+}
+
+/// How a tab looks in the row: its name with one fact.
+pub fn App.dev_face(s: App, tab: DevTab) -> seven.Tab {
+    let face = seven.Tab { label: tab.label(s.locale) }
+    if !s.developing { return face }
+    match tab {
+        .Activity => {
+            let faults = s.sync_faults()
+            let (fact, hue, loud): (str, seven.Hue, bool) = if s.network_is_off() || s.multiplayer.view.link is .Lost {
+                ("Offline", .Orange, true)
+            } else if faults > 0 { (plural(faults, "error", "errors"), .Red, true) } else if s.multiplayer.view.link is .Connecting { ("Connecting", .Orange, true) } else { ("Live", .Green, false) }
+            face.fact = fact
+            face.fact_room = 62.0
+            face.sign = .Some(hue)
+            if loud { face.loud = .Some(hue) }
+        }
+        .Performance => {
+            let seen = s.tools.glance
+            if seen.resident == 0 { return face }
+            face.fact = "${seen.slowest} ms, ${grouped(seen.resident)} MB"
+            face.fact_room = 96.0
+            if seen.late is .Some(_) || seen.grown is .Some(_) { face.loud = .Some(.Orange) }
+        }
+        // It says that the window is being recorded, also while the tab is closed.
+        .Replay => if s.rewind.stage is .Recording {
+            face.fact = "Recording"
+            face.sign = .Some(.Red)
+        }
+        .Design => if s.tuning.values.len() > 0 { face.fact = "${s.tuning.values.len()} changed" }
+        .Audio => {
+            let changed = s.audio_knobs_changed()
+            if s.voice_preview.unmuted {
+                face.fact = "Monitoring" // i18n-scan: ok
+                face.sign = .Some(.Green)
+            } else if changed > 0 {
+                face.fact = "${changed} tuned" // i18n-scan: ok
+            }
+        }
+        .Flags => if s.flags_changed() > 0 { face.fact = "${s.flags_changed()} changed" }
+        .Data => ()
+    }
+    face
+}
+
+/// What needs a look now, the most urgent first, and where a press on it goes. Nothing about a tab that shows.
+priv fn App.dev_news(s: App) -> Option<(str, seven.Hue, DevAct)> {
+    if !s.shows_tool(.Activity) {
+        let x = s.sync_explorer
+        for back in 1..x.events.len() + 1 {
+            let event = x.events[x.events.len() - back]
+            if event.seq <= x.cleared || event.seq <= s.tools.seen { break }
+            if event.failed { return .Some((failure_text(event), .Red, .Event(event.seq))) }
+        }
+        let waiting = s.sync_waiting()
+        // One that is on its way is there only for a moment.
+        if waiting > 0 && !(s.multiplayer.view.link is .Live) { return .Some((if waiting == 1 { "1 message waits to be sent" } else { "${grouped(waiting)} messages wait to be sent" }, .Orange, .Show(.Activity))) }
+    }
+    if !s.shows_tool(.Performance) {
+        let seen = s.tools.glance
+        if seen.late is .Some((at, stage)) { return .Some(("A frame took ${seen.slowest} ms, most of it in ${stage}", .Orange, .Frame(at))) }
+        if seen.grown is .Some(more) { return .Some(("Memory grew ${more} MB in the last minute", .Orange, .Show(.Performance))) }
+    }
+    .None
+}
+
+/// "GET /social/inventory failed, 503"
+priv fn failure_text(event: SyncEventRow) -> str {
+    let what = if event.source == "http" { "${short_read(event.detail)} failed" } else { event.detail.clone() }
+    if event.status > 0 { "${what}, ${event.status}" } else { what }
+}
+
+/// What the person has open, in their words.
+pub fn App.place_title(s: App) -> str {
+    if s.active_channel() is .Some(channel) { return "# ${channel.name}" }
+    if is_project_place(s.place) && s.server_projects.find_index({ x => project_place(x.id) == s.place }) is .Some(at) { return s.server_projects[at].name.clone() }
+    if s.in_chat() { "A chat" } else if is_project_place(s.place) || is_channel_place(s.place) { "" } else { s.place.clone() }
+}
+
+pub fn dev_bar(mut v: ui.View<Msg>, s: App) {
+    if s.dev_bar_room() == 0.0 { return }
+    let look = s.look.own
+    let on = look.sidebar
+    v.col("devbar", ui.Box { h: .Fill, justify: .End }) { v =>
+        v.stack("ground", ui.Box { h: .Fixed(DEV_BAR_HEIGHT), style: v.style(ui.Style { bg: if s.sidebar_hidden { .Some(on.fill) } else { .None } }) }) { v =>
+            seven.dock_bar(mut v, look, on, s.tools.docks, DEV_BAR_HEIGHT, { key => s.dev_face(tab_of(key)) }, { key => .Dev(.Toggle(tab_of(key))) }, 24.0, { v => dev_select_button(mut v, s, on, 24.0) }) { v, room => dev_rest(mut v, s, on, room, true) }
+        }
+    }
+}
+
+/// What is after the tabs. Without room for all of it, the build goes first and then the place.
+pub fn dev_rest(mut v: ui.View<Msg>, s: App, on: seven.Ground, room: f32, closes: bool) {
+    if !s.developing { return }
+    let look = s.look.own
+    let place = s.place_title()
+    let build = s.tools.build.text(s.tools.glance.age)
+    let away = if s.flags.is_local() { "Servers on this ${if std.os.target() is .MacOs { "Mac" } else { "computer" }}" } else { "" }
+    let news = s.dev_news()
+    let wide = [if x.len() > 0 { v.measure_text(x, seven.Type.Figures.font()) + 18.0 } else { 0.0 } for x in [away.clone(), place.clone(), build.clone()]]
+    // The hide button of the bar.
+    let left = room - if closes { 28.0 } else { 0.0 }
+    let least = if news is .Some((text, _, _)) { std.f32.min(v.measure_text(text, seven.Type.Figures.font()) + 42.0, 340.0) } else { 0.0 }
+    let shows_build = left - wide[0] - wide[1] - wide[2] >= least
+    let shows_place = shows_build || left - wide[0] - wide[1] >= least
+    let whole = v.scope_id()
+    v.row("news", ui.Box { h: .Fill, align: .Center, pad: sides(12.0, 12.0) }) { v => if news is .Some((text, hue, act)) {
+        let ink = look.tone(hue).text
+        seven.press(mut v, look, "tell", text, seven.Press { hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink }, .Hug, .Fixed(24.0), ui.Box { align: .Center, pad: sides(8.0, 8.0) }, .Some(.Dev(act.clone()))) { v, _ => seven.cut_words(mut v, "text", text, .Figures, ink) }
+    } }
+    v.row("facts", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { v =>
+        if away.len() > 0 { dev_fact(mut v, look, on, "servers", away, "Change the servers in Flags", look.tone(.Orange).text, .Dev(.Show(.Flags))) } // i18n-scan: ok
+        if shows_place && place.len() > 0 { dev_fact(mut v, look, on, "place", place, "Copy where this is", on.second, .Sync(.CopyPlace)) } // i18n-scan: ok
+        if shows_build && build.len() > 0 { dev_fact(mut v, look, on, "build", build, "Copy which build this is", on.second, .Dev(.CopyBuild)) } // i18n-scan: ok
+        // Always there for a press or the keyboard, and drawn once the pointer is on the bar.
+        if closes { seven.press(mut v, look, "hide", "Hide this bar", seven.Press { hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink }, .Fixed(24.0), .Fixed(24.0), ui.Box { justify: .Center, align: .Center }, .Some(.Dev(.Bar))) { v, over => // i18n-scan: ok
+            if over || v.hover_within(whole) { seven.icon(mut v, "icon", .Close, if over { on.ink } else { on.second }) }
+        } }
+    }
+}
+
+priv fn dev_fact(mut v: ui.View<Msg>, look: seven.Look, on: seven.Ground, key: str, text: str, label: str, ink: ui.Color, move msg: Msg) {
+    seven.press(mut v, look, key, label, seven.Press { hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink }, .Hug, .Fixed(24.0), ui.Box { align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, over =>
+        seven.words(mut v, "text", text, .Figures, if over { on.ink } else { ink })
+    }
+}

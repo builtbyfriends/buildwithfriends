@@ -1,0 +1,412 @@
+/// The talk of a channel, a project or a thread, as everyone in the space sees it.
+namespace desktop
+
+/// Where a message is in the talk. Those that stand together are in one group, with the name of the first one.
+pub fn App.message_place(s: App, id: str, part: str = "msg") -> ui.Id {
+    if s.main.view.rows.find_index({ x => x.id == id }) is .Some(i) { s.row_place(i, part) } else { rows(s.messages()) }
+}
+
+priv fn App.row_place(s: App, i: u64, part: str) -> ui.Id {
+    let all = s.main.view.rows
+    rows(s.messages()).child(talk_key(all[s.main.heads[i]].id)).child("${part}-${all[i].id}")
+}
+
+fn talk_key(id: str) -> str { "group-${id}" }
+
+fn App.message_editor(s: App, message_id: str) -> ui.Id { s.message_place(message_id, "edit") }
+
+pub fn App.edit_message_field(s: App, message_id: str) -> ui.Id { s.message_editor(message_id).child("card").child("field").child("text") }
+
+/// The first message that shows when the talk has scrolled on by `dy`, and how far it is from the start of the talk.
+pub fn App.first_in_view(s: App, scene: ui.Scene<Msg>, dy: f32) -> (str, f32) {
+    let messages = s.messages()
+    let .Some(seen) = scene.rect_of(messages) else { return ("", 0.0) }
+    for i in 0..s.main.view.rows.len() {
+        if scene.rect_of(s.row_place(i, "msg")) is .Some(at) && at.y + at.h > seen.y + dy { return (s.main.view.rows[i].id.clone(), at.y - seen.y + scene.scroll_of(messages)) }
+    }
+    ("", 0.0)
+}
+
+/// How far a message is from the start of the talk now.
+pub fn App.place_in_talk(s: App, scene: ui.Scene<Msg>, id: str) -> Option<f32> {
+    // Without a message in view there is no id, and that is the place of the whole list, which would scroll back and forth forever.
+    if id.len() == 0 { return .None }
+    let messages = s.messages()
+    let seen = scene.rect_of(messages)?
+    let at = scene.rect_of(s.message_place(id))?
+    .Some(at.y - seen.y + scene.scroll_of(messages))
+}
+
+pub fn shared_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    if s.in_build() { return build_page(mut v, s) }
+    let look = s.look.own
+    talk_pane(mut v, s, "chat", width, true, { v =>
+        if s.active_channel() is .Some(ch) {
+            page_title(mut v, look, channel_icon(ch.kind), s.channel_label(ch))
+        } else { title(mut v, look.page, s.main.view.title) }
+    }, { v =>
+        channel_end(mut v, s)
+    }) { v =>
+        conversation(mut v, s, width) { v => shared_content(mut v, s, s.main, s.readable(width)) }
+    }
+}
+
+/// At the end of the bar of a channel: what the connection says, and what can be done with the channel.
+fn channel_end(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let current = s.multiplayer.view
+    // The message box says it when the connection is gone.
+    if !(current.link is .Lost) && current.status.len() > 0 && current.status != "Catching up…" { seven.words(mut v, "status", current.status, .Meta, look.page.second) }
+    if s.active_channel() is .Some(ch) && s.active_space_id.len() > 0 && s.tokens().access_token.len() > 0 {
+        seven.icon_button(mut v, look, look.page, "ch-more", i18n.t(s.locale, .ChannelsActionOptions), .More, .Some(.Open(.Channel { id: ch.id.clone(), name: ch.name.clone(), kind: ch.kind, by: .Bar })))
+    }
+}
+
+fn page_title(mut v: ui.View<Msg>, look: seven.Look, icon: seven.Icon, text: str) {
+    v.row("title", ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: sides(5.0, 8.0) }) { v =>
+        seven.icon(mut v, "icon", icon, look.page.second)
+        seven.words(mut v, "text", text, .BodyStrong, look.page.ink)
+    }
+}
+
+/// Every message that was read, then what the bot does, and then what still waits to be read by it.
+pub fn shared_content(mut v: ui.View<Msg>, s: App, t: Talk, width: f32) {
+    let current = t.view
+    if current.more {
+        v.row("older", ui.Box { h: .Fixed(24.0), align: .Center, justify: .Center }) { v =>
+            if s.multiplayer.view.link is .Lost { seven.words(mut v, "text", i18n.t(s.locale, .ChatMessagesOlderOffline), .Meta, s.look.own.page.second) } else if t.reel.asked { seven.spinner(mut v, s.look.own, "spinner", s.look.own.page.third) }
+        }
+    } else if !t.is_thread() { start_of_talk(mut v, s, width) }
+    let confirmed = current.rows.find_index({ x => x.queued }) ?? current.rows.len()
+    // What comes next belongs to the same one, so the name isn’t there again.
+    let joins = confirmed > 0 && s.goes_on_writing(t, current.rows[confirmed - 1])
+    let sends = s.unsent_in(t)
+    let mine = confirmed == current.rows.len() && confirmed > 0 && s.is_mine_now(t, current.rows[confirmed - 1])
+    groups(mut v, s, t, 0, confirmed, width) { v =>
+        if joins { bot_now(mut v, s, t, width, false) }
+        if mine { for item in sends { unsent(mut v, s, t, item, width, false) } }
+    }
+    if !joins { bot_now(mut v, s, t, width, true) }
+    // Below the messages, so not before they are there.
+    if t.is_thread() && current.rows.len() > 0 { thread_progress(mut v, s, s.thread_open, width) }
+    groups(mut v, s, t, confirmed, current.rows.len(), width) { _ => () }
+    if !mine { for i in 0..sends.len() { unsent(mut v, s, t, sends[i], width, i == 0) } }
+}
+
+/// The messages from `from` to `to`, and `last` below them in the last group.
+@inline
+pub fn groups(mut v: ui.View<Msg>, s: App, t: Talk, from: u64, to: u64, width: f32, last: |mut ui.View<Msg>| -> ()) {
+    let rows = t.view.rows
+    let at = from
+    while at < to {
+        let end = at + 1
+        while end < to && t.heads[end] == at { end += 1 }
+        let day = rows[at].created_at.to_i64()
+        if day > 0 && (at == 0 || starts_day(rows[at - 1].created_at.to_i64(), day, s.inbox.zone)) { seven.divider(mut v, s.look.own.page, "day-${rows[at].id}", day_name(day, s.now, s.inbox.zone)) }
+        if rows[at].id.len() == 0 { someone(mut v, s, rows[at], at) } else {
+            v.col(talk_key(rows[at].id), ui.Box { gap: seven.MORE_GAP }) { v =>
+                if rows[at].event { return seven.divider(mut v, s.look.own.page, "event", rows[at].text) }
+                let named = false
+                for i in at..end { named = one_message(mut v, s, t, i, width, !named) || named }
+                if end == to { last(mut v) }
+            }
+        }
+        at = end
+    }
+}
+
+/// Someone in the space or in a voice room.
+priv fn someone(mut v: ui.View<Msg>, s: App, row: SharedRow, at: u64) {
+    let look = s.look.own
+    if row.name.len() == 0 { return seven.paragraph(mut v, "note ${at}", row.text, .Message, look.page.second) }
+    v.row("someone ${at}", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { v =>
+        seven.avatar(mut v, look, look.page, "face", s.face(row.name), 24.0, if row.text == "Online" { .Some(.Online) } else { .None })
+        seven.words(mut v, "name", row.name, .BodyStrong, look.page.ink)
+        if row.text != "Online" { seven.words(mut v, "text", row.text, .Body, look.page.second) }
+    }
+}
+
+/// What a talk without messages says, and what stands before the first one of a channel.
+priv fn start_of_talk(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let current = s.main.view
+    let .Some(ch) = s.active_channel() else { return }
+    if ch.kind is .Voice || current.title.len() == 0 || current.place != s.place_of(s.main) || (current.rows.len() == 0 && !current.writable && s.can_write(s.main)) { return }
+    v.col("start", ui.Box { gap: 4.0, pad: insets(0.0, 16.0, 0.0, 8.0) }) { v =>
+        seven.icon(mut v, "icon", channel_icon(ch.kind), look.page.second, 24.0)
+        gap(mut v, "gap", 4.0)
+        seven.words(mut v, "title", ch.name, .PageTitle, look.page.ink)
+        let text = if ch.kind is .Build { i18n.t(s.locale, .ChatChannelStartBuild) } else { i18n.t(s.locale, .ChatChannelStartText) }
+        seven.prose(mut v, look, look.page, "text", [seven.plain(text)], .Message, look.page.second, width)
+    }
+}
+
+pub fn channel_icon(kind: ChannelKind) -> seven.Icon { match kind { .Text => .Channel, .Voice => .Voice, .Build => .Code } }
+
+priv fn App.time_at(s: App, ms: u64) -> str { if ms == 0 { "" } else { time_of_day(ms.to_i64(), s.inbox.zone) } }
+
+/// Draws one message, `named` with who wrote it. False when it doesn’t show.
+priv fn one_message(mut v: ui.View<Msg>, s: App, t: Talk, at: u64, width: f32, named: bool) -> bool {
+    let look = s.look.own
+    let current = t.view
+    let row = current.rows[at]
+    if row.editable && s.editing_message is .Some(ed) && ed.message_id == row.id {
+        edit_message(mut v, s, ed, width)
+        return false
+    }
+    let pending = s.multiplayer.changes.find_index({ change => change.id == row.id })
+    let reactions = row.reactions.clone()
+    let edited = ""
+    if pending is .Some(i) {
+        match s.multiplayer.changes[i].action {
+            .Delete => return false
+            .Edit(text) => edited = text.clone()
+            .React { emoji, added } => desktop.replica.mutate_reactions(mut reactions, emoji, s.multiplayer.view.user_id, added)
+        }
+    }
+    // People are called what they are called now, also where they wrote under another name.
+    let writer: Option<desktop.replica.Author> = if row.answer { .None } else { s.person(row.author_id) }
+    let name = if writer is .Some(who) && who.name.len() > 0 { who.name.clone() } else { row.name.clone() }
+    let time = s.time_at(row.created_at)
+    let loc = s.locale
+    let builds = s.builds(t)
+    let next = builds && row.queued && row.delivery == "queue"
+    let note = if edited.len() > 0 { i18n.t(loc, .ChatMessageSaving) } else if next { i18n.t(loc, .BuildNextLabel) } else if row.queued { if row.delivery == "queue" { i18n.t(loc, .UiStatusQueued) } else { i18n.t(loc, .ChatMessageSteering) } } else if row.edited_at > 0 { i18n.t(loc, .ChatMessageEdited) } else { "" }
+    let shown = if builds && t.runs_at(at) { s.time_worked(t) } else if note.len() == 0 { time.clone() } else if time.len() == 0 { note.clone() } else { "${time} · ${note}" }
+    let author = if row.answer { s.model_author(row.model_id, row.provider_id, if s.is_newest(t, at) { t.seat() } else { .Portrait }) } else if row.author_id.len() == 0 && (name == "Coordinator" || name == "Threads") {
+        // The service wrote it, not a person with that name.
+        seven.Author { name: name.clone(), face: s.look.service_bot(name), bot: true }
+    } else { seven.Author { name: name.clone(), face: if writer is .Some(who) { s.person_face(who) } else { s.face(name) } } }
+    let can_change = row.editable && current.writable && pending is .None
+    let tools: Vec<seven.Tool> = []
+    let actions: Vec<Msg> = []
+    if row.editable {
+        tools.push(seven.Tool { icon: .React, label: i18n.t(loc, .ChatMessageAddReaction) })
+        actions.push(.Chat(.TogglePicker(row.id.clone())))
+    }
+    if row.text.len() > 0 {
+        tools.push(seven.Tool { icon: .Copy, label: i18n.t(loc, .CommonCopy) })
+        actions.push(.Copy(row.text.clone()))
+    }
+    let can_inbox = row.queued && current.writable
+    if can_inbox {
+        let next_delivery = if row.delivery == "queue" { "steer" } else { "queue" }
+        tools.push(seven.Tool { icon: .Send, label: if row.delivery == "queue" { i18n.t(loc, .ChatMessageSteerNow) } else { i18n.t(loc, .ChatMessageQueueInstead) } })
+        actions.push(t.does(.Shared("delivery/${next_delivery}/${row.id}")))
+        tools.push(seven.Tool { icon: .Trash, label: i18n.t(loc, .CommonCancel) })
+        actions.push(t.does(.Shared("cancel_inbox/${row.id}")))
+    } else if can_change && row.author_id.len() > 0 && row.author_id == s.multiplayer.view.user_id {
+        tools.push(seven.Tool { icon: .Edit, label: i18n.t(loc, .ChatMessageEdit) })
+        actions.push(.Chat(.StartEdit { message_id: row.id.clone(), body: row.text.clone() }))
+        tools.push(seven.Tool { icon: .Trash, label: i18n.t(loc, .ChatMessageDelete) })
+        actions.push(.Chat(.DeleteMessage(row.id.clone())))
+    }
+    seven.with_toolbar(mut v, look, "msg-${row.id}", tools, { i => actions[i].clone() }, if named { "" } else { time }) { v =>
+        let style = v.style(ui.Style { opacity: if next { 0.6 } else { 1.0 } })
+        v.col("as", ui.Box { style }) { v => written(mut v, s, "m", author, shown, named, if writer is .Some(who) { who.userID.clone() } else { "" }) { v =>
+            let raw_blocks = if edited.len() > 0 { seven.read_message(edited, t.names) } else if row.text.len() > 0 { t.read[at].blocks.clone() } else { [] }
+            let blocks = if raw_blocks.len() > 0 { s.enrich_blocks(raw_blocks) } else { [] }
+            if blocks.len() > 0 { answer_blocks(mut v, look, "body", blocks, if row.answer { std.f32.min(width, COLUMN) } else { width }, COLUMN) }
+            if row.attachments.len() > 0 { message_attachments(mut v, s, "att", row.attachments, width) }
+            steps_of_row(mut v, s, row)
+            for session in row.started { thread_link(mut v, s, session) }
+            if builds { for id in s.changes_at(t, at) { change_card(mut v, s, id, width) } }
+            // Those that wait stand together, and the first one says it for all of them.
+            if !named && note.len() > 0 && !row.queued { seven.words(mut v, "note", note, .Meta, look.page.second) }
+            if reactions.any({ r => r.userIDs.len() > 0 }) {
+                seven.reactions(mut v) { v =>
+                    for r in reactions {
+                        if r.userIDs.len() == 0 { continue }
+                        seven.reaction(mut v, look, "rx-${r.emoji}", r.emoji, r.userIDs.len(), has(r.userIDs, s.multiplayer.view.user_id), if can_change { .Some(.Chat(.ToggleReaction { message_id: row.id.clone(), emoji: r.emoji.clone() })) } else { .None })
+                    }
+                }
+            }
+        } }
+    }
+    true
+}
+
+priv fn message_attachments(mut v: ui.View<Msg>, s: App, key: str, attachments: Vec<desktop.replica.Attachment>, width: f32) {
+    let look = s.look.own
+    v.col(key, ui.Box { gap: 8.0, pad: insets(0.0, 4.0, 0.0, 2.0) }) { v =>
+        for att in attachments {
+            if att.kind == "image" {
+                let loaded = s.media.image_of(att.id)
+                let img_id: Option<ui.ImageId> = if loaded is .Some(img) { .Some(img.image) } else { .None }
+                let nw = if loaded is .Some(img) && img.width > 0 { img.width } else { att.width }
+                let nh = if loaded is .Some(img) && img.height > 0 { img.height } else { att.height }
+                seven.media_image(mut v, look, "att-${att.id}", att.name, img_id, nw, nh, std.f32.min(width, 360.0), 260.0, .Some(.Attach(.Open {
+                    id: att.id.clone()
+                    name: att.name.clone()
+                    kind: att.kind.clone()
+                    url: att.url.clone()
+                    width: nw
+                    height: nh
+                })))
+            } else {
+                seven.media_card(mut v, look, "att-${att.id}", icon_of_kind(att.kind), hue_of_kind(att.kind), att.name, attachment_detail(att, s.locale), width, .Some(.Attach(.Open {
+                    id: att.id.clone()
+                    name: att.name.clone()
+                    kind: att.kind.clone()
+                    url: att.url.clone()
+                })))
+            }
+        }
+    }
+}
+
+priv fn written(mut v: ui.View<Msg>, s: App, key: str, author: seven.Author, time: str, named: bool, user: str = "", body: |mut ui.View<Msg>| -> ()) {
+    let look = s.look.own
+    let who: Option<Msg> = if user.len() > 0 { .Some(.Person(.Show { user: user.clone(), from: seven.author_id(v.scope_id().child(key)) })) } else { .None }
+    if named { seven.message(mut v, look, look.page, key, author, time, move who) { v => body(mut v) } } else { seven.more_of_message(mut v, look, key) { v => body(mut v) } }
+}
+
+priv fn edit_message(mut v: ui.View<Msg>, s: App, ed: EditingMessage, width: f32) {
+    let look = s.look.own
+    let wide = std.f32.max(120.0, width - 20.0)
+    let high = seven.lines_height(mut v, ed.draft, .Message, wide)
+    let save: Option<Msg> = if std.text.trim(seven.lines_text(ed.draft)).len() > 0 { .Some(.Chat(.SaveEdit)) } else { .None }
+    seven.message_editor(mut v, look, "edit-${ed.message_id}", width, .Chat(.CancelEdit), save.clone()) { v =>
+        v.stack("field", ui.Box { h: .Fixed(high) }) { v =>
+            v.key(.Escape, ui.Mods {}, .Chat(.CancelEdit))
+            seven.lines_field(mut v, look, look.card, "text", i18n.t(s.locale, .ChatMessageEdit), ed.draft, .Message, wide, save.clone()) { move change => .Chat(.TypeEdit(move change)) }
+        }
+    }
+}
+
+/// The bot goes on below this message, which it wrote as well.
+priv fn App.goes_on_writing(s: App, t: Talk, row: SharedRow) -> bool {
+    // Another model has its own name there.
+    if s.model_now(t).0 != row.model_id { return false }
+    row.answer && (t.view.partial.len() > 0 || t.view.bot is .Thinking | .AskedAgain | .Stopped)
+}
+
+/// Nothing follows this message or those that stand together with it, so the face above them is the one that is alive.
+priv fn App.is_newest(s: App, t: Talk, at: u64) -> bool {
+    let rows = t.view.rows
+    let end = rows.find_index({ x => x.queued }) ?? rows.len()
+    if at >= end || t.heads[end - 1] != t.heads[at] { return false }
+    t.view.bot is .Quiet && t.view.partial.len() == 0 || s.goes_on_writing(t, rows[end - 1])
+}
+
+/// Where the bot of this talk is.
+priv fn Talk.seat(t: Talk) -> Seat { if t.is_thread() { .Thread } else { .Page } }
+
+/// The model as the one who writes: its name, and its character.
+pub fn App.model_author(s: App, id: str, provider: str, seat: Seat = .Portrait) -> seven.Author {
+    let face = s.look.bot(character_of(id), seat)
+    if id.len() == 0 { return seven.Author { name: i18n.t(s.locale, .ChatUnknownModel), face } }
+    seven.Author { name: s.model_named(id, provider).name.clone(), face }
+}
+
+/// The model that this person picked.
+pub fn App.own_model(s: App, seat: Seat = .Portrait) -> seven.Author { if s.model is .Some(m) { s.model_author(m.id, m.provider_id, seat) } else { s.model_author("", "", seat) } }
+
+/// Which model writes now or stopped, and its provider. Until it says that itself, it is the one of the talk.
+priv fn App.model_now(s: App, t: Talk) -> (str, str) {
+    if t.view.partial_model.len() > 0 { return (t.view.partial_model.clone(), t.view.partial_provider.clone()) }
+    if t.view.bot is .Stopped | .Failed { .. } && t.view.is_last_new() { return (t.view.last_model.clone(), t.view.last_provider.clone()) }
+    // Outside of a build channel nobody sees which model is next, so the last one is the best guess.
+    if !s.builds(t) && t.view.model.len() == 0 && t.view.last_model.len() > 0 { return (t.view.last_model.clone(), t.view.last_provider.clone()) }
+    if s.model_of(t) is .Some(m) { (m.id.clone(), m.provider_id.clone()) } else { ("", "") }
+}
+
+pub fn App.author_now(s: App, t: Talk) -> seven.Author {
+    let (id, provider) = s.model_now(t)
+    s.model_author(id, provider, t.seat())
+}
+
+/// What the bot writes now, or what it does while it writes nothing.
+priv fn bot_now(mut v: ui.View<Msg>, s: App, t: Talk, width: f32, named: bool) {
+    let look = s.look.own
+    let current = t.view
+    if current.partial.len() == 0 { return bot_state(mut v, s, t, width, named) }
+    written(mut v, s, "partial", s.author_now(t), if s.builds(t) { s.time_worked(t) } else { i18n.t(s.locale, .ChatBotWriting) }, named) { v => answer_blocks(mut v, look, "body", t.partial.blocks, std.f32.min(width, COLUMN)) }
+}
+
+/// The bot in the talk, from when it reads a message until it writes, and when no answer comes.
+priv fn bot_state(mut v: ui.View<Msg>, s: App, t: Talk, width: f32, named: bool) {
+    let look = s.look.own
+    let on = look.page
+    let state = t.view.bot
+    if state is .Quiet { return }
+    let asked = t.question.clone()
+    let loc = s.locale
+    written(mut v, s, "bot state", s.author_now(t), if s.builds(t) && state is .Thinking && asked is .None { s.time_worked(t) } else { "" }, named) { v =>
+        if asked is .Some(q) {
+            if t.view.writable { return question(mut v, s, q, t.question_draft, width) { move act => t.does(.AnswerBot(move act)) } }
+            if q.step < q.fields.len() { return seven.prose(mut v, look, on, "question", [seven.plain(q.fields[q.step].prompt.clone())], .Message, on.ink, width) }
+        }
+        match state {
+            .Quiet => ()
+            .Stopped => seven.prose(mut v, look, on, "stopped", [seven.plain(i18n.t(loc, .AnswersStopped))], .Message, on.second, width)
+            .Thinking => seven.steps(mut v, look, on, [], if t.view.doing is .Some(step) { step.words_now(loc) } else { i18n.t(loc, .AnswersThinking) })
+            .AskedAgain => seven.steps(mut v, look, on, [], i18n.t(loc, .AnswersTryingAgain))
+            .Failed { trouble, why } => {
+                let (model, provider) = s.model_now(t)
+                let no = s.no_answer(trouble, why, model, provider)
+                // The event is here before the message that says which source failed.
+                let again = no is .Some(_) && t.view.is_last_new() && s.source_state(provider).can_answer() && t.asked_by(s.multiplayer.view.user_id) is .Some(_)
+                let words = if again { i18n.fmt(loc, .ChatBotWorksAgain, [("source", s.provider_name(provider))]) } else if no is .Some(no) { no.words(s) } else if why.len() > 0 { i18n.fmt(loc, .ChatBotFailedWhy, [("why", why.clone())]) } else { i18n.t(loc, .ChatBotFailed) }
+                seven.prose(mut v, look, on, "trouble", [seven.plain(words)], .Message, on.ink, width)
+                if again { seven.actions(mut v) { v => seven.button(mut v, look, on, "again", i18n.t(loc, .ChatActionTryAgain), seven.Button { kind: .Solid, size: .Large }, .Some(t.does(.AskAgain))) } } else if no is .Some(no) {
+                    seven.actions(mut v) { v =>
+                        no.help(mut v, s)
+                        if s.builds(t) && !(no is .Unconnected) { seven.button(mut v, look, on, "switch", i18n.t(loc, .ChatActionChooseModel), seven.Button { size: .Large }, .Some(.Model(.Toggle))) }
+                    }
+                } else if s.builds(t) { seven.actions(mut v) { v => seven.button(mut v, look, on, "switch", i18n.t(loc, .ChatBotSwitchModel), seven.Button {}, .Some(.Model(.Toggle))) } }
+            }
+        }
+    }
+}
+
+/// What this person wrote last, when nothing was written after it.
+pub fn Talk.asked_by(t: Talk, user: str) -> Option<str> {
+    for i in 0..t.view.rows.len() {
+        let row = t.view.rows[t.view.rows.len() - 1 - i]
+        if row.answer || row.event { continue }
+        return if user.len() > 0 && row.author_id == user && row.attachments.len() == 0 && row.text.len() > 0 { .Some(row.text.clone()) } else { .None }
+    }
+    .None
+}
+
+/// What the person sent here and the service didn’t confirm yet.
+priv fn App.unsent_in(s: App, t: Talk) -> Vec<Submission> {
+    if t.view.title.len() == 0 { return [] }
+    let place = s.place_of(t)
+    [item.clone() for item in s.multiplayer.outbox if item.place == place && item.session == t.view.session]
+}
+
+/// The person wrote it just now, so what they send next stands below it.
+priv fn App.is_mine_now(s: App, t: Talk, row: SharedRow) -> bool {
+    row.author_id.len() > 0 && row.author_id == s.multiplayer.view.user_id && !row.answer && s.now.to_u64() < row.created_at + 300_000 && t.view.partial.len() == 0 && t.view.bot is .Quiet
+}
+
+priv fn unsent(mut v: ui.View<Msg>, s: App, t: Talk, item: Submission, width: f32, named: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let status = if item.failed { "" } else if item.waiting { "Waits for the network" } else if item.files.len() > 0 { i18n.t(loc, .ChatMessageUploading) } else { i18n.t(loc, .ChatMessageSending) }
+    written(mut v, s, item.id, seven.Author { name: s.me(), face: s.face(s.me()) }, status, named, s.multiplayer.view.user_id) { v =>
+        if item.text.len() > 0 {
+            // Read like the message it becomes, so that nothing jumps when it arrives.
+            let on = if item.failed { look.page } else { seven.Ground { ink: look.page.second, ..look.page } }
+            message_blocks(mut v, look, on, "body", seven.read_message(item.text, t.names), width)
+        }
+        if item.files.len() > 0 {
+            v.col("files", ui.Box { gap: 6.0, pad: insets(0.0, 4.0, 0.0, 2.0) }) { v =>
+                for i in 0..item.files.len() {
+                    let f = item.files[i]
+                    seven.media_card(mut v, look, "up-${i}", icon_of_kind(f.kind), hue_of_kind(f.kind), f.name, "${kind_label(f.kind, loc)} · ${format_bytes(f.size)}", width, .None)
+                }
+            }
+        }
+        if item.failed {
+            v.row("retry", ui.Box { gap: 8.0, align: .Center }) { v =>
+                seven.icon(mut v, "icon", .Error, look.tone(.Red).text)
+                seven.words(mut v, "text", i18n.t(loc, .ChatMessageSendFailed), .Meta, look.tone(.Red).text)
+                seven.button(mut v, look, look.page, "again", i18n.t(loc, .ChatActionTryAgain), seven.Button { size: .Small }, if t.view.writable { .Some(t.does(.Shared("retry/${item.id}"))) } else { .None })
+                seven.button(mut v, look, look.page, "dismiss", i18n.t(loc, .CommonRemove), seven.Button { kind: .Ghost, size: .Small }, .Some(t.does(.Shared("dismiss/${item.id}"))))
+            }
+        }
+    }
+}

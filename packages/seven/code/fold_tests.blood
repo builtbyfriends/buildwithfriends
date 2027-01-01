@@ -1,0 +1,363 @@
+namespace seven
+
+/// The code as it looks while it is folded.
+priv fn folded(language: str, source: str) -> str {
+    let code = Code.new(language, source.clone())
+    let lines = [text_at(code.rows, i) for i in 0..code.rows.len()]
+    let out: Vec<str> = []
+    let i = 0u64
+    for fold in code.folds {
+        assert fold.from >= i && fold.to >= fold.from && fold.to <= lines.len()
+        while i < fold.from { out.push(lines[i].clone()); i += 1 }
+        if fold.cut is .Some(at) {
+            let line = lines[fold.from - 1][..at].clone()
+            out[out.len() - 1] = std.text.trim_end("${line} … ${fold.end}")
+        }
+        i = fold.to
+    }
+    while i < lines.len() { out.push(lines[i].clone()); i += 1 }
+    std.text.join(out, "\n")
+}
+
+test "Blood keeps its types whole, and the signatures of functions" {
+    let source = """
+/// Who can answer.
+namespace app
+
+const LIMIT: u64 = 12
+
+/// A friend.
+pub struct Friend {
+    /// Shown everywhere.
+    name: str
+    answered: bool = false
+}
+
+/// Everyone who still has to answer.
+pub fn waiting(friends: [Friend], limit: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    for x in friends { if !x.answered { names.push(x.name) } }
+    names
+}
+
+fn load(id: str) -> Friend needs { std.sys.Fs } fails { NotFound } {
+    let text = std.sys.Fs.read_text(id)?
+
+    parse(text)?
+}
+
+test "it waits" {
+    fn_like(1)
+}
+
+fn twice(n: u64) -> u64 { n * 2 }
+"""
+    let want = """
+const LIMIT: u64 = 12
+
+pub struct Friend {
+    /// Shown everywhere.
+    name: str
+    answered: bool = false
+}
+
+pub fn waiting(friends: [Friend], limit: u64) -> Vec<str> { … }
+
+fn load(id: str) -> Friend needs { std.sys.Fs } fails { NotFound } { … }
+
+fn twice(n: u64) -> u64 { … }
+"""
+    assert folded("blood", source.trim()) == want.trim()
+}
+
+test "TypeScript has functions in many forms" {
+    let source = """
+import { z } from "zod"
+import type { Env } from "./env"
+
+export interface Reminder {
+  id: string
+  at: Date
+}
+
+type Result = { ok: true; id: string } | { ok: false }
+
+export const schema = z.object({
+  id: z.string(),
+})
+
+const cache = new Map()
+
+export async function send(
+  reminder: Reminder,
+  env: Env,
+): Promise<{ sent: boolean }> {
+  if (!reminder.at) {
+    return { sent: false }
+  }
+  return { sent: true }
+}
+
+export const next = (all: Reminder[]): Reminder | undefined => {
+  return all.find((x) => x.at > new Date())
+}
+
+const byId = (id: string) => (x: Reminder) => x.id === id
+
+app.get("/", async (c) => {
+  return c.text("ok")
+})
+"""
+    let want = """
+export interface Reminder {
+  id: string
+  at: Date
+}
+
+type Result = { ok: true; id: string } | { ok: false }
+export const schema = …
+
+export async function send(
+  reminder: Reminder,
+  env: Env,
+): Promise<{ sent: boolean }> { … }
+
+export const next = (all: Reminder[]): Reminder | undefined => { … }
+
+const byId = (id: string) => …
+"""
+    assert folded("ts", source.trim()) == want.trim()
+}
+
+test "a class keeps its fields and what its methods take" {
+    let source = """
+export class Store<T extends { id: string }> extends Base {
+  private items = new Map<string, T>()
+  static defaults = {
+    size: 10,
+  }
+
+  constructor(private readonly db: Db) {
+    super()
+  }
+
+  /** Finds one. */
+  async get(id: string): Promise<T | undefined> {
+    return this.items.get(id) ?? (await this.db.load(id))
+  }
+
+  onChange = (next: T) => {
+    this.items.set(next.id, next)
+  }
+}
+"""
+    let want = """
+export class Store<T extends { id: string }> extends Base {
+  private items = new Map<string, T>()
+  static defaults = …
+  constructor(private readonly db: Db) { … }
+  async get(id: string): Promise<T | undefined> { … }
+  onChange = (next: T) => { … }
+}
+"""
+    assert folded("ts", source.trim()) == want.trim()
+}
+
+test "Rust has methods in blocks and bounds below" {
+    let source = """
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub struct Point { x: f64, y: f64 }
+
+pub(crate) enum Shape {
+    Dot(Point),
+    Line { from: Point, to: Point },
+}
+
+impl fmt::Display for Point {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "({}, {})", self.x, self.y)
+    }
+}
+
+pub trait Area {
+    fn area(&self) -> f64;
+    fn double(&self) -> f64 { self.area() * 2.0 }
+}
+
+pub const fn zero() -> Point { Point { x: 0.0, y: 0.0 } }
+
+fn largest<T>(all: &[T]) -> Option<&T>
+where
+    T: PartialOrd,
+{
+    all.iter().max_by(|a, b| a.partial_cmp(b).unwrap())
+}
+"""
+    let want = """
+pub struct Point { x: f64, y: f64 }
+
+pub(crate) enum Shape {
+    Dot(Point),
+    Line { from: Point, to: Point },
+}
+
+impl fmt::Display for Point {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { … }
+}
+
+pub trait Area {
+    fn area(&self) -> f64;
+    fn double(&self) -> f64 { … }
+}
+
+pub const fn zero() -> Point { … }
+
+fn largest<T>(all: &[T]) -> Option<&T>
+where
+    T: PartialOrd,
+{ … }
+"""
+    assert folded("rust", source.trim()) == want.trim()
+}
+
+test "Python goes by its indentation" {
+    let source = """
+from dataclasses import dataclass
+
+@dataclass
+class Habit:
+    'Something to do every day.'
+    name: str
+    streak: int = 0
+
+    def done(self, day: date) -> bool:
+        '''Whether it was done.
+
+    Also on holidays.
+        '''
+        if day in self.days:
+            return True
+
+        return False
+
+    @property
+    def label(self) -> str: return self.name
+
+async def remind(
+    habit: Habit,
+    times: dict[str, int] = {},
+) -> None:
+    await send(habit)
+
+if __name__ == "__main__":
+    main()
+"""
+    let want = """
+class Habit:
+    name: str
+    streak: int = 0
+    def done(self, day: date) -> bool: …
+    def label(self) -> str: …
+
+async def remind(
+    habit: Habit,
+    times: dict[str, int] = {},
+) -> None: …
+"""
+    assert folded("python", source.trim()) == want.trim()
+}
+
+test "Swift, Kotlin and C have methods in types, and functions without a word for them" {
+    let swift = """
+struct Counter: View {
+    @State private var count = 0
+    var body: some View {
+        Button("Add") { count += 1 }
+    }
+    func reset() {
+        count = 0
+    }
+}
+"""
+    let want_swift = """
+struct Counter: View {
+    @State private var count = 0
+    var body: some View { … }
+    func reset() { … }
+}
+"""
+    assert folded("swift", swift.trim()) == want_swift.trim()
+    let kotlin = """
+data class User(val id: String, val name: String)
+
+class Repo(private val db: Db) {
+    suspend fun find(id: String): User? = db.query(id)
+        .firstOrNull()
+    fun clear() {
+        db.clear()
+    }
+}
+"""
+    let want_kotlin = """
+data class User(val id: String, val name: String)
+
+class Repo(private val db: Db) {
+    suspend fun find(id: String): User? = …
+    fun clear() { … }
+}
+"""
+    assert folded("kotlin", kotlin.trim()) == want_kotlin.trim()
+    let cpp = """
+#include <vector>
+
+class Stack {
+ public:
+  void push(T value) { items.push_back(value); }
+  bool empty() const;
+ private:
+  std::vector<T> items;
+};
+
+int main(int argc, char** argv)
+{
+  for (int i = 0; i < argc; i++) {
+    puts(argv[i]);
+  }
+  return 0;
+}
+"""
+    let want_cpp = """
+class Stack {
+ public:
+  void push(T value) { … }
+  bool empty() const;
+ private:
+  std::vector<T> items;
+};
+
+int main(int argc, char** argv)
+{ … }
+"""
+    assert folded("cpp", cpp.trim()) == want_cpp.trim()
+}
+
+test "code without a type or a signature stays as it is" {
+    for x in [("ts", "import a from \"a\"\nconst b = a()\nif (b) {\n  run(b)\n}\nrun(c)"), ("sh", "function a() {\n  ls\n  ls\n}"), ("json", "{\n  \"function\": 1\n}"), ("blood", "let a = 1\nfor x in y {\n    f(x)\n    g(x)\n}"), ("ts", "const id = (x: string) => x"), ("rust", "// One.\n// Two.\nstruct A { b: u8 }")] {
+        assert folded(x.0, x.1) == x.1
+    }
+}
+
+test "signs in strings and comments aren't structure" {
+    let source = "function a(x = \"{(\") { // }\n  // }\n  const y = '}'\n  return y\n}\nfunction b() {\n  return 1\n}"
+    assert folded("ts", source) == "function a(x = \"{(\") { … }\nfunction b() { … }"
+}
+
+test "code can end anywhere while it arrives" {
+    let source = "import x from \"y\"\n\nexport class A<T> {\n  é = { a: [1, \"}\"] }\n  async b(c: { d: T }): Promise<T> {\n    return c\n  }\n}\n\nconst f = (a) => {\n  return a\n}\ntype B =\n  | 1\n  | 2\ndef x(a):\n  return a\n"
+    for language in ["ts", "rust", "python", "cpp", "blood", "kotlin", "swift"] {
+        for i in 0..source.len() + 1 { if source.floor_char_boundary(i) == i { let _ = folded(language, source[..i]) } }
+    }
+    assert folded("ts", "function a(x: number) {\n  const y = x\n  return") == "function a(x: number) { … }"
+}

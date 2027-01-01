@@ -1,0 +1,307 @@
+/// The accounts at bwf.chat: a task next to the window asks for a code by email, and trades the code for who the person is.
+/// The other side is `services/auth/src/email-provider.ts`.
+namespace desktop
+
+pub const BWF: str = "https://auth.bwf.chat"
+
+priv const APP_ID: str = "bwf-desktop"
+/// Where a browser would go after a sign-in. Nothing listens there: the app reads the address and never opens it.
+priv const GOAL: str = "http://127.0.0.1/callback"
+
+/// What the pages before the app ask for. `turn` comes back with the answer.
+@derive(Eq)
+pub enum Knock {
+    /// A code by email. The one before doesn't work any more.
+    Send { turn: u64, email: str }
+    /// `name` is for an account that is new, and changes nothing for others.
+    Try { turn: u64, code: str, name: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { WrongCode, OldCode, TooMany, BadEmail, NotSent, NotOn, Offline, Other }
+
+@derive(Eq)
+pub enum Welcome {
+    Sent
+    Session { name: str, email: str, ticket: Ticket }
+    No { why: Refusal }
+}
+
+@derive(Copy)
+pub struct Closed { why: Refusal }
+
+/// What belongs to one code: the app proves with it that it asked for the code.
+priv struct Visitor { cookies: Vec<(str, str)> = [], secret: str = "", state: str = "" }
+
+pub struct Answer { status: u64, headers: Vec<(str, str)>, body: str }
+
+/// Does what the pages ask for, in order.
+pub fn doorman(url: str, knocks: std.sync.Channel<Knock>, out: std.sync.Channel<Heard>) needs { std.sys.Process, std.sys.Random } {
+    let visitor = Visitor {}
+    loop {
+        let knock = knocks.recv() ?? return
+        match move knock {
+            .Send { turn, email } => {
+                let news: Welcome = try {
+                    visitor = arrive(url)?
+                    let _ = request_to(url, mut visitor, "/email/code", "{\"email\":${std.json.encode(email)}}")?
+                    .Sent
+                } catch { Closed { why } => .No { why } }
+                let _ = out.send(.Door { turn, news })
+            }
+            .Try { turn, code, name } => {
+                let news: Welcome = try { enter(url, mut visitor, code, name)? } catch { Closed { why } => .No { why } }
+                let _ = out.send(.Door { turn, news })
+            }
+        }
+    }
+}
+
+/// Starts a sign-in. The secret goes out only at the end, and here only its sum.
+priv fn arrive(url: str) -> Visitor needs { std.sys.Process, std.sys.Random } fails { Closed } {
+    let secret = random_word()?
+    let state = random_word()?
+    let sum = std.crypto.sha256(std.bytes.of_str(secret))
+    let visitor = Visitor { secret, state: state.clone() }
+    let query = "provider=email&client_id=${APP_ID}&response_type=code&redirect_uri=${escaped(GOAL)}&state=${state}&code_challenge=${std.enc.base64_str(sum, .UrlNoPad)}&code_challenge_method=S256"
+    let answer = request_to(url, mut visitor, "/authorize?${query}", "")?
+    // The server of a while ago knows Google only.
+    if answer.status != 302 { fail Closed { why: .NotOn } }
+    visitor
+}
+
+priv fn random_word() -> str needs { std.sys.Random } fails { Closed } { std.enc.base64_str(std.sys.Random.bytes(32) ?? fail Closed { why: .Other }, .UrlNoPad) }
+
+priv fn enter(url: str, mut visitor: Visitor, code: str, name: str) -> Welcome needs { std.sys.Process } fails { Closed } {
+    let named = if name.len() > 0 { ",\"name\":${std.json.encode(name)}" } else { "" }
+    let answer = request_to(url, mut visitor, "/email/verify", "{\"code\":${std.json.encode(code)}${named}}")?
+    let goal = header(answer, "location")
+    if query_value(goal, "state") != visitor.state { fail Closed { why: .Other } }
+    let pass = query_value(goal, "code")
+    if pass.len() == 0 { fail Closed { why: .Other } }
+    let form = "grant_type=authorization_code&client_id=${APP_ID}&redirect_uri=${escaped(GOAL)}&code=${escaped(pass)}&code_verifier=${visitor.secret}"
+    let ticket = request_to(url, mut visitor, "/token", form)?
+    let keys = ticket_in(ticket.body) ?? fail Closed { why: .Other }
+    let person = person_in(keys.access) ?? fail Closed { why: .Other }
+    .Session { name: person.0, email: person.1, ticket: keys }
+}
+
+/// The access and refresh tokens in a `/token` response from `services/auth`.
+pub fn tokens_in(body: str) -> Option<Tokens> {
+    let data = parsed(body)?
+    let access_token = text_at(data, ["access_token"])
+    if access_token.len() == 0 { return .None }
+    let refresh_token = text_at(data, ["refresh_token"])
+    .Some(Tokens { access_token, refresh_token })
+}
+
+/// Form body for exchanging a refresh token at `services/auth`'s `/token` endpoint.
+pub fn refresh_form(refresh_token: str) -> str {
+    "grant_type=refresh_token&client_id=${APP_ID}&refresh_token=${escaped(refresh_token)}"
+}
+
+/// Trades a refresh token for a fresh token pair at `services/auth` (`/token`).
+pub fn refresh_tokens(auth_url: str, refresh_token: str) -> Tokens needs { std.sys.Process } fails { Closed } {
+    if refresh_token.len() == 0 { fail Closed { why: .Other } }
+    let visitor = Visitor {}
+    let ticket = request_to(auth_url, mut visitor, "/token", refresh_form(refresh_token))?
+    let fresh = tokens_in(ticket.body) ?? fail Closed { why: .Other }
+    let next_refresh = if fresh.refresh_token.len() > 0 { fresh.refresh_token } else { refresh_token.clone() }
+    Tokens { access_token: fresh.access_token, refresh_token: next_refresh }
+}
+
+/// The name and the email in the middle part of a token. It came straight from the server, so its signature isn't checked.
+pub fn person_in(token: str) -> Option<(str, str)> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? return .None
+    let claims = parsed(std.text.from_utf8_lossy(bytes.view_of()))?
+    let (name, email) = (text_at(claims, ["properties", "name"]), text_at(claims, ["properties", "email"]))
+    if name.len() == 0 || email.len() == 0 { .None } else { .Some((name, email)) }
+}
+
+/// The value in an address, for values that need no decoding.
+pub fn query_value(url: str, name: str) -> str {
+    let parts = url.split("?")
+    if parts.len() != 2 { return "" }
+    for pair in parts[1].split("&") { if pair.starts_with("${name}=") { return pair[name.len() + 1..].clone() } }
+    ""
+}
+
+/// A question to the server. It is a GET without a body, and otherwise the body is JSON or a form.
+priv fn request_to(url: str, mut visitor: Visitor, path: str, body: str) -> Answer needs { std.sys.Process } fails { Closed } {
+    let lines: Vec<str> = ["url = ${quoted("${url}${path}")}"]
+    if visitor.cookies.len() > 0 {
+        let pairs: Vec<str> = []
+        for (name, value) in visitor.cookies { pairs.push("${name}=${value}") }
+        lines.push("header = ${quoted("Cookie: ${std.text.join(pairs, "; ")}")}")
+    }
+    if body.starts_with("{") { lines.push("header = \"Content-Type: application/json\"") }
+    if body.len() > 0 { lines.push("data-raw = ${quoted(body)}") }
+    let answer = answer_in(curl(std.text.join(lines, "\n"))?) ?? fail Closed { why: .Offline }
+    for (name, value) in answer.headers { if name == "set-cookie" { keep_cookie(mut visitor.cookies, value) } }
+    if answer.status >= 400 { fail Closed { why: refusal_in(answer) } }
+    answer
+}
+
+pub fn refusal_in(answer: Answer) -> Refusal {
+    match text_at(parsed(answer.body) ?? .Null, ["error"]) {
+        "wrong_code" => .WrongCode
+        "expired_code" => .OldCode
+        "too_many_codes" => .TooMany
+        "invalid_email" => .BadEmail
+        "email_failed" => .NotSent
+        _ => if answer.status == 404 { .NotOn } else { .Other }
+    }
+}
+
+pub fn keep_cookie(mut cookies: Vec<(str, str)>, line: str) {
+    let pair = line.split(";")[0].clone()
+    let name = pair.split("=")[0].clone()
+    if name.len() == pair.len() { return }
+    let value = pair[name.len() + 1..].clone()
+    cookies.retain({ x => x.0 != name })
+    if value.len() > 0 { cookies.push((name, value)) }
+}
+
+/// A text for the settings of `curl`.
+pub fn quoted(text: str) -> str {
+    let escaped = std.text.replace(std.text.replace(text, "\\", "\\\\"), "\"", "\\\"")
+    "\"${std.text.replace(std.text.replace(escaped, "\r", "\\r"), "\n", "\\n")}\""
+}
+
+/// The system's own `curl`, because the TLS of Blood isn't ready for this yet. What the person typed goes in through
+/// its input, so that no other program can read it in the list of what runs.
+pub fn run_curl(settings: str) -> Option<Answer> needs { std.sys.Process } {
+    answer_in(curl(settings) ?? return .None)
+}
+
+priv fn curl(settings: str) -> str needs { std.sys.Process } fails { Closed } {
+    let command = std.sys.command("curl")
+    for word in ["-q", "--silent", "--include", "--globoff", "--suppress-connect-headers", "--proto", "=https,http", "--connect-timeout", "10", "--max-time", "300", "--config", "-"] { std.sys.arg(mut command, word) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? fail Closed { why: .Offline }
+    child.write_all(std.bytes.of_str(settings)) ?? {
+        (move child).abort()
+        fail Closed { why: .Offline }
+    }
+    let done = (move child).close() ?? fail Closed { why: .Offline }
+    if done.status != (.Code { code: 0u8 }) { fail Closed { why: .Offline } }
+    done.stdout
+}
+
+/// The head and the body of what `curl` writes. None without an answer.
+pub fn answer_in(text: str) -> Option<Answer> {
+    let parts = std.text.split_once(text, "\r\n\r\n") ?? return .None
+    let lines = parts.before.split("\r\n")
+    let first = lines[0].split(" ")
+    if !first[0].starts_with("HTTP/") || first.len() < 2 { return .None }
+    let status = std.text.parse_u64(first[1]) ?? return .None
+    let headers: Vec<(str, str)> = []
+    for line in lines[1..] {
+        let at = std.text.split_once(line, ":") ?? continue
+        headers.push((std.text.lower(at.before), std.text.trim(at.after)))
+    }
+    .Some(Answer { status, headers, body: parts.after.clone() })
+}
+
+pub fn header(answer: Answer, name: str) -> str {
+    for (key, value) in answer.headers { if key == name { return value.clone() } }
+    ""
+}
+
+pub struct HttpCall {
+    url: str
+    token: str = ""
+    tag: str = ""
+    body: str = ""
+    method: str = ""
+}
+
+/// Authorization is only sent over HTTPS. Loopback is reserved for the local issuer.
+pub fn authorized(call: HttpCall) -> Answer needs { std.sys.Process } {
+    let offline = Answer { status: 0, headers: [], body: "" }
+    if !call.url.starts_with("https://") && !call.url.starts_with("http://localhost:") && !call.url.starts_with("http://127.0.0.1:") { return offline }
+    let lines: Vec<str> = ["url = ${quoted(call.url)}", "globoff", "header = \"x-bwf-sync: 1\"", "header = \"Expect:\""]
+    if call.method == "PUT" || call.method == "DELETE" || call.method == "PATCH" { lines.push("request = ${call.method}") }
+    if call.token.len() > 0 { lines.push("header = ${quoted("Authorization: Bearer ${call.token}")}") }
+    if call.tag.len() > 0 { lines.push("header = ${quoted("If-None-Match: ${call.tag}")}") }
+    if call.body.starts_with("{") { lines.push("header = \"Content-Type: application/json\"") }
+    if call.body.len() > 0 { lines.push("data-raw = ${quoted(call.body)}") }
+    answer_in(curl(std.text.join(lines, "\n")) ?? return offline) ?? offline
+}
+
+pub struct UploadCall {
+    url: str
+    token: str = ""
+    file_path: str
+    filename: str
+    mime_type: str
+    width: u64 = 0
+    height: u64 = 0
+    channel_id: str = ""
+}
+
+/// Uploads a local binary file to the gateway over HTTPS/localhost using curl `--data-binary @path`.
+pub fn authorized_upload(call: UploadCall) -> Answer needs { std.sys.Process } {
+    let offline = Answer { status: 0, headers: [], body: "" }
+    if !call.url.starts_with("https://") && !call.url.starts_with("http://localhost:") && !call.url.starts_with("http://127.0.0.1:") { return offline }
+    let lines: Vec<str> = [
+        "url = ${quoted(call.url)}"
+        "globoff"
+        "request = POST"
+        "header = \"Expect:\""
+        "header = ${quoted("Content-Type: ${call.mime_type}")}"
+        "header = ${quoted("X-Filename: ${escaped(call.filename)}")}"
+    ]
+    if call.token.len() > 0 { lines.push("header = ${quoted("Authorization: Bearer ${call.token}")}") }
+    if call.width > 0 { lines.push("header = ${quoted("X-Width: ${call.width}")}") }
+    if call.height > 0 { lines.push("header = ${quoted("X-Height: ${call.height}")}") }
+    if call.channel_id.len() > 0 { lines.push("header = ${quoted("X-Channel-ID: ${call.channel_id}")}") }
+    lines.push("data-binary = ${quoted("@${call.file_path}")}")
+    answer_in(curl(std.text.join(lines, "\n")) ?? return offline) ?? offline
+}
+
+/// Downloads a binary response from the gateway straight to `out_path`, returning the HTTP status code (or 0 on failure).
+pub fn authorized_download(url: str, token: str, out_path: str) -> u64 needs { std.sys.Process } {
+    if !url.starts_with("https://") && !url.starts_with("http://localhost:") && !url.starts_with("http://127.0.0.1:") { return 0 }
+    let lines: Vec<str> = [
+        "url = ${quoted(url)}"
+        "globoff"
+        "output = ${quoted(out_path)}"
+    ]
+    if token.len() > 0 { lines.push("header = ${quoted("Authorization: Bearer ${token}")}") }
+    let command = std.sys.command("curl")
+    for word in ["-q", "--silent", "--globoff", "--proto", "=https,http", "--connect-timeout", "10", "--max-time", "300", "--write-out", "%{http_code}", "--config", "-"] {
+        std.sys.arg(mut command, word)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return 0
+    child.write_all(std.bytes.of_str(std.text.join(lines, "\n"))) ?? {
+        (move child).abort()
+        return 0
+    }
+    let done = (move child).close() ?? return 0
+    if done.status != (.Code { code: 0u8 }) { return 0 }
+    std.text.parse_u64(std.text.trim(done.stdout)) ?? 0
+}
+
+pub struct DownloadCall {
+    url: str
+    token: str = ""
+    out_path: str
+    head_path: str
+}
+
+/// The same without waiting for its end. The head of the answer goes to a file of its own.
+pub fn begin_download(call: DownloadCall) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if !call.url.starts_with("https://") && !call.url.starts_with("http://localhost:") && !call.url.starts_with("http://127.0.0.1:") { return .None }
+    let lines: Vec<str> = ["url = ${quoted(call.url)}", "output = ${quoted(call.out_path)}", "dump-header = ${quoted(call.head_path)}", "header = ${quoted("Authorization: Bearer ${call.token}")}"]
+    let command = std.sys.command("curl")
+    for word in ["-q", "--silent", "--globoff", "--suppress-connect-headers", "--proto", "=https,http", "--connect-timeout", "10", "--max-time", "60", "--config", "-"] { std.sys.arg(mut command, word) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .None
+    child.write_all(std.bytes.of_str(std.text.join(lines, "\n"))) ?? {
+        (move child).abort()
+        return .None
+    }
+    child.close_stdin()
+    .Some(move child)
+}

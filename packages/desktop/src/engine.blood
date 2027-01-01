@@ -1,0 +1,235 @@
+/// Remote `TenantOpenCodeDO` SSE connection through `services/api` (`/t/:tenantID/api/event`).
+/// No local `opencode` binary is downloaded or spawned.
+namespace desktop
+
+/// Connection state to the active space's remote `TenantOpenCodeDO`.
+@derive(Copy, Eq)
+pub enum Engine {
+    /// Not signed in or no active space selected yet.
+    Disconnected
+    /// Opening the remote SSE event stream via Edge Gateway.
+    Connecting
+    /// Connected to the active space's remote `TenantOpenCodeDO`.
+    Connected
+    Failed { why: Snag }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Snag { SignedOut, NoSpace, Offline, Unavailable }
+
+/// How long to wait per stdout poll tick (nanoseconds) so space/token changes preempt immediately.
+priv const SSE_POLL_NS: u64 = 250_000_000
+/// Reconnect delay after an unexpected disconnect (milliseconds).
+priv const RECONNECT_MS: i64 = 1000
+
+/// Maintains the live SSE connection to the active space's remote `TenantOpenCodeDO`.
+/// Switches tenants and credentials when `targets` receives an update.
+pub fn keep_connected(targets: std.sync.Channel<RemoteTarget>, asks: std.sync.Channel<Ask>, out: std.sync.Channel<Heard>) needs { std.sys.Process, std.tasks.Tasks } {
+    let current: Option<RemoteTarget> = .None
+    while !std.tasks.scope_cancelled() {
+        let .Some(target) = current.clone() else {
+            let next = targets.recv() ?? return
+            while targets.try_recv() is .Ok(newer) { next = newer }
+            current = .Some(next.clone())
+            let _ = asks.send(.Use { target: next })
+            continue
+        }
+        if target.tokens.access_token.len() == 0 {
+            let _ = out.send(.Shut)
+            let _ = out.send(.Engine(.Disconnected))
+            current = .None
+            continue
+        }
+        if target.tenant_id.len() == 0 {
+            let _ = out.send(.Shut)
+            let _ = out.send(.Engine(.Failed { why: .NoSpace }))
+            current = .None
+            continue
+        }
+
+        let _ = out.send(.Engine(.Connecting))
+        let _ = asks.send(.Use { target: target.clone() })
+
+        match stream_remote(target, targets, out) {
+            .Switched(next) => {
+                let _ = out.send(.Shut)
+                current = .Some(next.clone())
+                let _ = asks.send(.Use { target: next })
+            }
+            .Unauthorized => {
+                let _ = out.send(.Unauthorized(target.tokens.access_token.clone()))
+                let _ = out.send(.Shut)
+                let _ = out.send(.Engine(.Failed { why: .SignedOut }))
+                current = .None
+            }
+            .Unavailable => {
+                let _ = out.send(.Shut)
+                let _ = out.send(.Engine(.Failed { why: .Unavailable }))
+                if wait_or_switch(targets, mut current, asks) { continue }
+            }
+            .Ended => {
+                let _ = out.send(.Shut)
+                let _ = out.send(.Engine(.Connecting))
+                current = .Some(target)
+                if wait_or_switch(targets, mut current, asks) { continue }
+            }
+        }
+    }
+}
+
+priv enum StreamOutcome {
+    Switched(RemoteTarget)
+    Unauthorized
+    Unavailable
+    Ended
+}
+
+priv fn wait_or_switch(targets: std.sync.Channel<RemoteTarget>, mut current: Option<RemoteTarget>, asks: std.sync.Channel<Ask>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..4 {
+        if std.tasks.scope_cancelled() { return false }
+        if targets.try_recv() is .Ok(next) {
+            while targets.try_recv() is .Ok(newer) { next = newer }
+            current = .Some(next.clone())
+            let _ = asks.send(.Use { target: next })
+            return true
+        }
+        std.tasks.sleep(std.time.millis(RECONNECT_MS / 4)) ?? return false
+    }
+    false
+}
+
+/// Opens a streaming `curl` SSE request to `${gateway_url}/t/${tenant_id}/api/event?types=...`
+/// with `Authorization: Bearer <access_token>` passed securely via stdin `--config -`.
+priv fn stream_remote(target: RemoteTarget, targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>) -> StreamOutcome needs { std.sys.Process } {
+    loop {
+        let kinds: Vec<str> = []
+        for kind in EVENTS { kinds.push("types=${kind}") }
+        let url = "${target.gateway_url}${opencode_path(target.tenant_id, "/api/event")}?${std.text.join(kinds, "&")}"
+        let config = sse_curl_config(url, target.tokens.access_token)
+        let command = std.sys.command("curl")
+        for word in ["-q", "--silent", "--no-buffer", "--include", "--suppress-connect-headers", "--proto", "=https,http", "--connect-timeout", "15", "--config", "-"] {
+            std.sys.arg(mut command, word)
+        }
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return .Unavailable
+        child.write_all(std.bytes.of_str(config)) ?? {
+            (move child).abort()
+            return .Unavailable
+        }
+        child.close_stdin()
+
+        let raw = std.bytes.Bytes.new()
+        let headers_done = false
+        let line_buf = ""
+        let data_lines: Vec<str> = []
+        let status: u64 = 0
+
+        loop {
+            if std.tasks.scope_cancelled() {
+                (move child).abort()
+                return .Ended
+            }
+            if targets.try_recv() is .Ok(next) {
+                while targets.try_recv() is .Ok(newer) { next = newer }
+                (move child).abort()
+                return .Switched(next)
+            }
+            let before = raw.len()
+            let got = child.read_stdout_within(mut raw, SSE_POLL_NS) ?? 0
+            if got > 0 {
+                let text = std.text.from_utf8_lossy(raw.view_of())
+                if !headers_done {
+                    let head_split = try { Option.Some(std.text.split_once(text, "\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+                    if head_split is .Some(parts) {
+                        status = parse_status_line(parts.before)
+                        if status == 401 {
+                            (move child).abort()
+                            return .Unauthorized
+                        }
+                        if status < 200 || status >= 300 {
+                            (move child).abort()
+                            return .Unavailable
+                        }
+                        headers_done = true
+                        let _ = out.send(.Engine(.Connected))
+                        let _ = out.send(.Open)
+                        raw.clear()
+                        feed_sse(parts.after, mut line_buf, mut data_lines, out)
+                    }
+                } else {
+                    let chunk = std.text.from_utf8_lossy(raw.view_of()[before..])
+                    raw.clear()
+                    feed_sse(chunk, mut line_buf, mut data_lines, out)
+                }
+            } else if has_ended(mut child) {
+                if headers_done { flush_sse_event(mut data_lines, out) }
+                (move child).abort()
+                return .Ended
+            }
+        }
+    }
+}
+
+/// Builds the `curl --config -` stdin payload for a remote SSE stream.
+pub fn sse_curl_config(url: str, access_token: str) -> str {
+    std.text.join([
+        "url = ${quoted(url)}"
+        "request = \"GET\""
+        "header = ${quoted("Authorization: Bearer ${access_token}")}"
+        "header = \"Accept: text/event-stream\""
+        "header = \"Cache-Control: no-cache\""
+    ], "\n")
+}
+
+priv fn parse_status_line(head: str) -> u64 {
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return 0 }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/") { return 0 }
+    std.text.parse_u64(parts[1]) ?? 0
+}
+
+priv fn feed_sse(chunk: str, mut line_buf: str, mut data_lines: Vec<str>, out: std.sync.Channel<Heard>) {
+    line_buf.push(chunk)
+    loop {
+        let next_line = try { Option.Some(std.text.split_once(line_buf, "\n")?) } catch { std.NotFound { .. } => .None }
+        let .Some(split) = next_line else { break }
+        let line = split.before.clone()
+        line_buf = split.after.clone()
+        if line.ends_with("\r") { line = line[..line.len() - 1].clone() }
+        if line.len() == 0 {
+            flush_sse_event(mut data_lines, out)
+        } else if line.starts_with("data:") {
+            let payload = if line.starts_with("data: ") { line[6..].clone() } else { line[5..].clone() }
+            data_lines.push(payload)
+        }
+    }
+}
+
+priv fn flush_sse_event(mut data_lines: Vec<str>, out: std.sync.Channel<Heard>) {
+    if data_lines.len() == 0 { return }
+    let payload = std.text.join(data_lines, "\n")
+    data_lines.clear()
+    if hear(payload) is .Some(heard) { let _ = out.send(move heard) }
+}
+
+/// The child goes on without the app (used when launching browser URLs).
+pub fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (move child).detach() is .Err(std.sys.IoDetachError { child: left, .. }) { (move left).abort() }
+}
+
+priv fn has_ended(mut child: std.sys.IoChild) -> bool { (child.try_wait() ?? .None) is .Some(_) }
+
+/// Status description for the remote `TenantOpenCodeDO` connection.
+pub fn engine_words(engine: Engine, locale: i18n.Locale = .En) -> str {
+    match engine {
+        .Disconnected => i18n.t(locale, .GatewayEngineDisconnected)
+        .Connecting => i18n.t(locale, .GatewayEngineConnecting)
+        .Connected => i18n.t(locale, .GatewayEngineConnected)
+        .Failed { why } => match why {
+            .SignedOut => i18n.t(locale, .GatewayEngineSignedOut)
+            .NoSpace => i18n.t(locale, .GatewayEngineNoSpace)
+            .Offline => i18n.t(locale, .GatewayEngineOffline)
+            .Unavailable => i18n.t(locale, .GatewayEngineUnavailable)
+        }
+    }
+}

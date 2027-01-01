@@ -1,0 +1,48 @@
+/// Which build of the app runs: its build number, when it was made, and from which commit.
+namespace desktop
+
+/// `made` is in milliseconds since 1970.
+pub struct DevBuild { made: i64 = 0, commit: str = "", branch: str = "", version: str = "", number: str = "" }
+
+/// "#7687 · main 7b33b91" or "2.6.54 (#7687)"
+pub fn DevBuild.label(b: DevBuild) -> str {
+    let from = if b.commit.len() > 0 && b.branch.len() > 0 { "${b.branch} ${b.commit}" } else if b.commit.len() > 0 { b.commit.clone() } else { b.version.clone() }
+    if b.number.len() > 0 {
+        if b.commit.len() > 0 { "#${b.number} · ${from}" } else if from.len() > 0 { "${from} (#${b.number})" } else { "#${b.number}" }
+    } else {
+        from
+    }
+}
+
+/// "#7687 · main 7b33b91, 12 min ago"
+pub fn DevBuild.text(b: DevBuild, age: str) -> str {
+    let from = b.label()
+    if b.made == 0 { return from }
+    if from.len() > 0 && age.len() > 0 { "${from}, ${age}" } else if from.len() > 0 { from } else if age.len() > 0 { "Built ${age}" } else { "" }
+}
+
+/// `built` is when the file with the app was made. Git remembers which commit was checked out then, also when it is another one now.
+/// It gives no branch in that case, because it doesn't remember that.
+pub fn dev_build(built: str, version: str, build_number: str, from_source: bool) -> DevBuild needs { std.sys.Process } {
+    let made = if (try std.time.parse_rfc3339(built)) is .Ok(t) { t.ns / 1_000_000 } else { 0 }
+    let build = DevBuild { made, number: build_number.clone() }
+    if !from_source {
+        build.version = version.clone()
+        return build
+    }
+    build.commit = if built.len() > 0 { git(["rev-parse", "--short", "HEAD@{${built}}"]) } else { "" }
+    if build.commit.len() == 0 { build.commit = git(["rev-parse", "--short", "HEAD"]) }
+    if build.number.len() == 0 {
+        build.number = if built.len() > 0 { git(["rev-list", "--count", "HEAD@{${built}}"]) } else { "" }
+        if build.number.len() == 0 { build.number = git(["rev-list", "--count", "HEAD"]) }
+    }
+    if build.commit.len() > 0 && build.commit == git(["rev-parse", "--short", "HEAD"]) { build.branch = git(["branch", "--show-current"]) }
+    build
+}
+
+priv fn git(words: [str]) -> str needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    for word in words { std.sys.arg(mut command, word) }
+    let out = std.sys.Process.run(command) ?? return ""
+    if out.status == (.Code { code: 0u8 }) { std.text.trim(out.stdout) } else { "" }
+}

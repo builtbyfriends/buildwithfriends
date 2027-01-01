@@ -1,0 +1,180 @@
+/// The page of a build channel: the chat, and beside it either the details of what it works with or the app and its code.
+namespace desktop
+
+priv const PAGE_BAR: f32 = 44.0
+
+/// A chat that is narrower has only the logo of its model in the bar.
+priv const SMALL_BAR: f32 = 440.0
+
+pub fn build_page(mut v: ui.View<Msg>, s: App) {
+    if s.deleting is .Nothing && !s.searching { pane_keys(mut v) }
+    let area = s.page_area(v.vp())
+    seven.panes(mut v, s.look.own, "panes", s.panes, area, { key => s.build_tab(key) }, { move act => .Panes(move act) }, { v, wide, _ => build_main(mut v, s, wide) }) { v, move key, wide, _ =>
+        build_body(mut v, s, key, wide)
+    }
+}
+
+/// The chat, with the details beside it.
+priv fn build_main(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let open = v.spring("column open", if s.shows_column() { 1.0 } else { 0.0 }, motion.LEAD)
+    let side = std.f32.round(seven.COLUMN_WIDTH * open)
+    let chat = width - side
+    v.row("both", ui.Box { h: .Fill }) { v =>
+        talk_pane(mut v, s, "chat", chat, true, { v =>
+            if s.active_channel() is .Some(ch) { page_title(mut v, look, channel_icon(ch.kind), s.channel_label(ch)) }
+            if !s.shows_column() { shared_model_button(mut v, s, chat < SMALL_BAR) }
+        }, { v => if side == 0.0 { build_buttons(mut v, s) } }) { v =>
+            conversation(mut v, s, chat) { v => shared_content(mut v, s, s.main, s.readable(chat)) }
+        }
+        if side > 0.0 {
+            v.stack("details", ui.Box { w: .Fixed(side), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { v =>
+                channel_details(mut v, s)
+                seven.header_bar(mut v, look, "bar", PAGE_BAR, 4.0, sides(0.0, SIDES), s.behind()) { v =>
+                    push(mut v, "rest")
+                    build_buttons(mut v, s)
+                }
+            }
+        }
+    }
+}
+
+/// At the end of the bar over the page. The panel has its own button at the end of its tabs, in the same corner.
+priv fn build_buttons(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    channel_end(mut v, s)
+    let shown = s.shows_column()
+    if s.build.wide { seven.icon_button(mut v, look, look.page, "details", if shown { i18n.t(s.locale, .BuildColumnHide) } else { i18n.t(s.locale, .BuildColumnShow) }, .List, .Some(.Build(.Column)), .Ghost, .Regular, shown) }
+    if !s.panes.is_open(.Side) { seven.side_button(mut v, look, false, .Panes(.ToggleSide)) }
+}
+
+/// What the channel works with. A part without anything in it isn't there.
+priv fn channel_details(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    seven.side_column(mut v, "column", PAGE_BAR) { v =>
+        let can = s.can_send(s.main) && s.models.len() > 0
+        let now = s.model_of(s.main)
+        let has_model = now is .Some(_) || can
+        if has_model {
+            seven.side_part(mut v, look, "model", i18n.t(loc, .BuildColumnModel), true, { _ => () }) { v =>
+                let (name, logo): (str, Option<seven.Logo>) = if now is .Some(m) { (m.name.clone(), s.look.logo(m.company)) } else { (i18n.t(loc, .ModelsPick), .None) }
+                seven.side_row(mut v, look, "model", seven.SideRow { text: name, icon: .Bot, logo, menu: can, open: s.model_menu is .Short | .All }, if can { .Some(.Model(.Toggle)) } else { .None })
+                if s.efforts().len() > 0 {
+                    seven.side_row(mut v, look, "effort", seven.SideRow { text: i18n.t(loc, .BuildColumnEffort), icon: .Sliders, note: s.effort_name(s.effort_here()), menu: can, open: s.model_menu is .Effort }, if can { .Some(.Model(.Efforts)) } else { .None })
+                }
+            }
+        }
+        environment(mut v, s, !has_model)
+        connectors(mut v, s)
+        if s.build.state is .Some(state) {
+            let outputs = state.outputs()
+            if outputs.len() > 0 {
+                seven.side_part(mut v, look, "outputs", i18n.t(loc, .BuildColumnOutputs), false, { _ => () }) { v =>
+                    for x in outputs { seven.side_row(mut v, look, x.path, seven.SideRow { text: file_basename(x.path), icon: icon_of_kind(kind_of_mime(mime_of_path(x.path), x.path)) }, .Some(.Build(.Show(output_tab(x.path))))) }
+                }
+            }
+        }
+    }
+}
+
+priv fn environment(mut v: ui.View<Msg>, s: App, first: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let .Some(state) = s.build.state else { return }
+    let writes = s.can_send(s.main)
+    seven.side_part(mut v, look, "environment", i18n.t(loc, .BuildColumnEnvironment), first, { _ => () }) { v =>
+        let starts = s.build.starting > 0
+        let broken = state.app is .Broken
+        // There is nothing to open before the bot made something.
+        if !(state.app is .Off) || starts {
+            seven.side_row(mut v, look, "app", seven.SideRow {
+                text: i18n.t(loc, .BuildColumnLive)
+                icon: .Globe
+                busy: starts
+                note: if starts { i18n.t(loc, .BuildAppStarting) } else if broken { i18n.t(loc, .BuildAppUnopened) } else { i18n.t(loc, .BuildAppOpen) }
+                hue: if broken && !starts { .Some(.Red) } else { .None }
+            }, .Some(.Build(.Show("app"))))
+        }
+        seven.side_row(mut v, look, "cloud", seven.SideRow { text: i18n.t(loc, .BuildColumnCloud), icon: .Cloud, note: i18n.t(loc, .BuildColumnShared) }, .None)
+        if state.repository.len() > 0 {
+            let parts = state.repository.split("/")
+            seven.side_row(mut v, look, "repository", seven.SideRow { text: parts[parts.len() - 1].clone(), icon: .Folder, detail: if parts.len() > 1 { parts[0].clone() } else { "" } }, .Some(.OpenUrl("https://github.com/${state.repository}")))
+        }
+        if state.branch.len() > 0 {
+            let ahead = state.waiting.len() + if state.other.len() > 0 { 1 } else { 0 }
+            seven.side_row(mut v, look, "branch", seven.SideRow { text: state.branch.clone(), icon: .Branch, note: if ahead > 0 { i18n.plural(loc, .BuildCodeAhead, ahead) } else { "" } }, .Some(.Build(.Show("code"))))
+            if writes || state.instructions {
+                seven.side_row(mut v, look, "instructions", seven.SideRow { text: i18n.t(loc, .BuildColumnInstructions), icon: .Book, note: if !writes { "" } else if state.instructions { i18n.t(loc, .CommonEdit) } else { i18n.t(loc, .BuildConnectorsAdd) } }, .Some(.Build(.Show(TOLD_TAB))))
+            }
+        }
+    }
+}
+
+/// What the space is connected to, which its bots can use.
+priv fn connectors(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let linear = if s.linear.status is .Some(x) { x.state } else { LinearState.Off }
+    let missing = s.missing_connectors()
+    let connected = s.build.github == .Some(true) || !(linear is .Off)
+    if !connected && missing.len() == 0 { return }
+    seven.side_part(mut v, look, "connectors", i18n.t(loc, .BuildColumnConnectors), false, { v =>
+        if missing.len() > 0 { seven.quiet_button(mut v, look, look.page, "add", i18n.t(loc, .BuildConnectorsAdd), false, .Some(.Open(.Connectors))) }
+    }) { v =>
+        if s.build.github == .Some(true) { seven.side_row(mut v, look, "github", seven.SideRow { text: "GitHub", icon: .Link, logo: s.look.logo("github") }, .None) }
+        if !(linear is .Off) {
+            let out = linear is .SignedOut
+            seven.side_row(mut v, look, "linear", seven.SideRow { text: "Linear", icon: .Link, logo: s.look.logo("linear"), note: if out { i18n.t(loc, .BuildConnectorsReconnect) } else { "" }, hue: if out { .Some(.Orange) } else { .None } }, if out && s.runs_space() { .Some(.Build(.Connect("linear"))) } else { .None })
+        }
+    }
+}
+
+/// Only who runs the space can connect it to something.
+priv fn App.runs_space(s: App) -> bool { s.active_space() is .Some(x) && (x.role == "owner" || x.role == "admin") }
+
+/// What the space could be connected to and isn't.
+pub fn App.missing_connectors(s: App) -> Vec<str> {
+    let all: Vec<str> = []
+    if !s.runs_space() { return all }
+    if s.build.github == .Some(false) { all.push("github") }
+    if s.linear.status is .Some(x) && x.state is .Off { all.push("linear") }
+    all
+}
+
+/// What opens the menu with them.
+pub fn App.connectors_button_id(s: App) -> ui.Id { seven.side_place(seven.main_pane(PANES).child("both").child("details").child("column"), "connectors").child("title").child("add") }
+
+/// The card at the end of an answer that changed files, or what is left of it after someone took it back.
+pub fn change_card(mut v: ui.View<Msg>, s: App, id: str, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let .Some(state) = s.build.state else { return }
+    let .Some(at) = state.turns.find_index({ x => x.id == id }) else { return }
+    let turn = state.turns[at]
+    if turn.files.len() == 0 { return }
+    let busy = s.build.busy == id
+    let can = s.can_change_files() || busy
+    v.col("changes", ui.Box { w: .Fixed(std.f32.min(width, COLUMN)) }) { v =>
+        if turn.undone_by.len() > 0 {
+            let who = s.person_named(turn.undone_by)
+            let text = if turn.undone_by == s.multiplayer.view.user_id { i18n.t(loc, .BuildChangesUndoneMine) } else { i18n.fmt(loc, .BuildChangesUndoneBy, [("name", who)]) }
+            seven.undone_card(mut v, look, "card", text, i18n.t(loc, .BuildUndoBack), busy, if can { .Some(.Build(.Restore(id.clone()))) } else { .None })
+            return
+        }
+        // The last one is open, and a press turns that around.
+        let key = "changes/${id}"
+        let last = state.last_turn() == .Some(id.clone())
+        let open = s.is_open(key) == last
+        seven.changed_card(mut v, look, "card", i18n.plural(loc, .BuildChangesCount, turn.files.len()), [s.changed_file(x) for x in turn.files], seven.ChangeState { open, busy }, .Fold(key), i18n.t(loc, .BuildUndoUndo), if can { .Some(.Build(.Undo(id.clone()))) } else { .None }) { i => .Build(.File { turn: id.clone(), path: turn.files[i].path.clone() }) }
+    }
+}
+
+pub fn App.changed_file(s: App, x: FileChange) -> seven.ChangedFile {
+    seven.ChangedFile { path: x.path.clone(), note: if x.fresh { i18n.t(s.locale, .BuildCodeNew) } else if x.gone { i18n.t(s.locale, .BuildCodeGone) } else { "" }, added: x.added, removed: x.removed }
+}
+
+pub fn App.person_named(s: App, id: str) -> str {
+    let all = s.multiplayer.view.people
+    if all.find_index({ x => x.userID == id }) is .Some(at) { all[at].name.clone() } else { i18n.t(s.locale, .FollowingRoleMember) }
+}

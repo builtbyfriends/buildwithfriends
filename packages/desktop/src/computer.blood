@@ -1,0 +1,34 @@
+/// Light or dark, as the computer is set. `ui` doesn't tell an app, so this asks the system.
+namespace desktop
+
+/// `.None` when the computer doesn't say.
+pub fn computer_dark() -> Option<bool> needs { std.sys.Process } {
+    match std.os.target() {
+        // `defaults` fails when the computer is light, because the setting isn't there then.
+        .MacOs => {
+            let ask = std.sys.command("defaults")
+            for word in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut ask, word) }
+            let result = std.sys.Process.run(ask) ?? return .Some(false)
+            .Some(result.status == (.Code { code: 0u8 }))
+        }
+        _ => .None
+    }
+}
+
+/// Polls system appearance off the UI thread so `defaults` never stalls a frame.
+pub fn appearance_worker(out: std.sync.Channel<bool>) needs { std.sys.Process, std.sys.Clock } {
+    let last: Option<bool> = .None
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        if computer_dark() is .Some(is) {
+            if !(last is .Some(prev) && prev == is) {
+                last = .Some(is)
+                let _ = out.try_send(is)
+            }
+        }
+        let timer = std.time.Timer.start()
+        while !std.tasks.scope_cancelled() && timer.elapsed_ns() < 3_000_000_000 {
+            std.time.sleep(std.time.millis(200))
+        }
+    }
+}

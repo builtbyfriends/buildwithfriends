@@ -1,0 +1,578 @@
+/// The last minute of the window, to step back through: where each part was and how opaque, never what it looked like.
+namespace desktop
+
+priv const KEPT_FOR: u64 = 60_000_000_000
+/// About 24 megabytes of moves, and as many parts as a very long session of clicking around shows.
+priv const MOST_MOVES: u64 = 360_000
+priv const MOST_PARTS: u64 = 40_000
+/// Closer than this is the same place.
+priv const STILL: f32 = 0.25
+/// A move below this many points is never a jump. One that is this much further than those around it is.
+priv const LEAST_JUMP: f32 = 4.0
+priv const JUMP_FACTOR: f32 = 2.5
+/// What a frame counts for in which something only appeared, left or faded.
+priv const FAINT: f32 = 0.25
+priv const NAME: u64 = 28
+/// Moves closer together than this are one event.
+priv const ONE_EVENT: u64 = 300_000_000
+priv const LONGEST_EVENT: u64 = 1_500_000_000
+/// A frame that took longer than two frames can is late, and so is one that came this much after the one before it, when both moved something.
+/// Beyond the last of these the window only rested.
+priv const LATE_WORK: f32 = 33.4
+priv const LATE: u64 = 50_000_000
+priv const RESTED: u64 = 500_000_000
+/// How often the list of events grows while the window is recorded.
+priv const STUDY: u64 = 400_000_000
+/// Longer than this nobody waits for the next frame while it plays.
+priv const REST: u64 = 400_000_000
+pub const REWIND: ui.Id = ui.key("window").child("rewind")
+priv const NOT_THE_APP: [ui.Id; 4] = [DEVTOOLS, ui.key("window").child("compact-database"), ui.key("window").child("devbar"), ui.key("window").child("notice")]
+
+@derive(Copy, Eq)
+pub enum RewindStage {
+    Off
+    Recording
+    /// It shows the frames that were kept, and nothing new is added.
+    Open
+}
+
+@derive(Copy, Eq)
+pub struct Shot { x: f32, y: f32, w: f32, h: f32, alpha: f32 }
+
+/// A part of the window. Everything in a clip points at it by its number.
+/// `kind` is the first word of the name, which says nothing about what is in it.
+pub struct Piece { name: str, kind: str, parent: Option<u32> }
+
+/// What one part did in one frame. It appeared without a `before`, and left without an `after`.
+@derive(Copy)
+pub struct Move { part: u32, before: Option<Shot>, after: Option<Shot> }
+
+/// `pressed` when the person did something right before it, and `took` is how many milliseconds of work it was.
+pub struct Taken { at: u64, w: f32, h: f32, moves: Vec<Move>, pressed: bool = false, took: f32 = 0.0 }
+
+@derive(Copy, Eq)
+pub enum EventKind { Moved, Late, Jumped }
+
+/// Frames in a row in which something moved. They are counted from the first frame that was ever taken, so that a number stays the same when old frames go.
+@derive(Copy)
+pub struct Event {
+    from: u64
+    to: u64
+    /// The frame in which the most happened, and what moved there.
+    peak: u64
+    far: f32
+    part: u32
+    parts: u64
+    kind: EventKind
+    /// Milliseconds of the slowest frame, when one came late.
+    late: f32 = 0.0
+    /// The person did something right before it.
+    pressed: bool
+}
+
+/// What the frames are kept in.
+pub struct Tape {
+    taken: Vec<Taken> = []
+    moves: u64 = 0
+    parts: Vec<Piece> = []
+    numbers: Map<u64, u32> = Map.new()
+    /// Where each part is after the last frame, and the turn in which it was seen there.
+    now: Vec<Option<Shot>> = []
+    seen: Vec<u64> = []
+    shown: Vec<u32> = []
+    turn: u64 = 0
+    /// Parts that the last frame had more than once.
+    twice: Vec<u32> = []
+    /// The person did something since the last frame.
+    pressed: bool = false
+    /// How many frames went already.
+    gone: u64 = 0
+    /// How far the most active part moved in each frame, and which parts jumped, for the frames that were studied.
+    activity: Vec<f32> = []
+    jumps: Vec<Vec<u32>> = []
+    events: Vec<Event> = []
+    studied: u64 = 0
+}
+
+/// What the person looks at.
+pub struct Scrub {
+    at: u64 = 0
+    /// Where each part is in the frame that shows.
+    state: Vec<Option<Shot>> = []
+    picked: Option<u32> = .None
+    note: ui.TextField = ui.TextField {}
+}
+
+pub struct Rewind {
+    stage: RewindStage = .Off
+    tape: Tape = Tape {}
+    scrub: Scrub = Scrub {}
+    /// Draws the way of the part that is picked.
+    path: bool = true
+    playing: bool = false
+    /// What passed since the frame that shows, and when that was last counted, in nanoseconds.
+    waited: u64 = 0
+    counted: u64 = 0
+}
+
+/// What is done with the recording, or with the capture that is open in its place.
+pub enum RewindAct {
+    /// Records, or stops that.
+    Record
+    /// Goes this many frames.
+    Step(i64)
+    /// Goes to the next event.
+    Next(i64)
+    /// Goes to the frame that was taken at this time.
+    Seek(u64)
+    /// Goes to the event with this first frame.
+    Show(u64)
+    Play
+    Path
+    /// Picks a part by its place in the window.
+    At { x: f32, y: f32 }
+    Note(ui.FieldChange)
+    /// Puts it into the message box, for the person to send.
+    Draft
+}
+
+/// Notes where everything is that the window shows now. The tools for developers aren't part of it.
+pub fn Tape.record(mut t: Tape, scene: ui.Scene<Msg>, at: u64) {
+    if t.parts.len() > MOST_PARTS { t = Tape {} }
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let size = scene.vp()
+    t.turn += 1
+    t.twice = []
+    let moves: Vec<Move> = []
+    let here: Vec<u32> = []
+    let i = 0u64
+    let n = std.num.min(decl.len(), shown.id.len())
+    while i < n {
+        let id = decl.id[i]
+        if is_left_out(id) {
+            i = std.num.max(decl.end[i].to_u64(), i + 1)
+            continue
+        }
+        let node = i
+        i += 1
+        let .Some(shot) = in_view(scene, node) else { continue }
+        let part = t.number(scene, node, id)
+        let ix = part.to_u64()
+        if t.seen[ix] == t.turn {
+            t.twice.push(part)
+            continue
+        }
+        t.seen[ix] = t.turn
+        here.push(part)
+        let before = t.now[ix]
+        if before is .Some(was) {
+            if is_still(was, shot) { continue }
+            // The same node can hold something else by now, which seldom has the same size.
+            if (was.w - shot.w).abs() >= STILL || (was.h - shot.h).abs() >= STILL { t.parts[ix].name = name_of(scene, node) }
+        } else { t.parts[ix].name = name_of(scene, node) }
+        moves.push(Move { part, before, after: .Some(shot) })
+        t.now[ix] = .Some(shot)
+    }
+    for part in t.shown {
+        let ix = part.to_u64()
+        if t.seen[ix] == t.turn { continue }
+        moves.push(Move { part, before: t.now[ix], after: .None })
+        t.now[ix] = .None
+    }
+    t.shown = move here
+    t.moves += moves.len()
+    t.taken.push(Taken { at, w: size.w, h: size.h, moves: move moves, pressed: std.mem.replace(mut t.pressed, false) })
+    let old = 0u64
+    while old + 1 < t.taken.len() && (at - t.taken[old].at > KEPT_FOR || t.moves > MOST_MOVES) {
+        t.moves -= t.taken[old].moves.len()
+        old += 1
+    }
+    if old == 0 { return }
+    t.taken.drop_front(old)
+    t.gone += old
+    let known = std.num.min(old, t.activity.len())
+    t.activity.drop_front(known)
+    t.jumps.drop_front(known)
+    while t.events.len() > 0 && t.events[0].from < t.gone { t.events.drop_front(1) }
+}
+
+/// Where a node is, when any of it can be seen.
+pub fn in_view(scene: ui.Scene<Msg>, node: u64) -> Option<Shot> {
+    let shown = scene.slab.shown
+    let (size, rect, clip) = (scene.vp(), shown.presented[node], shown.clip[node])
+    if scene.slab.v.decl.kind[node] is .Spacer || shown.id[node] != scene.slab.v.decl.id[node] || shown.alpha[node] <= 0.01 || rect.w <= 0.0 || rect.h <= 0.0 { return .None }
+    // `ui` gives an empty clip to what nothing cuts off.
+    let clipped = clip.w > 0.0 || clip.h > 0.0
+    if clipped && !meets(rect, clip) || !meets(rect, ui.Rect.new(0.0, 0.0, size.w, size.h)) { return .None }
+    .Some(Shot { x: rect.x, y: rect.y, w: rect.w, h: rect.h, alpha: shown.alpha[node] })
+}
+
+/// The tools for developers aren't part of what they look at.
+pub fn is_tool(id: ui.Id) -> bool { id == REWIND || id == CAPTURE }
+
+/// Nor are these, which the inspector still sees. A notice of the recording would be in it.
+pub fn is_left_out(id: ui.Id) -> bool { is_tool(id) || NOT_THE_APP.any({ x => x == id }) }
+
+pub fn meets(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+priv fn is_still(a: Shot, b: Shot) -> bool {
+    (a.x - b.x).abs() < STILL && (a.y - b.y).abs() < STILL && (a.w - b.w).abs() < STILL && (a.h - b.h).abs() < STILL && (a.alpha - b.alpha).abs() < 0.01
+}
+
+/// The number of a node, which is called by what it was last.
+priv fn Tape.number(mut t: Tape, scene: ui.Scene<Msg>, node: u64, id: ui.Id) -> u32 {
+    if t.numbers.lookup(id.bits) is .Some(part) { return part }
+    let decl = scene.slab.v.decl
+    let up = decl.parent[node].to_u64()
+    let parent: Option<u32> = if up < decl.len() && up != node { t.numbers.lookup(decl.id[up].bits) } else { .None }
+    let part = t.parts.len().to_u32()
+    t.parts.push(Piece { name: name_of(scene, node), kind: kind_of(scene.slab.v.decl.kind[node]), parent })
+    t.now.push(.None)
+    t.seen.push(0)
+    let _ = t.numbers.insert(id.bits, part)
+    part
+}
+
+pub fn kind_of(kind: ui.engine.Kind) -> str {
+    match kind {
+        .Row { .. } => "Row"
+        .Col { .. } => "Column"
+        .Stack => "Stack"
+        .Grid { .. } => "Grid"
+        .Scroll => "Scroll area"
+        .List { .. } => "List"
+        .Text => "Text"
+        .Button => "Button"
+        .Icon => "Icon"
+        _ => "Box"
+    }
+}
+
+/// `ui` keeps no names, so a part is called by what it is and the first words in it.
+priv fn name_of(scene: ui.Scene<Msg>, node: u64) -> str {
+    let decl = scene.slab.v.decl
+    let kind = kind_of(decl.kind[node])
+    let end = std.num.min(std.num.max(decl.end[node].to_u64(), node + 1), decl.len())
+    for i in node..end {
+        let (from, long) = (decl.text_at[i].to_u64(), decl.text_len[i].to_u64())
+        if long == 0 || from + long > decl.bytes.len() { continue }
+        let text = std.text.from_utf8_lossy(decl.bytes[from..from + long])
+        let words = std.text.trim(text)
+        if words.len() == 0 { continue }
+        let line = words.lines()[0]
+        return if line.len() > NAME { "${kind} “${std.text.trim_end(line[..line.floor_char_boundary(NAME)])}…”" } else { "${kind} “${line}”" }
+    }
+    kind
+}
+
+/// How far a part went in one frame: the edge that moved the most.
+pub fn Move.far(m: Move) -> f32 {
+    if m.before is .Some(a) && m.after is .Some(b) { apart(a, b) } else { 0.0 }
+}
+
+/// Where a part is after the frame, or where it was when it left.
+pub fn Move.last_place(m: Move) -> Option<Shot> { if m.after is .Some(_) { m.after } else { m.before } }
+
+pub fn apart(a: Shot, b: Shot) -> f32 {
+    let left = std.f32.max((a.x - b.x).abs(), (a.y - b.y).abs())
+    std.f32.max(left, std.f32.max((a.x + a.w - b.x - b.w).abs(), (a.y + a.h - b.y - b.h).abs()))
+}
+
+pub fn move_of(taken: Taken, part: u32) -> Option<Move> {
+    if taken.moves.find_index({ m => m.part == part }) is .Some(i) { .Some(taken.moves[i]) } else { .None }
+}
+
+/// It moved just as what it is in did, so it says nothing new.
+priv fn is_carried(t: Tape, taken: Taken, m: Move) -> bool {
+    let .Some(parent) = t.parts[m.part.to_u64()].parent else { return false }
+    let .Some(up) = move_of(taken, parent) else { return false }
+    match (m.before, m.after, up.before, up.after) {
+        (.Some(a), .Some(b), .Some(c), .Some(d)) => {
+            let (wider, higher) = (b.w - a.w, b.h - a.h)
+            // It kept its size, or it fills what it is in.
+            let sized = wider.abs() < STILL && higher.abs() < STILL || (wider - d.w + c.w).abs() < STILL && (higher - d.h + c.h).abs() < STILL
+            sized && (b.x - a.x - d.x + c.x).abs() < STILL && (b.y - a.y - d.y + c.y).abs() < STILL
+        }
+        (.None, .Some(_), .None, .Some(_)) | (.Some(_), .None, .Some(_), .None) => true
+        _ => false
+    }
+}
+
+pub fn Rewind.moves_at(r: Rewind, at: u64) -> Vec<Move> { r.tape.moves_at(at) }
+
+/// What moved in a frame by itself: the jumps first, and then what went the furthest.
+priv fn Tape.moves_at(t: Tape, at: u64) -> Vec<Move> {
+    if at >= t.taken.len() || t.is_start(at) { return [] }
+    let taken = t.taken[at]
+    let list = [m for m in taken.moves if !is_carried(t, taken, m)]
+    list.sort_by({ a, b => falling(t.rank(at, a), t.rank(at, b)) })
+    list
+}
+
+/// The recording began with this frame, so everything in it is new and nothing in it moved.
+priv fn Tape.is_start(t: Tape, at: u64) -> bool { at == 0 && t.taken[0].moves.all({ m => m.before is .None }) }
+
+/// What a frame did right after a press, or in a window of another size, is meant.
+priv fn Tape.is_meant(t: Tape, at: u64) -> bool {
+    t.taken[at].pressed || t.taken[at - 1].pressed || t.taken[at].w != t.taken[at - 1].w || t.taken[at].h != t.taken[at - 1].h
+}
+
+/// The larger one comes first.
+pub fn falling(a: f32, b: f32) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+priv fn Tape.rank(t: Tape, at: u64, m: Move) -> f32 { m.far() + if t.is_jump(at, m.part) { 1_000_000.0 } else { 0.0 } }
+
+pub fn Rewind.is_jump(r: Rewind, at: u64, part: u32) -> bool { r.tape.is_jump(at, part) }
+
+priv fn Tape.is_jump(t: Tape, at: u64, part: u32) -> bool { at < t.jumps.len() && t.jumps[at].any({ x => x == part }) }
+
+/// Parts that went much further in this frame than in the ones around it, or out and straight back.
+pub fn jumps_in(t: Tape, at: u64) -> Vec<u32> {
+    // Without a frame on either side nobody can tell a jump from the start or the end of a motion.
+    if at == 0 || at + 1 >= t.taken.len() || t.is_meant(at) { return [] }
+    let found: Vec<u32> = []
+    let taken = t.taken[at]
+    for m in taken.moves {
+        let far = m.far()
+        if far < LEAST_JUMP || is_carried(t, taken, m) { continue }
+        let near = if move_of(t.taken[at - 1], m.part) is .Some(x) { x.far() } else { 0.0 }
+        let back = false
+        if move_of(t.taken[at + 1], m.part) is .Some(x) {
+            near = std.f32.max(near, x.far())
+            if m.before is .Some(a) && x.after is .Some(b) { back = apart(a, b) < 0.5 }
+        }
+        if back || far > JUMP_FACTOR * near { found.push(m.part) }
+    }
+    found
+}
+
+priv fn activity_of(taken: Taken) -> f32 {
+    let most: f32 = 0.0
+    for m in taken.moves { most = std.f32.max(most, m.far()) }
+    if most == 0.0 && taken.moves.len() > 0 { FAINT } else { most }
+}
+
+/// How late a frame was, in milliseconds, or zero.
+pub fn Tape.late(t: Tape, at: u64) -> f32 {
+    if t.taken[at].took > LATE_WORK { return t.taken[at].took }
+    if at == 0 || t.activity[at] < 1.0 || t.activity[at - 1] < 1.0 { return 0.0 }
+    let gap = t.taken[at].at - t.taken[at - 1].at
+    if gap > LATE && gap < RESTED { (gap / 1_000).to_f32() / 1000.0 } else { 0.0 }
+}
+
+/// Finds out what happened in the frames that are new since the last time. The newest one waits for the one after it, unless there is none any more.
+pub fn Tape.study(mut t: Tape, all: bool) {
+    let until = if all || t.taken.len() == 0 { t.taken.len() } else { t.taken.len() - 1 }
+    for at in t.activity.len()..std.num.max(until, t.activity.len()) {
+        let far = if t.is_start(at) { 0.0 } else { activity_of(t.taken[at]) }
+        t.activity.push(far)
+        let jumped = jumps_in(t, at)
+        let jumps = jumped.len() > 0
+        t.jumps.push(move jumped)
+        let late = if t.is_start(at) { 0.0 } else { t.late(at) }
+        if far == 0.0 && late == 0.0 { continue }
+        let kind: EventKind = if jumps { .Jumped } else if late > 0.0 { .Late } else { .Moved }
+        let pressed = t.taken[at].pressed || at > 0 && t.taken[at - 1].pressed
+        let n = t.events.len()
+        let serial = t.gone + at
+        // While the pointer goes over the window something always moves, so an event also has a longest length.
+        let joins = n > 0 && t.taken[at].at - t.taken[t.events[n - 1].to - t.gone].at < ONE_EVENT && t.taken[at].at - t.taken[t.events[n - 1].from - t.gone].at < LONGEST_EVENT
+        if joins {
+            t.events[n - 1].to = serial
+            t.events[n - 1].late = std.f32.max(t.events[n - 1].late, late)
+            if t.events[n - 1].kind.weight() > kind.weight() || t.events[n - 1].kind == kind && t.events[n - 1].far >= far { continue }
+        }
+        let moves = t.moves_at(at)
+        if moves.len() == 0 && !(kind is .Late) { continue }
+        let event = Event { from: if joins { t.events[n - 1].from } else { serial }, to: serial, peak: serial, far, part: if moves.len() > 0 { moves[0].part } else { 0 }, parts: moves.len(), kind, late: if joins { t.events[n - 1].late } else { late }, pressed: if joins { t.events[n - 1].pressed } else { pressed } }
+        if joins { t.events[n - 1] = event } else { t.events.push(event) }
+    }
+}
+
+pub fn EventKind.weight(kind: EventKind) -> u64 { match kind { .Moved => 0, .Late => 1, .Jumped => 2 } }
+
+/// The event that a frame belongs to.
+pub fn Rewind.event_at(r: Rewind, at: u64) -> Option<Event> {
+    let serial = r.tape.gone + at
+    let i = r.tape.events.find_index({ x => x.from <= serial && serial <= x.to })?
+    .Some(r.tape.events[i])
+}
+
+/// Stops recording, and shows the newest event.
+pub fn Rewind.open(mut r: Rewind) {
+    let n = r.tape.taken.len()
+    if n == 0 { return }
+    r.tape.study(true)
+    r.stage = .Open
+    r.scrub = Scrub { at: n - 1, state: r.tape.now.clone(), note: r.scrub.note.clone() }
+    let events = r.tape.events.len()
+    if events > 0 { r.show(r.tape.events[events - 1]) }
+}
+
+/// Opens it at the last thing that looks wrong, or at the last event.
+pub fn Rewind.open_at_fault(mut r: Rewind) {
+    r.open()
+    for i in 0..r.tape.events.len() {
+        let x = r.tape.events[r.tape.events.len() - 1 - i]
+        if !(x.kind is .Moved) { return r.show(x) }
+    }
+}
+
+/// The tape goes on where it stopped, and what happened meanwhile comes in with the next frame.
+pub fn Rewind.record(mut r: Rewind) {
+    r.stage = .Recording
+    r.playing = false
+    r.scrub = Scrub { note: r.scrub.note.clone() }
+}
+
+priv fn Rewind.show(mut r: Rewind, x: Event) {
+    r.seek(x.peak - r.tape.gone)
+    r.scrub.picked = if x.parts > 0 { .Some(x.part) } else { .None }
+}
+
+pub fn Rewind.seek(mut r: Rewind, to: u64) {
+    let n = r.tape.taken.len()
+    if n == 0 { return }
+    let goal = std.num.min(to, n - 1)
+    while r.scrub.at < goal {
+        r.scrub.at += 1
+        for m in r.tape.taken[r.scrub.at].moves { r.scrub.state[m.part.to_u64()] = m.after }
+    }
+    while r.scrub.at > goal {
+        for m in r.tape.taken[r.scrub.at].moves { r.scrub.state[m.part.to_u64()] = m.before }
+        r.scrub.at -= 1
+    }
+}
+
+/// The first and the last frame of what the person looks at: the event, or only this frame.
+pub fn Rewind.selected(r: Rewind) -> (u64, u64) {
+    if r.event_at(r.scrub.at) is .Some(x) { (x.from - r.tape.gone, x.to - r.tape.gone) } else { (r.scrub.at, r.scrub.at) }
+}
+
+/// What a clip shows: what the person looks at, or the last event before it when nothing moves there.
+pub fn Rewind.clip(r: Rewind) -> (u64, u64) {
+    let serial = r.tape.gone + r.scrub.at
+    let last: Option<Event> = .None
+    for x in r.tape.events { if x.from <= serial { last = .Some(x) } }
+    if last is .Some(x) { (x.from - r.tape.gone, x.to - r.tape.gone) } else { r.selected() }
+}
+
+/// Goes on with a tape that plays. True when another frame shows.
+pub fn Rewind.play(mut r: Rewind, now: u64) -> bool {
+    if !r.playing { return false }
+    if r.counted > 0 && now > r.counted { r.waited += now - r.counted }
+    r.counted = now
+    let from = r.scrub.at
+    while r.scrub.at + 1 < r.tape.taken.len() {
+        let gap = std.num.min(r.tape.taken[r.scrub.at + 1].at - r.tape.taken[r.scrub.at].at, REST)
+        if r.waited < gap { return r.scrub.at != from }
+        r.waited -= gap
+        r.seek(r.scrub.at + 1)
+    }
+    r.playing = false
+    true
+}
+
+/// The parts at a point of the window, the smallest first.
+priv fn Rewind.parts_at(r: Rewind, x: f32, y: f32) -> Vec<u32> {
+    let all: Vec<(u32, f32)> = []
+    for i in 0..r.scrub.state.len() {
+        if r.scrub.state[i] is .Some(shot) && x >= shot.x && y >= shot.y && x <= shot.x + shot.w && y <= shot.y + shot.h { all.push((i.to_u32(), shot.w * shot.h)) }
+    }
+    all.sort_by({ a, b => falling(b.1, a.1) })
+    [one.0 for one in all]
+}
+
+priv fn Rewind.take(mut r: Rewind, act: RewindAct) {
+    match act {
+        .Step(by) => r.seek(std.num.max(r.scrub.at.to_i64() + by, 0).to_u64())
+        .Next(by) => {
+            let here = r.tape.gone + r.scrub.at
+            let to: Option<Event> = .None
+            for x in r.tape.events { if by > 0 { if to is .None && x.from > here { to = .Some(x) } } else if x.to < here { to = .Some(x) } }
+            if to is .Some(x) { r.show(x) }
+        }
+        .Seek(time) => {
+            let at = r.tape.taken.find_index({ x => x.at >= time }) ?? r.tape.taken.len() - 1
+            r.seek(at)
+        }
+        .Show(from) => if r.tape.events.find_index({ x => x.from == from }) is .Some(i) { r.show(r.tape.events[i]) }
+        .Play => {
+            // From the end it starts again.
+            if !r.playing && r.scrub.at + 1 >= r.tape.taken.len() { r.seek(0) }
+            r.playing = !r.playing && r.tape.taken.len() > 1
+            r.waited = 0
+            r.counted = 0
+        }
+        .Path => { r.path = !r.path }
+        .At { x, y } => {
+            let there = r.parts_at(x, y)
+            // Another press at the same place takes what is behind.
+            let next = if r.scrub.picked is .Some(part) { if there.find_index({ y => y == part }) is .Some(i) { i + 1 } else { 0 } } else { 0 }
+            r.scrub.picked = if there.len() > 0 { .Some(there[next % there.len()]) } else { .None }
+        }
+        .Note(change) => { let _ = r.scrub.note.apply_change(change) }
+        _ => ()
+    }
+}
+
+/// Where a part is in each of these frames in which it is there.
+pub fn Rewind.path(r: Rewind, part: u32, first: u64, last: u64) -> Vec<(u64, Shot)> {
+    let ix = part.to_u64()
+    let shot = r.scrub.state[ix]
+    for i in 0..(if r.scrub.at > first { r.scrub.at - first } else { 0 }) { if move_of(r.tape.taken[r.scrub.at - i], part) is .Some(m) { shot = m.before } }
+    let list: Vec<(u64, Shot)> = []
+    for i in first..last + 1 {
+        if i > first && move_of(r.tape.taken[i], part) is .Some(m) { shot = m.after }
+        if shot is .Some(x) { list.push((i, x)) }
+    }
+    list
+}
+
+/// Seconds before the recording stopped, below zero.
+pub fn Rewind.time(r: Rewind, at: u64) -> f32 {
+    let n = r.tape.taken.len()
+    if at >= n { 0.0 } else { -((r.tape.taken[n - 1].at - r.tape.taken[at].at).to_f64() / 1_000_000_000.0).to_f32() }
+}
+
+/// Finds out what is new in the recording while Replay shows it. True when there is something new to show.
+pub fn App.study(mut s: App, now: u64) -> bool {
+    if !(s.rewind.stage is .Recording) || !s.shows_tool(.Replay) || now - s.rewind.tape.studied < STUDY { return false }
+    s.rewind.tape.studied = now
+    let (known, last) = (s.rewind.tape.events.len(), if s.rewind.tape.events.len() > 0 { s.rewind.tape.events[s.rewind.tape.events.len() - 1].to } else { 0 })
+    s.rewind.tape.study(false)
+    let n = s.rewind.tape.events.len()
+    n != known || n > 0 && s.rewind.tape.events[n - 1].to != last
+}
+
+/// Goes on with what plays. True when another frame shows.
+pub fn App.play_tape(mut s: App, now: u64) -> bool { if s.capture.stage is .Open { s.capture.view.r.play(now) } else { s.rewind.play(now) } }
+
+pub fn App.plays_tape(s: App) -> bool { s.rewind.playing || s.capture.view.r.playing }
+
+pub fn App.rewind_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: RewindAct) {
+    match act {
+        .Record => match s.rewind.stage {
+            .Recording => s.rewind.open()
+            _ => s.rewind.record()
+        }
+        .Draft => {
+            let file = s.capture.stage is .Open
+            let export = if file { s.rewind_clip(s.capture.view.r) } else { s.rewind_clip(s.rewind) }
+            let text = if file { s.capture.view.r.summary() } else { s.rewind.summary() }
+            s.exports.push(move export)
+            if file { s.capture.view.r.scrub.note = ui.TextField {} } else { s.rewind.scrub.note = ui.TextField {} }
+            if !s.has_composer() { s.go(s.default_room()) }
+            let begun = std.text.trim_end(seven.lines_text(s.main.draft))
+            seven.set_lines(mut s.main.draft, if begun.len() > 0 { "${begun}\n\n${text}" } else { text })
+            cmds.focus(s.chat_field())
+        }
+        _ => {
+            if s.capture.stage is .Open { return s.capture.view.r.take(act) }
+            // Whoever looks at a frame wants it to stay.
+            if s.rewind.stage is .Recording && !(act is .Note(_)) { s.rewind.open() }
+            s.rewind.take(act)
+        }
+    }
+}

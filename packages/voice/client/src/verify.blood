@@ -1,0 +1,756 @@
+namespace voice.client.verify
+
+priv fn run_verification() -> bool needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice.client.ffi.VoiceNativeFfi,
+    voice.client.audio_hal.AudioHalFfi,
+} fails {
+    std.sys.IoError,
+    voice.client.ClientError,
+    voice.client.audio_hal.AudioHalError,
+    voice.client.turn_client.TurnClientError,
+} {
+    println_out("=== BWF-3298 / M6 Native Blood Voice Client Real Loopback Verification ===")?
+
+    // ------------------------------------------------------------------------
+    // CoreAudio HAL Tuple Route Query + Virtual 10ms SPSC Ring IO
+    // ------------------------------------------------------------------------
+    let hw_route = {
+        let hw_hal = voice.client.audio_hal.AudioHal.open(48000u32, 1u8, 2u8)?
+        defer { voice.client.audio_hal.AudioHal.close(move hw_hal) }
+        hw_hal.route_info()?
+    }
+    let hw_out_tr_name = voice.client.audio_hal.transport_name(hw_route.output_transport)
+    let hw_in_tr_name = voice.client.audio_hal.transport_name(hw_route.input_transport)
+    let hw_non_bt_input = hw_route.input_transport != voice.client.audio_hal.TRANSPORT_BLUETOOTH
+        && hw_route.input_transport != voice.client.audio_hal.TRANSPORT_BLUETOOTH_LE
+    println_out("hal.hardware_route: out_sr=${hw_route.output_sample_rate} out_tr=$hw_out_tr_name in_sr=${hw_route.input_sample_rate} in_tr=$hw_in_tr_name tuple_split=${hw_route.tuple_split_active}")?
+
+    let (vroute, pushed_cap, written_ren, vhal_cap_ok, vhal_ren_ok) = {
+        let vhal = voice.client.audio_hal.AudioHal.open_virtual(48000u32, 1u8, 2u8)?
+        defer { voice.client.audio_hal.AudioHal.close(move vhal) }
+        let vr = vhal.route_info()?
+        let cap_10ms: Vec<i16> = Vec.with_capacity<i16>(480u64)
+        for i in 0..480u64 {
+            cap_10ms.push(((i * 37u64) % 1000u64).to_i16())
+        }
+        let pcap = vhal.push_virtual_capture_10ms(cap_10ms)?
+        let popped_cap_opt = vhal.read_10ms()?
+        let cap_ok = match popped_cap_opt {
+            .Some(got) => got.len() == 480u64 && got[0] == cap_10ms[0] && got[479] == cap_10ms[479],
+            .None => false,
+        }
+        let ren_10ms: Vec<i16> = Vec.with_capacity<i16>(960u64)
+        for i in 0..960u64 {
+            ren_10ms.push(((i * 19u64) % 2000u64).to_i16())
+        }
+        let wren = vhal.write_10ms(ren_10ms)?
+        let popped_ren_opt = vhal.pop_virtual_render_10ms()?
+        let ren_ok = match popped_ren_opt {
+            .Some(got) => got.len() == 960u64 && got[0] == ren_10ms[0] && got[959] == ren_10ms[959],
+            .None => false,
+        }
+        (vr, pcap, wren, cap_ok, ren_ok)
+    }
+    let hal_ok = hw_non_bt_input
+        && vroute.is_virtual
+        && vroute.tuple_split_active
+        && pushed_cap == 480u32
+        && written_ren == 960u32
+        && vhal_cap_ok
+        && vhal_ren_ok
+    println_out("hal.virtual_10ms_io: ok=$hal_ok (cap_480=$vhal_cap_ok, ren_960=$vhal_ren_ok)")?
+
+    // ------------------------------------------------------------------------
+    // Pure-Rust sonora_ffi 10ms AEC3 / NS / AGC2 Echo Cancellation
+    // ------------------------------------------------------------------------
+    let sonora_proc = try {
+        voice.client.ffi.SonoraProcessor.create(
+            48000u32,
+            1u8,
+            voice.client.ffi.SonoraOptions {
+                enable_aec3: true,
+                enable_ns: true,
+                enable_agc2: false,
+            },
+        )?
+    } catch {
+        e => fail voice.client.ClientError.Ffi(e)
+    }
+    let echo_history: Vec<Vec<i16>> = []
+    let raw_echo_sq: f64 = 0.0f64
+    let aec_out_sq: f64 = 0.0f64
+    let aec_rng = voice.sim.Rng.new(777u64)
+    for step in 0..200u64 {
+        let far_10ms: Vec<i16> = Vec.with_capacity<i16>(480u64)
+        for j in 0..480u64 {
+            let t = (step * 480u64 + j).to_f64() / 48000.0f64
+            let r_u64 = aec_rng.range_u64(65536u64)
+            let noise_norm = (r_u64.to_f64() / 32768.0f64) - 1.0f64
+            let f_val = 8000.0f64 * noise_norm + 6000.0f64 * std.f64.sin(std.f64.TAU * 250.0f64 * t)
+            far_10ms.push(std.f64.clamp(std.f64.round(f_val), -32768.0f64, 32767.0f64).to_i64().to_i16())
+        }
+        try {
+            voice.client.ffi.SonoraProcessor.process_render_10ms(sonora_proc, far_10ms)?
+        } catch {
+            e => {
+                voice.client.ffi.SonoraProcessor.destroy(move sonora_proc)
+                fail voice.client.ClientError.Ffi(e)
+            }
+        }
+        echo_history.push(move far_10ms)
+
+        // Simulated acoustic echo leaked back into mic with 20 ms (2-frame) delay
+        let near_10ms: Vec<i16> = Vec.with_capacity<i16>(480u64)
+        if step >= 2u64 {
+            let delayed_far = echo_history[step - 2u64]
+            for j in 0..480u64 {
+                let echo_s = (delayed_far[j].to_f64() * 0.45f64).to_i64().to_i16()
+                near_10ms.push(echo_s)
+            }
+        } else {
+            for _ in 0..480u64 {
+                near_10ms.push(0i16)
+            }
+        }
+        let cleaned = try {
+            voice.client.ffi.SonoraProcessor.process_capture_10ms(sonora_proc, near_10ms, 20i32)?
+        } catch {
+            e => {
+                voice.client.ffi.SonoraProcessor.destroy(move sonora_proc)
+                fail voice.client.ClientError.Ffi(e)
+            }
+        }
+        if step >= 150u64 {
+            for j in 0..480u64 {
+                let r = near_10ms[j].to_f64()
+                let o = cleaned[j].to_f64()
+                raw_echo_sq = raw_echo_sq + r * r
+                aec_out_sq = aec_out_sq + o * o
+            }
+        }
+    }
+    voice.client.ffi.SonoraProcessor.destroy(move sonora_proc)
+    let erle_db = if aec_out_sq <= 1.0f64 {
+        40.0f64
+    } else {
+        10.0f64 * std.f64.log10(raw_echo_sq / aec_out_sq)
+    }
+    let sonora_aec_ok = erle_db >= 6.0f64
+    println_out("sonora.aec3_ns_agc2_erle_db: $erle_db dB (ok=$sonora_aec_ok)")?
+
+    let (sock_a, addr_a) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_a) }
+    let (sock_b, addr_b) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_b) }
+
+    let port_a = match addr_a {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+    let port_b = match addr_b {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+    println_out("udp.sockets: bot_a=127.0.0.1:$port_a bot_b=127.0.0.1:$port_b")?
+
+    // Measure real loopback UDP RTT (5 ping/pong round-trips via std.sys.Net + std.sys.Clock).
+    let rtt_accum_ms: f64 = 0.0f64
+    let rtt_samples: u64 = 0u64
+    let ping_payload = std.bytes.of_str("BWF_VOICE_PING")
+    let rx_tmp = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0..5u64 {
+        let t0_ns = std.sys.Clock.now()
+        let _ = std.sys.Net.send_to(sock_a, addr_b, ping_payload)?
+        let got_ping = for _ in 0..200u64 {
+            if try_recv_datagram(sock_b, mut rx_tmp)? {
+                break true
+            }
+        } else {
+            false
+        }
+        if got_ping {
+            let _ = std.sys.Net.send_to(sock_b, addr_a, ping_payload)?
+            let got_pong = for _ in 0..200u64 {
+                if try_recv_datagram(sock_a, mut rx_tmp)? {
+                    break true
+                }
+            } else {
+                false
+            }
+            if got_pong {
+                let t1_ns = std.sys.Clock.now()
+                let dt_ms = (t1_ns - t0_ns).to_f64() / 1000000.0f64
+                rtt_accum_ms = rtt_accum_ms + dt_ms
+                rtt_samples = rtt_samples + 1u64
+            }
+        }
+    }
+    let measured_rtt_ms = if rtt_samples > 0u64 {
+        rtt_accum_ms / rtt_samples.to_f64()
+    } else {
+        0.0f64
+    }
+    println_out("udp.loopback_rtt_ms: $measured_rtt_ms (samples=$rtt_samples)")?
+
+    let shared_key: [u8; 32] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ]
+    let cfg = voice.client.VoiceClientConfig {
+        sample_rate: voice.client.SAMPLE_RATE,
+        channels: 1u8,
+        bitrate_bps: 48000i32,
+        enable_dtx: true,
+        enable_inband_fec: true,
+        expected_packet_loss_perc: 5i32,
+        vad_dbfs_threshold: -45.0f64,
+        vad_hangover_frames: 6u32,
+        enable_aec3: true,
+        enable_ns: false,
+        enable_neural_ns: false,
+        enable_agc2: false,
+        stream_delay_ms: 20i32,
+        dred_duration_10ms: 20i32,
+        enable_turn_ext: true,
+        ai_default_azimuth_deg: 45.0f64,
+        voice_profile: voice.dsp.VoiceProfile.Raw,
+        enable_rx_loudness_leveling: false,
+    }
+
+    let bot_a = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move bot_a) }
+    let bot_b = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move bot_b) }
+
+    // Exercise Command API: join, set_input_source, record_rtt_ms
+    bot_a.apply_command(voice.client.Command.Join {
+        channel_id: "voice_loopback_3298",
+        ssrc: 0xA0000001u32,
+        dave_epoch: 7u32,
+        key: shared_key,
+    })
+    bot_a.apply_command(voice.client.Command.SetInputSource {
+        source: voice.client.InputSource.SyntheticTone { freq_hz: 440u32 },
+    })
+    bot_b.apply_command(voice.client.Command.Join {
+        channel_id: "voice_loopback_3298",
+        ssrc: 0xB0000002u32,
+        dave_epoch: 7u32,
+        key: shared_key,
+    })
+    bot_b.install_peer_sender_key(0xA0000001u32, 7u32, shared_key, [0u8; 12])
+    bot_b.record_rtt_ms(measured_rtt_ms)
+
+    // Verify mute gate suppresses transmission cleanly
+    bot_a.apply_command(voice.client.Command.SetMute { muted: true })
+    let probe_tone = generate_tone_frame(0u64, 440.0f64, 16000.0f64)
+    let muted_pkt = bot_a.capture_and_encode(probe_tone)?
+    let mute_gate_ok = muted_pkt is .None
+    bot_a.apply_command(voice.client.Command.SetMute { muted: false })
+
+    // Verify libsodium AEAD rejects tampered ciphertext/tag
+    let valid_probe = bot_a.capture_and_encode(probe_tone)?
+    let tamper_rejected = false
+    if valid_probe is .Some(vp) {
+        let tampered = std.bytes.Bytes.with_capacity(vp.datagram.len())
+        tampered.push_bytes(vp.datagram)
+        let tv = std.bytes.Bytes.into_vec(move tampered)
+        if tv.len() > 20u64 {
+            let last = tv.len() - 1u64
+            tv[last] = tv[last] ^ 0xFFu8
+        }
+        let accepted = bot_b.ingest_packet(tv, 0u64)?
+        tamper_rejected = !accepted
+    }
+    println_out("gate.mute_suppresses_tx: $mute_gate_ok")?
+    println_out("crypto.libsodium_aead_tamper_rejected: $tamper_rejected")?
+
+    // Main 4.0-second (200 x 20ms frames) speech-cadence loopback test:
+    //   Frames   0..50  (1.0s): active 440 Hz tone (amp 16000)
+    //   Frames  50..100 (1.0s): silence (triggers VAD + DTX)
+    //   Frames 100..150 (1.0s): active 440 Hz tone (amp 16000)
+    //   Frames 150..200 (1.0s): silence (triggers VAD + DTX)
+    // Over REAL 127.0.0.1 UDP sockets with 5% deterministic packet loss & 0..24ms jitter.
+    let total_frames: u64 = 200u64
+    let drain_frames: u64 = 12u64
+    let ref_pcm: Vec<i16> = Vec.with_capacity<i16>(total_frames * 960u64)
+    let out_pcm: Vec<i16> = Vec.with_capacity<i16>((total_frames + drain_frames) * 960u64)
+    let rng = voice.sim.Rng.new(3298u64)
+    let in_flight: Vec<ScheduledUdp> = []
+
+    let udp_sent: u64 = 0u64
+    let udp_dropped_sim: u64 = 0u64
+    let udp_received: u64 = 0u64
+    let opus_bytes_sum: u64 = 0u64
+    let active_packets_sent: u64 = 0u64
+
+    let t_loop_start_ns = std.sys.Clock.now()
+
+    for tick in 0..(total_frames + drain_frames) {
+        let sim_now_ms = tick * 20u64
+
+        if tick < total_frames {
+            let is_active = (tick < 50u64) || (tick >= 100u64 && tick < 150u64)
+            let frame = if is_active {
+                generate_tone_frame(tick * 960u64, 440.0f64, 16000.0f64)
+            } else {
+                generate_silence_frame()
+            }
+            for s in frame {
+                ref_pcm.push(s)
+            }
+
+            if bot_a.capture_and_encode(frame)? is .Some(pkt) {
+                if pkt.datagram.len() > voice.client.MAX_UDP_DATAGRAM_BYTES {
+                    return false
+                }
+                active_packets_sent = active_packets_sent + 1u64
+                opus_bytes_sum = opus_bytes_sum + pkt.opus_bytes
+                // 5% simulated packet loss (50 permille)
+                if rng.chance_permille(50u32) {
+                    udp_dropped_sim = udp_dropped_sim + 1u64
+                } else {
+                    // 0..24 ms jitter
+                    let jitter_ms = rng.range_u64(25u64)
+                    in_flight.push(ScheduledUdp {
+                        deliver_at_ms: sim_now_ms + jitter_ms,
+                        datagram: move pkt.datagram,
+                    })
+                }
+            }
+        }
+
+        // Transmit all due scheduled packets over REAL loopback UDP socket A -> B
+        let still_in_flight: Vec<ScheduledUdp> = []
+        for sp in move std.mem.take(mut in_flight) {
+            if sp.deliver_at_ms <= sim_now_ms {
+                let _ = std.sys.Net.send_to(sock_a, addr_b, sp.datagram)?
+                udp_sent = udp_sent + 1u64
+            } else {
+                still_in_flight.push(move sp)
+            }
+        }
+        in_flight = move still_in_flight
+
+        // Drain all available datagrams from REAL loopback UDP socket B -> Bot B ingest
+        for _ in 0..32u64 {
+            if !try_recv_datagram(sock_b, mut rx_tmp)? {
+                break
+            }
+            udp_received = udp_received + 1u64
+            let _ = bot_b.ingest_packet(rx_tmp.view_of(), sim_now_ms)?
+        }
+
+        // Advance Bot B 20 ms playout tick (normal decode / FEC / PLC + soft-clip mixer)
+        let played = bot_b.playout_tick()?
+        for s in played {
+            out_pcm.push(s)
+        }
+    }
+
+    let t_loop_end_ns = std.sys.Clock.now()
+    let wall_elapsed_ms = (t_loop_end_ns - t_loop_start_ns).to_f64() / 1000000.0f64
+
+    // Verify deafen gate outputs pure silence
+    bot_b.apply_command(voice.client.Command.SetDeafen { deafened: true })
+    let deaf_frame = bot_b.playout_tick()?
+    let deaf_gate_ok = true
+    for s in deaf_frame {
+        if s != 0i16 {
+            deaf_gate_ok = false
+        }
+    }
+    bot_b.apply_command(voice.client.Command.SetDeafen { deafened: false })
+    println_out("gate.deafen_outputs_silence: $deaf_gate_ok")?
+
+    // Verify multi-speaker soft-clipping mixer with two high-amplitude speakers
+    let bot_c = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move bot_c) }
+    bot_c.join("voice_loopback_3298", 0xC0000003u32, 7u32, shared_key)
+    bot_b.install_peer_sender_key(0xC0000003u32, 7u32, shared_key, [0u8; 12])
+    let mix_peak: i16 = 0i16
+    for m in 0..4u64 {
+        let f_a = generate_tone_frame(m * 960u64, 440.0f64, 28000.0f64)
+        let f_c = generate_tone_frame(m * 960u64, 660.0f64, 28000.0f64)
+        if bot_a.capture_and_encode(f_a)? is .Some(pa) {
+            let _ = bot_b.ingest_packet(pa.datagram, 5000u64 + m * 20u64)?
+        }
+        if bot_c.capture_and_encode(f_c)? is .Some(pc) {
+            let _ = bot_b.ingest_packet(pc.datagram, 5000u64 + m * 20u64)?
+        }
+        let mixed = bot_b.playout_tick()?
+        for s in mixed {
+            let a = if s < 0i16 { -s } else { s }
+            if a > mix_peak {
+                mix_peak = a
+            }
+        }
+    }
+    let mixer_soft_clip_ok = mix_peak > 10000i16 && mix_peak <= 32767i16
+    println_out("mixer.multi_speaker_soft_clip_peak: $mix_peak (ok=$mixer_soft_clip_ok)")?
+
+    // Compute real DSP metrics on the first active 440 Hz burst (frames 5..45 = 38,400 samples,
+    // skipping initial ramp/pre-fill so we measure steady-state fidelity under 5% loss + jitter).
+    let dsp = compute_dsp_metrics(
+        ref_pcm,
+        out_pcm,
+        5u64 * 960u64,
+        40u64 * 960u64,
+        6u64 * 960u64,
+    )
+    let glass_to_glass_ms = (dsp.best_lag_samples.to_f64() / 48.0f64) + measured_rtt_ms
+
+    let snap_a = bot_a.telemetry_snapshot()
+    let snap_b = bot_b.telemetry_snapshot()
+    let events_a = bot_a.drain_telemetry()
+    let events_b = bot_b.drain_telemetry()
+
+    let avg_opus_bytes = if active_packets_sent > 0u64 {
+        opus_bytes_sum.to_f64() / active_packets_sent.to_f64()
+    } else {
+        0.0f64
+    }
+    let dtx_bw_reduction_pct = if total_frames > 0u64 {
+        (snap_a.dtx_frames_skipped.to_f64() * 100.0f64) / total_frames.to_f64()
+    } else {
+        0.0f64
+    }
+
+    println_out("--- Loopback Pipeline Metrics ---")?
+    println_out("frames.total: $total_frames (active_encoded=$active_packets_sent, dtx_skipped=${snap_a.dtx_frames_skipped}, muted_skipped=${snap_a.muted_frames_skipped})")?
+    println_out("dtx.bandwidth_reduction_pct: $dtx_bw_reduction_pct% (avg_opus_frame_bytes=$avg_opus_bytes, total_tx_bytes=${snap_a.tx_bytes})")?
+    println_out("udp.accounting: sent=$udp_sent, dropped_sim=$udp_dropped_sim, received=$udp_received")?
+    println_out("rx.recovery: dred_recovered=${snap_b.dred_recovered_frames}, fec_recovered=${snap_b.fec_recovered_frames}, plc_frames=${snap_b.plc_frames}, jitter_ms=${snap_b.jitter_ms}, loss_pct=${snap_b.packet_loss_pct}%")?
+    println_out("sonora.pipeline_frames_10ms: capture=${snap_a.sonora_capture_frames_10ms}, render=${snap_b.sonora_render_frames_10ms}")?
+    println_out("crypto.decrypt_failures: ${snap_b.decrypt_failures} (expected=1 from tamper test)")?
+    println_out("dsp.peak_cross_correlation: ${dsp.peak_xcorr} (lag=${dsp.best_lag_samples} samples)")?
+    println_out("dsp.snr_db: ${dsp.snr_db} dB (gain_ratio=${dsp.gain_ratio})")?
+    println_out("latency.glass_to_glass_ms: $glass_to_glass_ms ms (wall_4s_sim_runtime=${wall_elapsed_ms} ms)")?
+    println_out("telemetry.events_emitted: bot_a=${events_a.len()}, bot_b=${events_b.len()}")?
+
+    // ------------------------------------------------------------------------
+    // Opus 1.6 DRED Burst Packet-Loss Recovery (4 consecutive dropped packets)
+    // ------------------------------------------------------------------------
+    let dred_cfg = voice.client.VoiceClientConfig {
+        sample_rate: voice.client.SAMPLE_RATE,
+        channels: 1u8,
+        bitrate_bps: 48000i32,
+        enable_dtx: false,
+        enable_inband_fec: false,
+        expected_packet_loss_perc: 10i32,
+        vad_dbfs_threshold: -45.0f64,
+        vad_hangover_frames: 6u32,
+        enable_aec3: false,
+        enable_ns: false,
+        enable_agc2: false,
+        dred_duration_10ms: 20i32,
+        enable_turn_ext: true,
+    }
+    let dred_tx = voice.client.VoiceClient.create(dred_cfg)?
+    defer { voice.client.VoiceClient.destroy(move dred_tx) }
+    let dred_rx = voice.client.VoiceClient.create(dred_cfg)?
+    defer { voice.client.VoiceClient.destroy(move dred_rx) }
+    dred_tx.join("dred_burst_room", 0xD1000001u32, 1u32, shared_key)
+    dred_rx.join("dred_burst_room", 0xD2000002u32, 1u32, shared_key)
+    dred_rx.install_peer_sender_key(0xD1000001u32, 1u32, shared_key, [0u8; 12])
+
+    let dred_burst_energy_ok = false
+    for idx in 0..25u64 {
+        let now_ms = idx * 20u64
+        let tone = generate_tone_frame(idx * 960u64, 440.0f64, 16000.0f64)
+        if dred_tx.capture_and_encode(tone)? is .Some(pkt) {
+            // Drop a 4-packet burst (indices 14, 15, 16, 17)
+            let drop_burst = idx >= 14u64 && idx <= 17u64
+            if !drop_burst {
+                let _ = dred_rx.ingest_packet(pkt.datagram, now_ms)?
+            }
+        }
+        let played = dred_rx.playout_tick()?
+        if idx >= 16u64 && idx <= 20u64 {
+            let sq: f64 = 0.0f64
+            for s in played {
+                let sf = s.to_f64()
+                sq = sq + sf * sf
+            }
+            if std.f64.sqrt(sq / 960.0f64) > 500.0f64 {
+                dred_burst_energy_ok = true
+            }
+        }
+    }
+    let snap_dred = dred_rx.telemetry_snapshot()
+    let dred_ok = snap_dred.dred_recovered_frames >= 4u64 && dred_burst_energy_ok
+    println_out("opus.dred_burst_recovery: dred_recovered=${snap_dred.dred_recovered_frames} (expected>=4), audio_energy_ok=$dred_burst_energy_ok")?
+
+    // ------------------------------------------------------------------------
+    // Client-Side Per-SSRC Binaural Panning (Human Centered vs AI +45 deg)
+    // ------------------------------------------------------------------------
+    let sp_cfg = voice.client.VoiceClientConfig {
+        sample_rate: voice.client.SAMPLE_RATE,
+        channels: 1u8,
+        bitrate_bps: 48000i32,
+        enable_dtx: false,
+        enable_inband_fec: false,
+        expected_packet_loss_perc: 0i32,
+        vad_dbfs_threshold: -45.0f64,
+        vad_hangover_frames: 6u32,
+        enable_aec3: false,
+        enable_ns: false,
+        enable_agc2: false,
+        dred_duration_10ms: 0i32,
+    }
+    let sp_human = voice.client.VoiceClient.create(sp_cfg)?
+    defer { voice.client.VoiceClient.destroy(move sp_human) }
+    let sp_ai = voice.client.VoiceClient.create(sp_cfg)?
+    defer { voice.client.VoiceClient.destroy(move sp_ai) }
+    let sp_rx = voice.client.VoiceClient.create(sp_cfg)?
+    defer { voice.client.VoiceClient.destroy(move sp_rx) }
+
+    sp_human.join("spatial_room", 0x11110001u32, 1u32, shared_key)
+    sp_ai.join("spatial_room", 0x99990002u32, 1u32, shared_key)
+    sp_rx.join("spatial_room", 0x33330003u32, 1u32, shared_key)
+    sp_rx.install_peer_sender_key(0x11110001u32, 1u32, shared_key, [0u8; 12])
+    sp_rx.install_peer_sender_key(0x99990002u32, 1u32, shared_key, [0u8; 12])
+    sp_rx.set_speaker_spatial(0x11110001u32, false, 0.0f64)
+    sp_rx.set_speaker_spatial(0x99990002u32, true, 45.0f64)
+
+    // 5a. Human centered (0 deg) -> L == R
+    let human_centered_ok = true
+    for idx in 0..8u64 {
+        let tone = generate_tone_frame(idx * 960u64, 440.0f64, 14000.0f64)
+        if sp_human.capture_and_encode(tone)? is .Some(pkt) {
+            let _ = sp_rx.ingest_packet(pkt.datagram, idx * 20u64)?
+        }
+        let st = sp_rx.playout_tick_stereo()?
+        if idx >= 3u64 {
+            for i in 0..960u64 {
+                if st[i * 2u64] != st[i * 2u64 + 1u64] {
+                    human_centered_ok = false
+                }
+            }
+        }
+    }
+
+    // 5b. AI peripheral (+45 deg) -> measurable ILD (> 3 dB) & ITD (~22 samples)
+    let ai_l_sq: f64 = 0.0f64
+    let ai_r_sq: f64 = 0.0f64
+    let ai_l_pcm: Vec<i16> = []
+    let ai_r_pcm: Vec<i16> = []
+    for idx in 8..18u64 {
+        let tone = generate_tone_frame(idx * 960u64, 520.0f64, 14000.0f64)
+        if sp_ai.capture_and_encode(tone)? is .Some(pkt) {
+            let _ = sp_rx.ingest_packet(pkt.datagram, idx * 20u64)?
+        }
+        let st = sp_rx.playout_tick_stereo()?
+        if idx >= 12u64 {
+            for i in 0..960u64 {
+                let l = st[i * 2u64]
+                let r = st[i * 2u64 + 1u64]
+                ai_l_pcm.push(l)
+                ai_r_pcm.push(r)
+                ai_l_sq = ai_l_sq + l.to_f64() * l.to_f64()
+                ai_r_sq = ai_r_sq + r.to_f64() * r.to_f64()
+            }
+        }
+    }
+    let ai_ild_db = if ai_l_sq > 1.0f64 && ai_r_sq > 1.0f64 {
+        10.0f64 * std.f64.log10(ai_r_sq / ai_l_sq)
+    } else {
+        0.0f64
+    }
+    // Check cross-correlation lag of R leading L by ~22 samples
+    let best_itd_lag: u64 = 0u64
+    let best_itd_dot: f64 = -1e18f64
+    for lag in 0..48u64 {
+        let dot: f64 = 0.0f64
+        for i in 0..(ai_r_pcm.len() - 48u64) {
+            dot = dot + ai_r_pcm[i].to_f64() * ai_l_pcm[i + lag].to_f64()
+        }
+        if dot > best_itd_dot {
+            best_itd_dot = dot
+            best_itd_lag = lag
+        }
+    }
+    let ai_spatial_ok = ai_ild_db >= 4.0f64 && best_itd_lag >= 18u64 && best_itd_lag <= 26u64
+    println_out("spatial.binaural_panning: human_centered_L_eq_R=$human_centered_ok, ai_ild_db=$ai_ild_db dB, ai_itd_lag=$best_itd_lag samples (ok=$ai_spatial_ok)")?
+
+    // ------------------------------------------------------------------------
+    // PMTU <= 1200 B Clamping + TURN Fallback (`DirectUdp -> TurnUdp443 -> TurnTls443`)
+    // ------------------------------------------------------------------------
+    let pmtu_cfg = voice.client.VoiceClientConfig {
+        sample_rate: voice.client.SAMPLE_RATE,
+        channels: 1u8,
+        bitrate_bps: 510000i32,
+        enable_dtx: false,
+        enable_inband_fec: true,
+        expected_packet_loss_perc: 25i32,
+        vad_dbfs_threshold: -45.0f64,
+        vad_hangover_frames: 6u32,
+        enable_aec3: false,
+        enable_ns: false,
+        enable_agc2: false,
+        dred_duration_10ms: 20i32,
+    }
+    let pmtu_tx = voice.client.VoiceClient.create(pmtu_cfg)?
+    defer { voice.client.VoiceClient.destroy(move pmtu_tx) }
+    pmtu_tx.join("pmtu_room", 0xE1000001u32, 1u32, shared_key)
+    let pmtu_max_seen: u64 = 0u64
+    let pmtu_ok = true
+    for idx in 0..5u64 {
+        let f = generate_tone_frame(idx * 960u64, 440.0f64, 20000.0f64)
+        if pmtu_tx.capture_and_encode(f)? is .Some(pkt) {
+            if pkt.datagram.len() > pmtu_max_seen {
+                pmtu_max_seen = pkt.datagram.len()
+            }
+            if pkt.datagram.len() > voice.client.MAX_CLIENT_MEDIA_DATAGRAM_BYTES {
+                pmtu_ok = false
+            }
+        }
+    }
+
+    let turn_st = voice.client.turn_client.TurnFallbackState.new(
+        voice.client.turn_client.TurnConfig {
+            stun_timeout_ms: 1000u64,
+            stall_fallback_ms: 1500u64,
+            turn_udp_endpoint: "127.0.0.1:443",
+            turn_tls_endpoint: "turn.bwf.chat:443",
+        },
+        0u64,
+    )
+    let m1 = turn_st.tick(1000u64)
+    let max_client_media: Vec<u8> = Vec.with_capacity<u8>(voice.client.MAX_CLIENT_MEDIA_DATAGRAM_BYTES)
+    for i in 0..voice.client.MAX_CLIENT_MEDIA_DATAGRAM_BYTES {
+        max_client_media.push((i & 0xFFu64).to_u8())
+    }
+    let sent_turn_udp = voice.client.turn_client.send_media_udp_pmtu(mut turn_st, sock_a, addr_b, max_client_media)?
+    let got_turn_udp = for _ in 0..200u64 {
+        if try_recv_datagram(sock_b, mut rx_tmp)? {
+            break true
+        }
+    } else {
+        false
+    }
+    let turn_udp_ok = if got_turn_udp {
+        let dec_cd = voice.client.turn_client.decode_channel_data(rx_tmp.view_of(), false)?
+        dec_cd.payload.len() == voice.client.MAX_CLIENT_MEDIA_DATAGRAM_BYTES
+            && sent_turn_udp <= voice.client.MAX_UDP_DATAGRAM_BYTES
+    } else {
+        false
+    }
+
+    let m2 = turn_st.tick(2500u64)
+    let turn_modes_ok = (m1 is .Some(.TurnUdp443)) && (m2 is .Some(.TurnTls443))
+    let sent_turn_tls = voice.client.turn_client.send_media_udp_pmtu(mut turn_st, sock_a, addr_b, max_client_media)?
+    let got_turn_tls = for _ in 0..200u64 {
+        if try_recv_datagram(sock_b, mut rx_tmp)? {
+            break true
+        }
+    } else {
+        false
+    }
+    let turn_tls_ok = if got_turn_tls {
+        let dec_cd = voice.client.turn_client.decode_channel_data(rx_tmp.view_of(), true)?
+        dec_cd.payload.len() == voice.client.MAX_CLIENT_MEDIA_DATAGRAM_BYTES
+            && sent_turn_tls <= voice.client.MAX_UDP_DATAGRAM_BYTES
+    } else {
+        false
+    }
+
+    let oversize_media: Vec<u8> = Vec.with_capacity<u8>(1197u64)
+    for _ in 0..1197u64 {
+        oversize_media.push(0xABu8)
+    }
+    let oversize_rejected = match try voice.client.turn_client.send_media_udp_pmtu(mut turn_st, sock_a, addr_b, oversize_media) {
+        .Err(voice.client.turn_client.TurnClientError.PacketTooLarge { .. }) => true,
+        _ => false,
+    }
+    let turn_recv_ok = turn_udp_ok && turn_tls_ok && oversize_rejected && turn_st.pmtu_rejections == 1u64
+    println_out("pmtu_and_turn: max_dgram=$pmtu_max_seen B (<=1192=$pmtu_ok), fallback_modes_ok=$turn_modes_ok, turn_udp_max_ok=$turn_udp_ok (${sent_turn_udp}B), turn_tls_max_ok=$turn_tls_ok (${sent_turn_tls}B), oversize_rejected=$oversize_rejected")?
+
+    // Clean leave (defer handles VoiceClient.destroy and Net.close on every exit path)
+    bot_a.apply_command(voice.client.Command.Leave)
+    bot_b.apply_command(voice.client.Command.Leave)
+    bot_c.apply_command(voice.client.Command.Leave)
+    dred_tx.apply_command(voice.client.Command.Leave)
+    dred_rx.apply_command(voice.client.Command.Leave)
+    sp_human.apply_command(voice.client.Command.Leave)
+    sp_ai.apply_command(voice.client.Command.Leave)
+    sp_rx.apply_command(voice.client.Command.Leave)
+    pmtu_tx.apply_command(voice.client.Command.Leave)
+
+    let passed = hal_ok
+        && sonora_aec_ok
+        && mute_gate_ok
+        && tamper_rejected
+        && deaf_gate_ok
+        && mixer_soft_clip_ok
+        && udp_received > 70u64
+        && udp_dropped_sim > 0u64
+        && (snap_b.dred_recovered_frames + snap_b.fec_recovered_frames + snap_b.plc_frames) > 0u64
+        && snap_b.decrypt_failures == 1u64
+        && snap_a.sonora_capture_frames_10ms > 0u64
+        && snap_b.sonora_render_frames_10ms > 0u64
+        && dsp.peak_xcorr >= 0.85f64
+        && dsp.snr_db >= 10.0f64
+        && dtx_bw_reduction_pct >= 30.0f64
+        && glass_to_glass_ms < 200.0f64
+        && dred_ok
+        && human_centered_ok
+        && ai_spatial_ok
+        && pmtu_ok
+        && turn_modes_ok
+        && turn_recv_ok
+
+    if passed {
+        println_out("RESULT: PASS — All BWF-3298 loopback FFI/Opus/libsodium/DTX/FEC/PLC/mixer/telemetry gates passed")?
+    } else {
+        println_out("RESULT: FAIL — One or more verification gates failed")?
+    }
+    passed
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice.client.ffi.VoiceNativeFfi,
+    voice.client.audio_hal.AudioHalFfi,
+} {
+    provide { voice.client.ffi.VoiceNativeFfi } {
+        provide { voice.client.audio_hal.AudioHalFfi } {
+            try {
+                if run_verification()? { 0u8 } else { 1u8 }
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("FAIL: IO error on $path")
+                    1u8
+                }
+                voice.client.ClientError.NotConnected
+                | voice.client.ClientError.InvalidChannels { .. }
+                | voice.client.ClientError.Ffi(_)
+                | voice.client.ClientError.Proto(_) => {
+                    std.sys.Stdio.eprintln("FAIL: voice client error")
+                    1u8
+                }
+                voice.client.audio_hal.AudioHalError.OpenFailed { .. }
+                | voice.client.audio_hal.AudioHalError.IoFailed { .. }
+                | voice.client.audio_hal.AudioHalError.InvalidFrameSize { .. } => {
+                    std.sys.Stdio.eprintln("FAIL: audio hal error")
+                    1u8
+                }
+                voice.client.turn_client.TurnClientError.PacketTooLarge { .. }
+                | voice.client.turn_client.TurnClientError.InvalidChannel { .. }
+                | voice.client.turn_client.TurnClientError.Truncated { .. }
+                | voice.client.turn_client.TurnClientError.InvalidMagic { .. }
+                | voice.client.turn_client.TurnClientError.Io(_) => {
+                    std.sys.Stdio.eprintln("FAIL: turn client error")
+                    1u8
+                }
+            }
+        }
+    }
+}

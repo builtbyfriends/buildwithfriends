@@ -1,0 +1,207 @@
+namespace voice.client.audio_hal
+
+// ============================================================================
+// CoreAudio HAL Tuple Pattern & Lock-Free SPSC 10ms IO Wrapper
+// ============================================================================
+
+pub const TRANSPORT_UNKNOWN: u32 = 0u32
+pub const TRANSPORT_BUILTIN: u32 = 1u32
+pub const TRANSPORT_USB: u32 = 2u32
+pub const TRANSPORT_BLUETOOTH: u32 = 3u32
+pub const TRANSPORT_BLUETOOTH_LE: u32 = 4u32
+pub const TRANSPORT_VIRTUAL: u32 = 5u32
+
+@derive(Copy, Eq, Show)
+pub enum AudioHalError {
+    OpenFailed { sample_rate: u32, capture_channels: u8, render_channels: u8 }
+    IoFailed { code: i32 }
+    InvalidFrameSize { got: u64, expected: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioRouteInfo {
+    pub output_sample_rate: u32
+    pub input_sample_rate: u32
+    pub output_transport: u32
+    pub input_transport: u32
+    pub tuple_split_active: bool
+    pub is_virtual: bool
+}
+
+pub fn transport_name(tr: u32) -> str {
+    if tr == TRANSPORT_BUILTIN {
+        "BuiltIn"
+    } else if tr == TRANSPORT_USB {
+        "USB"
+    } else if tr == TRANSPORT_BLUETOOTH {
+        "Bluetooth"
+    } else if tr == TRANSPORT_BLUETOOTH_LE {
+        "BluetoothLE"
+    } else if tr == TRANSPORT_VIRTUAL {
+        "Virtual"
+    } else {
+        "Unknown"
+    }
+}
+
+pub extern service AudioHalFfi {
+    fn open(sample_rate: u32, capture_channels: u8, render_channels: u8) -> u64 = "bwf_audio_hal_open";
+    fn open_virtual(sample_rate: u32, capture_channels: u8, render_channels: u8) -> u64 = "bwf_audio_hal_open_virtual";
+    fn read_10ms(handle: u64, @ptr mut out_pcm: [i16], max_samples: u32) -> i32 = "bwf_audio_hal_read_10ms";
+    fn write_10ms(handle: u64, @ptr in_pcm: [i16], samples: u32) -> i32 = "bwf_audio_hal_write_10ms";
+    fn push_virtual_capture(handle: u64, @ptr in_pcm: [i16], samples: u32) -> i32 = "bwf_audio_hal_push_virtual_capture";
+    fn pop_virtual_render(handle: u64, @ptr mut out_pcm: [i16], max_samples: u32) -> i32 = "bwf_audio_hal_pop_virtual_render";
+    fn get_route_info(
+        handle: u64,
+        @ptr mut out_output_sr: [u32],
+        @ptr mut out_input_sr: [u32],
+        @ptr mut out_output_tr: [u32],
+        @ptr mut out_input_tr: [u32],
+        @ptr mut out_tuple_split: [u8],
+        @ptr mut out_is_virtual: [u8],
+    ) -> i32 = "bwf_audio_hal_get_route_info";
+    fn close(handle: u64) = "bwf_audio_hal_close";
+}
+
+pub linear struct AudioHal {
+    priv handle: u64
+    pub sample_rate: u32
+    pub capture_channels: u8
+    pub render_channels: u8
+    pub frame_samples_10ms: u32
+}
+
+pub fn AudioHal.open(
+    sample_rate: u32,
+    capture_channels: u8,
+    render_channels: u8,
+) -> AudioHal needs { AudioHalFfi } fails { AudioHalError } {
+    let h = AudioHalFfi.open(sample_rate, capture_channels, render_channels)
+    if h == 0u64 {
+        fail AudioHalError.OpenFailed { sample_rate, capture_channels, render_channels }
+    }
+    AudioHal {
+        handle: h,
+        sample_rate,
+        capture_channels,
+        render_channels,
+        frame_samples_10ms: sample_rate / 100u32,
+    }
+}
+
+pub fn AudioHal.open_virtual(
+    sample_rate: u32,
+    capture_channels: u8,
+    render_channels: u8,
+) -> AudioHal needs { AudioHalFfi } fails { AudioHalError } {
+    let h = AudioHalFfi.open_virtual(sample_rate, capture_channels, render_channels)
+    if h == 0u64 {
+        fail AudioHalError.OpenFailed { sample_rate, capture_channels, render_channels }
+    }
+    AudioHal {
+        handle: h,
+        sample_rate,
+        capture_channels,
+        render_channels,
+        frame_samples_10ms: sample_rate / 100u32,
+    }
+}
+
+pub fn AudioHal.route_info(hal: AudioHal) -> AudioRouteInfo needs { AudioHalFfi } fails { AudioHalError } {
+    let out_sr: [u32; 1] = [0u32; 1]
+    let in_sr: [u32; 1] = [0u32; 1]
+    let out_tr: [u32; 1] = [0u32; 1]
+    let in_tr: [u32; 1] = [0u32; 1]
+    let tuple_split: [u8; 1] = [0u8; 1]
+    let is_virt: [u8; 1] = [0u8; 1]
+    let rc = AudioHalFfi.get_route_info(
+        hal.handle,
+        mut out_sr[0..1],
+        mut in_sr[0..1],
+        mut out_tr[0..1],
+        mut in_tr[0..1],
+        mut tuple_split[0..1],
+        mut is_virt[0..1],
+    )
+    if rc < 0i32 {
+        fail AudioHalError.IoFailed { code: rc }
+    }
+    AudioRouteInfo {
+        output_sample_rate: out_sr[0],
+        input_sample_rate: in_sr[0],
+        output_transport: out_tr[0],
+        input_transport: in_tr[0],
+        tuple_split_active: tuple_split[0] != 0u8,
+        is_virtual: is_virt[0] != 0u8,
+    }
+}
+
+/// Reads one 10 ms capture frame (`frame_samples_10ms * capture_channels` samples) from the
+/// lock-free CoreAudio SPSC capture ring if available.
+pub fn AudioHal.read_10ms(hal: AudioHal) -> Option<Vec<i16>> needs { AudioHalFfi } fails { AudioHalError } {
+    let expected = hal.frame_samples_10ms.to_u64() * hal.capture_channels.to_u64()
+    let out_buf: Vec<i16> = Vec.with_capacity<i16>(expected)
+    for _ in 0..expected {
+        out_buf.push(0i16)
+    }
+    let rc = AudioHalFfi.read_10ms(hal.handle, mut out_buf.view_of_mut(), expected.to_u32())
+    if rc < 0i32 {
+        fail AudioHalError.IoFailed { code: rc }
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    .Some(move out_buf)
+}
+
+/// Writes one 10 ms render frame (`frame_samples_10ms * render_channels` samples) to the
+/// lock-free CoreAudio SPSC render ring.
+pub fn AudioHal.write_10ms(hal: AudioHal, pcm: [i16]) -> u32 needs { AudioHalFfi } fails { AudioHalError } {
+    let expected = hal.frame_samples_10ms.to_u64() * hal.render_channels.to_u64()
+    if pcm.len() != expected {
+        fail AudioHalError.InvalidFrameSize { got: pcm.len(), expected }
+    }
+    let rc = AudioHalFfi.write_10ms(hal.handle, pcm, expected.to_u32())
+    if rc < 0i32 {
+        fail AudioHalError.IoFailed { code: rc }
+    }
+    rc.to_u32()
+}
+
+pub fn AudioHal.push_virtual_capture_10ms(
+    hal: AudioHal,
+    pcm: [i16],
+) -> u32 needs { AudioHalFfi } fails { AudioHalError } {
+    let expected = hal.frame_samples_10ms.to_u64() * hal.capture_channels.to_u64()
+    if pcm.len() != expected {
+        fail AudioHalError.InvalidFrameSize { got: pcm.len(), expected }
+    }
+    let rc = AudioHalFfi.push_virtual_capture(hal.handle, pcm, expected.to_u32())
+    if rc < 0i32 {
+        fail AudioHalError.IoFailed { code: rc }
+    }
+    rc.to_u32()
+}
+
+pub fn AudioHal.pop_virtual_render_10ms(
+    hal: AudioHal,
+) -> Option<Vec<i16>> needs { AudioHalFfi } fails { AudioHalError } {
+    let expected = hal.frame_samples_10ms.to_u64() * hal.render_channels.to_u64()
+    let out_buf: Vec<i16> = Vec.with_capacity<i16>(expected)
+    for _ in 0..expected {
+        out_buf.push(0i16)
+    }
+    let rc = AudioHalFfi.pop_virtual_render(hal.handle, mut out_buf.view_of_mut(), expected.to_u32())
+    if rc < 0i32 {
+        fail AudioHalError.IoFailed { code: rc }
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    .Some(move out_buf)
+}
+
+pub fn AudioHal.close(move hal: AudioHal) needs { AudioHalFfi } {
+    let AudioHal { handle, .. } = move hal
+    AudioHalFfi.close(handle)
+}

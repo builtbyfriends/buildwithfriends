@@ -1,0 +1,75 @@
+namespace i18n
+
+test "t resolves English and Spanish keys and falls back to English" {
+    assert(t(Locale.En, Key.CommonCancel) == "Cancel")
+    assert(t(Locale.Es, Key.CommonCancel) == "Cancelar")
+    assert(t(Locale.Fr, Key.CommonCancel) == "Cancel")
+    assert(t(Locale.Ja, Key.CommonSave) == "Save")
+}
+
+test "fmt interpolates named placeholders" {
+    assert(fmt(Locale.En, Key.CommonWelcome, [("name", "Zack")]) == "Welcome, Zack")
+    assert(fmt(Locale.Es, Key.CommonWelcome, [("name", "Zack")]) == "Bienvenido, Zack")
+    assert(fmt(Locale.De, Key.CommonWelcome, [("name", "Zack")]) == "Welcome, Zack")
+}
+
+test "plural selects one vs other and interpolates count" {
+    assert(plural(Locale.En, PluralKey.CommonItems, 1u64) == "1 item")
+    assert(plural(Locale.En, PluralKey.CommonItems, 0u64) == "0 items")
+    assert(plural(Locale.En, PluralKey.CommonItems, 5u64) == "5 items")
+    assert(plural(Locale.Es, PluralKey.CommonItems, 1u64) == "1 elemento")
+    assert(plural(Locale.Es, PluralKey.CommonItems, 3u64) == "3 elementos")
+    assert(plural(Locale.Fr, PluralKey.CommonMembers, 1u64) == "1 member")
+    assert(plural(Locale.Fr, PluralKey.CommonMembers, 4u64) == "4 members")
+}
+
+test "Locale metadata and from_id" {
+    assert(Locale.id(Locale.En) == "en")
+    assert(Locale.tag(Locale.Zh) == "zh-CN")
+    assert(Locale.tag(Locale.Zht) == "zh-TW")
+    assert(Locale.tag(Locale.Br) == "pt-BR")
+    assert(Locale.tag(Locale.No) == "nb")
+    assert(Locale.label(Locale.Es) == "Español")
+    assert(Locale.rtl(Locale.Ar) == true)
+    assert(Locale.rtl(Locale.En) == false)
+    assert(Locale.from_id("es") == .Some(Locale.Es))
+    assert(Locale.from_id("zht") == .Some(Locale.Zht))
+    assert(Locale.from_id("en-XA") == .Some(Locale.EnXa))
+    assert(Locale.from_id("en-xa") == .Some(Locale.EnXa))
+    assert(Locale.from_id("ar-XB") == .Some(Locale.ArXb))
+    assert(Locale.from_id("nope") == .None)
+    assert(Locale.rtl(Locale.EnXa) == false)
+    assert(Locale.rtl(Locale.ArXb) == true)
+    assert(Locale.is_pseudo(Locale.En) == false)
+    assert(Locale.is_pseudo(Locale.EnXa) == true)
+    assert(Locale.is_pseudo(Locale.ArXb) == true)
+    assert(Locale.user_locales().len() == 18u64)
+    assert(Locale.all().len() == 20u64)
+}
+
+test "pseudo-locales preserve placeholders and inline code" {
+    assert(Locale.detect("en-XA") == Locale.EnXa)
+    assert(Locale.detect("ar-XB") == Locale.ArXb)
+    let xa = fmt(Locale.EnXa, Key.CommonWelcome, [("name", "Zack")])
+    assert(xa.starts_with("["))
+    assert(xa.ends_with("]"))
+    assert(std.text.contains(xa, "Zack"))
+    let chat_xa = t(Locale.EnXa, Key.SettingsAppearanceChatSample)
+    assert(std.text.contains(chat_xa, "`reminders.json`"))
+    let xb = fmt(Locale.ArXb, Key.CommonWelcome, [("name", "Zack")])
+    assert(std.text.contains(xb, "Zack"))
+    assert(std.text.contains(xb, "\u{202E}"))
+    assert(std.text.contains(xb, "\u{202C}"))
+}
+
+test "Locale.detect parses Accept-Language and POSIX env values" {
+    assert(Locale.detect("") == Locale.En)
+    assert(Locale.detect("es_MX.UTF-8") == Locale.Es)
+    assert(Locale.detect("zh_TW.UTF-8") == Locale.Zht)
+    assert(Locale.detect("zh-CN") == Locale.Zh)
+    assert(Locale.detect("pt-BR") == Locale.Br)
+    assert(Locale.detect("nb_NO.UTF-8") == Locale.No)
+    assert(Locale.detect("fr-CA,fr;q=0.9,en;q=0.8") == Locale.Fr)
+    assert(Locale.detect("xx-YY,es;q=0.8") == Locale.Es)
+    assert(Locale.detect("xx-YY") == Locale.En)
+}

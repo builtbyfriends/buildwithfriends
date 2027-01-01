@@ -1,0 +1,138 @@
+/// The model that a bot uses next: a quiet button in the composer, and the menu that it opens.
+namespace seven
+
+priv const FACE: f32 = 16.0
+/// The button cuts a longer name off.
+priv const LABEL_MOST: f32 = 180.0
+pub const MENU_WIDTH: f32 = 264.0
+/// The long list has longer names in it, below those of their company and source.
+pub const FINDER_WIDTH: f32 = 336.0
+/// How many rows of a long list show before it scrolls.
+priv const SEEN: f32 = 11.0
+
+/// How wide the button is, so that a composer can leave room for it. It is `faced` with a face or a logo.
+pub fn model_button_width<Msg>(mut v: ui.View<Msg>, label: str, faced: bool, note: str = "") -> f32 {
+    let face = if faced { FACE + 6.0 } else { 0.0 }
+    let more = if note.len() > 0 { std.f32.ceil(v.measure_text(note, Type.Body.font())) + 6.0 } else { 0.0 }
+    std.f32.min(LABEL_MOST, std.f32.ceil(v.measure_text(label, Type.Body.font()))) + more + face + 8.0 + 6.0 + 16.0 + 8.0
+}
+
+/// How much of the model button is shown. `Compact` keeps only the logo when one is given.
+@derive(Copy, Eq)
+pub enum ModelButtonSize { Full, Compact }
+
+/// `label` is the name of the model, with the bot in front of it where several can answer. That bot's face goes with it, or else
+/// the logo of who made the model. Without `msg` it only says which one it is. `note` is a quiet word after it, such as how long it thinks.
+/// Without the room for all that, `size: .Compact` keeps only the logo.
+pub fn model_button<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, face: Option<Face>, label: str, open: bool, move msg: Option<Msg>, logo: Option<Logo> = .None, note: str = "", size: ModelButtonSize = .Full) {
+    let shape = Press { fill: if open { on.pressed } else { ui.Color.clear() }, hover: if open { on.pressed } else { on.hover }, pressed: on.pressed, radius: 14.0, ring: on.ink, shrink: 0.97 }
+    let can = msg is .Some(_)
+    let compact = size is .Compact && logo is .Some(_)
+    let width = if compact { FACE + 16.0 + if can { 6.0 + 16.0 } else { 0.0 } } else { model_button_width(mut v, label, face is .Some(_) || logo is .Some(_), note) - if can { 0.0 } else { 6.0 + 16.0 } }
+    press(mut v, look, key, label, shape, .Fixed(width), .Fixed(28.0), ui.Box { gap: 6.0, align: .Center, pad: sides(8.0, 8.0) }, move msg) { v, over =>
+        if face is .Some(who) { avatar(mut v, look, on, "face", who, FACE) } else if logo is .Some(own) { logo_image(mut v, look, own, FACE) }
+        if !compact { cut_words(mut v, "label", label, .Body, if open || over { on.ink } else { on.second }) }
+        if note.len() > 0 && !compact { words(mut v, "note", note, .Body, on.third) }
+        if can { icon(mut v, "open", .ChevronDown, on.third) }
+    }
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+}
+
+pub struct ModelRow {
+    name: str
+    /// Where it comes from, when that isn't clear from the name.
+    note: str = ""
+    /// Who made it.
+    logo: Option<Logo> = .None
+}
+
+/// One line of a `model_finder`. Sources come first, then the companies in each, then their models.
+pub enum FinderRow {
+    /// Where the models below it come from, or with `inner` who made those of that source. A press on one with `open` folds it.
+    Head { name: str, logo: Option<Logo>, note: str, inner: bool, open: Option<bool> }
+    Model(str)
+}
+
+/// One row for each model, and below them what `more` draws, such as a `menu_panel` that leads to the rest of them.
+/// Put it in `float_above`, at the end of the composer and 4 above it. `go` is what `menu_keys` needs.
+pub fn model_menu<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, models: [ModelRow], picked: Option<u64>, pick: |u64| -> Msg, go: |ui.Id| -> Msg, width: f32 = MENU_WIDTH, more: |mut ui.View<Msg>| -> ()) {
+    base(mut v, look, key, width) { v =>
+        if models.len() > 0 { menu_panel(mut v, look, "models") { v => model_rows(mut v, look, models, picked, pick, go) } }
+        more(mut v)
+    }
+}
+
+/// The same for more models than fit, with a field that looks for one. Give the keyboard to `finder_field` when it opens.
+/// It stays scrolled for as long as `key` is the same.
+/// `press` gets the row that was pressed, and `rest` says what isn't in the list, and can be empty.
+pub fn model_finder<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, query: ui.TextField, rows: [FinderRow], picked: Option<u64>, rest: str, write: |move ui.FieldChange| -> Msg, press: |u64| -> Msg, go: |ui.Id| -> Msg, more: |mut ui.View<Msg>| -> ()) {
+    base(mut v, look, key, FINDER_WIDTH) { v =>
+        let first = rows.find_index({ x => x is .Model(_) })
+        text_field(mut v, look, look.base, "find", Field { label: "", hint: i18n.t(look.locale, .UiPickerSearchModels), icon: .Some(.Search) }, query, if first is .Some(at) { .Some(press(at)) } else { .None }) { move change => write(move change) }
+        menu_panel(mut v, look, "models") { v =>
+            if rows.len() == 0 {
+                v.row("none", ui.Box { h: .Fixed(56.0), ..middle() }) { v => words(mut v, "text", i18n.t(look.locale, .UiSearchEmpty), .Body, look.card.second) }
+                return
+            }
+            // The line above a source takes its height and a gap.
+            let lines: f32 = -1.0
+            for x in rows { if x is .Head { inner: false, .. } { lines += 1.0 } }
+            let high = std.f32.min(rows.len().to_f32() * 30.0 + lines * (HAIRLINE + 2.0), SEEN * 30.0) - 2.0
+            // What another search finds starts at the top again.
+            v.scroll("list ${query.value}", ui.Box { h: .Fixed(high), gap: 2.0 }) { v =>
+                finder_rows(mut v, look, rows, picked, press, go)
+                if rest.len() > 0 { v.row("rest", ui.Box { h: .Fixed(28.0), align: .Center, pad: sides(8.0, 8.0) }) { v => words(mut v, "text", rest, .Meta, look.card.third) } }
+            }
+        }
+        more(mut v)
+    }
+}
+
+priv fn finder_rows<Msg>(mut v: ui.View<Msg>, look: Look, rows: [FinderRow], picked: Option<u64>, press: |u64| -> Msg, go: |ui.Id| -> Msg) {
+    let ids: Vec<ui.Id> = []
+    let from: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i] is .Head { open: .None, .. } { continue }
+        if picked == .Some(i) { from = ids.len() }
+        ids.push(v.scope_id().child("row ${i}").child("press"))
+    }
+    menu_keys(mut v, look, ids, from, go)
+    for i in 0..rows.len() {
+        match rows[i] {
+            .Head { name, logo, note, inner, open } => {
+                if !inner && i > 0 { across(mut v, "above ${i}", look.card.line) }
+                finder_head(mut v, look, "row ${i}", name, logo, note, inner, open, if open is .Some(_) { .Some(press(i)) } else { .None })
+            }
+            .Model(name) => menu_item(mut v, look, "row ${i}", name, MenuItem { checked: picked == .Some(i), below: true }, .Some(press(i)))
+        }
+    }
+}
+
+priv fn finder_head<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, logo: Option<Logo>, note: str, inner: bool, open: Option<bool>, move msg: Option<Msg>) {
+    let card = look.card
+    let lit = look.over.row
+    let here = look.live.focus == v.scope_id().child(key).child("press")
+    let shape = Press { fill: if here { lit } else { ui.Color.clear() }, hover: if open is .Some(_) { lit } else { ui.Color.clear() }, pressed: lit, ring: ui.Color.clear() }
+    row_of(mut v, look, key, name, shape, look.fit(28.0, 44.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, move msg) { v, _ =>
+        logo_or_icon(mut v, look, logo, .Bot, card.second)
+        words(mut v, "name", name, if inner { .MetaStrong } else { .BodyStrong }, if inner { card.second } else { card.ink })
+        if note.len() > 0 { words(mut v, "note", note, .Figures, card.third) }
+        push(mut v, "rest")
+        if open is .Some(yes) { icon(mut v, "chevron", if yes { .ChevronDown } else { .ChevronRight }, card.third) }
+    }
+    if open is .Some(true) { v.describe(ui.EXPANDED, note) }
+}
+
+/// `menu` is the id of the finder.
+pub fn finder_field(menu: ui.Id) -> ui.Id { menu.child("find").child("box").child("press") }
+
+priv fn model_rows<Msg>(mut v: ui.View<Msg>, look: Look, models: [ModelRow], picked: Option<u64>, pick: |u64| -> Msg, go: |ui.Id| -> Msg) {
+    let rows: Vec<ui.Id> = []
+    for i in 0..models.len() { rows.push(v.scope_id().child("model ${i}").child("press")) }
+    menu_keys(mut v, look, rows, picked ?? 0, go)
+    // One without a logo gets an icon, so that the names stay in line.
+    let logos = models.any({ x => x.logo is .Some(_) })
+    for i in 0..models.len() {
+        menu_item(mut v, look, "model ${i}", models[i].name, MenuItem { icon: if logos { .Some(.Bot) } else { .None }, checked: picked == .Some(i), note: models[i].note.clone(), logo: models[i].logo }, .Some(pick(i)))
+    }
+}

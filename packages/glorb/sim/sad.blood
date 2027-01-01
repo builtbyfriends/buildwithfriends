@@ -1,0 +1,107 @@
+namespace glorb.sim
+
+/// A hanging drop. The lower body gives in first. The tip stretches,
+/// follows it down and sends the last of its weight out across the floor.
+pub fn Score.sad(mut s: Score, t: f64, a: f64) {
+    let swallow = pulse(a, 0.614, 0.29)
+    let wilt = hold(a, 0.413, 1.627, 3.969, 5.364)
+    let down = hold(a, 0.26, 0.8, 4.148, 5.134)
+    let melt = hold(a, 1.046, 2.237, 4.176, 5.112)
+    let try_again = pulse(a, 2.578, 0.291)
+    let fall = hold(a, 2.722, 3.235, 4.368, 5.337)
+    let land = pulse(a, 3.276, 0.194)
+    let rebound = pulse(a, 3.61, 0.2)
+    let gather = pulse(a, 4.882, 0.32)
+    let slow = sin(1.34 * t + 0.419)
+    let flow = cos(1.84 * t)
+    let tremor = sin(14.0 * a) * pulse(a, 2.45, 0.47)
+    let hx = 0.039 * flow + 0.023 * wilt - 0.024 * fall - 0.039 * try_again - 0.05 * gather
+    let hy = -0.011 +
+        0.109 * swallow -
+        0.17 * wilt +
+        0.094 * try_again -
+        0.264 * fall -
+        0.019 * land +
+        0.027 * rebound +
+        0.024 * slow +
+        0.009 * tremor +
+        0.079 * gather
+    let pool = hold(a, 2.948, 3.498, 4.376, 5.324)
+    let sag = hold(a, 0.526, 1.468, 3.101, 3.688)
+    let rock = 0.116 * slow - 0.18 * sag + 0.09 * tremor
+    s.lens(
+        0,
+        hx,
+        hy,
+        0.397 + 0.039 * melt + 0.076 * land - 0.045 * gather,
+        0.382 + 0.012 * sag - 0.148 * fall + 0.059 * gather,
+        0.364 - 0.065 * fall,
+        rock,
+        0.136 - 0.048 * fall,
+    )
+    s.lens(
+        1,
+        0.66 * hx,
+        hy - 0.075 - 0.064 * pool,
+        0.33 + 0.165 * pool,
+        0.334 - 0.172 * fall,
+        0.3 - 0.1 * pool,
+        0.04 * slow,
+        0.126 - 0.074 * fall,
+    )
+    let py = -0.268 - 0.05 * melt - 0.158 * pool - 0.096 * land + 0.029 * slow + 0.037 * rebound
+    s.lens(2, 0.052 * flow, py, 0.339 + 0.211 * pool, 0.219 - 0.057 * pool, 0.201, 0.163 * slow, 0.072)
+    for side in [-1.0f64, 1.0] {
+        let rush = hold(
+            a,
+            2.958 + 0.058 * side,
+            3.52 + 0.108 * side,
+            4.422 + 0.091 * side,
+            5.402 - 0.05 * side,
+        )
+        let ebb = pulse(a, 3.709 + 0.139 * side, 0.248)
+        let radius = 0.156 + 0.053 * rush
+        s.lens(
+            if side == 1.0 { 3 } else { 17 },
+            side * (0.121 + 0.318 * rush + 0.045 * ebb) + 0.054 * flow,
+            py + 0.049 - 0.089 * rush + 0.029 * ebb,
+            radius + 0.051 * rush,
+            radius - 0.065 * rush,
+            0.144,
+            0.21 * side * flow,
+            0.053,
+        )
+    }
+    // Follow the same spine with progressively slower flow at the tip.
+    for i in 0..7 {
+        let u = i.to_f64() / 6.0
+        let draw = hold(a, 0.277 + 0.273 * u, 1.237 + 0.28 * u, 2.912 + 0.174 * u, 3.332 + 0.161 * u)
+        let sway = sin(2.963 * a - 1.374 * u + 0.43)
+        let lag = pulse(a, 3.176 + 0.166 * u, 0.233)
+        let r = 0.29 - 0.23 * u + 0.022 * (1.0 - u) * sag + 0.008 * sway + 0.024 * u * lag
+        let bend = (-0.165 + 0.152 * sway - 0.063 * swallow - 0.247 * lag) * u
+        let tx = hx + draw * bend
+        let level = 0.147 + 0.695 * u + 0.052 * u * sway + 0.108 * u * lag
+        let ty = hy + 0.052 * (1.0 - draw) + draw * level
+        let w = 0.111 + (r - 0.111) * draw
+        let h = w + 0.083 * draw * (1.0 - 0.641 * u)
+        s.lens(4 + i, tx, ty, w, h, w, 0.737 * bend - 0.124 * sag, 1.17 * w * w)
+    }
+    let glance = hold(a, 2.18, 2.36, 2.62, 2.83) + hold(a, 4.18, 4.63, 5.2, 5.56)
+    let squeeze = hold(a, 2.77, 2.94, 3.32, 3.75)
+    s.look_at(
+        hx + 0.037 * down - 0.03 * glance,
+        hy - 0.058 * down + 0.058 * glance + 0.086 * pool + 0.032 * land,
+        -0.212 * wilt + 0.05 * slow + 0.13 * try_again,
+        (1.0 - 0.316 * down + 0.176 * glance + 0.104 * swallow) * (
+            1.0 - 0.984 * max_of([squeeze, pulse(a, 0.84, 0.119), pulse(a, 4.19, 0.125)])
+        ),
+        0.0,
+        -0.146 * down,
+        0.32 * down - 0.43 * glance,
+        -0.76 * down + 1.19 * glance,
+        0.32 * land,
+        -0.57 * melt,
+    )
+    s.lids(-0.575 * down, 0.067 * down * flow, -0.91 * down, -0.84 * down)
+}

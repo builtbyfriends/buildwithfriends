@@ -1,0 +1,399 @@
+/// Edge Gateway JSON request encoders and response decoders.
+namespace desktop
+
+pub fn encode_create_space(input: CreateSpaceInput) -> str {
+    "{\"name\":${std.json.encode(input.name)},\"slug\":${std.json.encode(input.slug)}}"
+}
+
+/// Converts a display name into a valid `Bwf.Slug` (`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`).
+pub fn project_slug(name: str) -> str {
+    let raw = folder_name(name)
+    let cut = if raw.len() > 63 { raw[..63].clone() } else { raw }
+    while cut.ends_with("-") && cut.len() > 1 { cut = cut[..cut.len() - 1].clone() }
+    if cut.len() == 0 || cut == "-" { "project" } else { cut }
+}
+
+pub fn encode_create_project(input: CreateProjectInput) -> str {
+    let fields: Vec<str> = [
+        "\"name\":${std.json.encode(input.name)}"
+        "\"slug\":${std.json.encode(input.slug)}"
+    ]
+    if input.repo.len() > 0 { fields.push("\"repo\":${std.json.encode(input.repo)}") }
+    if input.instructions.len() > 0 { fields.push("\"instructions\":${std.json.encode(input.instructions)}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+pub fn channel_kind_str(kind: ChannelKind) -> str {
+    match kind {
+        .Build => "build"
+        .Text => "text"
+        .Voice => "voice"
+    }
+}
+
+pub fn parse_channel_kind(text: str) -> Option<ChannelKind> {
+    match text {
+        "build" => .Some(.Build)
+        "text" => .Some(.Text)
+        "voice" => .Some(.Voice)
+        _ => .None
+    }
+}
+
+pub fn encode_create_channel(input: CreateChannelInput) -> str {
+    let session = if input.open_code_session_id.len() > 0 { ",\"openCodeSessionID\":${std.json.encode(input.open_code_session_id)}" } else { "" }
+    "{\"name\":${std.json.encode(input.name)},\"slug\":${std.json.encode(input.slug)},\"kind\":${std.json.encode(channel_kind_str(input.kind))}${session}}"
+}
+
+pub fn invite_role_str(role: InviteRole) -> str {
+    match role {
+        .Member => "member"
+        .Viewer => "viewer"
+    }
+}
+
+pub fn parse_invite_role(text: str) -> Option<InviteRole> {
+    match text {
+        "member" => .Some(.Member)
+        "viewer" => .Some(.Viewer)
+        _ => .None
+    }
+}
+
+pub fn encode_create_invite_link(input: CreateInviteLinkInput) -> str {
+    let fields: Vec<str> = []
+    if input.channel_id.len() > 0 { fields.push("\"channelID\":${std.json.encode(input.channel_id)}") }
+    if input.role is .Some(role) { fields.push("\"role\":${std.json.encode(invite_role_str(role))}") }
+    match input.expires_in {
+        .Default => ()
+        .Never => fields.push("\"expiresIn\":null")
+        .Seconds(n) => fields.push("\"expiresIn\":${n}")
+    }
+    if input.max_uses is .Some(n) { fields.push("\"maxUses\":${n}") }
+    "{${std.text.join(fields, ",")}}"
+}
+
+pub fn decode_spaces(body: str) -> Option<Vec<Space>> {
+    let root = parsed(body)?
+    if !root.is_array() { return .None }
+    let out: Vec<Space> = []
+    for item in list_at(root, []) { out.push(decode_space_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_space_json(body: str) -> Option<Space> { decode_space_value(parsed(body)?) }
+
+pub fn decode_projects(body: str) -> Option<Vec<ProjectInfo>> {
+    let root = parsed(body)?
+    if !root.is_array() { return .None }
+    let out: Vec<ProjectInfo> = []
+    for item in list_at(root, []) { out.push(decode_project_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_project_json(body: str) -> Option<ProjectInfo> { decode_project_value(parsed(body)?) }
+
+pub fn decode_project_value(v: std.json.Value) -> Option<ProjectInfo> {
+    let id = text_at(v, ["id"])
+    let tenant_id = text_at(v, ["tenantID"])
+    let slug = text_at(v, ["slug"])
+    let name = text_at(v, ["name"])
+    if id.len() == 0 || tenant_id.len() == 0 || slug.len() == 0 || name.len() == 0 { return .None }
+    .Some(ProjectInfo {
+        id
+        tenant_id
+        slug
+        name
+        instructions: text_at(v, ["instructions"])
+        repo: text_at(v, ["repo"])
+        coordinator_session_id: text_at(v, ["coordinatorSessionID"])
+        icon: text_at(v, ["icon"])
+        created_at: u64_at(v, ["createdAt"]) ?? 0
+        updated_at: u64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+priv fn decode_space_value(v: std.json.Value) -> Option<Space> {
+    let id = text_at(v, ["id"])
+    let slug = text_at(v, ["slug"])
+    let name = text_at(v, ["name"])
+    let plan = text_at(v, ["plan"])
+    let role = text_at(v, ["role"])
+    if id.len() == 0 || slug.len() == 0 || name.len() == 0 || plan.len() == 0 || role.len() == 0 { return .None }
+    .Some(Space {
+        id
+        slug
+        name
+        plan
+        role
+        landing_channel_id: text_at(v, ["landingChannelID"])
+        created_at: u64_at(v, ["createdAt"]) ?? 0
+        updated_at: u64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+pub fn decode_channels(body: str) -> Option<Vec<ChannelInfo>> {
+    let root = parsed(body)?
+    if !root.is_array() { return .None }
+    let out: Vec<ChannelInfo> = []
+    for item in list_at(root, []) { out.push(decode_channel_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_channel_json(body: str) -> Option<ChannelInfo> { decode_channel_value(parsed(body)?) }
+
+pub fn decode_channel_value(v: std.json.Value) -> Option<ChannelInfo> {
+    let id = text_at(v, ["id"])
+    let tenant_id = text_at(v, ["tenantID"])
+    let slug = text_at(v, ["slug"])
+    let name = text_at(v, ["name"])
+    let kind = parse_channel_kind(text_at(v, ["kind"]))?
+    if id.len() == 0 || tenant_id.len() == 0 || slug.len() == 0 || name.len() == 0 { return .None }
+    .Some(ChannelInfo {
+        id
+        tenant_id
+        slug
+        name
+        kind
+        open_code_session_id: text_at(v, ["openCodeSessionID"])
+        preview_url: text_at(v, ["previewURL"])
+        repo: text_at(v, ["repo"])
+        created_at: u64_at(v, ["createdAt"]) ?? 0
+        updated_at: u64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+pub fn decode_voice_token_json(body: str) -> Option<VoiceTokenInfo> {
+    let v = parsed(body)?
+    let url = text_at(v, ["url"])
+    let room_name = text_at(v, ["roomName"])
+    let token = text_at(v, ["token"])
+    if url.len() == 0 || room_name.len() == 0 || token.len() == 0 { return .None }
+    .Some(VoiceTokenInfo {
+        url
+        room_name
+        token
+        expires_at: u64_at(v, ["expiresAt"]) ?? 0
+    })
+}
+
+pub fn decode_invite_preview_json(body: str) -> Option<InvitePreview> {
+    let v = parsed(body)?
+    let state: InviteState = match text_at(v, ["state"]) {
+        "live" => .Live
+        "expired" => .Expired
+        "used_up" => .UsedUp
+        "cancelled" => .Cancelled
+        _ => return .None
+    }
+    let space_name = text_at(v, ["tenantName"])
+    if space_name.len() == 0 { return .None }
+    .Some(InvitePreview {
+        code: text_at(v, ["code"])
+        state
+        space_name
+        invited_by: text_at(v, ["invitedByName"])
+        role: parse_invite_role(text_at(v, ["role"]))?
+        channel_name: text_at(v, ["channel", "name"])
+        member: if v.get_view("member") is .Some(.Bool(yes)) { yes } else { false }
+    })
+}
+
+pub fn decode_joined_json(body: str) -> Option<GatewayNews> {
+    let v = parsed(body)?
+    let space = decode_space_value(v.get_view("tenant")?)?
+    .Some(.SpaceJoined { space, channel_id: text_at(v, ["channelID"]) })
+}
+
+pub fn decode_invite_link_json(body: str) -> Option<InviteLinkInfo> { decode_invite_link_value(parsed(body)?) }
+
+priv fn decode_invite_link_value(v: std.json.Value) -> Option<InviteLinkInfo> {
+    let code = text_at(v, ["code"])
+    let tenant_id = text_at(v, ["tenantID"])
+    let role = parse_invite_role(text_at(v, ["role"]))?
+    let created_by = text_at(v, ["createdBy"])
+    let created_by_name = text_at(v, ["createdByName"])
+    if code.len() == 0 || tenant_id.len() == 0 || created_by.len() == 0 || created_by_name.len() == 0 { return .None }
+    .Some(InviteLinkInfo {
+        code
+        tenant_id
+        channel_id: text_at(v, ["channelID"])
+        role
+        created_by
+        created_by_name
+        expires_at: u64_at(v, ["expiresAt"])
+        max_uses: u64_at(v, ["maxUses"])
+        uses: u64_at(v, ["uses"]) ?? 0
+        cancelled_at: u64_at(v, ["cancelledAt"])
+        created_at: u64_at(v, ["createdAt"]) ?? 0
+    })
+}
+
+pub fn parse_thread_mode(text: str) -> ThreadMode {
+    if text == "readonly" { .Readonly } else { .Coding }
+}
+
+pub fn decode_project_threads(body: str) -> Option<Vec<ProjectThread>> {
+    let root = parsed(body)?
+    if !root.is_array() { return .None }
+    let out: Vec<ProjectThread> = []
+    for item in list_at(root, []) { out.push(decode_project_thread_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_project_thread_value(v: std.json.Value) -> Option<ProjectThread> {
+    let thread_id = text_at(v, ["threadID"])
+    let session_id = text_at(v, ["sessionID"])
+    let title = text_at(v, ["title"])
+    if thread_id.len() == 0 || session_id.len() == 0 { return .None }
+    .Some(ProjectThread {
+        thread_id
+        session_id
+        title: if title.len() > 0 { title } else { thread_id.clone() }
+        mode: parse_thread_mode(text_at(v, ["mode"]))
+        branch: text_at(v, ["branch"])
+        checklist: text_at(v, ["checklist"])
+        updated_at: u64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+pub fn decode_side_query_json(body: str, question: str) -> Option<SideQueryAnswer> {
+    let v = parsed(body)?
+    let session_id = text_at(v, ["sessionID"])
+    let text = text_at(v, ["text"])
+    if session_id.len() == 0 { return .None }
+    .Some(SideQueryAnswer {
+        session_id
+        question: question.clone()
+        text
+        input_tokens: u64_at(v, ["tokens", "input"]) ?? 0
+        output_tokens: u64_at(v, ["tokens", "output"]) ?? 0
+    })
+}
+
+pub fn parse_decision_status(text: str) -> DecisionStatus {
+    match text {
+        "answered" => .Answered
+        "closed" => .Closed
+        "expired" => .Expired
+        _ => .Open
+    }
+}
+
+pub fn decode_project_decisions(body: str) -> Option<Vec<ProjectDecision>> {
+    let root = parsed(body)?
+    if !root.is_array() { return .None }
+    let out: Vec<ProjectDecision> = []
+    for item in list_at(root, []) { out.push(decode_project_decision_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_project_decision_json(body: str) -> Option<ProjectDecision> { decode_project_decision_value(parsed(body)?) }
+
+pub fn decode_project_decision_value(v: std.json.Value) -> Option<ProjectDecision> {
+    let id = text_at(v, ["id"])
+    let project_id = text_at(v, ["projectID"])
+    let session_id = text_at(v, ["sessionID"])
+    let question = text_at(v, ["question"])
+    if id.len() == 0 || question.len() == 0 { return .None }
+    let options: Vec<DecisionOption> = []
+    for item in list_at(v, ["options"]) {
+        let oid = text_at(item, ["id"])
+        let label = text_at(item, ["label"])
+        if oid.len() > 0 && label.len() > 0 {
+            options.push(DecisionOption { id: oid, label, description: text_at(item, ["description"]) })
+        }
+    }
+    .Some(ProjectDecision {
+        id
+        project_id
+        session_id
+        thread_id: text_at(v, ["threadID"])
+        question
+        options
+        status: parse_decision_status(text_at(v, ["status"]))
+        selected_option_id: text_at(v, ["selectedOptionID"])
+        resolution: text_at(v, ["resolution"])
+        approved_by_user_id: text_at(v, ["approvedByUserID"])
+        approved_by_name: text_at(v, ["approvedByName"])
+        expires_at: u64_at(v, ["expiresAt"])
+        created_at: u64_at(v, ["createdAt"]) ?? 0
+        resolved_at: u64_at(v, ["resolvedAt"])
+    })
+}
+
+pub fn memory_type_str(kind: MemoryType) -> str {
+    match kind {
+        .User => "user"
+        .Feedback => "feedback"
+        .Project => "project"
+        .Reference => "reference"
+    }
+}
+
+pub fn parse_memory_type(text: str) -> MemoryType {
+    match text {
+        "user" => .User
+        "feedback" => .Feedback
+        "reference" => .Reference
+        _ => .Project
+    }
+}
+
+pub fn encode_update_memory(input: UpdateMemoryInput) -> str {
+    "{\"path\":${std.json.encode(input.path)},\"content\":${std.json.encode(input.content)},\"memoryType\":${std.json.encode(memory_type_str(input.memory_type))},\"expectedVersion\":${input.expected_version}}"
+}
+
+pub fn decode_memory_files(body: str) -> Option<Vec<MemoryFile>> {
+    let root = parsed(body)?
+    if !root.is_array() { return .None }
+    let out: Vec<MemoryFile> = []
+    for item in list_at(root, []) { out.push(decode_memory_file_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_memory_file_json(body: str) -> Option<MemoryFile> { decode_memory_file_value(parsed(body)?) }
+
+pub fn decode_memory_file_value(v: std.json.Value) -> Option<MemoryFile> {
+    let path = text_at(v, ["path"])
+    if path.len() == 0 { return .None }
+    .Some(MemoryFile {
+        project_id: text_at(v, ["projectID"])
+        path
+        content: text_at(v, ["content"])
+        memory_type: parse_memory_type(text_at(v, ["memoryType"]))
+        version: u64_at(v, ["version"]) ?? 1
+        updated_by: text_at(v, ["updatedBy"])
+        updated_at: u64_at(v, ["updatedAt"]) ?? 0
+    })
+}
+
+pub fn u64_at(v: std.json.Value, names: [str]) -> Option<u64> {
+    if names.len() == 0 {
+        if v.as_u64() is .Some(n) { return .Some(n) }
+        if v.as_i64() is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+        return .None
+    }
+    match v.get_view(names[0]) {
+        .Some(next) => u64_at(next, names[1..])
+        .None => .None
+    }
+}
+
+/// A server that doesn’t know them has none. One that can’t be shown is left out.
+pub fn decode_documents(project: std.json.Value) -> Vec<LinearDocument> {
+    let out: Vec<LinearDocument> = []
+    for v in list_at(project, ["documents"]) {
+        let (id, url) = (text_at(v, ["id"]), text_at(v, ["url"]))
+        if id.len() == 0 || !is_web_page(url) { continue }
+        let kind: DocumentKind = match text_at(v, ["kind"]) {
+            "overview" => .Overview
+            "updates" => .Updates
+            "link" => .Link
+            _ => .Document
+        }
+        let title = std.text.trim(text_at(v, ["title"]))
+        out.push(LinearDocument { id, kind, title: if title.len() > 0 { title } else { url.clone() }, issue_key: text_at(v, ["issueKey"]), url, updated_at: u64_at(v, ["updatedAt"]) ?? 0 })
+    }
+    out
+}

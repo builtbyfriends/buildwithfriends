@@ -1,0 +1,209 @@
+namespace glorb
+
+priv fn paint(c: u32) -> [f32; 3] {
+    [((c >> 16) & 255).to_f32(), ((c >> 8) & 255).to_f32(), (c & 255).to_f32()]
+}
+
+/// Everything one picture is drawn from, except the outlines.
+struct Sheets { side: u64, reach: f32, grid: u64, stances: [Stance; 3], colors: [[f32; 3]; 3], eyes: [Eye; 2], recorded: f32,
+    /// How much of its own outline shows behind the shape it acts, per layer.
+    keeps: [f32; 3],
+    /// How much a picture with few pixels is drawn larger, which needs a stronger squeeze near the border.
+    small: f32 }
+
+/// The distance to the outline at a point of the grid, and how steep it is there. Cubic, so a coarse grid stays round.
+@inline
+priv fn sample(g: [f32], size: u64, u: f32, v: f32) -> (f32, f32) {
+    let last = size - 1
+    let cu = std.num.min(last.to_f32(), std.num.max(0.0, u))
+    let cv = std.num.min(last.to_f32(), std.num.max(0.0, v))
+    let iu = cu.floor().to_u64()
+    let iv = cv.floor().to_u64()
+    let wu = weights(cu - iu.to_f32())
+    let wv = weights(cv - iv.to_f32())
+    let columns = [if iu == 0 { 0 } else { iu - 1 }, iu, std.num.min(last, iu + 1), std.num.min(last, iu + 2)]
+    let rows = [if iv == 0 { 0 } else { iv - 1 }, iv, std.num.min(last, iv + 1), std.num.min(last, iv + 2)]
+    let sum: f32 = 0.0
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    for r in 0..4 {
+        let at = rows[r] * size
+        let a = g[at + columns[0]]
+        let b = g[at + columns[1]]
+        let c = g[at + columns[2]]
+        let d = g[at + columns[3]]
+        let line = a * wu[0] + b * wu[1] + c * wu[2] + d * wu[3]
+        sum += line * wv[r]
+        left += (a + b) * wv[r]
+        right += (c + d) * wv[r]
+        if r < 2 { above += line } else { below += line }
+    }
+    let across = (right - left) * 0.25
+    let down = (below - above) * 0.25
+    (sum, (across * across + down * down).sqrt())
+}
+
+/// How far a point is from an arch of half width `w` that rises by `bend` in the middle.
+priv fn arc(u: f32, v: f32, w: f32, bend: f32) -> f32 {
+    let best: f32 = 10000.0
+    let (ax, ay) = (-w, bend * 0.67)
+    for i in 1..9 {
+        let q = i.to_f32() * 0.25 - 1.0
+        let (bx, by) = (q * w, bend * (q * q - 0.33))
+        let (ex, ey) = (bx - ax, by - ay)
+        let (px, py) = (u - ax, v - ay)
+        let k = std.num.max(0.0, std.num.min(1.0, (px * ex + py * ey) / (ex * ex + ey * ey + 0.0001)))
+        let (rx, ry) = (px - ex * k, py - ey * k)
+        best = std.num.min(best, rx * rx + ry * ry)
+        ax = bx
+        ay = by
+    }
+    best.sqrt()
+}
+
+/// How much of a pixel an eye covers.
+priv fn Eye.cover(e: Eye, x: f32, y: f32, scale: f32, lid: [f32], recorded: f32) -> f32 {
+    let dx = x - e.x
+    let dy = y - e.y
+    let most = std.num.max(e.w, e.h) + 16.0
+    if dx * dx + dy * dy > most * most { return 0.0 }
+    let half = EYE_GRID.to_f32()
+    let taken = if recorded > 0.001 && dx > -half && dx < half && dy > -half && dy < half {
+        let (far, _) = sample(lid, EYE_GRID, (dx + half) * 0.5 - 0.5, (dy + half) * 0.5 - 0.5)
+        far
+    } else { EYE_FAR }
+    let (s, c) = (e.turn.sin(), e.turn.cos())
+    let u = dx * c + dy * s
+    let v = dy * c - dx * s
+    // A closed eye stays a line, also on a tiny picture.
+    let h = std.num.max(0.62 / scale, std.num.max(0.8, e.h))
+    let w = std.num.max(1.0, e.w)
+    let r = std.num.min(w, h)
+    let a = (if u < 0.0 { -u } else { u }) - (w - r)
+    let b = (if v < 0.0 { -v } else { v }) - (h - r)
+    let (pa, pb) = (std.num.max(0.0, a), std.num.max(0.0, b))
+    let d = (pa * pa + pb * pb).sqrt() + std.num.min(0.0, std.num.max(a, b)) - r
+    let bent = std.num.min(1.0, abs(e.bend) * 0.7)
+    if bent > 0.0 { d += (arc(u, v, w - r, e.bend) - r - d) * bent }
+    if e.brow != 0.0 {
+        // The lid comes down on one side. Its corner stays as round as the eye.
+        let deep = std.num.min(h * 0.9, abs(e.brow) * w * 2.2)
+        let edge = -h + deep * (0.55 - 0.6 * (if e.brow < 0.0 { -1.0 } else { 1.0 }) * u / w) - v
+        d = std.num.max(d, edge)
+        let gap = std.num.max(0.0, 3.0 - abs(d - edge))
+        d += gap * gap / 12.0 * smooth(0.0, 0.1, abs(e.brow))
+    }
+    d += (taken - d) * recorded
+    std.num.max(0.0, std.num.min(1.0, 0.5 - d * scale))
+}
+
+/// Near the border everything is squeezed a little, so that a long ear or a flying drop stays in the picture.
+priv fn tuck(x: f32, free: f32) -> f32 {
+    let over = std.num.max(0.0, abs(x - MIDDLE) - 100.0)
+    let more = over * over * 0.022 * free
+    if x < MIDDLE { x - more } else { x + more }
+}
+
+/// Two outlines melted into one where they come close.
+@inline
+priv fn melt(a: f32, b: f32) -> f32 {
+    let near = std.num.max(0.0, 12.0 - abs(a - b))
+    std.num.min(a, b) - near * near / 48.0
+}
+
+/// How many units a row leaps at most. No part of a character is as thin as this.
+priv const LEAP: f32 = 5.0
+
+fn Sheets.draw(s: Sheets, own: [Vec<f32>; 3], shapes: [Vec<f32>; 3], limbs: [Vec<f32>; 3], lids: [Vec<f32>; 2], mut out: [u8]) {
+    let unit = s.reach / s.side.to_f32()
+    let cell = SPAN / GRID.to_f32()
+    let fine = SPAN / s.grid.to_f32()
+    let ink = paint(INK)
+    let reaching = [s.stances[0].reaching(), s.stances[1].reaching(), s.stances[2].reaching()]
+    let start = MIDDLE - s.reach * 0.5
+    for i in 0..s.side * s.side * 4 { out[i] = 0 }
+    let tucked: Vec<f32> = Vec.filled(s.side, 0.0f32)
+    for i in 0..s.side { tucked[i] = tuck((i.to_f32() + 0.5) * unit + start, (1.0 - s.recorded) * (1.0 + s.small)) }
+    let line: Vec<f32> = Vec.filled(s.side * 4, 0.0f32)
+    for py in 0..s.side {
+        let y = (py.to_f32() + 0.5) * unit + start
+        let ty = tuck(y, (1.0 - s.recorded) * (1.0 + s.small))
+        for i in 0..s.side * 4 { line[i] = 0.0 }
+        for k in 0..3 {
+            let p = s.stances[k].clone()
+            let c = s.colors[k]
+            let grid = own[k][..]
+            let shape = shapes[k][..]
+            let limb = limbs[k][..]
+            let acting = std.num.max(0.0, std.num.min(1.0, p.acting))
+            let px: u64 = 0
+            // All pixels before `done` are drawn, the last one with the cover `plain`.
+            let done: u64 = 0
+            let plain: f32 = 0.0
+            let leap = true
+            let turned: u64 = 0
+            while px < s.side {
+                let tx = tucked[px]
+                let d: f32 = FAR
+                if acting < 0.995 || s.keeps[k] > 0.005 {
+                    let (dx, dy) = (tx - p.x, ty - p.y)
+                    let u = (MIDDLE + dx * p.back[0] + dy * p.back[1]) / cell - 0.5
+                    let v = (MIDDLE + dx * p.back[2] + dy * p.back[3]) / cell - 0.5
+                    if u > -0.5 && v > -0.5 && u < 35.5 && v < 35.5 {
+                        let (far, steep) = sample(grid, GRID, u, v)
+                        d = far / std.num.max(0.35, steep / cell)
+                    }
+                }
+                let (u, v) = (tx / fine - 0.5, ty / fine - 0.5)
+                let traced = d
+                if acting > 0.005 {
+                    let (far, _) = sample(shape, s.grid, u, v)
+                    d += (far - d) * acting
+                    if s.keeps[k] > 0.005 { d = melt(d, traced + (1.0 - s.keeps[k]) * 2.0 * FAR) }
+                }
+                if reaching[k] && acting < 0.995 {
+                    let (far, _) = sample(limb, s.grid, u, v)
+                    d = melt(d, far + 2.0 * FAR * s.recorded)
+                }
+                let cover = std.num.max(0.0, std.num.min(1.0, 0.5 - d / unit)) * COVER[k]
+                // Away from an edge the cover stays the same, so a row leaps ahead there, and steps back if that crossed an edge.
+                if px > done && cover != plain {
+                    leap = false
+                    px = done
+                    continue
+                }
+                if cover > 0.0 { for i in done..px + 1 { over(mut line[i * 4..i * 4 + 4], c, cover) } }
+                done = px + 1
+                plain = cover
+                leap = leap || px >= turned
+                let next = done + if leap { (std.num.min(LEAP, abs(d) * 0.25) / unit).to_u64() } else { 0 }
+                if leap && next > done { turned = next }
+                px = if done < s.side { std.num.min(s.side - 1, next) } else { done }
+            }
+        }
+        for px in 0..s.side {
+            let x = (px.to_f32() + 0.5) * unit + start
+            for k in 0..2 {
+                let cover = s.eyes[k].cover(x, y, 1.0 / unit, lids[k][..], s.recorded)
+                if cover > 0.0 { over(mut line[px * 4..px * 4 + 4], ink, cover) }
+            }
+            let a = line[px * 4 + 3]
+            if a <= 0.001 { continue }
+            let at = (py * s.side + px) * 4
+            for i in 0..3 { out[at + i] = byte(line[px * 4 + i] / a) }
+            out[at + 3] = byte(a * 255.0)
+        }
+    }
+}
+
+/// Lays a color over what is there.
+@inline
+priv fn over(mut p: [f32], c: [f32; 3], cover: f32) {
+    let keep = 1.0 - cover
+    for i in 0..3 { p[i] = p[i] * keep + c[i] * cover }
+    p[3] = p[3] * keep + cover
+}
+
+priv fn byte(x: f32) -> u8 { std.num.max(0.0, std.num.min(255.0, x + 0.5)).floor().to_u8() }

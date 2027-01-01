@@ -1,0 +1,696 @@
+/// Internal BWF repository workflows: `dev`, `check`, `verify`, `snap`, `deploy`, and `git-credential`.
+/// Only keeps commands that orchestrate multi-step workflows, auth/TLS wiring, or verification gates
+/// (no 1:1 passthrough wrappers for standalone scripts).
+namespace cli
+
+pub const EXIT_LINT: u8 = 10
+pub const EXIT_TYPECHECK: u8 = 11
+pub const EXIT_CODEGEN: u8 = 12
+pub const EXIT_BLOOD: u8 = 13
+pub const EXIT_TEST: u8 = 14
+
+/// Walks upward from `start_dir` looking for a BWF checkout (`workspace.blood` + `package.json`).
+pub fn find_repo_root_from(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    let steps: u64 = 0
+    while steps < 32 {
+        let ws = "${cur}/workspace.blood"
+        let pkg = "${cur}/package.json"
+        let has_ws = try { std.sys.Fs.exists(ws)? } catch { std.sys.IoError { .. } => false }
+        let has_pkg = try { std.sys.Fs.exists(pkg)? } catch { std.sys.IoError { .. } => false }
+        if has_ws && has_pkg {
+            return .Some(cur)
+        }
+        let next = std.path.parent(cur) catch { NotFound => return .None }
+        if next == cur || next.len() == 0 {
+            return .None
+        }
+        cur = next
+        steps += 1
+    }
+    .None
+}
+
+pub fn detect_repo_root() -> Option<str> needs { std.sys.Fs } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return .None }
+    find_repo_root_from(cwd)
+}
+
+priv fn require_repo_root(locale: i18n.Locale, repo_root: Option<str>, cmd_name: str, json_mode: bool) -> Option<str> needs { std.sys.Stdio } {
+    match repo_root {
+        .Some(r) => .Some(r.clone())
+        .None => {
+            let _ = fail_msg(2, i18n.fmt(locale, .CliRepoErrorCheckoutRequired, [("command", cmd_name.clone())]), json_mode)
+            .None
+        }
+    }
+}
+
+priv fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOOD") is .Some(b) {
+        return b
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let candidate = "${home}/.blood/bin/blood"
+        let ok = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        if ok { return candidate }
+    }
+    "blood"
+}
+
+priv fn run_passthrough(locale: i18n.Locale, program: str, argv: [str], cwd: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Inherit
+            stdout: .Inherit
+            stderr: .Inherit
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(i18n.fmt(locale, .CliProcessErrorSpawnFailed, [("program", program.clone()), ("path", path), ("kind", "${kind}")]))
+            return 1
+        }
+    }
+    let done = (move child).close() catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(i18n.fmt(locale, .CliProcessErrorWaitFailed, [("program", program.clone()), ("path", path), ("kind", "${kind}")]))
+            return 1
+        }
+    }
+    match done.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (number % 128u8)
+        .Unknown => 1
+    }
+}
+
+priv fn apply_extra_env(mut cmd: std.sys.Command, extra_env: Vec<(str, str)>) needs { std.sys.Env } {
+    if extra_env.is_empty() { return }
+    let overrides = Set.new<str>()
+    for (k, _) in extra_env {
+        let _ = overrides.insert(k.clone())
+    }
+    let env_entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if overrides.contains(k)
+            || k == "BLOOD_PROFILE_STATS_FD"
+            || k == "BLOOD_PROFILE_ALLOC_SITES"
+            || k == "BLOOD_PROFILE_STATS_PPID"
+        {
+            continue
+        }
+        env_entries.push("${k}=${v}")
+    }
+    for (k, v) in extra_env {
+        env_entries.push("${k}=${v}")
+    }
+    cmd.env = .Some(env_entries)
+}
+
+fn run_passthrough_env(
+    locale: i18n.Locale,
+    extra_env: Vec<(str, str)>,
+    program: str,
+    argv: [str],
+    cwd: str,
+) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    apply_extra_env(mut cmd, extra_env)
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Inherit
+            stdout: .Inherit
+            stderr: .Inherit
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(i18n.fmt(locale, .CliProcessErrorSpawnFailed, [("program", program.clone()), ("path", path), ("kind", "${kind}")]))
+            return 1
+        }
+    }
+    let done = (move child).close() catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(i18n.fmt(locale, .CliProcessErrorWaitFailed, [("program", program.clone()), ("path", path), ("kind", "${kind}")]))
+            return 1
+        }
+    }
+    match done.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (number % 128u8)
+        .Unknown => 1
+    }
+}
+
+priv fn run_capture_env(extra_env: Vec<(str, str)>, program: str, argv: [str], cwd: str) -> Option<(u8, str)> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    apply_extra_env(mut cmd, extra_env)
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Null
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) ?? return .None
+    let done = (move child).close() ?? return .None
+    let code = match done.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (number % 128u8)
+        .Unknown => 1u8
+    }
+    .Some((code, done.stdout))
+}
+
+priv fn run_capture(program: str, argv: [str], cwd: str) -> Option<(u8, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Null
+            own_group: false
+            reset_sigpipe: true
+        },
+    ) ?? return .None
+    let done = (move child).close() ?? return .None
+    let code = match done.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (number % 128u8)
+        .Unknown => 1u8
+    }
+    .Some((code, done.stdout))
+}
+
+priv fn stage_banner(label: str) needs { std.sys.Stdio } {
+    write_stdout("\n==> ${label}\n")
+}
+
+// ── deploy / dev ──────────────────────────────────────────────────────────────────────────────
+
+pub fn run_deploy_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout("usage: bwf deploy [service...] [--dry-run] [--migrate-only]\n\nRuns `bun run db:migrate` (requires DATABASE_URL) before deploying any DB-backed Cloudflare Worker (chat, auth, api).\n")
+        return 0
+    }
+    let root = match require_repo_root(cli_locale(), repo_root, "deploy", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let argv: Vec<str> = ["script/deploy-services.ts"]
+    for a in args { argv.push(a.clone()) }
+    run_passthrough(cli_locale(), "bun", argv.view_of(), root)
+}
+
+pub fn run_dev_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliDevHelp))
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "dev", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let sub = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+    if sub == "backend" {
+        let argv: Vec<str> = ["${root}/script/dev-backend.sh"]
+        for a in rest { argv.push(a.clone()) }
+        return run_passthrough(locale, "bash", argv.view_of(), root)
+    }
+    if sub == "app" {
+        let argv: Vec<str> = ["${root}/script/dev-backend.sh", "app"]
+        for a in rest { argv.push(a.clone()) }
+        return run_passthrough(locale, "bash", argv.view_of(), root)
+    }
+    if sub == "code" {
+        return run_passthrough(locale, "bash", ["${root}/script/dev-backend.sh", "code"], root)
+    }
+    if sub == "desktop" {
+        return run_dev_desktop(locale, root, rest)
+    }
+    if sub == "watch" {
+        return run_dev_watch(locale, root, rest)
+    }
+    fail_msg(2, i18n.fmt(locale, .CliDevErrorUnknownSubcommand, [("subcommand", sub.clone())]), has_flag(args, "--json"))
+}
+
+priv fn should_skip_mtime_dir(name: str) -> bool {
+    name == "target" || name == ".blood" || name == "node_modules" || name == ".git"
+}
+
+/// Returns `true` if `dir` (recursively, skipping build/cache dirs) contains any file
+/// strictly newer than `bin_mtime_ns`. Conservatively returns `true` on I/O errors.
+priv fn dir_has_newer_file(dir: str, bin_mtime_ns: i64, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 16 {
+        return true
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return true }
+    for entry in entries {
+        if entry.kind == .Dir {
+            if should_skip_mtime_dir(entry.name) {
+                continue
+            }
+            let child = "${dir}/${entry.name}"
+            if dir_has_newer_file(child, bin_mtime_ns, depth + 1) {
+                return true
+            }
+        } else {
+            let child = "${dir}/${entry.name}"
+            let st = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => return true }
+            if st.modified.ns > bin_mtime_ns {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `bin_path` exists and its mtime is at least as new as every file under `inputs`.
+pub fn is_binary_up_to_date(bin_path: str, inputs: [str]) -> bool needs { std.sys.Fs } {
+    let bin_st = try { std.sys.Fs.lstat(bin_path)? } catch { std.sys.IoError { .. } => return false }
+    if bin_st.kind != .File {
+        return false
+    }
+    let bin_mtime_ns = bin_st.modified.ns
+    for input in inputs {
+        let st = try { std.sys.Fs.lstat(input)? } catch { std.sys.IoError { .. } => return false }
+        if st.kind == .Dir {
+            if dir_has_newer_file(input, bin_mtime_ns, 0) {
+                return false
+            }
+        } else if st.modified.ns > bin_mtime_ns {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_dev_desktop(locale: i18n.Locale, root: str, app_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let blood = resolve_blood_bin()
+    let desktop_dir = "${root}/packages/desktop"
+    let daemon_dir = "${root}/packages/daemon"
+    let voice_client_dir = "${root}/packages/voice/client"
+    let voice_call_dir = "${root}/packages/voice/call"
+    let transcribe_dir = "${root}/packages/voice/transcribe"
+    let force_rebuild = std.sys.Env.var_non_empty("BWF_REBUILD").is_some()
+    let ws_blood = "${root}/workspace.blood"
+    let pkg_lock = "${root}/package.lock"
+
+    stage_banner(i18n.t(locale, .CliStageBuildDesktop))
+    let c1 = run_passthrough(locale, blood, ["build", "desktop.main", "-o", "app"], desktop_dir)
+    if c1 != 0 { return c1 }
+
+    let daemon_bin = "${desktop_dir}/bwf-daemon"
+    if force_rebuild || !is_binary_up_to_date(daemon_bin, [daemon_dir.clone(), ws_blood.clone(), pkg_lock.clone()]) {
+        stage_banner(i18n.t(locale, .CliStageBuildDaemon))
+        let c2 = run_passthrough(locale, blood, ["build", "daemon.main", "-o", "../desktop/bwf-daemon"], daemon_dir)
+        if c2 != 0 { return c2 }
+    }
+
+    let voice_bin = "${desktop_dir}/voice-helper"
+    let voice_inputs = [
+        voice_client_dir.clone(),
+        voice_call_dir.clone(),
+        "${root}/packages/voice/package.blood",
+        "${root}/packages/voice/src",
+        ws_blood.clone(),
+        pkg_lock.clone(),
+    ]
+    if force_rebuild || !is_binary_up_to_date(voice_bin, voice_inputs) {
+        stage_banner(i18n.t(locale, .CliStageBuildVoice))
+        let c3 = run_passthrough(locale, "bash", ["tools/build-libs.sh"], voice_client_dir)
+        if c3 != 0 { return c3 }
+        let c4 = run_passthrough(locale, blood, ["build", "voice.call.main", "-o", "../../desktop/voice-helper"], voice_call_dir)
+        if c4 != 0 { return c4 }
+    }
+
+    let transcribe_bin = "${desktop_dir}/transcribe-helper"
+    if force_rebuild || !is_binary_up_to_date(transcribe_bin, [transcribe_dir.clone()]) {
+        stage_banner(i18n.t(locale, .CliStageBuildTranscribe))
+        let c5 = run_passthrough(locale, "bash", ["tools/build-libs.sh"], transcribe_dir)
+        if c5 != 0 { return c5 }
+        let c6 = run_passthrough(locale, "cargo", ["build", "--release"], transcribe_dir)
+        if c6 != 0 { return c6 }
+        let c7 = run_passthrough(locale, "cp", ["target/release/transcribe-helper", "../../desktop/transcribe-helper"], transcribe_dir)
+        if c7 != 0 { return c7 }
+    }
+
+    stage_banner(i18n.t(locale, .CliStageLaunchDesktop))
+    let launch_args: Vec<str> = []
+    let has_socket = has_flag(app_args, "--inspect-socket") || has_flag(app_args, "--no-inspect")
+    if !has_socket {
+        launch_args.push("--dev")
+    }
+    for a in app_args {
+        launch_args.push(a.clone())
+    }
+    run_passthrough(locale, "./app", launch_args.view_of(), desktop_dir)
+}
+
+// ── check ─────────────────────────────────────────────────────────────────────────────────────
+
+pub fn run_check_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliCheckHelp))
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "check", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let pos = positional_args(args)
+    let target = if pos.is_empty() { "all" } else { pos[0] }
+    let use_tsc = has_flag(args, "--tsc")
+    let committed = has_flag(args, "--committed")
+
+    if target == "lint" {
+        return check_lint(locale, root)
+    }
+    if target == "hygiene" {
+        return check_hygiene(root)
+    }
+    if target == "changed" {
+        let argv: Vec<str> = ["script/lint-changed.ts"]
+        if committed { argv.push("--committed") }
+        return if run_passthrough(locale, "bun", argv.view_of(), root) == 0 { 0 } else { EXIT_LINT }
+    }
+    if target == "effect" {
+        return check_effect(locale, root)
+    }
+    if target == "codegen" {
+        return check_codegen(locale, root)
+    }
+    if target == "ts" {
+        let r1 = check_lint(locale, root)
+        if r1 != 0 { return r1 }
+        return check_typecheck(locale, root, use_tsc)
+    }
+    if target == "cli" {
+        return check_blood_cli(locale, root)
+    }
+    if target == "blood" {
+        return check_blood_all(locale, root)
+    }
+    if target == "desktop" {
+        return check_desktop_behaviors(locale, root)
+    }
+    if target == "voice" {
+        return run_passthrough(locale, "bash", ["packages/voice/tools/check.sh"], root)
+    }
+    if target == "ket" {
+        return run_passthrough(locale, "bash", ["packages/ket/tools/check.sh"], root)
+    }
+    if target == "all" {
+        let r1 = check_lint(locale, root)
+        if r1 != 0 { return r1 }
+        let r2 = check_effect(locale, root)
+        if r2 != 0 { return r2 }
+        let r3 = check_codegen(locale, root)
+        if r3 != 0 { return r3 }
+        let r4 = check_typecheck(locale, root, use_tsc)
+        if r4 != 0 { return r4 }
+        let r5 = check_blood_cli(locale, root)
+        if r5 != 0 { return r5 }
+        return check_blood_desktop(locale, root)
+    }
+    fail_msg(2, i18n.fmt(locale, .CliCheckErrorUnknownTarget, [("target", target.clone())]), has_flag(args, "--json"))
+}
+
+priv fn check_lint(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    stage_banner(i18n.t(locale, .CliStageLint))
+    if run_passthrough(locale, "bun", ["run", "lint"], root) == 0 { 0 } else { EXIT_LINT }
+}
+
+priv fn check_effect(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    stage_banner(i18n.t(locale, .CliStageLintEffect))
+    if run_passthrough(locale, "bun", ["run", "lint:effect-simplifications"], root) == 0 { 0 } else { EXIT_LINT }
+}
+
+priv fn check_codegen(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    stage_banner(i18n.t(locale, .CliStageCodegen))
+    if run_passthrough(locale, "bun", ["script/generate-agent-tooling.ts", "--check"], root) == 0 { 0 } else { EXIT_CODEGEN }
+}
+
+priv fn check_typecheck(locale: i18n.Locale, root: str, use_tsc: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let script_name = if use_tsc { "typecheck:tsc" } else { "typecheck" }
+    stage_banner(i18n.fmt(locale, .CliStageTypecheck, [("script", script_name.clone())]))
+    if run_passthrough(locale, "bun", ["run", script_name], root) == 0 { 0 } else { EXIT_TYPECHECK }
+}
+
+priv fn check_blood_cli(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let blood = resolve_blood_bin()
+    stage_banner(i18n.t(locale, .CliStageBloodCli))
+    if run_passthrough(locale, blood, ["check", "cli"], root) != 0 { return EXIT_BLOOD }
+    if run_passthrough(locale, blood, ["lint", "cli"], root) != 0 { return EXIT_BLOOD }
+    if run_passthrough(locale, blood, ["test", "cli"], root) != 0 { return EXIT_TEST }
+    0
+}
+
+priv fn check_blood_desktop(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let blood = resolve_blood_bin()
+    stage_banner(i18n.t(locale, .CliStageBloodDesktop))
+    let dir = "${root}/packages/desktop"
+    if run_passthrough(locale, blood, ["check", "."], dir) != 0 { return EXIT_BLOOD }
+    if run_passthrough(locale, blood, ["lint", "."], dir) != 0 { return EXIT_BLOOD }
+    0
+}
+
+priv fn check_blood_all(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let r1 = check_blood_cli(locale, root)
+    if r1 != 0 { return r1 }
+    let r2 = check_blood_desktop(locale, root)
+    if r2 != 0 { return r2 }
+    stage_banner(i18n.t(locale, .CliStageBloodKet))
+    if run_passthrough(locale, "bash", ["packages/ket/tools/check.sh"], root) != 0 { return EXIT_BLOOD }
+    stage_banner(i18n.t(locale, .CliStageBloodVoice))
+    if run_passthrough(locale, "bash", ["packages/voice/tools/check.sh"], root) == 0 { 0 } else { EXIT_BLOOD }
+}
+
+/// Builds desktop behavior checks and runs checks 1..24 and 26..44 in isolated processes.
+priv fn check_desktop_behaviors(locale: i18n.Locale, root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let blood = resolve_blood_bin()
+    let desktop_dir = "${root}/packages/desktop"
+    stage_banner(i18n.t(locale, .CliStageBuildDesktopChecks))
+    if run_passthrough(locale, blood, ["build", "desktop.checks.main", "--dev", "-o", "checks"], desktop_dir) != 0 {
+        return EXIT_BLOOD
+    }
+    stage_banner(i18n.fmt(locale, .CliStageRunDesktopChecks, [("count", "43")]))
+    let failed = false
+    let n: u64 = 1
+    while n <= 44 {
+        if n != 25 {
+            let code = run_passthrough(locale, "./checks", ["${n}"], desktop_dir)
+            if code != 0 {
+                std.sys.Stdio.eprintln(i18n.fmt(locale, .CliCheckDesktopCheckFailed, [("number", "${n}")]))
+                failed = true
+            }
+        }
+        n += 1
+    }
+    if failed { return EXIT_TEST }
+    write_stdout(i18n.plural(locale, .CliCheckDesktopChecksPassed, 43u64))
+    0
+}
+
+// ── verify ────────────────────────────────────────────────────────────────────────────────────
+
+pub fn run_verify_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliVerifyHelp))
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "verify", has_flag(args, "--json")) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let suite = args[0]
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+    let script_path = if suite == "attention" {
+        "script/e2e/attention/run.ts"
+    } else if suite == "sfu" {
+        "services/voice/tools/verify-sfu.ts"
+    } else if suite == "bot-storm" {
+        "script/verify-voice/bot-storm.ts"
+    } else if suite == "ai-bridge" {
+        "services/voice/tools/verify-ai-bridge.ts"
+    } else if suite == "social" {
+        "script/verify-voice/social-authority.ts"
+    } else if suite == "turn" {
+        "services/voice/tools/verify-turn-sfu.ts"
+    } else if suite == "wasm" {
+        "packages/voice/wasm/tools/verify_interop.ts"
+    } else {
+        return fail_msg(2, i18n.fmt(locale, .CliVerifyErrorUnknownSuite, [("suite", suite.clone())]), has_flag(args, "--json"))
+    }
+
+    let force_local = has_flag(rest, "--local")
+    let extra_env = build_verify_env(root, repo_root, force_local)
+    let argv: Vec<str> = [script_path]
+    for a in rest {
+        if a != "--local" {
+            argv.push(a.clone())
+        }
+    }
+    run_passthrough_env(locale, extra_env, "bun", argv.view_of(), root)
+}
+
+priv fn build_verify_env(root: str, repo_root: Option<str>, force_local: bool) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let env_vars: Vec<(str, str)> = []
+    let cfg = resolve_mcp_config(repo_root)
+    if cfg.token.len() > 0 {
+        env_vars.push(("BWF_TOKEN", cfg.token))
+    }
+    if cfg.host.len() > 0 {
+        env_vars.push(("BWF_HOST", cfg.host.clone()))
+    }
+    let tls_path = "${root}/.cloudflare/dev-backend/tls.crt"
+    let has_local_tls = try { std.sys.Fs.exists(tls_path)? } catch { std.sys.IoError { .. } => false }
+    if force_local || (has_local_tls && (cfg.host.starts_with("https://localhost") || cfg.host.starts_with("https://127.0.0.1"))) {
+        env_vars.push(("BWF_GATEWAY_URL", "https://localhost:8787"))
+        env_vars.push(("BWF_AUTH_URL", "http://localhost:5173"))
+        if has_local_tls {
+            env_vars.push(("SSL_CERT_FILE", tls_path.clone()))
+            env_vars.push(("CURL_CA_BUNDLE", tls_path))
+        }
+    }
+    env_vars
+}
+
+// ── snap ──────────────────────────────────────────────────────────────────────────────────────
+
+pub fn run_snap_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    if args.is_empty() || is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliSnapHelp))
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "snap", json_mode) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let pos = positional_args(args)
+    if pos.is_empty() {
+        return fail_msg(2, i18n.t(locale, .CliSnapErrorUsage), json_mode)
+    }
+    let state = pos[0]
+    let theme = if has_flag(args, "--light") { "light" } else { "dark" }
+    let frames = flag_value(args, "--frames") ?? "2"
+    let raw_out = flag_value(args, "--out") ?? "/tmp/bwf-snap-${state}.png"
+    let out_path = if raw_out.starts_with("/") {
+        raw_out
+    } else {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => root.clone() }
+        "${cwd}/${raw_out}"
+    }
+    let desktop_dir = "${root}/packages/desktop"
+    let app_bin = "${desktop_dir}/app"
+    let skip_build = has_flag(args, "--no-build")
+    let app_exists = try { std.sys.Fs.exists(app_bin)? } catch { std.sys.IoError { .. } => false }
+
+    if !skip_build || !app_exists {
+        let blood = resolve_blood_bin()
+        stage_banner(i18n.t(locale, .CliStageBuildDesktop))
+        let bc = run_passthrough(locale, blood, ["build", "desktop.main", "-o", "app"], desktop_dir)
+        if bc != 0 { return EXIT_BLOOD }
+    }
+
+    let extra_env: Vec<(str, str)> = []
+    if has_flag(args, "--local") {
+        let state_dir = "${root}/.cloudflare/dev-backend"
+        let tls_path = "${state_dir}/tls.crt"
+        extra_env.push(("BWF_AUTH_URL", "http://localhost:5173"))
+        extra_env.push(("BWF_GATEWAY_URL", "https://localhost:8787"))
+        extra_env.push(("XDG_STATE_HOME", "${state_dir}/app"))
+        let has_tls = try { std.sys.Fs.exists(tls_path)? } catch { std.sys.IoError { .. } => false }
+        if has_tls {
+            extra_env.push(("SSL_CERT_FILE", tls_path.clone()))
+            extra_env.push(("CURL_CA_BUNDLE", tls_path))
+        }
+    }
+
+    stage_banner(i18n.fmt(locale, .CliStageSnapCapture, [("theme", theme.clone()), ("state", state.clone()), ("out", out_path.clone())]))
+    let rc = run_passthrough_env(
+        locale,
+        extra_env,
+        "./app",
+        ["--headless-render", out_path.clone(), "--frames", frames, "--show", theme.clone(), state.clone()],
+        desktop_dir,
+    )
+    if rc != 0 { return rc }
+
+    if has_flag(args, "--upload") {
+        let label = flag_value(args, "--label") ?? "Desktop ${theme} ${state}"
+        stage_banner(i18n.t(locale, .CliStageUploadProof))
+        let uc = run_passthrough(locale, "bun", ["script/proof.ts", out_path.clone(), "--label", label], root)
+        if uc != 0 { return uc }
+    }
+    if json_mode {
+        write_stdout("${json_obj([("ok", "true"), ("state", json_str(state)), ("theme", json_str(theme)), ("out", json_str(out_path))])}\n")
+    } else {
+        write_stdout(i18n.fmt(locale, .CliSnapCaptured, [("out", out_path)]))
+    }
+    0
+}
+
+/// Git credential helper for Cloudflare Artifacts (`git config --global credential.https://<account-id>.artifacts.cloudflare.net.helper '!bwf git-credential'`).
+pub fn run_git_credential_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() || args[0] != "get" {
+        return 0
+    }
+    let ket_url = ket_gate_url([])
+    let headers = ket_gate_headers(ket_url)
+    let body = json_obj([("scope", json_str("read")), ("ttlSeconds", "3600")])
+    let res = http_request("POST", "${ket_url}/repo/token", headers, body, "", 15)
+    if res is .Some(ans) && ans.status >= 200 && ans.status < 300 {
+        if json_parse(ans.body) is .Some(parsed) {
+            let raw_tok = json_text_at(parsed, ["token"])
+            if raw_tok.len() > 0 {
+                let parts = std.text.split(raw_tok, "?")
+                let password = if !parts.is_empty() { parts[0] } else { "" }
+                if password.len() > 0 {
+                    write_stdout("username=x-access-token\npassword=${password}\n")
+                }
+            }
+        }
+    }
+    0
+}
+

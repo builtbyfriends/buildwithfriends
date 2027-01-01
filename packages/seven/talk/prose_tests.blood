@@ -1,0 +1,102 @@
+namespace seven
+
+priv struct Page { width: f32, spans: Vec<Span> }
+
+priv fn draw_page(s: Page, mut v: ui.View<u8>) {
+    let look = Look.new(false, 300.0)
+    v.col("page", ui.Box { h: .Fill }) { v => prose(mut v, look, look.page, "text", s.spans, .Body, look.page.ink, s.width) }
+}
+
+/// How many lines the text takes.
+priv fn lines_of(move page: Page) -> u64 {
+    let window = ui.Window.headless(.Light)
+    let scene = ui.Scene.new<u8>(800.0, 600.0)
+    let _ = scene.step_with(page, mut window, ui.OutlineText {}, draw_page)
+    let .Some(at) = scene.rect_of(ui.key("page").child("text")) else { return 0 }
+    (at.h / Type.Body.line()).to_u64()
+}
+
+test "text that fits stays on one line, with strong words and code in it" {
+    assert lines_of(Page { width: 700.0, spans: [plain("Back under "), code("/c/:key"), plain(", with a "), strong("test"), plain(".")] }) == 1
+}
+
+test "text breaks where the room ends, and in a word only when that is longer than a line" {
+    let words = "one two three four five six seven eight nine ten"
+    let wide = lines_of(Page { width: 160.0, spans: [plain(words.clone())] })
+    assert wide > 1
+    assert lines_of(Page { width: 80.0, spans: [plain(words.clone())] }) > wide
+    assert lines_of(Page { width: 40.0, spans: [plain("unbreakable")] }) > 1
+    // However little room there is, each line gets a letter.
+    assert lines_of(Page { width: 1.0, spans: [plain("abc")] }) == 3
+}
+
+priv struct Broken { width: f32, spans: Vec<Span> }
+
+priv fn draw_broken(s: Broken, mut v: ui.View<u8>) {
+    for line in break_lines(mut v, s.spans, .Body, s.width) { if line.len() > 0 && line[0].span == 2 { v.rect("alone", ui.Box {}) } }
+}
+
+test "code stays with the dot after it" {
+    for width in 60..200 {
+        let spans: Vec<Span> = [plain("some words "), code("bbbb"), plain(".")]
+        let window = ui.Window.headless(.Light)
+        let scene = ui.Scene.new<u8>(800.0, 600.0)
+        let _ = scene.step_with(Broken { width: width.to_f32(), spans }, mut window, ui.OutlineText {}, draw_broken)
+        assert scene.rect_of(ui.key("alone")) is .None
+    }
+}
+
+test "a line in the text starts a new line" {
+    assert lines_of(Page { width: 700.0, spans: [plain("first\nsecond\n\nfourth")] }) == 4
+}
+
+test "nothing takes no room" { assert lines_of(Page { width: 700.0, spans: [] }) == 0 }
+
+priv struct Pickable { look: Look, spans: Vec<Span>, copied: str = "" }
+
+priv fn draw_pickable(s: Pickable, mut v: ui.View<CodeAct>) {
+    v.col("page", ui.Box { h: .Fill }) { v =>
+        selectable_prose(mut v, s.look, s.look.page, "text", s.spans, .Message, s.look.page.ink, 400.0) { move act => act }
+    }
+}
+
+priv fn on_pickable(mut s: Pickable, move msg: CodeAct, move cmds: ui.Cmds<CodeAct>) -> ui.Cmds<CodeAct> {
+    if s.look.hands.take(move msg) is .Some(text) { s.copied = move text }
+    cmds
+}
+
+priv fn step_pickable(mut scene: ui.Scene<CodeAct>, mut window: ui.Window, mut s: Pickable, input: ui.Input) {
+    scene.input_with(mut s, input, draw_pickable, on_pickable)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_pickable)
+}
+
+test "prose can be dragged, double-clicked, triple-clicked, and copied with Cmd+C" {
+    let s = Pickable { look: Look.new(false, 400.0), spans: [plain("hello "), strong("world"), plain(" today")] }
+    let window = ui.Window.headless(.Light)
+    let scene = ui.Scene.new<CodeAct>(500.0, 300.0)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_pickable)
+    // Drag across the text and press Cmd+C.
+    step_pickable(mut scene, mut window, mut s, .Move { x: 2.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Down { x: 2.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Move { x: 180.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Up { x: 180.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert s.copied == "hello world today"
+    // Double-click the first word ("hello") and copy it.
+    s.copied = ""
+    step_pickable(mut scene, mut window, mut s, .Down { x: 10.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Up { x: 10.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Down { x: 10.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Up { x: 10.0, y: 10.0 })
+    step_pickable(mut scene, mut window, mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert s.copied == "hello"
+    // Cmd+A selects the whole paragraph.
+    s.copied = ""
+    step_pickable(mut scene, mut window, mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    step_pickable(mut scene, mut window, mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert s.copied == "hello world today"
+    // Escape clears selection.
+    step_pickable(mut scene, mut window, mut s, .Key { key: .Escape })
+    assert s.look.hands.prose is .None
+}

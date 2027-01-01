@@ -1,0 +1,460 @@
+namespace voice_gateway.ai_bridge
+
+// ============================================================================
+// Rate 2 (smart-turn + MuVAP) & Two-Phase Speculative Barge-In State Machine
+// ============================================================================
+
+priv fn bridge_compute_overlap_ratio(core: AiBridgeCore, now_ns: u64) -> f32 {
+    if core.speakers.is_empty() {
+        return 0.0f32
+    }
+    let active_recent: u64 = 0u64
+    let window_ns = 1000000000u64
+    for sp in core.speakers {
+        if sp.last_speech_ns > 0u64 && now_ns >= sp.last_speech_ns && (now_ns - sp.last_speech_ns) <= window_ns {
+            active_recent = active_recent + 1u64
+        }
+    }
+    if active_recent <= 1u64 {
+        return 0.0f32
+    }
+    (active_recent - 1u64).to_f32() / active_recent.to_f32()
+}
+
+@derive(Copy)
+priv struct Rate2Eval {
+    smart_turn_prob: f32
+    yield_prob: f32
+    smart_turn_permille: u16
+    yield_permille: u16
+}
+
+priv fn bridge_evaluate_rate2_prosody(
+    mut core: AiBridgeCore,
+    sp_idx: u64,
+    pause_ms: u32,
+    overlap_ratio: f32,
+) -> Rate2Eval
+needs { TurnControllerFfi } {
+    let ssrc = core.speakers[sp_idx].ssrc
+    let role = core.speakers[sp_idx].role_u8
+    let smart_turn_prob: f32 = 0.5f32
+    let f0_slope: f32 = 0.0f32
+
+    if core.turn_ctx_handle != 0u64 {
+        let st_arr: [f32; 1] = [0.0f32; 1]
+        let f0_arr: [f32; 1] = [0.0f32; 1]
+        let rc = TurnControllerFfi.smart_turn_eval(core.turn_ctx_handle, ssrc, mut st_arr[0..1], mut f0_arr[0..1])
+        if rc == 0i32 {
+            smart_turn_prob = st_arr[0]
+            f0_slope = f0_arr[0]
+        }
+    }
+
+    let yield_arr: [f32; 1] = [smart_turn_prob; 1]
+    let mrc = TurnControllerFfi.muvap_score(
+        core.turn_ctx_handle,
+        ssrc,
+        role,
+        overlap_ratio,
+        f0_slope,
+        pause_ms,
+        smart_turn_prob,
+        mut yield_arr[0..1],
+    )
+    let yield_prob = if mrc == 0i32 { yield_arr[0] } else { smart_turn_prob }
+    let st_pm = prob_to_permille(smart_turn_prob)
+    let y_pm = prob_to_permille(yield_prob)
+
+    core.speakers[sp_idx].last_smart_turn_permille = st_pm
+    core.speakers[sp_idx].last_muvap_yield_permille = y_pm
+    core.last_smart_turn_permille = st_pm
+    core.last_muvap_yield_permille = y_pm
+
+    Rate2Eval {
+        smart_turn_prob,
+        yield_prob,
+        smart_turn_permille: st_pm,
+        yield_permille: y_pm,
+    }
+}
+
+priv fn bridge_send_turn_end(
+    mut core: AiBridgeCore,
+    move backend: Option<BackendConn>,
+    now_ns: u64,
+) -> Option<BackendConn>
+needs { std.sys.Net } {
+    if core.turn_state != .Listening {
+        return backend
+    }
+    core.turn_state = .Thinking
+    core.turn_end_ns = now_ns
+    core.turn_done_received = false
+    match move backend {
+        .Some(conn) => {
+            let msg = BridgeToBackendMsg {
+                kind: "turn_end",
+                mode: backend_mode_str(core.config.backend_mode),
+                room_id: core.config.room_id.clone(),
+                ai_id: core.config.ai_id.clone(),
+                model: core.config.model.clone(),
+                turn_epoch: core.turn_epoch,
+                turn_id: core.active_turn_id,
+                speaker_ssrc: core.active_speaker_ssrc,
+                seq: 0u16,
+                timestamp: 0u32,
+                audio_level: 0u8,
+                vad_prob_permille: core.last_vad_prob_permille,
+                smart_turn_permille: core.last_smart_turn_permille,
+                payload_b64: "",
+                reason: "end_of_turn",
+            }
+            let _ = backend_conn_send_msg(mut conn, msg)
+            .Some(move conn)
+        },
+        .None => .None,
+    }
+}
+
+priv fn bridge_begin_speculative_duck(
+    mut core: AiBridgeCore,
+    speaker_ssrc: u32,
+    vad_prob_permille: u16,
+    rx_start_ns: u64,
+    now_ns: u64,
+    move gateway_link: Option<GatewayLink>,
+) -> Option<GatewayLink>
+needs { std.sys.Net, std.sys.Clock } {
+    core.turn_state = .SpeculativeDuck
+    core.outbound_paused = true
+    core.speculative_start_ns = now_ns
+    core.speculative_last_speech_ns = now_ns
+    core.speculative_speaker_ssrc = speaker_ssrc
+    core.speculative_vad_active_frames = 1u64
+    core.speculative_silence_frames = 0u64
+    core.speculative_peak_vad_permille = vad_prob_permille
+    core.speculative_barge_in_count = core.speculative_barge_in_count + 1u64
+
+    let ts_ms = now_ns / 1000000u64
+    let next_gw = bridge_emit_signal_frame(mut core, 
+        voice.proto.SignalPayload.AiSpeculativeBargeIn(voice.proto.SpeculativeBargeInPayload {
+            ai_ssrc: core.config.ai_ssrc,
+            speaker_ssrc,
+            turn_epoch: core.turn_epoch,
+            turn_id: core.active_turn_id,
+            phase: .PauseDuck,
+            vad_prob_permille,
+            turn_prob_permille: core.last_smart_turn_permille,
+            timestamp_ms: ts_ms,
+        }),
+        move gateway_link,
+    )
+    let t1 = std.sys.Clock.now()
+    core.last_pause_duck_ns = if t1 >= rx_start_ns { t1 - rx_start_ns } else { 0u64 }
+
+    if bridge_social_cfg(core) is .Some(scfg) {
+        let _ = voice_gateway.social_client.post_ai_speculative_barge_in(
+            scfg,
+            core.config.tenant_id,
+            core.config.room_id,
+            "pause_duck",
+            speaker_ssrc,
+            core.config.ai_ssrc,
+            core.turn_epoch,
+            core.active_turn_id,
+        )
+    }
+
+    next_gw
+}
+
+priv fn bridge_confirm_barge_in(
+    mut core: AiBridgeCore,
+    interrupted_by_ssrc: u32,
+    reason: str,
+    now_ns: u64,
+    move backend: Option<BackendConn>,
+    move gateway_link: Option<GatewayLink>,
+) -> (Option<BackendConn>, Option<GatewayLink>)
+needs { std.sys.Net, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let ts_ms = now_ns / 1000000u64
+
+    let flushed = core.outbound_queue.len()
+    core.outbound_queue.clear()
+    core.outbound_paused = false
+    core.outbound_queue_flushed_total = core.outbound_queue_flushed_total + flushed
+    core.last_barge_in_flushed_frames = flushed
+    core.cancelled_turn_id = core.active_turn_id
+    core.active_turn_id = core.active_turn_id + 1u64
+    core.turn_epoch = core.turn_epoch + 1u64
+    bridge_abort_pending_tools(mut core, core.turn_epoch, ts_ms)
+    core.turn_state = .Interrupted
+    core.ai_speaking = false
+    core.turn_done_received = false
+    core.speculative_confirm_count = core.speculative_confirm_count + 1u64
+
+    let next_backend: Option<BackendConn> = match move backend {
+        .Some(conn) => {
+            let cancel_msg = BridgeToBackendMsg {
+                kind: "cancel",
+                mode: backend_mode_str(core.config.backend_mode),
+                room_id: core.config.room_id.clone(),
+                ai_id: core.config.ai_id.clone(),
+                model: core.config.model.clone(),
+                turn_epoch: core.turn_epoch,
+                turn_id: core.cancelled_turn_id,
+                speaker_ssrc: interrupted_by_ssrc,
+                seq: 0u16,
+                timestamp: 0u32,
+                audio_level: 0u8,
+                vad_prob_permille: core.speculative_peak_vad_permille,
+                smart_turn_permille: core.last_smart_turn_permille,
+                payload_b64: "",
+                reason: reason.clone(),
+            }
+            let _ = backend_conn_send_msg(mut conn, cancel_msg)
+            .Some(move conn)
+        },
+        .None => .None,
+    }
+
+    let gw1 = bridge_emit_signal_frame(mut core, 
+        voice.proto.SignalPayload.AiSpeculativeBargeIn(voice.proto.SpeculativeBargeInPayload {
+            ai_ssrc: core.config.ai_ssrc,
+            speaker_ssrc: interrupted_by_ssrc,
+            turn_epoch: core.turn_epoch,
+            turn_id: core.cancelled_turn_id,
+            phase: .Confirm,
+            vad_prob_permille: core.speculative_peak_vad_permille,
+            turn_prob_permille: core.last_smart_turn_permille,
+            timestamp_ms: ts_ms,
+        }),
+        move gateway_link,
+    )
+    let gw2 = bridge_emit_signal_frame(mut core, 
+        voice.proto.SignalPayload.AiInterrupt(voice.proto.AiInterruptPayload {
+            ai_ssrc: core.config.ai_ssrc,
+            interrupted_by_ssrc,
+            timestamp_ms: ts_ms,
+            reason: reason.clone(),
+        }),
+        move gw1,
+    )
+    let gw3 = bridge_emit_signal_frame(mut core, 
+        voice.proto.SignalPayload.Speaking(voice.proto.SpeakingPayload {
+            ssrc: core.config.ai_ssrc,
+            speaking: false,
+            audio_level_db: 127u8,
+            is_ai: true,
+        }),
+        move gw2,
+    )
+
+    if bridge_social_cfg(core) is .Some(scfg) {
+        let _ = voice_gateway.social_client.post_ai_speculative_barge_in(
+            scfg,
+            core.config.tenant_id,
+            core.config.room_id,
+            "confirm",
+            interrupted_by_ssrc,
+            core.config.ai_ssrc,
+            core.turn_epoch,
+            core.cancelled_turn_id,
+        )
+        let _ = voice_gateway.social_client.post_ai_interrupt(
+            scfg,
+            core.config.tenant_id,
+            core.config.room_id,
+            interrupted_by_ssrc,
+            core.turn_epoch,
+        )
+    }
+
+    let t1 = std.sys.Clock.now()
+    let flush_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    core.last_barge_in_flush_ns = flush_ns
+    if flush_ns > core.max_barge_in_flush_ns {
+        core.max_barge_in_flush_ns = flush_ns
+    }
+    core.barge_in_count = core.barge_in_count + 1u64
+
+    (move next_backend, move gw3)
+}
+
+priv fn AiBridgeCore.resume_from_speculative_duck(
+    mut core: AiBridgeCore,
+    now_ns: u64,
+    move gateway_link: Option<GatewayLink>,
+) -> Option<GatewayLink>
+needs { std.sys.Net } {
+    core.outbound_paused = false
+    core.turn_state = if core.outbound_queue.is_empty() && !core.turn_done_received {
+        .Thinking
+    } else {
+        .Speaking
+    }
+    core.next_tx_ns = now_ns
+    core.speculative_resume_count = core.speculative_resume_count + 1u64
+    let sp_ssrc = core.speculative_speaker_ssrc
+    let ts_ms = now_ns / 1000000u64
+
+    let next_gw = bridge_emit_signal_frame(mut core, 
+        voice.proto.SignalPayload.AiSpeculativeBargeIn(voice.proto.SpeculativeBargeInPayload {
+            ai_ssrc: core.config.ai_ssrc,
+            speaker_ssrc: sp_ssrc,
+            turn_epoch: core.turn_epoch,
+            turn_id: core.active_turn_id,
+            phase: .Resume,
+            vad_prob_permille: core.speculative_peak_vad_permille,
+            turn_prob_permille: core.last_smart_turn_permille,
+            timestamp_ms: ts_ms,
+        }),
+        move gateway_link,
+    )
+    if bridge_social_cfg(core) is .Some(scfg) {
+        let _ = voice_gateway.social_client.post_ai_speculative_barge_in(
+            scfg,
+            core.config.tenant_id,
+            core.config.room_id,
+            "resume",
+            sp_ssrc,
+            core.config.ai_ssrc,
+            core.turn_epoch,
+            core.active_turn_id,
+        )
+    }
+    next_gw
+}
+
+/// Checks if the 150-400 ms speculative confirmation window has matured and transitions
+/// either to `Confirm` (sustained barge-in) or `Resume` (backchannel / false trigger).
+priv fn bridge_evaluate_speculative_window(
+    mut core: AiBridgeCore,
+    now_ns: u64,
+    move backend: Option<BackendConn>,
+    move gateway_link: Option<GatewayLink>,
+) -> (Option<BackendConn>, Option<GatewayLink>)
+needs { std.sys.Net, std.sys.Clock, TurnControllerFfi } {
+    if core.turn_state != .SpeculativeDuck {
+        return (move backend, move gateway_link)
+    }
+    let window_ns = core.config.speculative_window_ms * 1000000u64
+    let elapsed_ns = if now_ns >= core.speculative_start_ns { now_ns - core.speculative_start_ns } else { 0u64 }
+    if elapsed_ns < window_ns {
+        return (move backend, move gateway_link)
+    }
+
+    let sp_idx = bridge_ensure_speaker_idx(mut core, core.speculative_speaker_ssrc)
+    let pause_ns = if now_ns >= core.speculative_last_speech_ns { now_ns - core.speculative_last_speech_ns } else { 0u64 }
+    let pause_ms = (pause_ns / 1000000u64).to_u32()
+    let overlap = bridge_compute_overlap_ratio(core, now_ns)
+    let r2 = bridge_evaluate_rate2_prosody(mut core, sp_idx, pause_ms, overlap)
+
+    // Sustained speech across window OR still actively speaking at window end -> Confirm barge-in.
+    // Brief backchannel (e.g. <= 6 active frames / <= 120 ms followed by silence) -> Resume.
+    let still_speaking = pause_ms < 80u32 && core.speculative_silence_frames < 3u64
+    let sustained_speech = core.speculative_vad_active_frames >= 7u64
+    let takeover_likely = still_speaking || (sustained_speech && r2.yield_prob < 0.70f32)
+
+    if takeover_likely {
+        return bridge_confirm_barge_in(mut core, 
+            core.speculative_speaker_ssrc,
+            "sustained_barge_in",
+            now_ns,
+            move backend,
+            move gateway_link,
+        )
+    }
+    let next_gw = core.resume_from_speculative_duck(now_ns, move gateway_link)
+    (move backend, move next_gw)
+}
+
+priv fn bridge_emit_inner_thought_and_hand(
+    mut core: AiBridgeCore,
+    sp_idx: u64,
+    overlap_ratio: f32,
+    r2: Rate2Eval,
+    now_ns: u64,
+    move gateway_link: Option<GatewayLink>,
+) -> Option<GatewayLink>
+needs { std.sys.Net } {
+    let sp_ssrc = core.speakers[sp_idx].ssrc
+    let ts_ms = now_ns / 1000000u64
+    let gw = move gateway_link
+
+    if now_ns >= core.last_thought_ns && (now_ns - core.last_thought_ns) >= 350000000u64 {
+        core.last_thought_ns = now_ns
+        let ov_pct = (overlap_ratio * 100.0f32).to_u64()
+        let y_pct = (r2.yield_permille.to_u64()) / 10u64
+        let thought_text = if overlap_ratio > 0.1f32 {
+            "observing multi-human banter silently (overlap=${ov_pct}%, yield=${y_pct}%)"
+        } else {
+            "observing unaddressed speech silently (yield=${y_pct}%)"
+        }
+        gw = bridge_emit_signal_frame(mut core, 
+            voice.proto.SignalPayload.AiInnerThought(voice.proto.AiInnerThoughtPayload {
+                ai_id: core.config.ai_id.clone(),
+                ai_ssrc: core.config.ai_ssrc,
+                turn_epoch: core.turn_epoch,
+                turn_id: core.active_turn_id,
+                thought_text: thought_text.clone(),
+                confidence_permille: r2.yield_permille,
+                addressed_ssrc: sp_ssrc,
+                timestamp_ms: ts_ms,
+            }),
+            move gw,
+        )
+        if bridge_social_cfg(core) is .Some(scfg) {
+            let conf = r2.yield_permille.to_f64() / 1000.0f64
+            let _ = voice_gateway.social_client.post_ai_thought(
+                scfg,
+                core.config.tenant_id,
+                core.config.room_id,
+                core.config.ai_id,
+                core.turn_epoch,
+                core.active_turn_id,
+                thought_text,
+                conf,
+                ts_ms,
+            )
+        }
+    }
+
+    if !core.ai_raised_hand && r2.yield_prob >= 0.40f32 {
+        if now_ns >= core.last_raise_hand_ns && (now_ns - core.last_raise_hand_ns) >= 500000000u64 {
+            core.last_raise_hand_ns = now_ns
+            core.ai_raised_hand = true
+            let topic = "chime_in_after_${sp_ssrc}"
+            gw = bridge_emit_signal_frame(mut core, 
+                voice.proto.SignalPayload.AiRaiseHand(voice.proto.AiRaiseHandPayload {
+                    ai_id: core.config.ai_id.clone(),
+                    ai_ssrc: core.config.ai_ssrc,
+                    turn_epoch: core.turn_epoch,
+                    topic: topic.clone(),
+                    confidence_permille: r2.yield_permille,
+                    raised: true,
+                    timestamp_ms: ts_ms,
+                }),
+                move gw,
+            )
+            if bridge_social_cfg(core) is .Some(scfg) {
+                let conf = r2.yield_permille.to_f64() / 1000.0f64
+                let _ = voice_gateway.social_client.post_ai_raise_hand(
+                    scfg,
+                    core.config.tenant_id,
+                    core.config.room_id,
+                    core.config.ai_id,
+                    core.turn_epoch,
+                    topic,
+                    conf,
+                    true,
+                    ts_ms,
+                )
+            }
+        }
+    }
+
+    gw
+}

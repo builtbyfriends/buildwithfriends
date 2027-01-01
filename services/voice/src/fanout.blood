@@ -1,0 +1,332 @@
+namespace voice_gateway.fanout
+
+// ============================================================================
+// Priority Classification & Load Shedding
+// ============================================================================
+
+/// Outbound signaling priority classes.
+/// Critical control frames (SFU_MIGRATE, HEARTBEAT, AI_INTERRUPT, DAVE commits)
+/// are never shed behind lower-priority speaking-level or cosmetic traffic.
+@derive(Copy, Eq, Show)
+pub enum SignalPriority {
+    Critical
+    Normal
+    Low
+}
+
+pub fn classify_opcode(op: voice.proto.SignalOpcode) -> SignalPriority {
+    match op {
+        .SfuMigrate => .Critical,
+        .Heartbeat => .Critical,
+        .HeartbeatAck => .Critical,
+        .AiInterrupt => .Critical,
+        .AiSpeculativeBargeIn => .Critical,
+        .PushToAddress => .Critical,
+        .FloorStateUpdate => .Critical,
+        .Ready => .Critical,
+        .DaveCommit => .Critical,
+        .DaveWelcome => .Critical,
+        .DaveEpochReady => .Critical,
+        .Identify => .Normal,
+        .AiJoin => .Normal,
+        .AiRaiseHand => .Normal,
+        .AiInnerThought => .Normal,
+        .DaveKeyPackage => .Normal,
+        .Speaking => .Low,
+    }
+}
+
+@derive(Eq, Show)
+pub struct OutboundFrame {
+    pub priority: SignalPriority
+    pub wire_json: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnqueueOutcome {
+    Enqueued
+    ShedLow
+    ShedNormal
+    EvictedLowForCritical
+}
+
+/// Bounded per-session outbound queue with strict priority lanes and load shedding.
+/// Always drains Critical -> Normal -> Low.
+pub struct PriorityQueue {
+    critical: Vec<str>
+    normal: Vec<str>
+    low: Vec<str>
+    pub shed_threshold: u64
+    pub max_capacity: u64
+    pub shed_low_count: u64
+    pub shed_normal_count: u64
+    pub critical_preserved_count: u64
+}
+
+pub fn PriorityQueue.new(shed_threshold: u64, max_capacity: u64) -> PriorityQueue {
+    let cap = if max_capacity < 8u64 { 8u64 } else { max_capacity }
+    let thresh = if shed_threshold == 0u64 || shed_threshold > cap { cap / 2u64 } else { shed_threshold }
+    PriorityQueue {
+        critical: [],
+        normal: [],
+        low: [],
+        shed_threshold: thresh,
+        max_capacity: cap,
+        shed_low_count: 0u64,
+        shed_normal_count: 0u64,
+        critical_preserved_count: 0u64,
+    }
+}
+
+pub fn PriorityQueue.len(q: PriorityQueue) -> u64 {
+    q.critical.len() + q.normal.len() + q.low.len()
+}
+
+pub fn PriorityQueue.is_empty(q: PriorityQueue) -> bool {
+    q.critical.is_empty() && q.normal.is_empty() && q.low.is_empty()
+}
+
+priv fn pop_discard(mut v: Vec<str>) -> bool {
+    try {
+        let _ = v.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+pub fn PriorityQueue.enqueue(mut q: PriorityQueue, move frame: OutboundFrame) -> EnqueueOutcome {
+    let depth = q.len()
+    match frame.priority {
+        .Low => {
+            if depth >= q.shed_threshold {
+                q.shed_low_count = q.shed_low_count + 1u64
+                return .ShedLow
+            }
+            q.low.push(move frame.wire_json)
+            .Enqueued
+        },
+        .Normal => {
+            if depth >= q.max_capacity {
+                if pop_discard(mut q.low) {
+                    q.shed_low_count = q.shed_low_count + 1u64
+                    q.normal.push(move frame.wire_json)
+                    return .Enqueued
+                }
+                q.shed_normal_count = q.shed_normal_count + 1u64
+                return .ShedNormal
+            }
+            q.normal.push(move frame.wire_json)
+            .Enqueued
+        },
+        .Critical => {
+            q.critical_preserved_count = q.critical_preserved_count + 1u64
+            if depth >= q.max_capacity && pop_discard(mut q.low) {
+                q.shed_low_count = q.shed_low_count + 1u64
+                q.critical.push(move frame.wire_json)
+                return .EvictedLowForCritical
+            }
+            // Critical lane is never shed even under extreme backpressure.
+            q.critical.push(move frame.wire_json)
+            .Enqueued
+        },
+    }
+}
+
+/// Pops the highest-priority pending frame (FIFO within each lane).
+pub fn PriorityQueue.pop_next(mut q: PriorityQueue) -> Option<OutboundFrame> {
+    if !q.critical.is_empty() {
+        q.critical.reverse()
+        let msg = try { q.critical.pop()? } catch { std.NotFound { .. } => return .None }
+        q.critical.reverse()
+        return .Some(OutboundFrame { priority: .Critical, wire_json: move msg })
+    }
+    if !q.normal.is_empty() {
+        q.normal.reverse()
+        let msg = try { q.normal.pop()? } catch { std.NotFound { .. } => return .None }
+        q.normal.reverse()
+        return .Some(OutboundFrame { priority: .Normal, wire_json: move msg })
+    }
+    if !q.low.is_empty() {
+        q.low.reverse()
+        let msg = try { q.low.pop()? } catch { std.NotFound { .. } => return .None }
+        q.low.reverse()
+        return .Some(OutboundFrame { priority: .Low, wire_json: move msg })
+    }
+    .None
+}
+
+/// Drains all currently queued frames in strict priority order (Critical -> Normal -> Low).
+pub fn PriorityQueue.drain_all(mut q: PriorityQueue) -> Vec<OutboundFrame> {
+    let out: Vec<OutboundFrame> = Vec.with_capacity<OutboundFrame>(q.len())
+    for msg in move std.mem.take(mut q.critical) {
+        out.push(OutboundFrame { priority: .Critical, wire_json: move msg })
+    }
+    for msg in move std.mem.take(mut q.normal) {
+        out.push(OutboundFrame { priority: .Normal, wire_json: move msg })
+    }
+    for msg in move std.mem.take(mut q.low) {
+        out.push(OutboundFrame { priority: .Low, wire_json: move msg })
+    }
+    out
+}
+
+// ============================================================================
+// Partial Mesh Cluster Discovery & Manifold-Style Per-Node Batch Fan-Out
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct PeerNode {
+    pub node_id: str
+    pub endpoint: str
+    pub zone: str
+    pub healthy: bool = true
+    pub last_heartbeat_ms: u64 = 0u64
+}
+
+/// Bounded-degree partial mesh peer view (avoids O(N^2) full-mesh cluster gossip).
+pub struct PartialMesh {
+    pub local_node_id: str
+    pub max_peers: u64
+    peers: Map<str, PeerNode>
+}
+
+pub fn PartialMesh.new(local_node_id: str, max_peers: u64) -> PartialMesh {
+    let degree = if max_peers == 0u64 { 6u64 } else { max_peers }
+    PartialMesh {
+        local_node_id: local_node_id.clone(),
+        max_peers: degree,
+        peers: Map.new<str, PeerNode>(),
+    }
+}
+
+pub fn PartialMesh.upsert_peer(mut mesh: PartialMesh, move peer: PeerNode) -> bool {
+    if peer.node_id == mesh.local_node_id {
+        return false
+    }
+    if mesh.peers.contains(peer.node_id) {
+        let key = peer.node_id.clone()
+        mesh.peers.insert(move key, move peer)
+        return true
+    }
+    // Enforce bounded partial-mesh degree: evict an unhealthy peer if at capacity.
+    if mesh.peers.len() >= mesh.max_peers {
+        let evict_id = ""
+        for k in mesh.peers.keys_view() {
+            if mesh.peers.get_view(k) is .Some(p) {
+                if !p.healthy {
+                    evict_id = k.clone()
+                    break
+                }
+            }
+        }
+        if evict_id.is_empty() {
+            return false
+        }
+        let _ = mesh.peers.remove(evict_id)
+    }
+    let key = peer.node_id.clone()
+    mesh.peers.insert(move key, move peer)
+    true
+}
+
+pub fn PartialMesh.healthy_peer_count(mesh: PartialMesh) -> u64 {
+    let count: u64 = 0u64
+    for k in mesh.peers.keys_view() {
+        if mesh.peers.get_view(k) is .Some(p) {
+            if p.healthy {
+                count = count + 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn PartialMesh.is_peer_healthy(mesh: PartialMesh, node_id: str) -> bool {
+    if node_id == mesh.local_node_id {
+        return true
+    }
+    if mesh.peers.get_view(node_id) is .Some(p) {
+        return p.healthy
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct RecipientTarget {
+    pub session_id: u64
+    pub node_id: str
+}
+
+/// One pre-serialized broadcast batch targeted at a single gateway node.
+@derive(Eq, Show)
+pub struct NodeBatch {
+    pub target_node_id: str
+    pub is_local: bool
+    pub session_ids: Vec<u64>
+    pub priority: SignalPriority
+    pub wire_json: str
+}
+
+@derive(Eq, Show)
+pub struct Plan {
+    pub batches: Vec<NodeBatch>
+    pub total_recipients: u64
+    pub serializations_saved: u64
+}
+
+/// Manifold-style batch fan-out planner:
+/// Serializes `frame` exactly once and groups recipients by their home gateway node
+/// so cross-node fan-out sends one batch per destination node instead of one packet per socket.
+pub fn plan_batch_fanout(
+    local_node_id: str,
+    recipients: [RecipientTarget],
+    frame: voice.proto.SignalFrame,
+) -> Plan {
+    if recipients.len() == 0u64 {
+        return Plan {
+            batches: [],
+            total_recipients: 0u64,
+            serializations_saved: 0u64,
+        }
+    }
+
+    let priority = classify_opcode(frame.op)
+    let wire_json = voice.proto.encode_signal_frame(frame)
+    let grouped: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+
+    for r in recipients {
+        let existing = grouped.remove(r.node_id)
+        let list: Vec<u64> = match move existing {
+            .Some(v) => move v,
+            .None => [],
+        }
+        list.push(r.session_id)
+        grouped.insert(r.node_id.clone(), move list)
+    }
+
+    let batches: Vec<NodeBatch> = Vec.with_capacity<NodeBatch>(grouped.len())
+    let keys: Vec<str> = Vec.with_capacity<str>(grouped.len())
+    for k in grouped.keys_view() {
+        keys.push(k.clone())
+    }
+    for node_id in keys {
+        if grouped.remove(node_id) is .Some(sids) {
+            let is_local = node_id == local_node_id
+            batches.push(NodeBatch {
+                target_node_id: node_id.clone(),
+                is_local,
+                session_ids: move sids,
+                priority,
+                wire_json: wire_json.clone(),
+            })
+        }
+    }
+
+    let saved = if recipients.len() > 1u64 { recipients.len() - 1u64 } else { 0u64 }
+    Plan {
+        batches,
+        total_recipients: recipients.len(),
+        serializations_saved: saved,
+    }
+}

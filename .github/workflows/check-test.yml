@@ -1,0 +1,142 @@
+name: check-test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Space-separated workspace packages to unit-test
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ case(github.event_name == 'pull_request', format('{0}-{1}', github.workflow, github.event.pull_request.number), format('{0}-{1}', github.workflow, github.run_id)) }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  AFFECTED: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+  TURBO_SCM_BASE: ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha) || github.event.before }}
+  TURBO_SCM_HEAD: ${{ github.sha }}
+
+jobs:
+  unit:
+    name: unit (linux)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' || inputs.packages) && 2 || 0 }}
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Test Effect simplification rules
+        if: ${{ !inputs.packages }}
+        run: bun run test:effect-simplification-rules
+
+      - name: Check Effect simplifications
+        if: ${{ !inputs.packages }}
+        run: bun run lint:effect-simplifications
+
+      - name: Run unit tests
+        timeout-minutes: 20
+        run: |
+          if [ -n "$PACKAGES" ]; then
+            if [[ "$PACKAGES" == *$'\n'* ]]; then
+              echo "::error::packages input must be a single line of space-separated package names" >&2
+              exit 1
+            fi
+            read -r -a pkgs <<< "$PACKAGES"
+            if [ "${#pkgs[@]}" -eq 0 ]; then
+              echo "::error::packages input must name at least one workspace package" >&2
+              exit 1
+            fi
+            filters=()
+            for pkg in "${pkgs[@]}"; do
+              if [[ ! "$pkg" =~ ^@[a-z0-9-]+/[a-z0-9-]+$ ]]; then
+                echo "::error::invalid workspace package name: $pkg" >&2
+                exit 1
+              fi
+              filters+=(--filter="$pkg")
+            done
+            GITHUB_ACTIONS=false bun turbo test "${filters[@]}" --concurrency=3
+            exit 0
+          fi
+          if [ "$AFFECTED" = "true" ]; then
+            GITHUB_ACTIONS=false bun turbo test --affected --concurrency=3
+            exit 0
+          fi
+          GITHUB_ACTIONS=false bun turbo test --concurrency=3
+        env:
+          PACKAGES: ${{ inputs.packages }}
+
+      - name: Run Tear model tests
+        if: ${{ !inputs.packages }}
+        timeout-minutes: 10
+        run: |
+          if [ "$AFFECTED" = "true" ]; then
+            GITHUB_ACTIONS=false bun turbo test:tear --affected --concurrency=2
+            exit 0
+          fi
+          GITHUB_ACTIONS=false bun turbo test:tear --concurrency=2
+
+  postgres:
+    name: postgres migrations & store (linux)
+    if: ${{ !github.event.pull_request.draft && !inputs.packages }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bwf
+          POSTGRES_PASSWORD: bwf
+          POSTGRES_DB: bwf_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 2
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Replay Drizzle migrations and run Postgres store tests
+        env:
+          DATABASE_URL: postgres://bwf:bwf@127.0.0.1:5432/bwf_test
+        run: |
+          (cd packages/db && bun run db:migrate && bun test test/postgres.test.ts)
+
+      - name: Build affected Workers
+        if: ${{ !inputs.packages }}
+        timeout-minutes: 10
+        run: |
+          if [ "$AFFECTED" = "true" ]; then
+            GITHUB_ACTIONS=false bun turbo build --affected --filter='./services/*' --concurrency=3
+            exit 0
+          fi
+          GITHUB_ACTIONS=false bun turbo build --filter='./services/*' --concurrency=3

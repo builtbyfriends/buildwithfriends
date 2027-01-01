@@ -1,0 +1,48 @@
+/// A number between two others.
+namespace seven
+
+pub struct Slider {
+    /// What it is for, for screen readers and tests.
+    label: str
+    value: f32
+    least: f32
+    most: f32
+    /// It stops only at these. The arrow keys move it by one, and with Shift by ten.
+    step: f32
+    /// A line at this value, such as the one it had before.
+    mark: Option<f32> = .None
+}
+
+/// The value at this part of the way, at the nearest step.
+fn Slider.at(shape: Slider, part: f32) -> f32 { shape.snap(shape.least + part * (shape.most - shape.least)) }
+
+fn Slider.snap(shape: Slider, value: f32) -> f32 {
+    std.f32.clamp(shape.least + std.f32.round((value - shape.least) / shape.step) * shape.step, shape.least, shape.most)
+}
+
+pub fn slider<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, shape: Slider, width: f32, pick: |f32| -> Msg) {
+    let part = std.f32.clamp((shape.value - shape.least) / (shape.most - shape.least), 0.0, 1.0)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(16.0) }) { v =>
+        v.col("groove", ui.Box { h: .Fill, justify: .Center }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.pressed), radius: 2.0 }), h: .Fixed(4.0) }) }
+        v.col("filled", ui.Box { h: .Fill, justify: .Center }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.ink), radius: 2.0 }), w: .Fixed(8.0 + part * (width - 16.0)), h: .Fixed(4.0) }) }
+        if shape.mark is .Some(value) {
+            let there = std.f32.clamp((value - shape.least) / (shape.most - shape.least), 0.0, 1.0)
+            v.row("mark", ui.Box { h: .Fill, align: .Center, pad: sides(6.5 + there * (width - 14.0), 0.0) }) { v => v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.second) }), w: .Fixed(1.0), h: .Fixed(12.0) }) }
+        }
+        v.row("place", ui.Box { h: .Fill, align: .Center, pad: sides(part * (width - 14.0), 0.0) }) { v =>
+            v.rect("thumb", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), radius: 7.0, border_w: HAIRLINE, border: .Some(look.card_line), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.24 }), w: .Fixed(14.0), h: .Fixed(14.0) })
+        }
+        let clear = ui.Color.clear()
+        let quiet = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), color: .Some(clear), hover_color: .Some(clear), pressed_color: .Some(clear), radius: 8.0 })
+        v.button_box("press", "", .Fill, .Fill, quiet, pick(shape.value))
+        v.describe_label(shape.label)
+        for (arrow, by) in [(ui.KeyIn.Left, -1.0f32), (ui.KeyIn.Right, 1.0)] {
+            v.on_key(arrow, ui.Mods {}, pick(shape.snap(shape.value + by * shape.step)))
+            v.on_key(arrow, ui.Mods { shift: true }, pick(shape.snap(shape.value + 10.0 * by * shape.step)))
+        }
+        v.on_key(.Home, ui.Mods {}, pick(shape.least))
+        v.on_key(.End, ui.Mods {}, pick(shape.most))
+        v.on_drag({ e => .Some(pick(shape.at(e.ratio_x()))) })
+        ring(mut v, look, v.scope_id().child("press"), on.ink, 8.0, RING_FIELD)
+    }
+}

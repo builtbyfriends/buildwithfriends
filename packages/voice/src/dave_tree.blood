@@ -1,0 +1,678 @@
+namespace voice.dave
+
+// ============================================================================
+// RFC 9420 Left-Balanced Binary Ratchet Tree Math & Hashing
+// ============================================================================
+
+priv fn tree_num_leaves(tree_len: u64) -> u32 {
+    if tree_len == 0u64 {
+        return 0u32
+    }
+    ((tree_len + 1u64) / 2u64).to_u32()
+}
+
+priv fn node_level(x: u32) -> u32 {
+    let k: u32 = 0u32
+    let v = x
+    while (v & 1u32) != 0u32 {
+        v = v >> 1u32
+        k = k + 1u32
+    }
+    k
+}
+
+priv fn tree_root(n_leaves: u32) -> u32 {
+    if n_leaves <= 1u32 {
+        return 0u32
+    }
+    let w = 2u32 * n_leaves - 1u32
+    let shift: u32 = 0u32
+    let tmp = w
+    while tmp > 1u32 {
+        tmp = tmp >> 1u32
+        shift = shift + 1u32
+    }
+    (1u32 << shift) - 1u32
+}
+
+priv fn left_child(x: u32) -> u32 {
+    let k = node_level(x)
+    if k == 0u32 {
+        return x
+    }
+    x - (1u32 << (k - 1u32))
+}
+
+priv fn right_child(x: u32, n_leaves: u32) -> u32 {
+    let k = node_level(x)
+    if k == 0u32 {
+        return x
+    }
+    let w = 2u32 * n_leaves - 1u32
+    let r = x + (1u32 << (k - 1u32))
+    while r >= w {
+        r = left_child(r)
+    }
+    r
+}
+
+priv fn parent_step(x: u32) -> u32 {
+    let k = node_level(x)
+    let b = (x >> (k + 1u32)) & 1u32
+    if b == 0u32 {
+        x + (1u32 << k)
+    } else {
+        x - (1u32 << k)
+    }
+}
+
+priv fn parent_node(x: u32, n_leaves: u32) -> u32 {
+    let r = tree_root(n_leaves)
+    if x == r {
+        return r
+    }
+    let w = 2u32 * n_leaves - 1u32
+    let p = parent_step(x)
+    while p >= w {
+        p = parent_step(p)
+    }
+    p
+}
+
+priv fn direct_path(leaf_node: u32, n_leaves: u32) -> Vec<u32> {
+    let path: Vec<u32> = []
+    if n_leaves <= 1u32 {
+        return path
+    }
+    let r = tree_root(n_leaves)
+    let cur = leaf_node
+    while cur != r {
+        let p = parent_node(cur, n_leaves)
+        path.push(p)
+        cur = p
+    }
+    path
+}
+
+priv fn copath_node(tree_child: u32, parent_idx: u32, n_leaves: u32) -> u32 {
+    let l = left_child(parent_idx)
+    if tree_child == l {
+        right_child(parent_idx, n_leaves)
+    } else {
+        l
+    }
+}
+
+priv fn node_resolution_into(tree: [TreeNode], node_idx: u32, n_leaves: u32, mut out: Vec<u32>) {
+    let idx = node_idx.to_u64()
+    if idx >= tree.len() {
+        return
+    }
+    match tree[idx] {
+        .Leaf { .. } => {
+            out.push(node_idx)
+        }
+        .Parent { unmerged_leaves, .. } => {
+            out.push(node_idx)
+            for ul in unmerged_leaves {
+                out.push(2u32 * ul)
+            }
+        }
+        .Blank => {
+            if node_level(node_idx) > 0u32 {
+                node_resolution_into(tree, left_child(node_idx), n_leaves, mut out)
+                node_resolution_into(tree, right_child(node_idx, n_leaves), n_leaves, mut out)
+            }
+        }
+    }
+}
+
+priv fn resolution(tree: [TreeNode], node_idx: u32, n_leaves: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    node_resolution_into(tree, node_idx, n_leaves, mut out)
+    out
+}
+
+priv fn node_public_key(tree: [TreeNode], node_idx: u32) -> Option<[u8; 32]> {
+    let idx = node_idx.to_u64()
+    if idx >= tree.len() {
+        return .None
+    }
+    match tree[idx] {
+        .Blank => .None,
+        .Leaf { leaf_pub, .. } => .Some(leaf_pub),
+        .Parent { node_pub, .. } => .Some(node_pub),
+    }
+}
+
+priv fn compute_subtree_hash(tree: [TreeNode], node_idx: u32, n_leaves: u32) -> [u8; 32] needs { Crypto } {
+    let idx = node_idx.to_u64()
+    if idx >= tree.len() {
+        let empty = std.bytes.Bytes.with_capacity(24u64)
+        empty.push_str("bwf-dave-node-blank")
+        empty.push_u32_be(node_idx)
+        return Crypto.sha256(empty.view_of())
+    }
+    match tree[idx] {
+        .Blank => {
+            if node_level(node_idx) == 0u32 {
+                let b = std.bytes.Bytes.with_capacity(24u64)
+                b.push_str("bwf-dave-node-blank")
+                b.push_u32_be(node_idx)
+                Crypto.sha256(b.view_of())
+            } else {
+                let lh = compute_subtree_hash(tree, left_child(node_idx), n_leaves)
+                let rh = compute_subtree_hash(tree, right_child(node_idx, n_leaves), n_leaves)
+                let b = std.bytes.Bytes.with_capacity(96u64)
+                b.push_str("bwf-dave-node-blank-parent")
+                b.push_u32_be(node_idx)
+                b.push_bytes(lh)
+                b.push_bytes(rh)
+                Crypto.sha256(b.view_of())
+            }
+        }
+        .Leaf { identity, leaf_pub, joined_epoch, key_package_sig } => {
+            let b = std.bytes.Bytes.with_capacity(256u64)
+            b.push_str("bwf-dave-node-leaf")
+            b.push_u32_be(node_idx)
+            encode_identity_into(mut b, identity)
+            b.push_bytes(leaf_pub)
+            b.push_u32_be(joined_epoch)
+            b.push_bytes(key_package_sig)
+            Crypto.sha256(b.view_of())
+        }
+        .Parent { node_pub, parent_hash, unmerged_leaves } => {
+            let lh = compute_subtree_hash(tree, left_child(node_idx), n_leaves)
+            let rh = compute_subtree_hash(tree, right_child(node_idx, n_leaves), n_leaves)
+            let b = std.bytes.Bytes.with_capacity(192u64 + unmerged_leaves.len() * 4u64)
+            b.push_str("bwf-dave-node-parent")
+            b.push_u32_be(node_idx)
+            b.push_bytes(node_pub)
+            b.push_bytes(parent_hash)
+            b.push_u32_be(unmerged_leaves.len().to_u32())
+            for ul in unmerged_leaves {
+                b.push_u32_be(ul)
+            }
+            b.push_bytes(lh)
+            b.push_bytes(rh)
+            Crypto.sha256(b.view_of())
+        }
+    }
+}
+
+/// Computes the deterministic SHA-256 Merkle tree hash over the left-balanced binary ratchet tree.
+pub fn compute_tree_hash(tree: [TreeNode]) -> [u8; 32] needs { Crypto } {
+    if tree.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(24u64)
+        b.push_str("bwf-dave-tree-empty")
+        return Crypto.sha256(b.view_of())
+    }
+    let n_leaves = tree_num_leaves(tree.len())
+    let root = tree_root(n_leaves)
+    compute_subtree_hash(tree, root, n_leaves)
+}
+
+priv fn compute_child_parent_hash(
+    node_pub: [u8; 32],
+    node_parent_hash: [u8; 32],
+    sibling_hash: [u8; 32],
+) -> [u8; 32] needs { Crypto } {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("bwf-dave-parent-hash-v1")
+    b.push_bytes(node_pub)
+    b.push_bytes(node_parent_hash)
+    b.push_bytes(sibling_hash)
+    Crypto.sha256(b.view_of())
+}
+
+/// Computes `parent_hash`es top-down from root along `committer_path` and stores them
+/// in `tree[p].parent_hash`, returning the ordered `Vec<[u8; 32]>` matching `committer_path`.
+priv fn compute_and_apply_parent_hashes(
+    mut tree: Vec<TreeNode>,
+    committer_leaf_index: u32,
+    committer_path: [u32],
+    n_leaves: u32,
+) -> Vec<[u8; 32]> needs { Crypto } fails { DaveError } {
+    let len = committer_path.len()
+    let hashes: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(len)
+    for _ in 0..len {
+        hashes.push([0u8; 32])
+    }
+    if len == 0u64 {
+        return hashes
+    }
+
+    let cur_parent_hash: [u8; 32] = [0u8; 32]
+    let rev: u64 = len
+    while rev > 0u64 {
+        let i = rev - 1u64
+        let p_idx = committer_path[i]
+        let p_u64 = p_idx.to_u64()
+        let node_pub: [u8; 32] = match tree[p_u64] {
+            .Parent { node_pub, unmerged_leaves, .. } => {
+                let copy_ul = clone_u32_vec(unmerged_leaves)
+                tree[p_u64] = TreeNode.Parent {
+                    node_pub,
+                    parent_hash: cur_parent_hash,
+                    unmerged_leaves: move copy_ul,
+                }
+                node_pub
+            }
+            _ => fail DaveError.ParentHashMismatch,
+        }
+        hashes[i] = cur_parent_hash
+
+        let child_on_path = if i > 0u64 {
+            committer_path[i - 1u64]
+        } else {
+            2u32 * committer_leaf_index
+        }
+        let sib_idx = copath_node(child_on_path, p_idx, n_leaves)
+        let sib_hash = compute_subtree_hash(tree, sib_idx, n_leaves)
+        cur_parent_hash = compute_child_parent_hash(node_pub, cur_parent_hash, sib_hash)
+        rev = rev - 1u64
+    }
+    hashes
+}
+
+// ============================================================================
+// Roster, Transcript, Commit & Welcome Canonical Serialization
+// ============================================================================
+
+/// Computes the deterministic SHA-256 roster hash over all active group members
+/// sorted by `leaf_index`. Binds human & explicit AI identities into every epoch key.
+pub fn compute_roster_hash(members: [GroupMember]) -> [u8; 32] needs { Crypto } {
+    let order: Vec<u64> = Vec.with_capacity<u64>(members.len())
+    for i in 0..members.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let j = i
+        while j > 0u64 && members[order[j - 1u64]].leaf_index > members[order[j]].leaf_index {
+            let tmp = order[j - 1u64]
+            order[j - 1u64] = order[j]
+            order[j] = tmp
+            j = j - 1u64
+        }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(64u64 + members.len() * 128u64)
+    b.push_str("bwf-dave-roster-v1")
+    b.push_u32_be(members.len().to_u32())
+    for idx in order {
+        let m = members[idx]
+        b.push_u32_be(m.leaf_index)
+        encode_identity_into(mut b, m.identity)
+        b.push_bytes(m.leaf_pub)
+        b.push_u32_be(m.joined_epoch)
+    }
+    Crypto.sha256(b.view_of())
+}
+
+priv fn compute_transcript_hash(
+    prev_transcript: [u8; 32],
+    group_id: str,
+    epoch: u32,
+    committer_leaf_index: u32,
+    committer_new_leaf_pub: [u8; 32],
+    tree_hash: [u8; 32],
+    roster_hash: [u8; 32],
+) -> [u8; 32] needs { Crypto } {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("bwf-dave-transcript-v2")
+    b.push_bytes(prev_transcript)
+    push_len_str(mut b, group_id)
+    b.push_u32_be(epoch)
+    b.push_u32_be(committer_leaf_index)
+    b.push_bytes(committer_new_leaf_pub)
+    b.push_bytes(tree_hash)
+    b.push_bytes(roster_hash)
+    Crypto.sha256(b.view_of())
+}
+
+priv fn commit_tbs(
+    group_id: str,
+    epoch: u32,
+    committer_leaf_index: u32,
+    committer_new_leaf_pub: [u8; 32],
+    direct_path_pubs: [[u8; 32]],
+    path_parent_hashes: [[u8; 32]],
+    tree_hash: [u8; 32],
+    roster_hash: [u8; 32],
+    transcript_hash: [u8; 32],
+    boxes: [PathSecretBox],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(320u64 + direct_path_pubs.len() * 64u64 + boxes.len() * 100u64)
+    b.push_str("bwf-dave-commit-v2")
+    push_len_str(mut b, group_id)
+    b.push_u32_be(epoch)
+    b.push_u32_be(committer_leaf_index)
+    b.push_bytes(committer_new_leaf_pub)
+    b.push_u32_be(direct_path_pubs.len().to_u32())
+    for pk in direct_path_pubs {
+        b.push_bytes(pk)
+    }
+    b.push_u32_be(path_parent_hashes.len().to_u32())
+    for ph in path_parent_hashes {
+        b.push_bytes(ph)
+    }
+    b.push_bytes(tree_hash)
+    b.push_bytes(roster_hash)
+    b.push_bytes(transcript_hash)
+    b.push_u32_be(boxes.len().to_u32())
+    for bx in boxes {
+        b.push_u32_be(bx.path_node_index)
+        b.push_u32_be(bx.recipient_node_index)
+        b.push_bytes(bx.ephemeral_pub)
+        b.push_bytes(bx.ciphertext)
+        b.push_bytes(bx.auth_tag)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn welcome_tbs(
+    group_id: str,
+    epoch: u32,
+    committer_leaf_index: u32,
+    recipient_leaf_index: u32,
+    tree_hash: [u8; 32],
+    roster_hash: [u8; 32],
+    transcript_hash: [u8; 32],
+    ephemeral_pub: [u8; 32],
+    encrypted_joiner_secret: [u8],
+    auth_tag: [u8; 16],
+    lca_node_index: u32,
+    lca_ephemeral_pub: [u8; 32],
+    encrypted_lca_path_secret: [u8],
+    lca_auth_tag: [u8; 16],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    b.push_str("bwf-dave-welcome-v2")
+    push_len_str(mut b, group_id)
+    b.push_u32_be(epoch)
+    b.push_u32_be(committer_leaf_index)
+    b.push_u32_be(recipient_leaf_index)
+    b.push_bytes(tree_hash)
+    b.push_bytes(roster_hash)
+    b.push_bytes(transcript_hash)
+    b.push_bytes(ephemeral_pub)
+    b.push_bytes(encrypted_joiner_secret)
+    b.push_bytes(auth_tag)
+    b.push_u32_be(lca_node_index)
+    b.push_bytes(lca_ephemeral_pub)
+    b.push_bytes(encrypted_lca_path_secret)
+    b.push_bytes(lca_auth_tag)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn hkdf_expand_32(prk: [u8], label: str, context: [u8]) -> [u8; 32] needs { Crypto } fails { DaveError } {
+    let info = std.bytes.Bytes.with_capacity(label.len() + context.len() + 8u64)
+    push_len_str(mut info, label)
+    info.push_bytes(context)
+    let raw = Crypto.hkdf_expand(prk, info.view_of(), 32u64)?
+    if raw.len() != 32u64 {
+        fail DaveError.KeyDerivationFailed
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn hkdf_expand_12(prk: [u8], label: str, context: [u8]) -> [u8; 12] needs { Crypto } fails { DaveError } {
+    let info = std.bytes.Bytes.with_capacity(label.len() + context.len() + 8u64)
+    push_len_str(mut info, label)
+    info.push_bytes(context)
+    let raw = Crypto.hkdf_expand(prk, info.view_of(), 12u64)?
+    if raw.len() != 12u64 {
+        fail DaveError.KeyDerivationFailed
+    }
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn derive_sender_slot(
+    epoch_secret: [u8; 32],
+    epoch: u32,
+    member: GroupMember,
+) -> SenderKeySlot needs { Crypto } fails { DaveError } {
+    let key_info = std.bytes.Bytes.with_capacity(64u64)
+    key_info.push_str("bwf-dave-sender-key")
+    key_info.push_u32_be(member.leaf_index)
+    key_info.push_u32_be(member.identity.ssrc)
+    key_info.push_bytes(member.identity.identity_pub)
+    let key_raw = Crypto.hkdf_expand(epoch_secret, key_info.view_of(), 32u64)?
+    if key_raw.len() != 32u64 {
+        fail DaveError.KeyDerivationFailed
+    }
+    let sender_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        sender_key[i] = key_raw[i]
+    }
+
+    let nonce_info = std.bytes.Bytes.with_capacity(64u64)
+    nonce_info.push_str("bwf-dave-sender-nonce")
+    nonce_info.push_u32_be(member.leaf_index)
+    nonce_info.push_u32_be(member.identity.ssrc)
+    nonce_info.push_bytes(member.identity.identity_pub)
+    let nonce_raw = Crypto.hkdf_expand(epoch_secret, nonce_info.view_of(), 12u64)?
+    if nonce_raw.len() != 12u64 {
+        fail DaveError.KeyDerivationFailed
+    }
+    let base_nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        base_nonce[i] = nonce_raw[i]
+    }
+
+    SenderKeySlot {
+        leaf_index: member.leaf_index,
+        ssrc: member.identity.ssrc,
+        epoch,
+        sender_key,
+        base_nonce,
+        expires_at_ms: 0u64,
+    }
+}
+
+priv struct DerivedEpochSecrets {
+    epoch_secret: [u8; 32]
+    next_init_secret: [u8; 32]
+    local_sender_slot: SenderKeySlot
+    sender_slots: Vec<SenderKeySlot>
+}
+
+/// Derives `epoch_secret`, `next_init_secret`, and distinct per-leaf `SenderKeySlot`s
+/// for all active members bound to `(epoch, tree_hash, roster_hash, transcript_hash)`.
+priv fn derive_epoch_secrets(
+    joiner_secret: [u8; 32],
+    epoch: u32,
+    tree_hash: [u8; 32],
+    roster_hash: [u8; 32],
+    transcript_hash: [u8; 32],
+    members: [GroupMember],
+    local_leaf_index: u32,
+) -> DerivedEpochSecrets needs { Crypto } fails { DaveError } {
+    let ctx = std.bytes.Bytes.with_capacity(100u64)
+    ctx.push_u32_be(epoch)
+    ctx.push_bytes(tree_hash)
+    ctx.push_bytes(roster_hash)
+    ctx.push_bytes(transcript_hash)
+    let ctx_view = ctx.view_of()
+
+    let epoch_secret = hkdf_expand_32(joiner_secret, "bwf-dave-epoch-secret", ctx_view)?
+    let next_init_secret = hkdf_expand_32(epoch_secret, "bwf-dave-init-secret", ctx_view)?
+
+    let sender_slots: Vec<SenderKeySlot> = Vec.with_capacity<SenderKeySlot>(members.len())
+    let local_slot: Option<SenderKeySlot> = .None
+    for m in members {
+        let slot = derive_sender_slot(epoch_secret, epoch, m)?
+        if m.leaf_index == local_leaf_index {
+            local_slot = .Some(slot)
+        }
+        sender_slots.push(slot)
+    }
+    let .Some(local_sender_slot) = local_slot else {
+        fail DaveError.MemberNotFound
+    }
+
+    DerivedEpochSecrets {
+        epoch_secret,
+        next_init_secret,
+        local_sender_slot,
+        sender_slots,
+    }
+}
+
+/// Encrypts a 32-byte secret to `recipient_pub` using ephemeral X25519 DH + HKDF-SHA256 + AEAD.
+priv fn hpke_seal_32(
+    ephemeral_secret: [u8; 32],
+    recipient_pub: [u8; 32],
+    aad: [u8],
+    secret_32: [u8; 32],
+) -> (([u8; 32], Sealed)) needs { Crypto } fails { DaveError } {
+    let eph_pub = Crypto.x25519_base(ephemeral_secret)?
+    let shared = Crypto.x25519_dh(ephemeral_secret, recipient_pub)?
+    let salt = std.bytes.Bytes.with_capacity(64u64)
+    salt.push_bytes(eph_pub)
+    salt.push_bytes(recipient_pub)
+    let prk = Crypto.hkdf_extract(salt.view_of(), shared)
+    let wrap_key = hkdf_expand_32(prk, "bwf-dave-hpke-key", aad)?
+    let wrap_nonce = hkdf_expand_12(prk, "bwf-dave-hpke-nonce", aad)?
+    let sealed = Crypto.aead_encrypt(wrap_key, wrap_nonce, aad, secret_32)?
+    (eph_pub, move sealed)
+}
+
+/// Decrypts a 32-byte secret using `recipient_secret` + `ephemeral_pub` X25519 DH + HKDF-SHA256 + AEAD.
+priv fn hpke_open_32(
+    recipient_secret: [u8; 32],
+    recipient_pub: [u8; 32],
+    ephemeral_pub: [u8; 32],
+    aad: [u8],
+    ciphertext: [u8],
+    auth_tag: [u8; 16],
+) -> [u8; 32] needs { Crypto } fails { DaveError } {
+    let shared = Crypto.x25519_dh(recipient_secret, ephemeral_pub)?
+    let salt = std.bytes.Bytes.with_capacity(64u64)
+    salt.push_bytes(ephemeral_pub)
+    salt.push_bytes(recipient_pub)
+    let prk = Crypto.hkdf_extract(salt.view_of(), shared)
+    let wrap_key = hkdf_expand_32(prk, "bwf-dave-hpke-key", aad)?
+    let wrap_nonce = hkdf_expand_12(prk, "bwf-dave-hpke-nonce", aad)?
+    let pt = Crypto.aead_decrypt(wrap_key, wrap_nonce, aad, ciphertext, auth_tag)?
+    if pt.len() != 32u64 {
+        fail DaveError.DecryptFailed
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = pt[i]
+    }
+    out
+}
+
+priv fn derive_sub_ephemeral(commit_seed: [u8; 32], path_node_index: u32, recipient_node_index: u32, tag: str) -> [u8; 32] needs { Crypto } {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str(tag)
+    b.push_bytes(commit_seed)
+    b.push_u32_be(path_node_index)
+    b.push_u32_be(recipient_node_index)
+    Crypto.sha256(b.view_of())
+}
+
+priv fn derive_initial_path_secret(
+    commit_seed: [u8; 32],
+    new_committer_leaf_secret: [u8; 32],
+    new_epoch: u32,
+    committer_leaf_index: u32,
+) -> [u8; 32] needs { Crypto } {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("bwf-dave-path-0")
+    b.push_bytes(commit_seed)
+    b.push_bytes(new_committer_leaf_secret)
+    b.push_u32_be(new_epoch)
+    b.push_u32_be(committer_leaf_index)
+    Crypto.sha256(b.view_of())
+}
+
+priv fn derive_node_secret(path_secret: [u8; 32], node_index: u32) -> [u8; 32] needs { Crypto } fails { DaveError } {
+    let ctx = std.bytes.Bytes.with_capacity(4u64)
+    ctx.push_u32_be(node_index)
+    hkdf_expand_32(path_secret, "bwf-dave-node-secret", ctx.view_of())?
+}
+
+priv fn derive_next_path_secret(path_secret: [u8; 32], node_index: u32) -> [u8; 32] needs { Crypto } fails { DaveError } {
+    let ctx = std.bytes.Bytes.with_capacity(4u64)
+    ctx.push_u32_be(node_index)
+    hkdf_expand_32(path_secret, "bwf-dave-path-next", ctx.view_of())?
+}
+
+priv fn derive_commit_secret(
+    root_path_secret: [u8; 32],
+    new_epoch: u32,
+    tree_hash: [u8; 32],
+    roster_hash: [u8; 32],
+) -> [u8; 32] needs { Crypto } fails { DaveError } {
+    let ctx = std.bytes.Bytes.with_capacity(68u64)
+    ctx.push_u32_be(new_epoch)
+    ctx.push_bytes(tree_hash)
+    ctx.push_bytes(roster_hash)
+    hkdf_expand_32(root_path_secret, "bwf-dave-commit-secret", ctx.view_of())?
+}
+
+priv fn upsert_node_secret(
+    mut entries: Vec<NodeSecretEntry>,
+    node_index: u32,
+    secret: [u8; 32],
+    pub_key: [u8; 32],
+) {
+    for i in 0..entries.len() {
+        if entries[i].node_index == node_index {
+            entries[i] = NodeSecretEntry {
+                node_index,
+                secret,
+                pub_key,
+            }
+            return
+        }
+    }
+    entries.push(NodeSecretEntry {
+        node_index,
+        secret,
+        pub_key,
+    })
+}
+
+priv fn prune_blank_node_secrets(mut entries: Vec<NodeSecretEntry>, tree: [TreeNode]) {
+    let kept: Vec<NodeSecretEntry> = Vec.with_capacity<NodeSecretEntry>(entries.len())
+    for e in entries {
+        let idx = e.node_index.to_u64()
+        if idx < tree.len() {
+            match tree[idx] {
+                .Blank => {}
+                _ => {
+                    kept.push(NodeSecretEntry {
+                        node_index: e.node_index,
+                        secret: e.secret,
+                        pub_key: e.pub_key,
+                    })
+                }
+            }
+        }
+    }
+    entries.clear()
+    for e in move kept {
+        entries.push(move e)
+    }
+}
+
+priv fn find_node_secret(entries: [NodeSecretEntry], node_index: u32) -> Option<NodeSecretEntry> {
+    for e in entries {
+        if e.node_index == node_index {
+            return .Some(e)
+        }
+    }
+    .None
+}

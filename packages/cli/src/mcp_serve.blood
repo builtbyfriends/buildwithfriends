@@ -1,0 +1,217 @@
+/// Native Blood stdio MCP server (`bwf mcp serve`) powered by `pkg/mcp` and `pkg/mcp/stdio`.
+/// Bridges local MCP clients to the running BWF desktop app's Unix inspect socket and local daemon.
+namespace cli
+
+priv const DEFAULT_INSPECT_SOCKET: str = "/tmp/bwf-desktop.sock"
+priv const DEFAULT_DAEMON_URL: str = "http://127.0.0.1:4210"
+
+priv fn add_tool(mut tools: Vec<mcp.Tool>, name: str, desc: str, schema_json: str) fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    tools.push(mcp.Tool.new(name.clone(), desc.clone(), move schema))
+}
+
+priv fn build_local_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let empty = r#"{"type":"object","properties":{}}"#
+    let tools: Vec<mcp.Tool> = []
+    add_tool(mut tools, "desktop_hello", "Identify the running BWF desktop app and list supported inspect methods.", empty)?
+    add_tool(mut tools, "desktop_windows", "List open BWF desktop windows, size, scale, theme, frame count, focus, and clock mode.", empty)?
+    add_tool(mut tools, "desktop_tree", "Read the semantic UI tree of the BWF desktop window.", r#"{"type":"object","properties":{"all":{"type":"boolean","description":"Include offscreen and decorative nodes."}}}"#)?
+    add_tool(mut tools, "desktop_tree_diff", "Return semantic UI tree changes since a previous revision number.", r#"{"type":"object","properties":{"since":{"type":"integer","description":"Previous tree revision."}}}"#)?
+    add_tool(mut tools, "desktop_find", "Find UI nodes by id, text substring, or kind.", r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"kind":{"type":"string"},"all":{"type":"boolean"}}}"#)?
+    add_tool(mut tools, "desktop_audit", "Run Blood ui.inspect layout and GPU frame auditor (ui.lint_layout + ui.audit_frame_panes) on the current desktop scene.", r#"{"type":"object","properties":{"strict":{"type":"boolean","description":"Enable strict layout caliper rules."}}}"#)?
+    add_tool(mut tools, "desktop_motion", "Return motion/animation glitches observed by the desktop app.", empty)?
+    add_tool(mut tools, "desktop_snap", "Capture a PNG screenshot of the BWF desktop window to an absolute file path.", r#"{"type":"object","properties":{"path":{"type":"string","description":"Absolute output PNG path."},"rect":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"}},"required":["x","y","w","h"]}},"required":["path"]}"#)?
+    add_tool(mut tools, "desktop_input", "Send raw pointer, wheel, key, or text input events to the BWF desktop window.", r#"{"type":"object","properties":{"events":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"key":{"type":"string"},"text":{"type":"string"}},"required":["kind"]}}},"required":["events"]}"#)?
+    add_tool(mut tools, "desktop_action", "Perform a semantic action (click, focus, or show) on a UI node by id or text.", r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"kind":{"type":"string"},"action":{"type":"string","enum":["click","focus","show"]},"revision":{"type":"integer"}}}"#)?
+    add_tool(mut tools, "desktop_wait", "Wait until the desktop app is idle, a node appears or disappears, or N frames elapse.", r#"{"type":"object","properties":{"idle":{"type":"boolean"},"gone":{"type":"boolean"},"id":{"type":"string"},"text":{"type":"string"},"frames":{"type":"integer"},"timeout":{"type":"integer"}}}"#)?
+    add_tool(mut tools, "desktop_clock", "Switch desktop animation clock mode (wall or virtual) or advance virtual clock in milliseconds.", r#"{"type":"object","properties":{"mode":{"type":"string","enum":["wall","virtual"]},"advance":{"type":"integer"}}}"#)?
+    add_tool(mut tools, "desktop_capture_save", "Save a full BWF inspector capture bundle to an absolute path.", r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    add_tool(mut tools, "desktop_window_set", "Set desktop window theme (light, dark, system) and/or logical size.", r#"{"type":"object","properties":{"theme":{"type":"string","enum":["light","dark","system"]},"w":{"type":"integer"},"h":{"type":"integer"}}}"#)?
+    add_tool(mut tools, "desktop_sync_status", "Read live BWF desktop sync engine telemetry, sockets, queues, recent events, local SQLite replica stats, and daemon link.", r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Max rows per SQLite table (default 100, max 200)."}}}"#)?
+    add_tool(mut tools, "desktop_sync_sql", "Run a read-only SQL query (SELECT, WITH, PRAGMA) against the running desktop app's local SQLite replica.", r#"{"type":"object","properties":{"sql":{"type":"string","description":"Read-only SQL query."},"limit":{"type":"integer","description":"Max returned rows (default 100, max 500)."}},"required":["sql"]}"#)?
+    add_tool(mut tools, "desktop_sync_action", "Trigger a development sync engine action: resync, reconnect, offline, online, vacuum, toggle_explorer, or toggle_bar.", r#"{"type":"object","properties":{"action":{"type":"string","enum":["resync","reconnect","offline","online","vacuum","toggle_explorer","toggle_bar"]}},"required":["action"]}"#)?
+    add_tool(mut tools, "desktop_perf_status", "Read live desktop performance monitor metrics (FPS, p95/slowest frame ns, over-budget frames, RSS/peak memory).", empty)?
+    add_tool(mut tools, "desktop_tuning_list", "List all desktop UI tuning knobs with their current values, bounds, and changed status.", empty)?
+    add_tool(mut tools, "desktop_tuning_set", "Set or reset a desktop UI tuning knob by name (or name='all' with reset=true to reset all).", r#"{"type":"object","properties":{"name":{"type":"string","description":"Knob name from desktop_tuning_list, or 'all' when resetting."},"value":{"type":"number","description":"New knob value."},"reset":{"type":"boolean","description":"Reset the knob (or all knobs) to default."}},"required":["name"]}"#)?
+    add_tool(mut tools, "desktop_quit", "Quit the running BWF desktop app (requires confirm: true).", r#"{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}"#)?
+    add_tool(mut tools, "daemon_health", "Fetch /health from the local BWF daemon (default http://127.0.0.1:4210).", empty)?
+    add_tool(mut tools, "daemon_status", "Fetch /sync/status from the local BWF daemon.", empty)?
+    add_tool(mut tools, "blood_map", "Inspect Blood workspace tree, module deps, and symbol outline via `blood map`.", r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory or glob to map (default '.')."},"docs":{"type":"boolean","description":"Include doc comments."}}}"#)?
+    add_tool(mut tools, "blood_show", "Inspect a Blood symbol's source, signature, or callers via `blood show`.", r#"{"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to inspect."},"sig":{"type":"boolean","description":"Show signature."},"callers":{"type":"boolean","description":"Show callers."}},"required":["symbol"]}"#)?
+    add_tool(mut tools, "blood_guide", "Read Blood language or stdlib reference guide via `blood guide`.", r#"{"type":"object","properties":{"topic":{"type":"string","description":"Guide topic (e.g. 'std', 'list', 'effects', 'ownership')."}}}"#)?
+    add_tool(mut tools, "blood_check", "Run Blood typecheck and ownership check via `blood check`.", r#"{"type":"object","properties":{"target":{"type":"string","description":"Package name or directory (e.g. 'desktop', 'seven', 'packages/desktop')."}}}"#)?
+    add_tool(mut tools, "blood_lint", "Run Blood soundness, style, and dead-code lints via `blood lint`.", r#"{"type":"object","properties":{"target":{"type":"string","description":"Package name or directory."},"dead":{"type":"boolean","description":"Include dead-code lints (--dead)."}}}"#)?
+    add_tool(mut tools, "blood_profile", "Run Blood runtime/compiler performance profile via `blood profile`.", r#"{"type":"object","properties":{"target":{"type":"string","description":"Optional target or entry."}}}"#)?
+    mcp.Catalog.new(tools: move tools)?
+}
+
+priv fn desktop_method_for(tool_name: str) -> Option<str> {
+    match tool_name {
+        "desktop_hello" => .Some("hello")
+        "desktop_windows" => .Some("windows")
+        "desktop_tree" => .Some("tree")
+        "desktop_tree_diff" => .Some("tree.diff")
+        "desktop_find" => .Some("find")
+        "desktop_audit" => .Some("audit")
+        "desktop_motion" => .Some("motion")
+        "desktop_snap" => .Some("snap")
+        "desktop_input" => .Some("input")
+        "desktop_action" => .Some("action")
+        "desktop_wait" => .Some("wait")
+        "desktop_clock" => .Some("clock")
+        "desktop_capture_save" => .Some("capture.save")
+        "desktop_window_set" => .Some("window.set")
+        "desktop_sync_status" => .Some("sync.status")
+        "desktop_sync_sql" => .Some("sync.sql")
+        "desktop_sync_action" => .Some("sync.action")
+        "desktop_perf_status" => .Some("perf.status")
+        "desktop_tuning_list" => .Some("tuning.list")
+        "desktop_tuning_set" => .Some("tuning.set")
+        "desktop_quit" => .Some("quit")
+        _ => .None
+    }
+}
+
+priv fn inspect_socket_call(socket_path: str, method: str, params_json: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(socket_path)?
+        defer { let _ = std.sys.Net.close(move fd) ?? () }
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method.clone())},\"params\":${params_json}}\n"
+        std.sys.Net.send(fd, std.bytes.of_str(line).view_of())?
+        let heard = std.bytes.Bytes.with_capacity(65_536)
+        while std.bytes.find_byte_opt(heard.view_of(), 10u8) is .None {
+            if std.sys.Net.recv(fd, mut heard)? == 0 { break }
+        }
+        if heard.len() == 0 {
+            .Err("empty response from desktop inspect socket ${socket_path}")
+        } else {
+            .Ok(std.text.trim(std.text.from_utf8_lossy(heard.view_of())).clone())
+        }
+    } catch {
+        _ => .Err("failed to connect to desktop inspect socket ${socket_path} — start the app with --inspect-socket ${socket_path} (or BWF_INSPECT_SOCKET=${socket_path})")
+    }
+}
+
+priv fn json_flag_true(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+priv fn run_blood_mcp_tool(tool_name: str, args_raw: str) -> mcp.Tool.Result needs { std.sys.Process } {
+    let parsed = json_parse(args_raw)
+    let cmd = std.sys.command("blood")
+    match tool_name {
+        "blood_map" => {
+            std.sys.arg(mut cmd, "map")
+            let path = if parsed is .Some(v) { json_text_at(v, ["path"]) } else { "" }
+            std.sys.arg(mut cmd, if path.len() > 0 { path } else { "." })
+            if parsed is .Some(v) && json_flag_true(v, "docs") { std.sys.arg(mut cmd, "--docs") }
+        }
+        "blood_show" => {
+            std.sys.arg(mut cmd, "show")
+            if parsed is .Some(v) && json_flag_true(v, "sig") { std.sys.arg(mut cmd, "--sig") }
+            if parsed is .Some(v) && json_flag_true(v, "callers") { std.sys.arg(mut cmd, "--callers") }
+            let sym = if parsed is .Some(v) { json_text_at(v, ["symbol"]) } else { "" }
+            if sym.len() == 0 { return mcp.Tool.Result.error("symbol is required") }
+            std.sys.arg(mut cmd, sym)
+        }
+        "blood_guide" => {
+            std.sys.arg(mut cmd, "guide")
+            let topic = if parsed is .Some(v) { json_text_at(v, ["topic"]) } else { "" }
+            if topic.len() > 0 { std.sys.arg(mut cmd, topic) }
+        }
+        "blood_check" => {
+            std.sys.arg(mut cmd, "check")
+            let target = if parsed is .Some(v) { json_text_at(v, ["target"]) } else { "" }
+            if target.len() > 0 { std.sys.arg(mut cmd, target) }
+        }
+        "blood_lint" => {
+            std.sys.arg(mut cmd, "lint")
+            if parsed is .Some(v) && json_flag_true(v, "dead") { std.sys.arg(mut cmd, "--dead") }
+            let target = if parsed is .Some(v) { json_text_at(v, ["target"]) } else { "" }
+            if target.len() > 0 { std.sys.arg(mut cmd, target) }
+        }
+        "blood_profile" => {
+            std.sys.arg(mut cmd, "profile")
+            let target = if parsed is .Some(v) { json_text_at(v, ["target"]) } else { "" }
+            if target.len() > 0 { std.sys.arg(mut cmd, target) }
+        }
+        _ => return mcp.Tool.Result.error("unknown blood tool: ${tool_name}")
+    }
+    let out = std.sys.Process.run(cmd) ?? return mcp.Tool.Result.error("failed to spawn blood")
+    let combined = if out.stderr.len() > 0 && out.stdout.len() > 0 {
+        "${out.stdout}\n${out.stderr}"
+    } else if out.stdout.len() > 0 {
+        out.stdout
+    } else {
+        out.stderr
+    }
+    if out.status is .Code(0) {
+        mcp.Tool.Result.text(if combined.len() > 0 { combined } else { "ok" })
+    } else {
+        mcp.Tool.Result.error(if combined.len() > 0 { combined } else { "blood exited with error" })
+    }
+}
+
+priv fn handle_local_tool(call: mcp.Tool.Call, socket_path: str, daemon_url: str) -> mcp.Tool.Result needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+    if call.name.starts_with("blood_") {
+        return run_blood_mcp_tool(call.name, call.arguments_raw)
+    }
+    if desktop_method_for(call.name) is .Some(method) {
+        return match inspect_socket_call(socket_path, method, call.arguments_raw) {
+            .Ok(body) => mcp.Tool.Result.text(move body)
+            .Err(msg) => mcp.Tool.Result.error(move msg)
+        }
+    }
+    if call.name == "daemon_health" || call.name == "daemon_status" {
+        let path = if call.name == "daemon_health" { "/health" } else { "/sync/status" }
+        let url = "${daemon_url}${path}"
+        return match http_request("GET", url, [], "", "", 10) {
+            .Some(ans) => if ans.status >= 200 && ans.status < 300 {
+                mcp.Tool.Result.text(ans.body)
+            } else {
+                mcp.Tool.Result.error("daemon ${path} returned HTTP ${ans.status}: ${ans.body}")
+            }
+            .None => mcp.Tool.Result.error("failed to reach local daemon at ${url}")
+        }
+    }
+    mcp.Tool.Result.error("unknown tool: ${call.name}")
+}
+
+pub fn run_mcp_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process } {
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        write_stdout("usage: bwf mcp serve [--socket PATH] [--daemon-url URL]\n\nStarts a native Blood MCP server over stdio (using pkg/mcp + pkg/mcp/stdio)\nbridging the local BWF desktop inspect socket and local daemon.\n")
+        return 0
+    }
+    let socket_path = flag_value(args, "--socket")
+        ?? std.sys.Env.var_non_empty("BWF_INSPECT_SOCKET")
+        ?? DEFAULT_INSPECT_SOCKET
+    let daemon_url = trim_trailing_slash(
+        flag_value(args, "--daemon-url")
+            ?? std.sys.Env.var_non_empty("BWF_DAEMON_URL")
+            ?? DEFAULT_DAEMON_URL,
+    )
+    try {
+        let catalog = build_local_catalog()?
+        let session = mcp.Session.new(mcp.Session.Config.new("bwf-local", VERSION.clone()), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result = handle_local_tool(call, socket_path, daemon_url)
+                    let _ = session.reply_tool(call.id, move result)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bwf mcp serve: ${message}")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bwf mcp serve: ${message}")
+            1
+        }
+    }
+}

@@ -1,0 +1,354 @@
+/// What the bots answer in the project's chat, and what the app then asks opencode for.
+namespace desktop
+
+@derive(std.Json, Copy, Eq)
+pub enum Stage {
+    /// The bot is still busy with the message before, or opencode isn’t there yet.
+    Waiting
+    Sending
+    Working
+    /// The bot waits until the person allows something.
+    Needs
+    Done
+    Stopped
+    Failed
+}
+
+@derive(std.Json, Eq)
+pub struct Part { id: str, text: str }
+/// A tool that the bot used, or uses now.
+@derive(std.Json, Eq)
+pub struct Used { call: str, tool: str, target: str = "", over: bool = false, ok: bool = true }
+@derive(std.Json, Eq)
+pub struct Wish { request: str, call: str, action: str, on: Vec<str>, session: str = "", from_subagent: str = "" }
+
+@derive(std.Json, Eq)
+pub struct PromptQuestion {
+    request: str
+    session: str = ""
+    fields: Vec<AskedField> = []
+    /// The one that the person sees, and what they said to those before it, as JSON.
+    step: u64 = 0
+    given: Vec<str> = []
+    /// The same in words, for the steps of the answer.
+    said: Vec<str> = []
+    picked: Vec<u64> = []
+    from_subagent: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Subagent {
+    session: str = ""
+    call: str = ""
+    agent: str = ""
+    title: str = ""
+    status: str = "running"
+}
+
+@derive(Eq)
+pub struct ChildSession { child: str, parent: str, label: str }
+
+@derive(std.Json, Eq)
+pub struct Reply {
+    /// Counts up, and names the reply between the window and the task that sends.
+    turn: u64
+    bot: str
+    stage: Stage = .Waiting
+    session: str = ""
+    message: str = ""
+    parts: Vec<Part> = []
+    used: Vec<Used> = []
+    wishes: Vec<Wish> = []
+    questions: Vec<PromptQuestion> = []
+    subagents: Vec<Subagent> = []
+    /// In milliseconds since 1970, and in seconds.
+    began: i64 = 0
+    took: u64 = 0
+    trouble: Trouble = .None
+    why: str = ""
+    /// The model that was asked, and where it comes from.
+    model: str = ""
+    provider: str = ""
+    /// The model didn’t answer, and is asked again.
+    again: bool = false
+}
+
+/// The server-backed session that a bot uses for a room in `TenantOpenCodeDO`.
+@derive(std.Json, Eq)
+pub struct BotSession { place: str, bot: str, id: str }
+
+/// The answers of a reply as the page draws them. They are read again only when the text changes.
+pub struct Shown { turn: u64, size: u64, blocks: Vec<seven.Block> }
+
+pub fn Reply.is_open(r: Reply) -> bool { r.stage is .Sending | .Working | .Needs }
+
+/// It works, or its helpers do. They can go on after it has written something.
+pub fn Reply.goes(r: Reply) -> bool { r.is_open() || r.stage is .Done && r.subagents.any({ x => x.status == "running" }) }
+
+/// The model that answers. Until one was asked, it is the one that will be.
+pub fn App.reply_author(s: App, r: Reply, seat: Seat = .Portrait) -> seven.Author { if r.model.len() > 0 { s.model_author(r.model, r.provider, seat) } else { s.own_model(seat) } }
+
+/// What it did itself. Its helpers have lines of their own.
+pub fn Reply.steps(r: Reply) -> Vec<Used> {
+    let steps = r.used.clone()
+    steps.retain({ x => x.tool != "subagent" && x.tool != "task" })
+    steps
+}
+
+pub fn Reply.text(r: Reply) -> str {
+    let texts: Vec<str> = []
+    for part in r.parts { if std.text.trim(part.text).len() > 0 { texts.push(part.text.clone()) } }
+    std.text.join(texts, "\n\n")
+}
+
+/// Notes that a bot should answer the message that was just written.
+pub fn App.expect_reply(mut s: App, at: u64) {
+    let bot = if is_chat(s.sent[at].place) { ASSISTANT.clone() } else { s.coordinator() }
+    s.turns += 1
+    s.sent[at].reply = .Some(Reply { turn: s.turns, bot })
+    s.ensure_remote()
+    s.send_waiting()
+}
+
+fn App.reply_at(s: App, turn: u64) -> Option<u64> { s.sent.find_index({ x => if x.reply is .Some(r) { r.turn == turn } else { false } }) }
+
+/// Requests a connection to the active space's remote `TenantOpenCodeDO` if not connected.
+pub fn App.ensure_remote(mut s: App) {
+    if !s.online && s.active_space_id.len() > 0 && s.tokens().access_token.len() > 0 {
+        s.remote_dirty = true
+        s.engine = .Connecting
+    }
+}
+
+/// The last message that no model could answer goes out again. Gives back where it was written, if there is one.
+pub fn App.retry_unsigned(mut s: App) -> Option<str> {
+    let last: Option<(u64, str)> = .None
+    for x in s.sent { if x.reply is .Some(r) && r.stage is .Failed && r.trouble is .NoModel | .SignedOut { last = .Some((r.turn, x.place.clone())) } }
+    let (turn, place) = last ?? return .None
+    s.retry(turn)
+    .Some(place)
+}
+
+/// Resolves the remote OpenCode session ID for `place` (preferring channel/project server session IDs).
+pub fn App.session_for(s: App, place: str, bot: str) -> str {
+    if is_channel_place(place) {
+        if s.channels.find_index({ c => channel_place(c.id) == place }) is .Some(i) && s.channels[i].open_code_session_id.len() > 0 {
+            return s.channels[i].open_code_session_id.clone()
+        }
+    }
+    if is_project_place(place) {
+        if s.server_projects.find_index({ p => project_place(p.id) == place }) is .Some(i) && s.server_projects[i].coordinator_session_id.len() > 0 {
+            return s.server_projects[i].coordinator_session_id.clone()
+        }
+    }
+    if s.sessions.find_index({ x => x.place == place && x.bot == bot }) is .Some(at) {
+        return s.sessions[at].id.clone()
+    }
+    ""
+}
+
+priv fn App.creating_session(s: App, place: str, bot: str) -> bool {
+    s.sent.any({ x => x.place == place && if x.reply is .Some(r) { r.bot == bot && r.stage is .Sending && r.session.len() == 0 } else { false } })
+}
+
+/// Sends every waiting message to the remote agent runtime immediately so follow-up messages can steer an active turn,
+/// holding follow-ups only while a brand-new room's initial turn is still creating its session.
+pub fn App.send_waiting(mut s: App) {
+    if !s.online { return }
+    for i in 0..s.sent.len() {
+        let .Some(r) = s.sent[i].reply.clone() else { continue }
+        if !(r.stage is .Waiting) { continue }
+        let place = s.sent[i].place.clone()
+        let session = s.session_for(place, r.bot)
+        if session.len() == 0 && s.creating_session(place, r.bot) { continue }
+        let (title, about): (str, str) = if s.chat_at(place) is .Some(at) { (s.chats[at].title.clone(), about_assistant()) } else { ("${r.bot} in ${s.coordinator()}", about_coordinator(r.bot)) }
+        let run = s.bot_run(s.sent[i].text)
+        let (command, skill): (str, str) = match run { .Some((x, _)) => if x.skill { ("", x.name.clone()) } else { (x.name.clone(), "") }, .None => ("", "") }
+        s.asks.push(.Say {
+            turn: r.turn
+            session: session.clone()
+            title
+            about
+            // A command gets only the words behind its name.
+            text: if command.len() > 0 && run is .Some((_, words)) { words.clone() } else { s.sent[i].text.clone() }
+            command
+            skill
+            model_provider: if s.model is .Some(m) { m.provider_id.clone() } else { "" }
+            model_id: if s.model is .Some(m) { m.id.clone() } else { "" }
+        })
+        s.sent[i].reply = .Some(Reply { turn: r.turn, bot: r.bot.clone(), stage: .Sending, session, began: s.now, model: if s.model is .Some(m) { m.id.clone() } else { "" }, provider: if s.model is .Some(m) { m.provider_id.clone() } else { "" } })
+    }
+}
+
+/// What the one who runs the project knows about itself and where it is.
+priv fn about_coordinator(name: str) -> str {
+    "You are ${name}, a bot in the app buildwithfriends. A person writes to you in the chat of the project ${name}.\nWhat you do: coordinates the project\nAnswer in a few short sentences of Markdown, as in a chat. When you need something from the person, ask for it at the end of your answer."
+}
+
+/// Sends the same message again.
+pub fn App.retry(mut s: App, turn: u64) {
+    let .Some(at) = s.reply_at(turn) else { return }
+    let bot = if s.sent[at].reply is .Some(r) { r.bot.clone() } else { return }
+    s.sent[at].reply = .Some(Reply { turn, bot })
+    s.read_again(at)
+    s.ensure_remote()
+    s.send_waiting()
+}
+
+/// The person answers what a bot asks for. The bot goes on when opencode says so.
+pub fn App.decide(mut s: App, turn: u64, permit: Permit) {
+    let .Some(at) = s.reply_at(turn) else { return }
+    if s.sent[at].reply is .Some(r) && r.wishes.len() > 0 {
+        let target_session = if r.wishes[0].session.len() > 0 { r.wishes[0].session.clone() } else { r.session.clone() }
+        s.asks.push(.Decide { session: target_session, request: r.wishes[0].request.clone(), permit })
+    }
+}
+
+/// What became of a press or a key in a question.
+pub enum AnswerStep { Focus(ui.Id), Kept, Skipped, Answered { answer: str, said: str } }
+
+/// The person answers a question of a bot, or skips it. After a key there is a row to focus.
+pub fn App.question_act(mut s: App, turn: u64, move act: seven.QuickAct) -> Option<ui.Id> {
+    let .Some(at) = s.reply_at(turn) else { return .None }
+    let .Some(r) = s.sent[at].reply.clone() else { return .None }
+    if r.questions.len() == 0 { return .None }
+    let q = r.questions[0].clone()
+    let session = if q.session.len() > 0 { q.session.clone() } else { r.session.clone() }
+    match s.take_answer(mut q, move act) {
+        .Focus(row) => return .Some(row)
+        .Kept => ()
+        .Skipped => s.asks.push(.DismissQuestion { session, request: q.request.clone() })
+        .Answered { answer, said } => {
+            s.asks.push(.AnswerQuestion { session, request: q.request.clone(), answer })
+            if r.used.find_index({ x => x.tool == "question" && !x.over }) is .Some(i) { r.used[i].target = said }
+        }
+    }
+    r.questions[0] = move q
+    s.sent[at].reply = .Some(move r)
+    .None
+}
+
+/// One press or key in `q`, which goes to its next step, or back.
+pub fn App.take_answer(mut s: App, mut q: PromptQuestion, move act: seven.QuickAct) -> AnswerStep {
+    let step = q.step
+    let field = q.fields[step].clone()
+    let own = std.text.trim(s.main.question_draft.value)
+    match move act {
+        .Go(row) => return .Focus(row)
+        .Write(change) => {
+            let _ = s.main.question_draft.apply_change(change)
+            return .Kept
+        }
+        .Choose(i) => {
+            if i >= field.options.len() { return .Kept }
+            if field.kind == "multiselect" {
+                if q.picked.any({ x => x == i }) { q.picked.retain({ x => x != i }) } else { q.picked.push(i) }
+            } else {
+                let option = field.options[i].clone()
+                q.answer(if field.kind == "boolean" { option.value } else { std.json.encode(option.value) }, option.label)
+            }
+        }
+        .Send => {
+            let (values, words): (Vec<str>, Vec<str>) = ([], [])
+            for i in 0..field.options.len() { if q.picked.any({ x => x == i }) { values.push(field.options[i].value.clone()); words.push(field.options[i].label.clone()) } }
+            if own.len() > 0 { values.push(own.clone()); words.push(own.clone()) }
+            if values.len() == 0 { return .Kept }
+            match field.kind {
+                "multiselect" => q.answer(std.json.encode(values), std.text.join(words, ", "))
+                "number" | "integer" => {
+                    let is_number = (try std.num.parse_f64(own)) is .Ok(_)
+                    if !is_number {
+                        s.say_later(i18n.t(s.locale, .RepliesQuestionTypeNumber))
+                        return .Kept
+                    }
+                    q.answer(own.clone(), own)
+                }
+                _ => q.answer(std.json.encode(own), own)
+            }
+        }
+        .Back => if q.step > 0 {
+            q.step -= 1
+            q.given.truncate(q.step)
+            q.said.truncate(q.step)
+            q.picked = []
+        }
+        .Skip => {
+            s.main.question_draft.set("")
+            return .Skipped
+        }
+    }
+    if q.step != step { s.main.question_draft.set("") }
+    if q.step < q.fields.len() { return .Kept }
+    let parts = ["${std.json.encode(q.fields[i].key)}:${q.given[i]}" for i in 0..q.given.len()]
+    let said = std.text.join(q.said, ", ")
+    // It stays until the bot has it, so that nothing is lost when the answer doesn’t arrive.
+    q.step = step
+    q.given.truncate(step)
+    q.said.truncate(step)
+    .Answered { answer: "{\"answer\":{${std.text.join(parts, ",")}}}", said }
+}
+
+priv fn PromptQuestion.answer(mut q: PromptQuestion, move value: str, move words: str) {
+    q.given.push(move value)
+    q.said.push(move words)
+    q.step += 1
+    q.picked = []
+}
+
+pub fn App.stop(mut s: App, turn: u64) {
+    let .Some(at) = s.reply_at(turn) else { return }
+    // The person sees it stop at once, however long the server takes for it.
+    s.halt(at)
+    s.end(at, .Stopped, .None, "")
+}
+
+/// Stops the sessions of a reply, those of its helpers first. What still comes from them is about nothing any more.
+fn App.halt(mut s: App, at: u64) {
+    let .Some(r) = s.sent[at].reply.clone() else { return }
+    if !r.goes() || !s.online || r.session.len() == 0 { return }
+    for sub in r.subagents { if sub.session.len() > 0 && (sub.status == "running" || sub.status == "needs") { s.asks.push(.Stop { session: sub.session.clone() }) } }
+    s.asks.push(.Stop { session: r.session.clone() })
+    if !has(s.halting, r.session) { s.halting.push(r.session.clone()) }
+}
+
+/// The replies in this room that a press on Stop is for.
+pub fn App.open_turns(s: App) -> Vec<u64> {
+    let room = s.room()
+    let turns: Vec<u64> = []
+    for x in s.sent { if x.reply is .Some(r) && x.place == room && (r.goes() || r.stage is .Waiting) { turns.push(r.turn) } }
+    turns
+}
+
+fn App.end(mut s: App, at: u64, stage: Stage, trouble: Trouble, why: str, live: bool = false) {
+    let .Some(r) = s.sent[at].reply.clone() else { return }
+    r.stage = stage
+    r.trouble = trouble
+    r.why = why.clone()
+    if live && stage is .Failed { s.source_fails(r.provider, trouble, why, s.now) } else if live && stage is .Done { s.source_works(r.provider, s.now) }
+    r.wishes = []
+    r.questions = []
+    for used in mut r.used { used.over = true }
+    for sub in mut r.subagents {
+        // They go on by themselves after an answer, and say so when they are done.
+        if !(stage is .Done) && (sub.status == "running" || sub.status == "needs") { sub.status = "failed" }
+    }
+    if r.began > 0 { r.took = std.num.max(0, (s.now - r.began) / 1000).to_u64() }
+    // The steps fold now, whatever the person did with them before.
+    let name = steps_of(r.turn)
+    s.folded.retain({ x => x != name })
+    if live { s.notify_reply(s.sent[at].place, r) }
+    s.sent[at].reply = .Some(move r)
+    if !(stage is .Stopped) { s.note_answer(s.sent[at].place) }
+    s.send_waiting()
+}
+
+pub fn steps_of(turn: u64) -> str { "work/turn/${turn}" }
+
+/// Asks what the bots did while the app didn’t listen to them.
+pub fn App.catch_up(mut s: App) {
+    for x in s.sent {
+        if x.reply is .Some(r) && r.is_open() && r.message.len() > 0 { s.asks.push(.CatchUp { session: r.session.clone(), message: r.message.clone() }) }
+    }
+    s.forget()
+    s.send_waiting()
+}

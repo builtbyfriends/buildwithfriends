@@ -1,0 +1,307 @@
+/// The inbox: a list of what came in, next to the one that is open.
+namespace seven
+
+pub const INBOX_LIST_WIDTH: f32 = 360.0
+priv const INBOX_ROW: f32 = 60.0
+/// How wide the two buttons at the end of a row are.
+priv const INBOX_TOOLS: f32 = 60.0
+/// Lines of a letter get no longer than this.
+priv const LETTER_WIDTH: f32 = 640.0
+
+pub struct InboxItem {
+    title: str
+    /// Who, and where.
+    from: str
+    /// The start of what it says, after `from`.
+    text: str = ""
+    time: str
+    /// Who sent it. Without a face it is an app, with the icon.
+    face: Option<Face> = .None
+    icon: Icon = .Globe
+    unread: bool = false
+    /// Only for what can't wait. The others have no mark.
+    urgent: bool = false
+    /// Someone else is on it.
+    holder: Option<Face> = .None
+    /// It shows next to the list.
+    open: bool = false
+    /// It is done or put off, so the row has one button that brings it back.
+    away: bool = false
+    /// What that button says. Empty uses the localized default.
+    back: str = ""
+    /// The menu of its Later button is open, so its buttons stay.
+    held: bool = false
+    /// The pointer carries it to another place.
+    carried: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum InboxAct {
+    Open
+    Done
+    Later
+    /// Brings back what was done or put off.
+    Return
+    /// The arrows go this many rows on. Open that one, and give its `inbox_item_id` to `ui.Cmds.focus`.
+    Step(i64)
+    /// The pointer carries the row, and is this many rows from where it took it. `Drop` leaves it there, and `Let` puts it back.
+    Carry(i64)
+    Drop
+    Let
+}
+
+/// The height of the inbox header bars.
+pub const INBOX_HEAD_HEIGHT: f32 = 44.0
+
+/// The name of the part that shows, which opens a menu with the others, and the filter at the end. `filtered` is how many it
+/// lets through, and 0 while it is off. `start` draws what a window has before it, `before` from the side.
+pub fn inbox_head<Msg>(mut v: ui.View<Msg>, look: Look, name: str, count: u64, filtered: u64, move parts: Msg, move filter: Msg, before: f32, behind: Behind = .Words, start: |mut ui.View<Msg>| -> ()) {
+    let on = look.page
+    let surface = v.style(header_surface(look, behind))
+    v.col("head", ui.Box { h: .Fixed(INBOX_HEAD_HEIGHT), style: surface }) { v =>
+        v.row("in", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(12.0 + before, 12.0) }) { v =>
+            start(mut v)
+            press(mut v, look, "parts", name, Press { hover: on.hover, pressed: on.pressed, ring: on.ink }, .Hug, .Fixed(32.0), ui.Box { gap: 6.0, align: .Center, pad: sides(8.0, 6.0) }, .Some(move parts)) { v, over =>
+                words(mut v, "name", name, .PanelTitle, on.ink)
+                if count > 0 { words(mut v, "count", "${count}", .Figures, on.third) }
+                icon(mut v, "chevron", .ChevronDown, if over { on.ink } else { on.third })
+            }
+            push(mut v, "rest")
+            filter_button(mut v, look, on, "filter", filtered, move filter)
+        }
+        v.rect("line", ui.Box { h: .Fixed(HAIRLINE), style: v.style(ui.Style { bg: .Some(on.strong_line) }) })
+    }
+}
+
+/// The rows of the list, which scroll. Draw an `inbox_item` for each. A page that is `wide` has them in its middle.
+@inline
+pub fn inbox_list<Msg>(mut v: ui.View<Msg>, wide: f32 = 0.0, body: |mut ui.View<Msg>| -> ()) {
+    let side = std.f32.max(8.0, (wide - LETTER_WIDTH) / 2.0 - 12.0)
+    v.scroll("list", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { gap: 2.0, pad: insets(side, INBOX_HEAD_HEIGHT + 8.0, side, 12.0) }) { v => body(mut v) } }
+}
+
+/// The name of the rows that follow, for a list with more than one kind of them.
+pub fn inbox_label<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, count: u64, first: bool) {
+    v.col(key, ui.Box { pad: insets(12.0, if first { 4.0 } else { 24.0 }, 12.0, 4.0) }) { v =>
+        v.row("in", bar(20.0, 8.0)) { v =>
+            words(mut v, "name", name, .BodyTitle, look.page.ink)
+            words(mut v, "count", "${count}", .Figures, look.page.third)
+        }
+    }
+}
+
+priv const COLUMN: f32 = 320.0
+priv const NARROW_COLUMN: f32 = 200.0
+
+/// The same as a board, which scrolls. Draw an `inbox_column` for each of `columns`. Where they have no room side by side,
+/// they are under each other. Each gets how wide it is.
+pub fn inbox_board<Msg>(mut v: ui.View<Msg>, width: f32, columns: u64, body: |mut ui.View<Msg>, f32| -> ()) {
+    let many = std.num.max(columns, 1).to_f32()
+    let share = (width - 24.0 - 8.0 * (many - 1.0)) / many
+    let under = share < NARROW_COLUMN
+    let each = if under { width - 24.0 } else { std.f32.min(share, COLUMN) }
+    v.scroll("list", ui.Box { h: .Fill }) { v =>
+        let place = ui.Box { gap: 8.0, pad: insets(12.0, INBOX_HEAD_HEIGHT + 12.0, 12.0, 12.0) }
+        if under { v.col("rows", place) { v => body(mut v, each) } } else { v.row("rows", place) { v => body(mut v, each) } }
+    }
+}
+
+/// One part of the board. Draw an `inbox_card` for each thing in it.
+@inline
+pub fn inbox_column<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, count: u64, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(width) }) { v =>
+        tray(mut v, look, "tray") { v =>
+            v.row("head", bar(28.0, 8.0, sides(8.0, 8.0))) { v =>
+                words(mut v, "name", name, .MetaStrong, look.tray.second)
+                words(mut v, "count", "${count}", .Figures, look.tray.third)
+            }
+            body(mut v)
+        }
+    }
+}
+
+/// The card with this key in a column, in the box where the board is.
+pub fn inbox_card_id(place: ui.Id, column: str, key: str) -> ui.Id { place.child("list").child("rows").child(column).child("tray").child(key).child("press") }
+
+/// What an `inbox_item` shows, for a column. `act` is never `Carry`, `Drop` or `Let`.
+pub fn inbox_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, item: InboxItem, act: |InboxAct| -> Msg) {
+    let on = look.card
+    v.stack(key, ui.Box {}) { v =>
+        let whole = v.scope_id()
+        let id = whole.child("press")
+        let surface = Press { fill: on.fill, hover: on.fill, pressed: on.hover, line: look.card_edge, line_width: HAIRLINE, radius: PANEL_RADIUS, shadow: look.card_shadow, ring: on.ink }
+        press_flat(mut v, look, "${item.title}, ${item.from}", surface, .Some(act(.Open)))
+        v.on_key(.Up, ui.Mods {}, act(.Step(-1)))
+        v.on_key(.Down, ui.Mods {}, act(.Step(1)))
+        if !item.away {
+            v.on_key(.Char { ch: 'e' }, ui.Mods {}, act(.Done))
+            v.on_key(.Char { ch: 'l' }, ui.Mods {}, act(.Later))
+        }
+        let tools = whole.child("tools")
+        let shown = item.held || v.hover_within(whole) || look.live.focus == id || ["done", "later", "return"].any({ x => look.live.focus == tools.child(x).child("press") })
+        v.col("in", ui.Box { gap: 6.0, pad: insets(12.0, 10.0, 12.0, 12.0) }) { v =>
+            v.row("head", bar(20.0, 6.0)) { v =>
+                if item.face is .Some(who) { avatar(mut v, look, on, "face", who, 16.0) } else { icon(mut v, "icon", item.icon, on.second) }
+                cut_words(mut v, "from", item.from, .Meta, on.third)
+                if shown { v.spacer("room", .Fixed(if item.away { 24.0 } else { INBOX_TOOLS - 8.0 }), .Fixed(1.0)) } else {
+                    if item.holder is .Some(who) { avatar(mut v, look, on, "holder", who, 16.0) }
+                    if item.urgent { priority(mut v, look, on, "urgent", .Urgent) }
+                    words(mut v, "time", item.time, .Figures, on.third)
+                    if item.unread { disc(mut v, "unread", on.ink, 6.0) }
+                }
+            }
+            paragraph(mut v, "title", item.title, if item.unread { .BodyStrong } else { .Body }, if item.away { on.second } else { on.ink })
+        }
+        let faint = v.style(ui.Style { opacity: v.spring("shown", if shown { 1.0 } else { UNSEEN }, motion.SWIFT) })
+        v.row("tools", ui.Box { style: faint, h: .Fixed(40.0), align: .Center, justify: .End, pad: sides(0.0, 6.0) }) { v =>
+            if item.away { icon_button(mut v, look, on, "return", if item.back.len() > 0 { item.back } else { i18n.t(look.locale, .UiInboxMoveToNeedsYou) }, .Inbox, .Some(act(.Return))) } else {
+                icon_button(mut v, look, on, "done", i18n.t(look.locale, .UiActionDone), .Check, .Some(act(.Done)))
+                icon_button(mut v, look, on, "later", i18n.t(look.locale, .UiActionLater), .Clock, .Some(act(.Later)))
+            }
+        }
+        ring(mut v, look, id, on.ink, PANEL_RADIUS, RING_OUT)
+    }
+}
+
+/// The row with this key in the box where the list is.
+pub fn inbox_item_id(place: ui.Id, key: str) -> ui.Id { place.child("list").child("rows").child(key).child("press") }
+
+/// Done and Later take the place of the time while the pointer or the keyboard is on the row.
+pub fn inbox_item<Msg>(mut v: ui.View<Msg>, look: Look, key: str, item: InboxItem, act: |InboxAct| -> Msg) {
+    let on = look.page
+    v.stack(key, ui.Box { h: .Fixed(INBOX_ROW) }) { v =>
+        let whole = v.scope_id()
+        let id = whole.child("press")
+        let shape = Press { radius: 10.0, ..open_row(on, item.open || item.carried) }
+        press_flat(mut v, look, "${item.title}, ${item.from}", shape, .Some(act(.Open)))
+        v.on_drag { ev =>
+            let rows = std.f32.round(ev.dy / (INBOX_ROW + 2.0)).to_i64()
+            match ev.kind {
+                .Start => .None
+                .Move => if item.carried || std.f32.abs(ev.dy) >= INBOX_ROW / 2.0 { .Some(act(.Carry(rows))) } else { .None }
+                // `ui` sends no click from what can be dragged.
+                .End => .Some(act(if item.carried { .Drop } else { .Open }))
+                .Cancel => if item.carried { .Some(act(.Let)) } else { .None }
+            }
+        }
+        v.describe(if item.open { ui.SELECTED } else { 0u8 }, "")
+        v.on_key(.Up, ui.Mods {}, act(.Step(-1)))
+        v.on_key(.Down, ui.Mods {}, act(.Step(1)))
+        if !item.away {
+            v.on_key(.Char { ch: 'e' }, ui.Mods {}, act(.Done))
+            v.on_key(.Char { ch: 'l' }, ui.Mods {}, act(.Later))
+        }
+        let tools = whole.child("tools")
+        let shown = !item.carried && (item.held || v.hover_within(whole) || look.live.focus == id || ["done", "later", "return"].any({ x => look.live.focus == tools.child(x).child("press") }))
+        v.row("in", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: sides(12.0, 12.0) }) { v =>
+            if item.face is .Some(who) { avatar(mut v, look, on, "face", who, 32.0) } else { app_sign(mut v, on, item.icon, 32.0) }
+            v.col("text", ui.Box {}) { v =>
+                v.row("top", bar(20.0, 8.0)) { v =>
+                    cut_words(mut v, "title", item.title, if item.unread { .BodyTitle } else { .Body }, if item.away { on.second } else { on.ink })
+                    if shown { v.spacer("room", .Fixed(INBOX_TOOLS - 8.0), .Fixed(1.0)) } else { words(mut v, "time", item.time, .Figures, on.third) }
+                }
+                v.row("below", bar(16.0, 8.0)) { v =>
+                    cut_words(mut v, "from", if item.text.len() > 0 { "${item.from}: ${item.text}" } else { item.from }, .Meta, on.third)
+                    if shown { v.spacer("room", .Fixed(INBOX_TOOLS - 8.0), .Fixed(1.0)) } else {
+                        if item.holder is .Some(who) { avatar(mut v, look, on, "holder", who, 16.0) }
+                        if item.urgent { priority(mut v, look, on, "urgent", .Urgent) }
+                        if item.unread { disc(mut v, "unread", on.ink, 6.0) }
+                    }
+                }
+            }
+        }
+        // They are always there, so that the keyboard finds them.
+        let faint = v.style(ui.Style { opacity: v.spring("shown", if shown { 1.0 } else { UNSEEN }, motion.SWIFT) })
+        v.row("tools", ui.Box { style: faint, h: .Fill, gap: 0.0, align: .Center, justify: .End, pad: sides(0.0, 8.0) }) { v =>
+            if item.away { icon_button(mut v, look, on, "return", if item.back.len() > 0 { item.back } else { i18n.t(look.locale, .UiInboxMoveToNeedsYou) }, .Inbox, .Some(act(.Return))) } else {
+                icon_button(mut v, look, on, "done", i18n.t(look.locale, .UiActionDone), .Check, .Some(act(.Done)))
+                icon_button(mut v, look, on, "later", i18n.t(look.locale, .UiActionLater), .Clock, .Some(act(.Later)))
+            }
+        }
+        ring(mut v, look, id, on.ink, 10.0, RING_IN)
+    }
+}
+
+/// What one of them says.
+/// The picture of an app, which has an icon in place of a face.
+priv fn app_sign<Msg>(mut v: ui.View<Msg>, on: Ground, which: Icon, size: f32) {
+    v.row("sign", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { bg: .Some(on.pressed), radius: size / 2.0 }), ..middle() }) { v => icon(mut v, "icon", which, on.second) }
+}
+
+pub struct InboxLetter {
+    from: str
+    /// Who sent it. Without a face it is an app, with the icon.
+    face: Option<Face> = .None
+    icon: Icon = .Globe
+    time: str
+    title: str
+    text: str
+    /// `body` draws all that it says, with who wrote it.
+    bare: bool = false
+    /// What was done for it so far. One line says how far it is, and opens the others.
+    steps: [Helper]
+    steps_open: bool = false
+    /// Where it is from, which it opens. Empty when it is from nowhere in the app.
+    place: str
+    place_icon: Icon = .Board
+    away: bool = false
+    /// What the button says that brings it back. Empty uses the localized default.
+    again: str = ""
+    /// It is alone on the page, so a button goes back to the list.
+    back: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum InboxLetterAct { Back, Done, Later, Return, More, Place, Steps }
+
+/// `body` draws what the person can do, such as a `quick_ask`, and `foot` a composer. Both get how wide they are.
+/// `start` draws what a window has before the head, `before` from the side.
+pub fn inbox_letter<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, letter: InboxLetter, width: f32, before: f32, behind: Behind, start: |mut ui.View<Msg>| -> (), act: |InboxLetterAct| -> Msg, body: |mut ui.View<Msg>, f32| -> (), foot: |mut ui.View<Msg>, f32| -> ()) {
+    let on = look.page
+    let room = std.f32.min(LETTER_WIDTH, width - 48.0)
+    v.col(key, ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        v.stack("body", ui.Box { h: .Fill }) { v =>
+            v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+                v.col("middle", ui.Box { align: .Center, pad: insets(0.0, INBOX_HEAD_HEIGHT + 20.0, 0.0, 32.0) }) { v =>
+                    v.col("text", ui.Box { w: .Fixed(room), gap: 16.0 }) { v =>
+                        if !letter.bare {
+                            v.row("byline", bar(24.0, 8.0)) { v =>
+                                if letter.face is .Some(who) { avatar(mut v, look, on, "face", who, 24.0) } else { app_sign(mut v, on, letter.icon, 24.0) }
+                                words(mut v, "name", letter.from, look.kind(.BodyTitle), on.ink)
+                                push(mut v, "rest")
+                                words(mut v, "time", letter.time, .Figures, on.third)
+                            }
+                            v.col("words", ui.Box { gap: 8.0 }) { v =>
+                                if letter.title.len() > 0 { paragraph(mut v, "title", letter.title, .PageTitle, on.ink) }
+                                if letter.text.len() > 0 { prose(mut v, look, on, "text", [plain(letter.text.clone())], .Message, on.second, room) }
+                            }
+                        }
+                        progress(mut v, look, on, "steps", letter.steps, .UiMessageStepsAllDone, .UiMessageStepsPartDone, letter.steps_open, act(.Steps))
+                        body(mut v, room)
+                    }
+                }
+            }
+            header_bar(mut v, look, "head", INBOX_HEAD_HEIGHT, 2.0, sides(12.0 + before, 12.0), behind) { v =>
+                start(mut v)
+                if letter.back { icon_button(mut v, look, on, "back", i18n.t(look.locale, .UiInboxBackToInbox), .Back, .Some(act(.Back))) }
+                if letter.place.len() > 0 { button(mut v, look, on, "place", letter.place, Button { kind: .Ghost, icon: .Some(letter.place_icon) }, .Some(act(.Place))) }
+                push(mut v, "rest")
+                if letter.away { icon_button(mut v, look, on, "return", if letter.again.len() > 0 { letter.again } else { i18n.t(look.locale, .UiInboxMoveToNeedsYou) }, .Inbox, .Some(act(.Return))) } else {
+                    icon_button(mut v, look, on, "done", i18n.t(look.locale, .UiActionDone), .Check, .Some(act(.Done)))
+                    icon_button(mut v, look, on, "later", i18n.t(look.locale, .UiActionLater), .Clock, .Some(act(.Later)))
+                }
+                icon_button(mut v, look, on, "more", i18n.t(look.locale, .UiActionMore), .More, .Some(act(.More)))
+            }
+        }
+        v.row("foot", ui.Box { justify: .Center, pad: insets(0.0, 0.0, 0.0, 16.0) }) { v => v.col("in", ui.Box { w: .Fixed(room), gap: 8.0 }) { v => foot(mut v, room) } }
+    }
+}
+
+/// Takes the place of a letter when there is nothing left.
+pub fn inbox_empty<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str) {
+    let on = look.page
+    v.col(key, ui.Box { h: .Fill, gap: 12.0, ..middle() }) { v =>
+        icon(mut v, "icon", .Inbox, on.third, 24.0)
+        words(mut v, "text", text, .Message, on.second)
+    }
+}

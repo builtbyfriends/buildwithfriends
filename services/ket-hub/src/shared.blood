@@ -1,0 +1,92 @@
+/// The ket-server that lands the changes. The hub only reads it.
+namespace ket_hub
+
+@derive(std.Json)
+pub struct BundleContext {
+    pub thread_id: str = ""
+    pub intent: str = ""
+    pub transcript_preview: str = ""
+    pub author: str = ""
+    pub agent: str = ""
+}
+
+@derive(std.Json)
+pub struct Bundle {
+    pub id: str
+    pub repo: str = ""
+    pub domain: str = ""
+    pub commit_sha: str = ""
+    pub irreversible: bool = false
+    pub fix_attempts: u64 = 0
+    pub max_fix_attempts: u64 = 0
+    pub context: BundleContext = BundleContext {}
+    /// The name of an enum's case, such as "ReQueued".
+    pub state: str
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    pub id: str = ""
+    pub check_name: str = ""
+    pub command: str = ""
+    pub exit_code: i64 = 0
+    pub duration_ms: u64 = 0
+    pub log_tail: str = ""
+    pub runner_id: str = ""
+    pub trust_tier: str = ""
+}
+
+@derive(std.Json)
+pub struct Detail {
+    pub bundle: Bundle
+    pub receipts: Vec<Receipt> = []
+}
+
+@derive(std.Json)
+pub struct SharedRepo {
+    pub repo: str
+    pub last_sync_error: Option<str>
+}
+
+/// `None` for a change that is still on its way in, and for a state that the hub doesn't know.
+pub fn state_of(bundle: Bundle) -> Option<ket_hub.wire.ChangeState> {
+    .Some(match bundle.state {
+        "Admitted" => .Admitted
+        "Verified" => .Verified
+        "Quarantined" => .Quarantined
+        "Fixing" => .Fixing
+        "ReQueued" => .ReQueued
+        "NeedsHil" => .NeedsHil
+        "Waiting" => .Waiting
+        "Abandoned" => .Abandoned
+        "FixForward" => .FixForward
+        "Proposed" => .Proposed
+        "Approved" => .Approved
+        "Rejected" => .Rejected
+        _ => return .None
+    })
+}
+
+/// It won't change any more, or only a person changes it.
+pub fn is_settled(state: ket_hub.wire.ChangeState) -> bool {
+    match state {
+        .Verified | .Abandoned | .Rejected | .Proposed | .Approved | .Merged | .Branch => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+pub enum Heard<T> {
+    Said(T)
+    Nothing
+    Failed
+}
+
+pub fn ask_shared<T: std.Json>(config: Config, path: str) -> Heard<T> needs { std.sys.Process } {
+    let .Some(server) = config.shared else { return .Failed }
+    if config.shared_token.is_empty() { return .Failed }
+    let answer = http_get("${server.url}$path", config.shared_token, 20) ?? return .Failed
+    if answer.status == 404 { return .Nothing }
+    if answer.status != 200 { return .Failed }
+    .Said(std.json.decode<T>(answer.body) ?? return .Failed)
+}

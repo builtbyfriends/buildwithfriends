@@ -1,0 +1,63 @@
+/// Things that belong to other companies, such as the models that each one makes: together, below its logo and in its color.
+namespace seven
+
+/// What a company looks like. The app brings both.
+@derive(Copy)
+pub struct Brand {
+    logo: Option<Logo> = .None
+    /// Without one its frame is as gray as any other.
+    color: Option<ui.Color> = .None
+}
+
+/// How much of the company's color is in its frame.
+priv const TINGE_DARK: f32 = 0.13
+priv const TINGE_LIGHT: f32 = 0.09
+priv const COMPANY_LOGO: f32 = 18.0
+
+pub struct CompanyHead {
+    name: str
+    /// A fact about what follows, such as "12 of 14 on".
+    note: str = ""
+    /// It can be closed, and this is how it is now.
+    open: Option<bool> = .None
+}
+
+/// A tray in the color of a company, with its logo and name at the top. A press there sends `toggle` when it can be closed.
+/// `on` is the `Look.company_ground` of it, and `end` draws what is at the end of that line.
+@inline
+pub fn company_tray<Msg>(mut v: ui.View<Msg>, look: Look, key: str, on: Ground, brand: Brand, head: CompanyHead, move toggle: Option<Msg>, end: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(on.fill), radius: look.round(BASE_RADIUS), border_w: HAIRLINE, border: .Some(if brand.color is .Some(_) { on.fill } else { look.tray_line }) })
+    v.col(key, ui.Box { style, gap: GAP, pad: ui.Insets.all(GAP) }) { v =>
+        v.row("head", bar(look.fit(32.0, 44.0), 8.0, sides(0.0, 12.0))) { v =>
+            if toggle is .Some(_) {
+                press(mut v, look, "open", head.name, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: PANEL_RADIUS }, .Fill, .Fill, ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, move toggle) { v, _ =>
+                    company_name(mut v, look, on, brand, head)
+                }
+                if head.open is .Some(open) { v.describe(if open { ui.EXPANDED } else { 0u8 }, head.note) }
+            } else {
+                v.row("name", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }) { v => company_name(mut v, look, on, brand, head) }
+            }
+            end(mut v)
+        }
+        body(mut v)
+    }
+}
+
+priv fn company_name<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, brand: Brand, head: CompanyHead) {
+    logo_or_icon(mut v, look, brand.logo, .Bot, on.second, COMPANY_LOGO)
+    words(mut v, "name", head.name, look.kind(.BodyStrong), on.ink)
+    if head.note.len() > 0 { cut_words(mut v, "note", head.note, .Figures, on.second) }
+    push(mut v, "rest")
+    if head.open is .Some(open) { icon(mut v, "chevron", if open { .ChevronDown } else { .ChevronRight }, on.third) }
+}
+
+/// The name of a kind of thing in a `company_tray`, above the card with those.
+pub fn company_kind<Msg>(mut v: ui.View<Msg>, on: Ground, key: str, name: str) {
+    v.row(key, bar(24.0, 0.0, sides(12.0, 8.0))) { v => cut_words(mut v, "text", name, .MetaStrong, on.second) }
+}
+
+/// A tray with a little of the color of this company in it.
+pub fn Look.company_ground(look: Look, brand: Brand) -> Ground {
+    let .Some(own) = brand.color else { return look.tray_of(look.tray.fill) }
+    look.tray_of(ui.Color.over_srgb(look.tray.fill, own, if look.dark { TINGE_DARK } else { TINGE_LIGHT }))
+}

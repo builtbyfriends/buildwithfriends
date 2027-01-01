@@ -1,0 +1,95 @@
+namespace glorb.tools
+
+const STATES: [glorb.State; 8] = [.Idle, .Listening, .Thinking, .Working, .Waiting, .NeedsYou, .Done, .Asleep]
+const REACTIONS: [glorb.Reaction; 8] = [.Joy, .Sad, .Frustrated, .Curious, .Startled, .Drowsy, .Love, .HighFive]
+
+/// `film recorded|states|reactions|mix|touch|KIND SECONDS SIDE [RATE]` writes raw RGBA pictures for ffmpeg. `recorded` is 8 by 2,
+/// `states` and `reactions` have a row per act and a column per character, and a number shows one character
+/// in all 16 acts, 8 by 2. `mix` shows the 16 acts by 16 different characters. Every act starts from rest. `touch` shows 8 characters poked, pulled, stroked, tickled,
+/// rushed at, met with a high five, looking at a neighbour and falling asleep.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, glorb.BadArt } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let art = glorb.Art.load(std.sys.Fs.read("packages/glorb/data/characters.bin")?[..])?
+        let seconds = std.num.parse_f64(args[1])?
+        let side = std.num.parse_u64(args[2])?
+        let rate = if args.len() > 3 { std.num.parse_f64(args[3])? } else { 30.0 }
+        let cast: Vec<glorb.Character> = []
+        let across: u64 = 16
+        match args[0] {
+            "recorded" => {
+                across = 8
+                for k in glorb.KINDS { cast.push(glorb.Character.new(k, .Recorded)) }
+            }
+            "touch" => {
+                across = 8
+                for i in 0..8 {
+                    let c = glorb.Character.new(glorb.KINDS[[0u64, 14, 11, 7, 12, 5, 13, 9][i]], .Idle, 1.0)
+                    c.enliven(if i == 7 { 4.0 } else { 0.0 })
+                    cast.push(c)
+                }
+            }
+            "mix" => {
+                across = 8
+                for i in 0..8 { cast.push(state(glorb.KINDS[i], STATES[i])) }
+                for i in 0..8 { cast.push(reaction(glorb.KINDS[8 + i], REACTIONS[i])) }
+            }
+            "states" => for s in STATES { for k in glorb.KINDS { cast.push(state(k, s)) } },
+            "reactions" => for r in REACTIONS { for k in glorb.KINDS { cast.push(reaction(k, r)) } },
+            _ => {
+                across = 8
+                let kind = glorb.KINDS[std.num.parse_u64(args[0])?]
+                for s in STATES { cast.push(state(kind, s)) }
+                for r in REACTIONS { cast.push(reaction(kind, r)) }
+            }
+        }
+        let down = cast.len() / across
+        let sheet: Vec<u8> = Vec.filled(across * down * side * side * 4, 0u8)
+        for frame in 0..(seconds * rate).to_u64() {
+            if args[0] == "touch" { for i in 0..8 { hand(mut cast[i], i, frame.to_f64() / rate, 1.0 / rate) } }
+            for i in 0..cast.len() {
+                let p = cast[i].picture(art, side)
+                for y in 0..side {
+                    let to = ((i / across * side + y) * across * side + i % across * side) * 4
+                    for b in 0..side * 4 { sheet[to + b] = p[y * side * 4 + b] }
+                }
+                cast[i].advance(1.0 / rate)
+            }
+            std.sys.Stdio.write_out(sheet[..])?
+        }
+    }
+}
+
+fn state(k: glorb.Kind, s: glorb.State) -> glorb.Character {
+    let c = glorb.Character.new(k, .Idle, 1.0)
+    c.set_state(s)
+    c
+}
+
+fn reaction(k: glorb.Kind, r: glorb.Reaction) -> glorb.Character {
+    let c = glorb.Character.new(k, .Idle, 1.0)
+    c.react(r)
+    c
+}
+
+fn is(t: f64, at: f64, dt: f64) -> bool { t >= at && t < at + dt }
+
+/// What a hand does to the character in column `column` at `t` seconds.
+fn hand(mut c: glorb.Character, column: u64, t: f64, dt: f64) {
+    match column {
+        0 => if is(t, 0.6, dt) || is(t, 2.4, dt) { c.tap(0.3, -0.1) },
+        1 => {
+            if t > 0.5 && t < 2.6 { c.pull(0.8 * ((t - 0.5) * 2.2).sin(), -0.7 * ((t - 0.5) * 1.4).sin()) }
+            if is(t, 2.6, dt) { c.release() }
+        }
+        2 => if t > 0.4 && t < 4.0 { c.look(0.3 * (t * 7.8).sin(), -0.1) },
+        3 => if is(t, 0.4, dt) || is(t, 0.7, dt) || is(t, 1.0, dt) { c.tap(0.1, 0.0) },
+        4 => if t > 0.6 && t < 1.4 { c.look(1.25 - (t - 0.6) * 6.0 * (if t < 0.75 { 1.0 } else { 0.0 }), 0.0) },
+        5 => {
+            if is(t, 0.3, dt) { c.react(.HighFive) }
+            if is(t, 1.6, dt) { c.tap() }
+        }
+        6 => if is(t, 0.6, dt) || is(t, 2.6, dt) { c.notice(if t < 2.0 { -1.0 } else { 1.0 }, 0.0) },
+        _ => {}
+    }
+}

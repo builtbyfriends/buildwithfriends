@@ -1,0 +1,159 @@
+/// The connection to the signaling gateway: it lets us into the room and says where the sound goes.
+namespace voice.call
+
+/// Where to join, as `/api/voice/token` of the edge gateway answered it.
+pub struct Room { url: str, token: str, tenant: str, channel: str, person: str }
+
+/// Whether someone in the room talks, and whether they are muted.
+@derive(Copy, Eq)
+pub struct Talk { speaking: bool = false, muted: bool = false }
+
+pub enum Signal {
+    Ready(voice.proto.ReadyPayload)
+    /// The room moved to another audio server.
+    Moved { endpoint: str, name: str }
+    Person(voice.proto.SpeakingPayload)
+    /// The connection broke; it's being made again.
+    Lost
+    /// The gateway doesn't take our token any more. A new one has to come from the edge gateway.
+    Refused(str)
+}
+
+@derive(std.Json)
+priv struct Refusal { error: str }
+
+priv const SECOND: u64 = 1_000_000_000
+/// How long one wait for the gateway lasts, and so how late a cancel or `again` is seen.
+priv const TURN: u64 = 100_000_000
+
+/// Stays in the room until the scope is cancelled or the gateway refuses us. A value on `again` makes
+/// a new connection, which also brings a fresh name for the audio server. The others hear what comes on `own`.
+pub fn stay(room: Room, again: std.sync.Channel<()>, own: std.sync.Channel<Talk>, out: std.sync.Channel<Signal>) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks
+} {
+    let (resume, me) = ("", Talk {})
+    let tries = 0u64
+    while !std.tasks.scope_cancelled() {
+        while again.try_recv() is .Ok(_) {}
+        match visit(room, mut resume, mut me, again, own, out) {
+            .Left => return
+            .Refused(why) => {
+                // The gateway forgets a member after five minutes. The token may still be good.
+                if resume.len() == 0 {
+                    let _ = out.send(.Refused(why))
+                    return
+                }
+                resume = ""
+                continue
+            }
+            .Broke { was_in } => {
+                let _ = out.send(.Lost)
+                if was_in {
+                    tries = 0
+                    continue
+                }
+            }
+        }
+        tries += 1
+        let wait = std.num.min(tries, 5) * 1000
+        std.tasks.sleep(std.time.millis(wait.to_i64())) ?? return
+    }
+}
+
+priv enum Visit { Left, Refused(str), Broke { was_in: bool } }
+
+priv fn visit(room: Room, mut resume: str, mut me: Talk, again: std.sync.Channel<()>, own: std.sync.Channel<Talk>, out: std.sync.Channel<Signal>) -> Visit needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls
+} {
+    // Only a gateway on this computer may go without TLS: the token and the room's key are in it.
+    let here = room.url.starts_with("ws://127.0.0.1:")
+    let dial = http.WsDialConfig { allow_insecure: here, allow_private_ips: here }
+    let ws = http.WsConn.connect(room.url, [], .None, dial) ?? return .Broke { was_in: false }
+    let identify = voice.proto.new_signal_frame(0, .Identify(voice.proto.IdentifyPayload {
+        token: room.token.clone(),
+        tenant_id: room.tenant.clone(),
+        channel_id: room.channel.clone(),
+        participant_id: room.person.clone(),
+        resume_token: resume.clone(),
+        supports_dave: false,
+    }))
+    let result = talk(mut ws, voice.proto.encode_signal_frame(identify), mut resume, mut me, again, own, out)
+    if result is .Left {
+        // Tells the gateway that this isn't a broken connection, so it doesn't keep our place.
+        ws.send_text("__LEAVE__", std.sys.Clock.now() + SECOND) ?? {}
+    }
+    (move ws).close(http.WsClose.normal(), 300)
+    result
+}
+
+priv fn talk(mut ws: http.WsConn, identify: str, mut resume: str, mut me: Talk, again: std.sync.Channel<()>, own: std.sync.Channel<Talk>, out: std.sync.Channel<Signal>) -> Visit needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls
+} {
+    let was_in = false
+    let start = std.sys.Clock.now()
+    let (beat, beat_every, heard) = (start, 5 * SECOND, start)
+    let (seq, ssrc) = (1u64, 0u32)
+    // Someone new is told about us at once.
+    let (tell, known): (bool, Vec<u32>) = (false, [])
+    ws.send_text(identify, start + 5 * SECOND) ?? return .Broke { was_in }
+    loop {
+        if std.tasks.scope_cancelled() { return .Left }
+        if again.try_recv() is .Ok(_) { return .Broke { was_in } }
+        let now = std.sys.Clock.now()
+        if now - heard > 3 * beat_every { return .Broke { was_in } }
+        while own.try_recv() is .Ok(newer) {
+            me = newer
+            tell = true
+        }
+        if was_in && now - beat >= beat_every {
+            beat = now
+            let frame = voice.proto.new_signal_frame(seq, .Heartbeat(voice.proto.HeartbeatPayload { nonce: seq, sent_at_ms: now / 1_000_000 }))
+            seq += 1
+            ws.send_text(voice.proto.encode_signal_frame(frame), now + 5 * SECOND) ?? return .Broke { was_in }
+            tell = true
+        }
+        if was_in && tell {
+            tell = false
+            let level: u8 = if me.speaking { 0 } else { 127 }
+            let frame = voice.proto.new_signal_frame(seq, .Speaking(voice.proto.SpeakingPayload { ssrc, speaking: me.speaking, audio_level_db: level, muted: me.muted }))
+            seq += 1
+            ws.send_text(voice.proto.encode_signal_frame(frame), now + 5 * SECOND) ?? return .Broke { was_in }
+        }
+        let event = try { ws.next_event(now + TURN)? } catch {
+            http.WsConnError.Transport(.Timeout { .. }) => continue
+            http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => return .Broke { was_in }
+        }
+        match move event {
+            .None => return .Broke { was_in }
+            .Some(.Message(.Text(text))) => {
+                heard = std.sys.Clock.now()
+                let frame = voice.proto.decode_signal_frame(text) ?? {
+                    if (try std.json.decode<Refusal>(text)) is .Ok(refusal) { return .Refused(refusal.error.clone()) }
+                    continue
+                }
+                match move frame.payload {
+                    .Ready(ready) => {
+                        was_in = true
+                        tell = true
+                        ssrc = ready.ssrc
+                        resume = ready.resume_token.clone()
+                        beat_every = std.num.max(ready.heartbeat_interval_ms.to_u64(), 1000) * 1_000_000
+                        let _ = out.send(.Ready(move ready))
+                    }
+                    .Speaking(who) => {
+                        if who.participant_id.len() == 0 { continue }
+                        if !known.contains(who.ssrc) {
+                            known.push(who.ssrc)
+                            tell = true
+                        }
+                        let _ = out.send(.Person(move who))
+                    }
+                    .SfuMigrate(to) => { let _ = out.send(.Moved { endpoint: to.new_sfu_endpoint.clone(), name: to.ice_ufrag.clone() }) }
+                    _ => ()
+                }
+            }
+            .Some(.Closed(_)) => return .Broke { was_in }
+            _ => { heard = std.sys.Clock.now() }
+        }
+    }
+}

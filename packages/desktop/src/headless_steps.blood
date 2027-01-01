@@ -1,0 +1,559 @@
+/// Headless `--steps`, `--show`, and seed-state helpers for driving the desktop app.
+namespace desktop
+
+fn ready_for_step(state: App, step: str) -> bool {
+    if step.starts_with("open-project:") { return state.server_projects.any({ p => p.name == step[13..] }) }
+    if step.starts_with("open-channel:") { return state.channels.any({ c => c.name == step[13..] }) }
+    if step.starts_with("wait-channel:") { return state.active_channel() is .Some(c) && c.name == step[13..] }
+    if step.starts_with("wait-message:") { return state.main.view.rows.any({ row => row.text == step[13..] }) }
+    if step.starts_with("wait-reaction:") { return state.main.view.rows.any({ row => row.reactions.any({ r => r.emoji == step[14..] }) }) }
+    if step.starts_with("wait-deleted:") { return !state.main.view.rows.any({ row => row.text == step[13..] }) }
+    if step.starts_with("wait-removed:") { return !state.channels.any({ c => c.name == step[13..] }) }
+    if step == EARLIER { return state.main.view.more }
+    if step.starts_with("wait-roster:") {
+        let .Some(c) = state.active_channel() else { return false }
+        let roster = state.multiplayer.view.voice.find_index({ r => r.channel == c.id })
+        let count = if roster is .Some(i) { state.multiplayer.view.voice[i].people.len() } else { 0u64 }
+        return "${count}" == step[12..]
+    }
+    match step {
+        "another-email" => state.gate is .Some(.Project)
+        "wait-space" => state.channels.len() > 0
+        "wait-pair" => state.multiplayer.view.present.len() == 2
+        "wait-sent" => !state.multiplayer.sending() && !state.multiplayer.unsent() && state.multiplayer.view.position.len() > 0 && seven.lines_text(state.main.draft).len() == 0
+        "wait-retry" => !state.multiplayer.sending() && state.multiplayer.unsent() && !state.main.view.writable
+        "wait-dismissed" => !state.multiplayer.sending() && !state.multiplayer.unsent() && seven.lines_text(state.main.draft).len() == 0
+        "wait-reloaded" => state.workspace.memory_conflict_path.len() == 0 && !state.workspace.memory_dirty &&
+            state.workspace.selected_memory() is .Some(file) && seven.lines_text(state.workspace.memory_editor) == file.content
+        "wait-writable" => state.main.view.writable
+        "wait-issue" => state.workspace.issues.len() > 0 && state.issues.queue.len() == 0
+        "wait-memory" => state.workspace.selected_memory() is .Some(_) && !state.workspace.memory_saving
+        "wait-memory-change" => state.workspace.selected_memory() is .Some(file) && file.version > state.workspace.memory_base
+        "wait-conflict" => state.workspace.memory_conflict_path.len() > 0
+        "wait-done" => state.workspace.issues.any({ x => x.status is .Done })
+        _ => true
+    }
+}
+
+/// Parses a `--steps` keyboard spec such as `1`, `e`, `ctrl+1`, `cmd+enter`, `down`, `escape`.
+priv fn parse_step_key(raw: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let lower = std.text.lower(std.text.trim(raw))
+    if lower.len() == 0 { return .None }
+    let parts = lower.split("+")
+    if parts.len() == 0 { return .None }
+    let mods = ui.Mods {}
+    for i in 0..(parts.len() - 1) {
+        match parts[i] {
+            "cmd" | "meta" | "super" => { mods.cmd = true }
+            "ctrl" | "control" => { mods.ctrl = true }
+            "shift" => { mods.shift = true }
+            "opt" | "alt" => { mods.opt = true }
+            _ => {}
+        }
+    }
+    let last = parts[parts.len() - 1]
+    let key: ui.KeyIn = match last {
+        "enter" | "return" => .Enter
+        "escape" | "esc" => .Escape
+        "tab" => .Tab
+        "space" => .Space
+        "backspace" => .Backspace
+        "delete" => .Delete
+        "up" => .Up
+        "down" => .Down
+        "left" => .Left
+        "right" => .Right
+        "home" => .Home
+        "end" => .End
+        _ => {
+            if last.len() == 1 {
+                let bytes = std.bytes.of_str(last)
+                .Char { ch: bytes[0].to_u32() }
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some((key, mods))
+}
+
+/// Applies one `--steps` action in headless live verification runs.
+fn apply_step(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, step: str) needs { ui.WindowHost } {
+    if step == "wait" || step.starts_with("wait-") {
+        return
+    } else if !state.glass && step == "logout" {
+        let _ = on(mut state, .Gate(.LogOut), ui.Cmds.new<Msg>())
+    } else if !state.glass && step == "another-email" {
+        let _ = on(mut state, .Gate(.To(.Start)), ui.Cmds.new<Msg>())
+    } else if !state.glass && step.starts_with("name:") {
+        state.newcomer.name.set(step[5..].clone())
+    } else if !state.glass && step.starts_with("email:") {
+        state.newcomer.email.set(step[6..].clone())
+        let _ = on(mut state, .Gate(.Next), ui.Cmds.new<Msg>())
+    } else if !state.glass && step.starts_with("first-project:") && state.gate is .Some(.Project) {
+        state.newcomer.project.set(step[14..].clone())
+        let _ = on(mut state, .Gate(.Next), ui.Cmds.new<Msg>())
+    } else if step.starts_with("key:") {
+        let spec = step[4..].clone()
+        let lower_spec = std.text.lower(std.text.trim(spec))
+        if lower_spec == "space:down" {
+            // The host gives a field the text of a key, and the key itself to the rest of the page.
+            scene.input_with(mut state, .Commit { text: " ", composed: false }, draw, on)
+            let _ = state.follow_focus(scene)
+        } else if lower_spec.ends_with(":up") {
+            // Nothing listens to a key that is let go.
+        } else {
+            let clean = if lower_spec.ends_with(":down") && spec.len() > 5 { spec[..spec.len() - 5].clone() } else { spec }
+            if parse_step_key(clean) is .Some((key, mods)) {
+                scene.input_with(mut state, .Key { key, mods }, draw, on)
+                let _ = state.follow_focus(scene)
+            }
+        }
+    } else if step.starts_with("chord:") {
+        let rest = step[6..].clone()
+        let parts = rest.split(",")
+        if parts.len() == 2 {
+            if parse_step_key(parts[0]) is .Some((k1, m1)) && parse_step_key(parts[1]) is .Some((k2, m2)) {
+                scene.input_with(mut state, .Key { key: k1, mods: m1 }, draw, on)
+                scene.invalidate()
+                let _ = scene.step_host_with(state, mut window, draw)
+                scene.input_with(mut state, .Key { key: k2, mods: m2 }, draw, on)
+                let _ = state.follow_focus(scene)
+            }
+        }
+    } else if step.starts_with("type:") || step.starts_with("text:") {
+        scene.input_with(mut state, .Commit { text: step[5..].clone(), composed: false }, draw, on)
+        let _ = state.follow_focus(scene)
+    } else if step.starts_with("focus:") {
+        let target: ui.Id = match step[6..] {
+            "reply" => state.inbox_field()
+            _ => ui.Id.none()
+        }
+        scene.input_with(mut state, .Focus { id: target }, draw, on)
+        let _ = state.follow_focus(scene)
+    } else if step == "show-sidebar" {
+        state.sidebar_hidden = false
+    } else if step.starts_with("go:") {
+        let _ = on(mut state, .Go(step[3..].clone()), ui.Cmds.new<Msg>())
+    } else if step.starts_with("space:") {
+        let _ = on(mut state, .SelectSpace(step[6..].clone()), ui.Cmds.new<Msg>())
+    } else if step == "new-project" {
+        let _ = on(mut state, .Name(.Start(.NewProject)), ui.Cmds.new<Msg>())
+    } else if step.starts_with("type-project:") {
+        state.name.set(step[13..].clone())
+    } else if step == "create-project" {
+        let _ = on(mut state, .Name(.Save), ui.Cmds.new<Msg>())
+    } else if step.starts_with("open-project:") {
+        let i = state.server_projects.find_index({ p => p.name == step[13..] }) ?? return
+        state.go(project_place(state.server_projects[i].id))
+    } else if step == "cancel-project" {
+        let _ = on(mut state, .Name(.Stop), ui.Cmds.new<Msg>())
+    } else if step.starts_with("tab:") {
+        if project_tab(step[4..]) is .Some(tab) { let _ = on(mut state, .Project(.Tab(tab)), ui.Cmds.new<Msg>()) }
+    } else if step == "refresh-project" {
+        let _ = on(mut state, .Project(.Refresh), ui.Cmds.new<Msg>())
+    } else if step.starts_with("plan:") {
+        let _ = state.create_issue(Issue { id: "", title: step[5..].clone(), project_id: state.workspace.loaded_project_id.clone() })
+    } else if step == "finish-issue" && state.workspace.issues.len() == 1 {
+        state.change_issues([IssueChange { id: state.workspace.issues[0].id.clone(), status: .Some(.Done) }])
+    } else if step.starts_with("steer:") {
+        let rest = step[6..].clone()
+        let parts = rest.split("|")
+        if parts.len() == 2 {
+            let _ = on(mut state, .Project(.OpenSteer(parts[0].clone())), ui.Cmds.new<Msg>())
+            state.workspace.thread_input.set(parts[1].clone())
+            let _ = on(mut state, .Project(.SubmitThreadAction), ui.Cmds.new<Msg>())
+        }
+    } else if step.starts_with("side-query:") {
+        let rest = step[11..].clone()
+        let parts = rest.split("|")
+        if parts.len() == 2 {
+            let _ = on(mut state, .Project(.OpenSideQuery(parts[0].clone())), ui.Cmds.new<Msg>())
+            state.workspace.thread_input.set(parts[1].clone())
+            let _ = on(mut state, .Project(.SubmitThreadAction), ui.Cmds.new<Msg>())
+        }
+    } else if step.starts_with("stop-thread:") {
+        let _ = on(mut state, .Project(.StopThread(step[12..].clone())), ui.Cmds.new<Msg>())
+    } else if step.starts_with("answer-decision:") {
+        let rest = step[16..].clone()
+        let parts = rest.split(":")
+        if parts.len() == 2 {
+            let _ = on(mut state, .Project(.AnswerDecision(parts[0].clone(), parts[1].clone())), ui.Cmds.new<Msg>())
+        }
+    } else if step.starts_with("new-memory:") {
+        let _ = on(mut state, .Project(.StartNewMemory), ui.Cmds.new<Msg>())
+        state.workspace.new_memory_path.set(step[11..].clone())
+        let _ = on(mut state, .Project(.CreateMemoryFile), ui.Cmds.new<Msg>())
+    } else if step.starts_with("select-memory:") {
+        let _ = on(mut state, .Project(.SelectMemory(step[14..].clone())), ui.Cmds.new<Msg>())
+    } else if step.starts_with("edit-memory:") {
+        if !state.workspace.memory_dirty && state.workspace.selected_memory() is .Some(file) { state.workspace.memory_base = file.version }
+        seven.set_lines(mut state.workspace.memory_editor, step[12..].clone())
+        state.workspace.memory_dirty = true
+    } else if step == "save-memory" {
+        let _ = on(mut state, .Project(.SaveMemory), ui.Cmds.new<Msg>())
+    } else if step == "resolve-conflict" {
+        let _ = on(mut state, .Project(.ResolveMemoryConflict), ui.Cmds.new<Msg>())
+    } else if step.starts_with("channel:") {
+        let _ = on(mut state, .Go(channel_place(step[8..].clone())), ui.Cmds.new<Msg>())
+    } else if step.starts_with("open-channel:") {
+        let i = state.channels.find_index({ c => c.name == step[13..] }) ?? return
+        state.go(channel_place(state.channels[i].id))
+    } else if step == "new-channel" {
+        let _ = on(mut state, .Name(.Start(.NewChannel(.Text))), ui.Cmds.new<Msg>())
+    } else if step == "cancel-channel" {
+        let _ = on(mut state, .Name(.Stop), ui.Cmds.new<Msg>())
+    } else if step.starts_with("channel-name:") {
+        state.name.set(step[13..].clone())
+    } else if step.starts_with("channel-kind:") {
+        if parse_channel_kind(step[13..]) is .Some(kind) {
+            let name = state.name.value.clone()
+            let _ = on(mut state, .Name(.Start(.NewChannel(kind))), ui.Cmds.new<Msg>())
+            state.name.set(name)
+        }
+    } else if step == "create-channel" {
+        let _ = on(mut state, .Name(.Save), ui.Cmds.new<Msg>())
+    } else if step.starts_with("rename-channel:") && state.active_channel() is .Some(ch) {
+        let _ = on(mut state, .Name(.Start(.Channel(ch.id.clone()))), ui.Cmds.new<Msg>())
+        state.name.set(step[15..].clone())
+        let _ = on(mut state, .Name(.Save), ui.Cmds.new<Msg>())
+    } else if step == "delete-channel" && state.active_channel() is .Some(ch) {
+        let _ = on(mut state, .Channel(.StartDelete { id: ch.id.clone(), name: ch.name.clone(), kind: ch.kind }), ui.Cmds.new<Msg>())
+        let _ = on(mut state, .Channel(.ConfirmDelete), ui.Cmds.new<Msg>())
+    } else if step.starts_with("edit-last:") || step.starts_with("react-last:") || step == "delete-last" {
+        let id = ""
+        for row in state.main.view.rows { if row.editable { id = row.id.clone() } }
+        if id.len() == 0 { return }
+        if step == "delete-last" {
+            let _ = on(mut state, .Chat(.DeleteMessage(id)), ui.Cmds.new<Msg>())
+            let _ = on(mut state, .Delete(true), ui.Cmds.new<Msg>())
+        } else if step.starts_with("react-last:") {
+            let _ = on(mut state, .Chat(.ToggleReaction { message_id: id, emoji: step[11..].clone() }), ui.Cmds.new<Msg>())
+        } else {
+            let _ = on(mut state, .Chat(.StartEdit { message_id: id, body: step[10..].clone() }), ui.Cmds.new<Msg>())
+            let _ = on(mut state, .Chat(.SaveEdit), ui.Cmds.new<Msg>())
+        }
+    } else if step == EARLIER {
+        state.command(EARLIER, "", EARLIER)
+    } else if step == "refresh-channel" {
+        let _ = on(mut state, .Channel(.Refresh), ui.Cmds.new<Msg>())
+    } else if step == "retry-channel-send" {
+        if state.shared_room() { let _ = on(mut state, .Shared("retry"), ui.Cmds.new<Msg>()) }
+    } else if step == "dismiss-channel-send" && state.shared_room() {
+        let _ = on(mut state, .Shared("dismiss"), ui.Cmds.new<Msg>())
+    } else if step == "voice:join_room" {
+        let room = if state.seeded_voice_room.len() > 0 { state.seeded_voice_room.clone() } else { "room-standup" }
+        state.voice = .Connected {
+            tenant_id: state.active_space_id.clone()
+            channel_id: room.clone()
+            channel_name: room.clone()
+            room_name: room
+            url: ""
+            token: ""
+            expires_at: 0
+            muted: false
+            deafened: false
+        }
+    } else if step.starts_with("join-voice:") {
+        let cid = step[11..].clone()
+        let cname = if state.channels.find_index({ c => c.id == cid }) is .Some(i) { state.channels[i].name.clone() } else { cid.clone() }
+        let _ = on(mut state, .Voice(.Join(cid, cname)), ui.Cmds.new<Msg>())
+    } else if step == "voice-mute" {
+        let _ = on(mut state, .Voice(.ToggleMute), ui.Cmds.new<Msg>())
+    } else if step == "voice-deafen" {
+        let _ = on(mut state, .Voice(.ToggleDeafen), ui.Cmds.new<Msg>())
+    } else if step == "voice-leave" {
+        let _ = on(mut state, .Voice(.Leave), ui.Cmds.new<Msg>())
+    } else if step == "voice-pta" {
+        let _ = on(mut state, .Voice(.TogglePushToAddress), ui.Cmds.new<Msg>())
+    } else if step.starts_with("type-chat:") {
+        seven.set_lines(mut state.main.draft, step[10..].clone())
+    } else if step == "send-chat" {
+        let _ = on(mut state, .Send, ui.Cmds.new<Msg>())
+    } else if step == "decide-allow" || step == "decide-always" || step == "decide-deny" {
+        let permit: Permit = if step == "decide-always" { .Always } else if step == "decide-allow" { .Once } else { .Reject }
+        for x in state.sent {
+            if x.reply is .Some(r) && r.wishes.len() > 0 {
+                let _ = on(mut state, .Decide(r.turn, permit), ui.Cmds.new<Msg>())
+                break
+            }
+        }
+    } else if step == "copy-preview" {
+        let url = state.active_preview_url()
+        if url.len() > 0 {
+            let _ = on(mut state, .Copy(url), ui.Cmds.new<Msg>())
+        }
+    } else if step == "refresh-daemon" {
+        let _ = on(mut state, .RefreshDaemon, ui.Cmds.new<Msg>())
+    } else if step == "sync-daemon" {
+        let _ = on(mut state, .SyncDaemon, ui.Cmds.new<Msg>())
+    } else {
+        let _ = on(mut state, press_of(step), ui.Cmds.new<Msg>())
+    }
+}
+
+fn apply_seed_state_overrides(mut state: App, path: str, headless: bool) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if raw.len() == 0 { return }
+    let .Some(v) = parsed(raw) else { return }
+    let theme_str = std.text.lower(std.text.trim(text_at(v, ["theme"])))
+    if theme_str == "light" {
+        state.theme = .Light
+        state.recolor()
+    } else if theme_str == "dark" {
+        state.theme = .Dark
+        state.recolor()
+    }
+    let place_str = text_at(v, ["place"])
+    if place_str == INBOX_PLACE {
+        state.place = INBOX_PLACE.clone()
+        if headless { state.gate = .None }
+    }
+    if inbox_view(text_at(v, ["view"])) is .Some(view) {
+        state.place = INBOX_PLACE.clone()
+        state.inbox.view = view
+        if headless { state.gate = .None }
+    }
+    let voice_room = text_at(v, ["activeVoiceRoom"])
+    if voice_room.len() > 0 {
+        state.seeded_voice_room = voice_room.clone()
+    }
+}
+
+fn apply_show_word(mut state: App, word: str, headless: bool) {
+    let lower = std.text.lower(std.text.trim(word))
+    if inbox_view(lower) is .Some(view) {
+        state.place = INBOX_PLACE.clone()
+        state.inbox.view = view
+        if headless { state.gate = .None }
+        return
+    }
+    let _ = on(mut state, press_of(word), ui.Cmds.new<Msg>())
+}
+
+/// What a word after `--show` does: a few signs, and otherwise a place to go to.
+fn press_of(word: str) -> Msg {
+    match word {
+        "light" => .Theme(.Light)
+        "dark" => .Theme(.Dark)
+        "inbox" | "Inbox" => .Go(INBOX_PLACE)
+        "board" | "Board" => .Inbox(.View(.Board))
+        "digest" | "Digest" => .Inbox(.View(.Digest))
+        "search" => .Search(true)
+        "account" => .Open(.Account)
+        "servers" => .Open(.Servers)
+        "themes" => .Open(.Themes)
+        "more" => .Open(.More)
+        "lines" => .Type(.Put("Ship the streaks on Friday.\n\nBefore that:\n- fix the deep link\n- pick an empty state for the board, and write down which one it is and why"))
+        "fold" => .ToggleSidebar
+        "pta" => .Voice(.TogglePushToAddress)
+        "invite-ai" => .Voice(.InviteAI("chn_voice", "ai_bwf"))
+        "dismiss-ai" => .Voice(.DismissAI("chn_voice", "ai_bwf"))
+        "sync" => .Dev(.Show(.Activity))
+        "notes" => .Voice(.ToggleNotes)
+        "dictate" => .Dictation(.DemoArmed)
+        "dictate-grace" => .Dictation(.DemoGrace)
+        "data" | "performance" | "replay" | "design" | "audio" | "flags" => .Dev(.Show(match word { "data" => .Data, "performance" => .Performance, "replay" => .Replay, "audio" => .Audio, "flags" => .Flags, _ => .Design }))
+        "Profiles" | "Account" | "Appearance" | "Notifications" | "Experiments" | "Bots" | "Models" | "Developer" => .Setting(word.clone())
+        _ => .Go(word.clone())
+    }
+}
+
+/// Words after `--show` for the pages of someone new, who is called Robin. False for all others.
+fn App.try_out(mut s: App, word: str) -> bool {
+    let newcomer = Newcomer {}
+    newcomer.name.set("Robin")
+    newcomer.email.set("robin@example.com")
+    newcomer.project.set("Habit tracker")
+    let page: GatePage = match word {
+        "signup" | "returning" => .Start
+        "code" => .Code
+        "project" => .Project
+        "first" => {
+            s.add_account(Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+            s.gate = .None
+            return true
+        }
+        "projects" => {
+            s.add_account(Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+            let tok = s.tokens()
+            s.hear(.Gateway { turn: s.gateway_turn, tokens: tok.clone(), news: .Spaces { spaces: [
+                Space { id: "ten_lab", slug: "build-lab", name: "Build Lab", plan: "pro", role: "owner" }
+                Space { id: "ten_side", slug: "weekend", name: "Weekend Hacks", plan: "free", role: "member" }
+            ] } })
+            s.hear(.Gateway { turn: s.gateway_turn, tokens: tok.clone(), news: .Projects { tenant_id: "ten_lab", projects: [
+                ProjectInfo { id: "prj_1", tenant_id: "ten_lab", slug: "habit-tracker", name: "Habit tracker", coordinator_session_id: "ses_1" }
+                ProjectInfo { id: "prj_2", tenant_id: "ten_lab", slug: "edge-gateway", name: "Edge gateway", repo: "bwf/gateway", coordinator_session_id: "ses_2" }
+                ProjectInfo { id: "prj_3", tenant_id: "ten_lab", slug: "voice-sfu", name: "Voice SFU", coordinator_session_id: "ses_3" }
+            ] } })
+            s.hear(.Gateway { turn: s.gateway_turn, tokens: tok, news: .Channels { tenant_id: "ten_lab", channels: [
+                ChannelInfo { id: "chn_web1", tenant_id: "ten_lab", slug: "habit-tracker", name: "habit-tracker", kind: .Build, open_code_session_id: "ses_1", preview_url: "https://web1-lab.bwf.software" }
+            ] } })
+            return true
+        }
+        "shared-load" => {
+            s.add_account(Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+            s.gate = .None
+            s.go("shared/ten_garden/chn_tools")
+            let view = SharedView { place: s.place.clone(), selection: s.multiplayer.view.selection, talk: SharedTalk { title: "Tools", writable: true }, status: "2 online · member",
+                spaces: [Destination { name: "Garden team", kind: "space", place: "shared/ten_garden" }],
+                rooms: [Destination { name: "Tools", kind: "text", place: s.place.clone() }] }
+            for i in 0..100 { view.talk.rows.push(SharedRow { name: "Alex", text: "Message ${i}: the build is ready for review." }) }
+            s.publish(move view)
+            return true
+        }
+        "mentions" | "mentions-picker" | "mentions-chips" => {
+            s.add_account(Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+            s.gate = .None
+            s.active_space_id = "ten_lab"
+            s.spaces = [Space { id: "ten_lab", slug: "build-lab", name: "Build Lab", plan: "pro", role: "owner" }]
+            let ch_list: Vec<ChannelInfo> = [
+                ChannelInfo { id: "chn_gen", tenant_id: "ten_lab", slug: "general", name: "general", kind: .Text }
+                ChannelInfo { id: "chn_eng", tenant_id: "ten_lab", slug: "engineering", name: "engineering", kind: .Build }
+                ChannelInfo { id: "chn_standup", tenant_id: "ten_lab", slug: "standup", name: "standup", kind: .Voice }
+            ]
+            s.channels = ch_list.clone()
+            s.issues.all = [
+                Issue { id: "iss_1", key: "BWF-42", title: "Upgrade composer @ mentions & favicons", status: .Working }
+                Issue { id: "iss_2", key: "BWF-88", title: "Fix dark-mode favicon contrast plate", status: .NeedsYou }
+                Issue { id: "iss_3", key: "BWF-104", title: "Add SSRF guard to /api/unfurl", status: .Done }
+            ]
+            s.models = [
+                ModelItem { id: "claude-sonnet-4", provider_id: "anthropic", company: "anthropic", name: "Claude Sonnet 4", enabled: true }
+                ModelItem { id: "gpt-5", provider_id: "openai", company: "openai", name: "GPT-5", enabled: true }
+                ModelItem { id: "gemini-2.5-pro", provider_id: "google", company: "google", name: "Gemini 2.5 Pro", enabled: true }
+            ]
+            s.go("shared/ten_lab/chn_gen")
+            let view = SharedView {
+                place: s.place.clone()
+                user_id: "usr_robin"
+                prefix: "pfx_"
+                selection: s.multiplayer.view.selection
+                channels: ch_list
+                people: [
+                    desktop.replica.Author { userID: "usr_robin", name: "Robin" }
+                    desktop.replica.Author { userID: "usr_maya", name: "Maya" }
+                    desktop.replica.Author { userID: "usr_alex", name: "Alex" }
+                ]
+                talk: SharedTalk {
+                    title: "general"
+                    writable: true
+                    rows: [
+                        SharedRow { id: "msg_1", author_id: "usr_maya", name: "Maya", text: "Hey @Alex check @BWF-42 and @#engineering — also see https://github.com/builtbyfriends/buildwithfriends and https://news.ycombinator.com", created_at: 1_735_267_000_000 }
+                        SharedRow { id: "msg_2", author_id: "usr_alex", name: "Alex", text: "Looking at https://linear.app and https://cloudflare.com now!", created_at: 1_735_267_060_000 }
+                    ]
+                }
+                status: "3 online"
+                spaces: [Destination { name: "Build Lab", kind: "space", place: "shared/ten_lab", role: "owner" }]
+                rooms: [Destination { name: "general", kind: "text", place: s.place.clone() }]
+            }
+            s.publish(move view)
+            if word == "mentions-picker" {
+                s.main.draft.set("Check @")
+                s.main.draft.select(7, 7)
+            } else if word == "mentions-chips" {
+                s.main.draft.set("@Claude Sonnet 4 check @BWF-42 and https://github.com/builtbyfriends/buildwithfriends https://news.ycombinator.com")
+                s.main.draft.select(s.main.draft.value.len(), s.main.draft.value.len())
+                s.main.mentions = [
+                    DraftMention { kind: .Model, id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4", token: "@Claude Sonnet 4", meta: "anthropic" }
+                    DraftMention { kind: .Ticket, id: "iss_1", label: "BWF-42 Upgrade composer @ mentions & favicons", token: "@BWF-42", url: "bwf://issue/iss_1", meta: "Upgrade composer @ mentions & favicons" }
+                    DraftMention { kind: .Url, id: "https://github.com/builtbyfriends/buildwithfriends", label: "github.com/anomalyco/opencode", token: "https://github.com/builtbyfriends/buildwithfriends", url: "https://github.com/builtbyfriends/buildwithfriends" }
+                    DraftMention { kind: .Url, id: "https://news.ycombinator.com", label: "news.ycombinator.com", token: "https://news.ycombinator.com", url: "https://news.ycombinator.com" }
+                ]
+            }
+            return true
+        }
+        "voice" => {
+            s.now = 1_735_267_060_000
+            s.add_account(Profile { name: "Robin", email: "robin@example.com", project: "Habit tracker" })
+            s.active_space_id = "ten_lab"
+            let channels: Vec<ChannelInfo> = [
+                ChannelInfo { id: "chn_gen", tenant_id: "ten_lab", slug: "general", name: "general", kind: .Text }
+                ChannelInfo { id: "chn_voice", tenant_id: "ten_lab", slug: "standup", name: "standup", kind: .Voice }
+                ChannelInfo { id: "chn_web1", tenant_id: "ten_lab", slug: "habit-tracker", name: "habit-tracker", kind: .Build, open_code_session_id: "ses_1", preview_url: "https://web1-lab.bwf.software" }
+            ]
+            s.channels = channels.clone()
+            s.go(channel_place("chn_voice"))
+            s.voice = .Connected {
+                tenant_id: "ten_lab"
+                channel_id: "chn_voice"
+                channel_name: "standup"
+                room_name: "ten_lab:chn_voice"
+                url: "https://voice.bwf.chat"
+                token: "tok_voice"
+                expires_at: 9999999999
+                muted: false
+                deafened: false
+            }
+            s.call.token = "tok_voice"
+            s.call.sound = .Live
+            s.call.others = [Talker { id: "usr_alex", speech: .Speaking }]
+            let view = SharedView {
+                user_id: "usr_robin"
+                place: s.multiplayer.view.place.clone()
+                selection: s.multiplayer.view.selection
+                talk: SharedTalk { title: "standup", writable: true }
+                status: "2 online · owner"
+                spaces: [
+                    Destination { place: "shared/ten_lab", name: "Build Lab", kind: "space", role: "owner", slug: "build-lab", plan: "pro" }
+                ]
+                projects: [
+                    ProjectInfo { id: "prj_1", tenant_id: "ten_lab", slug: "habit-tracker", name: "Habit tracker", coordinator_session_id: "ses_1" }
+                ]
+                channels
+                present: ["usr_robin", "usr_alex"]
+                voice: [
+                    Roster {
+                        channel: "chn_voice"
+                        people: [
+                            desktop.replica.Author { userID: "usr_robin", name: "Robin" }
+                            desktop.replica.Author { userID: "usr_alex", name: "Alex" }
+                        ]
+                        epoch: 7
+                        floor_state: .HumanSpeaking
+                        floor_holder_user_id: "usr_alex"
+                        ai_raised_hand: true
+                        meta: [
+                            VoiceParticipantMeta { user_id: "usr_robin", name: "Robin" }
+                            VoiceParticipantMeta { user_id: "usr_alex", name: "Alex" }
+                            VoiceParticipantMeta { user_id: "ai_bwf", name: "BWF Assistant", is_ai: true }
+                        ]
+                    }
+                ]
+                voice_hands: [
+                    VoiceAiHand { channel_id: "chn_voice", ai_id: "ai_bwf", topic: "Found a token refresh race when the connection drops during a call." }
+                ]
+                voice_thoughts: [
+                    VoiceAiThought {
+                        channel_id: "chn_voice"
+                        turn_epoch: 3
+                        turn_id: 11
+                        ai_id: "ai_bwf"
+                        text: "Robin and Alex are catching up on weekend plans; staying silent so friend banter flows naturally."
+                        timestamp_ms: 1735266940000
+                    }
+                    VoiceAiThought {
+                        channel_id: "chn_voice"
+                        turn_epoch: 4
+                        turn_id: 12
+                        ai_id: "ai_bwf"
+                        text: "Alex asked why sync.blood drops presence on reconnect — checking TenantSocialDO ws lease rotation. Raising hand instead of interrupting."
+                        timestamp_ms: 1735266995000
+                    }
+                ]
+            }
+            s.publish(move view)
+            return true
+        }
+        _ => return false
+    }
+    if word == "code" {
+        newcomer.code.set("471")
+        newcomer.sent = true
+    }
+    newcomer.returning = word == "returning"
+    s.newcomer = move newcomer
+    s.gate = .Some(page)
+    true
+}

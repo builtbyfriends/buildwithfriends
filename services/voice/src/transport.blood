@@ -1,0 +1,319 @@
+namespace voice_gateway.transport
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const MAX_FRAME_BYTES: u64 = 1048576u64
+
+@derive(Copy, Eq, Show)
+pub enum ConnProtocol {
+    Detecting
+    Ndjson
+    WebSocket
+}
+
+@derive(Eq, Show)
+pub struct HttpHead {
+    pub method: str
+    pub path: str
+    pub is_ws_upgrade: bool
+    pub ws_key: str
+}
+
+@derive(Eq, Show)
+pub enum WsDecoded {
+    NeedMore
+    Text { payload: str, consumed: u64 }
+    Ping { payload: Vec<u8>, consumed: u64 }
+    Pong { consumed: u64 }
+    Close { consumed: u64 }
+    ProtocolError
+}
+
+@derive(Eq, Show)
+pub struct NdjsonDecoded {
+    pub line: str
+    pub consumed: u64
+}
+
+/// The first four bytes of a request, one for each HTTP method.
+const HTTP_STARTS: [str; 9] = ["GET ", "POST", "HEAD", "OPTI", "PUT ", "DELE", "PATC", "TRAC", "CONN"]
+
+/// Says whether a connection opens with an HTTP request rather than a signal line.
+/// Every method counts, because a proxy in front can't read an answer that isn't HTTP.
+pub fn starts_with_http(buf: [u8]) -> bool {
+    if buf.len() < 4u64 {
+        return false
+    }
+    for start in HTTP_STARTS {
+        let want = std.bytes.of_str(start)
+        if buf[0] == want[0] && buf[1] == want[1] && buf[2] == want[2] && buf[3] == want[3] {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the byte index immediately after `\r\n\r\n`, if present.
+pub fn find_http_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let limit = buf.len() - 3u64
+    for i in 0..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    try {
+        std.text.from_utf8(vec)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn parse_http_head(raw: str) -> Option<HttpHead> {
+    let lines = raw.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2u64 {
+        return .None
+    }
+    let method = req_parts[0].clone()
+    let path = req_parts[1].clone()
+    let has_upgrade = false
+    let ws_key = ""
+
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() {
+            break
+        }
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => continue
+        }
+        let name = ascii_lower_str(line[0..colon].trim())
+        let val = line[(colon + 1u64)..line.len()].trim()
+        if name == "upgrade" && ascii_lower_str(val) == "websocket" {
+            has_upgrade = true
+        } else if name == "sec-websocket-key" {
+            ws_key = val
+        }
+    }
+
+    .Some(HttpHead {
+        method,
+        path,
+        is_ws_upgrade: has_upgrade && !ws_key.is_empty(),
+        ws_key,
+    })
+}
+
+pub fn compute_ws_accept(ws_key: str) -> str {
+    let combined = "$ws_key$WS_GUID"
+    let digest = std.crypto.sha1(std.bytes.of_str(combined))
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+pub fn encode_ws_handshake_response(ws_key: str) -> Vec<u8> {
+    let accept = compute_ws_accept(ws_key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    std.bytes.of_str(resp)
+}
+
+pub fn encode_http_json_response(status: u16, reason: str, body: str) -> Vec<u8> {
+    let body_bytes = std.bytes.of_str(body)
+    let body_len = body_bytes.len()
+    let head = "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: $body_len\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + body_len)
+    out.push_str(head)
+    out.push_bytes(body_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// RFC 6455 WebSocket Frame Codec
+// ============================================================================
+
+pub fn try_decode_ws_frame(buf: [u8]) -> WsDecoded {
+    if buf.len() < 2u64 {
+        return .NeedMore
+    }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+
+    let header_len: u64 = 2u64
+    let payload_len: u64 = len7
+
+    if len7 == 126u64 {
+        if buf.len() < 4u64 {
+            return .NeedMore
+        }
+        payload_len = (buf[2].to_u64() << 8u64) | buf[3].to_u64()
+        header_len = 4u64
+    } else if len7 == 127u64 {
+        if buf.len() < 10u64 {
+            return .NeedMore
+        }
+        payload_len =
+            (buf[2].to_u64() << 56u64) |
+            (buf[3].to_u64() << 48u64) |
+            (buf[4].to_u64() << 40u64) |
+            (buf[5].to_u64() << 32u64) |
+            (buf[6].to_u64() << 24u64) |
+            (buf[7].to_u64() << 16u64) |
+            (buf[8].to_u64() << 8u64) |
+            buf[9].to_u64()
+        header_len = 10u64
+    }
+
+    if payload_len > MAX_FRAME_BYTES {
+        return .ProtocolError
+    }
+
+    let mask_offset = header_len
+    let data_offset = if masked { header_len + 4u64 } else { header_len }
+    let total_len = data_offset + payload_len
+    if buf.len() < total_len {
+        return .NeedMore
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    if masked {
+        let m0 = buf[mask_offset]
+        let m1 = buf[mask_offset + 1u64]
+        let m2 = buf[mask_offset + 2u64]
+        let m3 = buf[mask_offset + 3u64]
+        for i in 0..payload_len {
+            let rem = i % 4u64
+            let key = if rem == 0u64 { m0 } else if rem == 1u64 { m1 } else if rem == 2u64 { m2 } else { m3 }
+            payload.push_byte(buf[data_offset + i] ^ key)
+        }
+    } else {
+        payload.push_bytes(buf[data_offset..total_len])
+    }
+
+    if opcode == 0x08u8 {
+        return .Close { consumed: total_len }
+    }
+    if opcode == 0x09u8 {
+        return .Ping { payload: std.bytes.Bytes.into_vec(move payload), consumed: total_len }
+    }
+    if opcode == 0x0Au8 {
+        return .Pong { consumed: total_len }
+    }
+    if opcode == 0x01u8 || opcode == 0x02u8 {
+        let vec = std.bytes.Bytes.into_vec(move payload)
+        let s = try {
+            std.text.from_utf8(vec)?
+        } catch {
+            std.Malformed { .. } => return .ProtocolError
+        }
+        return .Text { payload: move s, consumed: total_len }
+    }
+    .ProtocolError
+}
+
+pub fn encode_ws_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let plen = payload.len()
+    let out = std.bytes.Bytes.with_capacity(plen + 10u64)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if plen <= 125u64 {
+        out.push_byte(plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(plen)
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_ws_text_frame(text: str) -> Vec<u8> {
+    encode_ws_frame(0x01u8, std.bytes.of_str(text))
+}
+
+pub fn encode_ws_pong_frame(payload: [u8]) -> Vec<u8> {
+    encode_ws_frame(0x0Au8, payload)
+}
+
+pub fn encode_ws_close_frame() -> Vec<u8> {
+    encode_ws_frame(0x08u8, [])
+}
+
+// ============================================================================
+// NDJSON Line Framing (for native TCP signaling clients)
+// ============================================================================
+
+pub fn try_decode_ndjson_line(buf: [u8]) -> Option<NdjsonDecoded> {
+    for i in 0..buf.len() {
+        if buf[i] == 10u8 {
+            let end = if i > 0u64 && buf[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let slice = buf[0..end]
+            let line = try {
+                std.text.from_utf8_slice(slice)?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            return .Some(NdjsonDecoded {
+                line,
+                consumed: i + 1u64,
+            })
+        }
+    }
+    .None
+}
+
+pub fn encode_ndjson_line(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    out.push_bytes(raw)
+    out.push_byte(10u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_outbound_wire(proto: ConnProtocol, text: str) -> Vec<u8> {
+    match proto {
+        .WebSocket => encode_ws_text_frame(text),
+        .Ndjson => encode_ndjson_line(text),
+        .Detecting => encode_ndjson_line(text),
+    }
+}
+
+/// Drops `n` leading bytes from `buf` in-place.
+pub fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem_len = buf.len() - n
+    let tmp = std.bytes.Bytes.with_capacity(rem_len)
+    let v = buf.view_of()
+    tmp.push_bytes(v[n..buf.len()])
+    buf.clear()
+    buf.push_bytes(tmp.view_of())
+}

@@ -1,0 +1,297 @@
+/// The sound of a voice room. Each call is a run of `voice-helper` (`packages/voice/call`), so the
+/// audio libraries stay out of the app and a call that breaks can't take the window with it.
+namespace desktop
+
+/// How the sound of the open voice room is doing, which only the call program knows.
+pub struct Call {
+    /// Grows with every call, so that news of an older one is dropped.
+    turn: u64 = 0
+    /// The token of the running call. Empty while there is none.
+    token: str = ""
+    muted: bool = false
+    deafened: bool = false
+    profile: VoiceProfile = .Studio
+    vad_sensitivity: VadSensitivity = .Balanced
+    barge_in: BargeInMode = .Balanced
+    vp_rev: u64 = 0
+    audio_rev: u64 = 0
+    sound: CallSound = .Opening
+    speaking: bool = false
+    /// What the others in the room do. Someone who left may still be in it.
+    others: Vec<Talker> = []
+    mic: bool = true
+    speakers: bool = true
+    /// Tokens we asked for in vain since the last good one, and when to ask again. 0 is never.
+    misses: i64 = 0
+    /// When it began, for one that never gets through.
+    began: i64 = 0
+    ask_at: i64 = 0
+    orders: Vec<CallOrder> = []
+}
+
+pub struct Talker { id: str, speech: seven.Speech }
+
+@derive(Copy, Eq)
+pub enum CallSound { Opening, Live, Reconnecting }
+
+pub enum CallOrder {
+    Start { turn: u64, line: str }
+    Say(str)
+    Stop
+}
+
+/// A restart of our servers takes seconds, so the app asks this often, waiting a second longer each time.
+priv const MOST_MISSES: i64 = 6
+/// How many milliseconds a call may take to connect. One that gets through takes a second or two.
+priv const MOST_WAIT: i64 = 15_000
+
+/// A line that the call program wrote.
+@derive(std.Json, Eq)
+pub struct CallNews {
+    kind: str
+    on: bool = false
+    note: str = ""
+    person: str = ""
+    muted: bool = false
+    rtt_ms: f64 = 0.0
+    jitter_ms: f64 = 0.0
+    packet_loss_pct: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct CallLine {
+    action: str
+    on: bool = false
+    url: str = ""
+    token: str = ""
+    tenant: str = ""
+    channel: str = ""
+    person: str = ""
+    profile: str = ""
+    muted: bool = false
+    deafened: bool = false
+    vad_threshold: f64 = 0.50
+    barge_in: str = ""
+    voiceprint: Vec<f64> = []
+}
+
+/// Makes the running call match the voice room on the screen. The room changes in many places, such
+/// as leaving, switching the space and signing out, and no call may outlive one of them.
+pub fn App.follow_call(mut s: App) {
+    let .Connected { tenant_id, channel_id, url, token, muted, deafened, .. } = s.voice else {
+        // While a new token is on its way, the choice to be muted stays.
+        let keep = s.voice is .Connecting { .. }
+        if s.voice is .Connecting { channel_id, channel_name, .. } && s.call.ask_at > 0 && s.now >= s.call.ask_at {
+            s.call.ask_at = 0
+            s.ask_voice_token(channel_id.clone(), channel_name.clone())
+        }
+        if s.call.token.len() > 0 { s.call.orders.push(.Stop) }
+        if s.call.token.len() > 0 || !keep && (s.call.muted || s.call.deafened || s.call.misses > 0) {
+            s.call = Call {
+                turn: s.call.turn
+                muted: keep && s.call.muted
+                deafened: keep && s.call.deafened
+                orders: std.mem.replace(mut s.call.orders, [])
+            }
+        }
+        return
+    }
+    let eff_muted = s.voice_effective_muted()
+    if token != s.call.token {
+        let profile = s.voice_settings.profile
+        let vad_sensitivity = s.voice_settings.vad_sensitivity
+        let barge_in = s.voice_settings.barge_in
+        let vp_rev = s.voice_preview.voiceprint_rev
+        let audio_rev = s.tuning.audio_rev
+        s.call = Call { turn: s.call.turn + 1, token: token.clone(), muted: eff_muted, deafened, profile, vad_sensitivity, barge_in, vp_rev, audio_rev, began: s.now, orders: std.mem.replace(mut s.call.orders, []) }
+        let line = CallLine {
+            action: "join", url: url.clone(), token: token.clone(), tenant: tenant_id.clone(), channel: channel_id.clone(),
+            person: s.multiplayer.view.user_id.clone(), muted: eff_muted, deafened
+        }
+        s.call.orders.push(.Start { turn: s.call.turn, line: std.json.encode(line) })
+        if !(profile is .Studio) {
+            s.call.orders.push(.Say(std.json.encode(CallLine { action: "profile", profile: profile.wire() })))
+        }
+        if !(vad_sensitivity is .Balanced) {
+            s.call.orders.push(.Say(std.json.encode(CallLine { action: "vad", vad_threshold: vad_sensitivity.threshold() })))
+        }
+        if !(barge_in is .Balanced) {
+            s.call.orders.push(.Say(std.json.encode(CallLine { action: "barge_in", barge_in: barge_in.wire() })))
+        }
+        if s.voice_settings.has_voiceprint() {
+            s.call.orders.push(.Say(std.json.encode(CallLine { action: "voiceprint", on: s.voice_settings.ignore_other_voices, voiceprint: s.voice_settings.voiceprint.clone() })))
+        }
+        if s.audio_knobs_changed() > 0 {
+            s.call.orders.push(.Say(s.dsp_tune_json()))
+        }
+        return
+    }
+    if s.call.sound is .Opening && s.now - s.call.began >= MOST_WAIT { return s.fail_call(i18n.t(s.locale, .CallsErrorTimeout)) }
+    if eff_muted != s.call.muted {
+        s.call.muted = eff_muted
+        s.call.orders.push(.Say(std.json.encode(CallLine { action: "mute", on: eff_muted })))
+    }
+    if deafened != s.call.deafened {
+        s.call.deafened = deafened
+        s.call.orders.push(.Say(std.json.encode(CallLine { action: "deafen", on: deafened })))
+    }
+    if s.voice_settings.profile != s.call.profile {
+        s.call.profile = s.voice_settings.profile
+        s.call.orders.push(.Say(std.json.encode(CallLine { action: "profile", profile: s.call.profile.wire() })))
+    }
+    if s.voice_settings.vad_sensitivity != s.call.vad_sensitivity {
+        s.call.vad_sensitivity = s.voice_settings.vad_sensitivity
+        s.call.orders.push(.Say(std.json.encode(CallLine { action: "vad", vad_threshold: s.call.vad_sensitivity.threshold() })))
+    }
+    if s.voice_settings.barge_in != s.call.barge_in {
+        s.call.barge_in = s.voice_settings.barge_in
+        s.call.orders.push(.Say(std.json.encode(CallLine { action: "barge_in", barge_in: s.call.barge_in.wire() })))
+    }
+    if s.voice_preview.voiceprint_rev != s.call.vp_rev {
+        s.call.vp_rev = s.voice_preview.voiceprint_rev
+        s.call.orders.push(.Say(std.json.encode(CallLine { action: "voiceprint", on: s.voice_settings.ignore_other_voices, voiceprint: s.voice_settings.voiceprint.clone() })))
+    }
+    if s.tuning.audio_rev != s.call.audio_rev {
+        s.call.audio_rev = s.tuning.audio_rev
+        s.call.orders.push(.Say(s.dsp_tune_json()))
+    }
+}
+
+/// Whether the app asks for this token again. Only an answer that never came, or a server in trouble, is worth it.
+pub fn App.ask_again(mut s: App, status: i64) -> bool {
+    if status > 0 && status < 500 || s.call.misses >= MOST_MISSES { return false }
+    s.call.misses += 1
+    s.call.ask_at = s.now + s.call.misses * 1000
+    true
+}
+
+pub fn App.hear_call(mut s: App, turn: u64, news: CallNews) {
+    let .Connected { tenant_id, channel_id, channel_name, .. } = s.voice else { return }
+    if turn != s.call.turn { return }
+    match news.kind {
+        "connected" => { s.call.sound = .Live }
+        "reconnecting" => { s.call.sound = .Reconnecting }
+        "speaking" => { s.call.speaking = news.on }
+        "person" => {
+            s.call.others.retain({ x => x.id != news.person })
+            s.call.others.push(Talker { id: news.person.clone(), speech: if news.muted { .Muted } else if news.on { .Speaking } else { .Quiet } })
+        }
+        "microphone" => { s.call.mic = news.on }
+        "speakers" => { s.call.speakers = news.on }
+        "expired" => {
+            // The program says nothing more that counts, not even that it ended.
+            s.call.turn += 1
+            let (id, name) = (channel_id.clone(), channel_name.clone())
+            s.voice = .Connecting { tenant_id: tenant_id.clone(), channel_id: id.clone(), channel_name: name.clone() }
+            s.ask_voice_token(id, name)
+        }
+        "failed" => {
+            let note = if news.note == "The voice part of the app is missing." { i18n.t(s.locale, .CallsErrorMissingHelper) } else if news.note == "Voice stopped working. Join again." { i18n.t(s.locale, .CallsErrorStopped) } else { news.note.clone() }
+            s.fail_call(note)
+        }
+        _ => ()
+    }
+}
+
+/// Ends the call, with why on the page of its room. What its program still says doesn't count.
+priv fn App.fail_call(mut s: App, note: str) {
+    let .Connected { tenant_id, channel_id, channel_name, .. } = s.voice else { return }
+    // The page of the room says it too.
+    let elsewhere = s.place != channel_place(channel_id)
+    s.call.turn += 1
+    let failed = VoicePhase.Failed { tenant_id: tenant_id.clone(), channel_id: channel_id.clone(), channel_name: channel_name.clone(), error: note.clone() }
+    s.voice = failed
+    s.command("voice", "")
+    if elsewhere { s.say_later(note.clone()) }
+}
+
+/// What the room says about the sound, and its color.
+pub fn App.call_words(s: App) -> (str, seven.Hue) {
+    let loc = s.locale
+    let .Connected { channel_id, muted, deafened, .. } = s.voice else { return (i18n.t(loc, .CallsStatusConnecting), .Blue) }
+    let seen = s.voice_room(channel_id) is .Some(room) && room.people.any({ p => p.userID == s.multiplayer.view.user_id })
+    if s.call.sound is .Reconnecting { return (i18n.t(loc, .CallsStatusReconnecting), .Yellow) }
+    if !seen || s.call.sound is .Opening { return (i18n.t(loc, .CallsStatusConnecting), .Blue) }
+    if deafened { return (i18n.t(loc, .CallsStatusDeafened), .Red) }
+    if !s.call.speakers { return (i18n.t(loc, .CallsStatusNoSpeakers), .Yellow) }
+    if muted { return (i18n.t(loc, .CallsStatusMuted), .Yellow) }
+    if s.voice_settings.input_mode is .PushToTalk && !s.voice_ptt.active { return (i18n.t(loc, .CallsStatusPtt), .Yellow) }
+    if !s.call.mic { return (i18n.t(loc, .CallsStatusNoMicrophone), .Yellow) }
+    if s.call.speaking { (i18n.t(loc, .CallsStatusTalking), .Green) } else { (i18n.t(loc, .CallsStatusConnected), .Green) }
+}
+
+/// The call program lies next to the app, in a sibling voice build directory, or anywhere on the `PATH`.
+pub fn call_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BWF_VOICE_HELPER") is .Some(path) && path.len() > 0 { return path }
+    let parts = (std.sys.Process.self_path() ?? "").split("/")
+    let _ = parts.pop() ?? ""
+    let dir = std.text.join(parts, "/")
+    let near = "${dir}/voice-helper"
+    if std.sys.Fs.exists(near) ?? false { return near }
+    let sibling = "${dir}/../voice/call/voice-helper"
+    if std.sys.Fs.exists(sibling) ?? false { return sibling }
+    "voice-helper"
+}
+
+/// Runs one call at a time. Closing its input ends a call, so none survives the app.
+pub fn call_worker(program: str, orders: std.sync.Channel<CallOrder>, out: std.sync.Channel<Heard>) needs { std.sys.Process, std.tasks.Tasks } {
+    let next: Option<(u64, str)> = .None
+    loop {
+        let (turn, line) = if std.mem.replace(mut next, .None) is .Some(start) { start } else {
+            let order = orders.recv() ?? return
+            match order {
+                .Start { turn, line } => (turn, line)
+                _ => continue
+            }
+        }
+        let command = std.sys.command(program)
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? {
+            let _ = out.send(.Call { turn, news: CallNews { kind: "failed", note: "The voice part of the app is missing." } })
+            continue
+        }
+        next = one_call(mut child, turn, line, orders, out)
+        // It says goodbye to the gateway once its input closes, and is gone within a second.
+        child.close_stdin()
+        for _ in 0..20 {
+            if (child.try_wait() ?? .None) is .Some(_) { break }
+            std.tasks.sleep(std.time.millis(50)) ?? break
+        }
+        (move child).abort()
+        if std.tasks.scope_cancelled() { return }
+    }
+}
+
+/// Carries lines both ways until the call ends, and answers the call to start next.
+priv fn one_call(mut child: std.sys.IoChild, turn: u64, line: str, orders: std.sync.Channel<CallOrder>, out: std.sync.Channel<Heard>) -> Option<(u64, str)> {
+    let text = std.bytes.Bytes.new()
+    let ended = CallNews { kind: "failed", note: "Voice stopped working. Join again." }
+    child.write_all(std.bytes.of_str("${line}\n")) ?? {
+        let _ = out.send(.Call { turn, news: ended })
+        return .None
+    }
+    while !std.tasks.scope_cancelled() {
+        while orders.try_recv() is .Ok(order) {
+            match order {
+                .Start { turn: newer, line: first } => return .Some((newer, first))
+                .Say(words) => child.write_all(std.bytes.of_str("${words}\n")) ?? {}
+                .Stop => return .None
+            }
+        }
+        let n = try { child.read_stdout_within(mut text, 50_000_000)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { 0u64 }
+        }
+        if n == 0 {
+            // A call that says why it ends has said so already, and this is then news of an old one.
+            let _ = out.send(.Call { turn, news: ended })
+            return .None
+        }
+        let lines = std.text.from_utf8_lossy(text.view_of()).split("\n")
+        let rest = lines.pop() ?? ""
+        text.clear()
+        text.push_str(rest)
+        for x in lines {
+            if (try std.json.decode<CallNews>(x)) is .Ok(news) { let _ = out.send(.Call { turn, news }) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,130 @@
+/// The issues in a list. Only the rows in sight are drawn, and the head of the group at the top stays there.
+namespace desktop
+
+priv const LIST_SIDE: f32 = 8.0
+/// Room for the bar with the buttons for what is picked.
+priv const LIST_END: f32 = 72.0
+
+pub fn App.issue_list_id(s: App) -> ui.Id { s.issues_root().child("list") }
+
+/// The row or the card of an issue in a group.
+pub fn App.issue_row_id(s: App, lane: str, id: str) -> ui.Id {
+    let group = s.issue_lane_id(lane)
+    if s.issue_view().board { group.child("cards").child("in").child("issue/${id}") } else { group.child("sides").child("card").child("issue/${id}") }
+}
+
+/// A group of the list or a column of the board.
+pub fn App.issue_lane_id(s: App, key: str) -> ui.Id { if s.issue_view().board { s.issue_board_id().child("cut").child("all").child("lane/${key}") } else { s.issue_list_id().child("scroll").child("in").child("lane/${key}") } }
+
+/// Where a group starts and how high it is, without the scrolling.
+priv fn App.group_places(s: App) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let y: f32 = 4.0
+    for lane in s.board.lanes {
+        let high = seven.group_height(if lane.folded { 0 } else { lane.rows.len() })
+        out.push((y, high))
+        y += high + seven.ISSUE_GAP
+    }
+    out
+}
+
+pub fn issue_list(mut v: ui.View<Msg>, s: App, view: IssuesViewState, width: f32) {
+    let places = s.group_places()
+    let lanes = s.board.lanes
+    let (top, end) = (s.board.top, s.board.top + s.board.tall)
+    let wide = width - 2.0 * LIST_SIDE
+    v.stack("list", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { v =>
+        v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+            v.col("in", ui.Box { gap: seven.ISSUE_GAP, pad: insets(LIST_SIDE, 4.0, LIST_SIDE, LIST_END) }) { v =>
+                for i in 0..lanes.len() {
+                    let lane = lanes[i]
+                    let (y, high) = places[i]
+                    if y + high < top - seven.ISSUE_ROW || y > end + seven.ISSUE_ROW {
+                        v.spacer("lane/${lane.key}", .Fill, .Fixed(high))
+                        continue
+                    }
+                    let n = if lane.folded { 0 } else { lane.rows.len() }
+                    let start = y + seven.ISSUE_HEAD
+                    // Two more than are in sight on each side.
+                    let first = std.num.min(n, (std.f32.max(top - start, 0.0) / seven.ISSUE_ROW).to_u64().saturating_sub(2))
+                    let last = std.num.min(n, (std.f32.max(end - start, 0.0) / seven.ISSUE_ROW).to_u64() + 3)
+                    seven.issue_group(mut v, s.look.own, "lane/${lane.key}", n, first, { v => lane_head(mut v, s, view, lane, "head") }) { v =>
+                        for at in first..last { list_row(mut v, s, view, lane, at, wide) }
+                    }
+                }
+                if s.board.left_out > 0 && !view.shows_canceled() { v.row("left", ui.Box { justify: .Center, ..bar(36.0, 0.0) }) { v => seven.button(mut v, s.look.own, s.look.own.page, "show", i18n.fmt(s.locale, .IssuesListShowCanceled, [("count", "${s.board.left_out}")]), seven.Button { kind: .Ghost, size: .Small }, .Some(.Issues(.Flip(.Canceled)))) } }
+            }
+        }
+        // The head of the group at the top. The next group pushes it away.
+        if lanes.find_index({ x => x.key == s.stuck_lane(places) }) is .Some(at) {
+            let (y, high) = places[at]
+            let push_up = std.f32.min(y + high - top - seven.ISSUE_HEAD, 0.0)
+            v.col("stuck", ui.Box { h: .Hug, pad: insets(LIST_SIDE, std.f32.max(push_up, 0.0), LIST_SIDE, 0.0) }) { v =>
+                let look = s.look.own
+                let style = v.style(ui.Style { bg: .Some(look.tray.fill), border_w: seven.HAIRLINE, border: .Some(look.tray_line), clip_children: true })
+                v.row("cover", ui.Box { style, align: .End, h: .Fixed(std.f32.max(seven.ISSUE_HEAD + push_up, 0.0)) }) { v => lane_head(mut v, s, view, lanes[at], "head") }
+            }
+        }
+    }
+}
+
+/// The group whose head went out of sight while its rows are still there.
+priv fn App.stuck_lane(s: App, places: Vec<(f32, f32)>) -> str {
+    for i in 0..places.len() {
+        let (y, high) = places[i]
+        if s.board.top > y && s.board.top < y + high && !s.board.lanes[i].folded && s.board.lanes[i].rows.len() > 0 { return s.board.lanes[i].key.clone() }
+    }
+    "nothing is stuck"
+}
+
+/// The head of a group or a column, with a button to add an issue there.
+pub fn lane_head(mut v: ui.View<Msg>, s: App, view: IssuesViewState, lane: IssueLane, key: str) {
+    let look = s.look.own
+    let name = s.lane_name(view.group, lane.key)
+    let tally: Option<(u64, u64)> = if view.group is .Project && lane.key != NO_ONE { .Some({
+        let x = s.issues.tally(lane.key)
+        (x.done, x.total)
+    }) } else { .None }
+    let fold: Option<Msg> = if view.board || lane.rows.len() == 0 { .None } else { .Some(.Issues(.Fold(lane.key.clone()))) }
+    seven.issue_head(mut v, look, key, s.value_sign(view.group, lane.key), name, lane.rows.len(), tally, if view.board { .None } else { .Some(!lane.folded) }, fold) { v =>
+        if view.board && !(view.group is .Nothing) { seven.icon_button(mut v, look, look.tray, "more", i18n.fmt(s.locale, .IssuesLaneMore, [("name", name.clone())]), .More, .Some(.Issues(.Menu(.Lane(lane.key.clone()), .Head(lane.key.clone())))), .Ghost, .Small) }
+        seven.icon_button(mut v, look, look.tray, "add", i18n.fmt(s.locale, .IssuesLaneNewIn, [("name", name.clone())]), .Add, .Some(.Issues(.New(lane.key.clone()))), .Ghost, .Small)
+    }
+}
+
+priv fn list_row(mut v: ui.View<Msg>, s: App, view: IssuesViewState, lane: IssueLane, at: u64, width: f32) {
+    if lane.rows[at] >= s.issues.all.len() { return }
+    let issue = s.issues.all[lane.rows[at]]
+    let stand = s.issue_stand(view, issue.id, lane.key)
+    stand.first = at == 0
+    stand.last = at + 1 == lane.rows.len()
+    seven.issue_row(mut v, s.look.own, "issue/${issue.id}", s.issue_face(issue, view), stand, width) { part => part_act(part, issue.id) }
+    v.on_input { move ev => issue_pointer(ev, issue.id, lane.key) }
+}
+
+/// Reads how far the list is scrolled, and brings the issue that the keyboard is on into sight.
+fn App.settle_list(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    let list = s.issue_list_id().child("scroll")
+    let .Some(seen) = scene.rect_of(list) else { return false }
+    let moved = false
+    if s.board.seek {
+        s.board.seek = false
+        let view = s.issue_view()
+        let places = s.group_places()
+        if s.board.lanes.find_index({ x => x.key == view.lane }) is .Some(at) && !s.board.lanes[at].folded {
+            if s.board.lanes[at].rows.find_index({ i => s.issues.all[i].id == view.here }) is .Some(row) {
+                let top = scene.scroll_of(list)
+                let y = seen.y - top + places[at].0 + seven.ISSUE_HEAD + row.to_f32() * seven.ISSUE_ROW
+                // The first row of a group comes with its head.
+                moved = scroll_into(mut scene, list, ui.Rect.new(seen.x, seen.y, seen.w, seen.h - if view.picked.len() > 0 { LIST_END } else { 8.0 }), ui.Rect.new(seen.x, y, seen.w, seven.ISSUE_ROW), seven.ISSUE_HEAD + 2.0)
+            }
+        }
+    }
+    let top = scene.scroll_of(list)
+    if (top - s.board.top).abs() > 0.25 || seen.h != s.board.tall {
+        s.board.top = top
+        s.board.tall = seen.h
+        moved = true
+    }
+    moved
+}

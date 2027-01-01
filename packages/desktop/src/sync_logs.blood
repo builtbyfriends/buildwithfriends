@@ -1,0 +1,241 @@
+/// What our servers wrote down, read from Axiom for the Activity tab (development builds only).
+namespace desktop
+
+pub struct AxiomLogRow {
+    at: Option<u64>
+    service: str
+    failed: bool
+    message: str
+    reason: str
+    took_ms: Option<u64>
+    raw: str
+}
+
+pub struct AxiomLogsAsk {
+    turn: u64
+    apl: str
+}
+
+pub struct AxiomLogsNews {
+    turn: u64
+    rows: Vec<AxiomLogRow> = []
+    error: str = ""
+}
+
+/// The error when there is nothing to sign in with.
+pub const NO_TOKEN: str = "No Axiom token"
+
+@derive(std.Json)
+priv struct AxiomAplBody { apl: str }
+
+pub const AXIOM_LOG_PRESETS: [(str, str); 5] = [
+    ("Everything", "[\"bwf-prod-logs\"] | sort by _time desc | limit 80")
+    ("Errors", "[\"bwf-prod-logs\"] | where severity == \"error\" or outcome == \"error\" or [\"$$metadata.level\"] == \"error\" | sort by _time desc | limit 80")
+    ("Agents", "[\"bwf-prod-logs\"] | where [\"service.name\"] in (\"bwf-tenant-opencode\", \"bwf-app-sandbox\", \"bwf-agent-cli-runner\") or domain == \"sandbox\" | sort by _time desc | limit 80")
+    ("Ket", "[\"bwf-prod-logs\"] | where [\"service.name\"] == \"bwf-ket-gate\" or tostring(pack_all()) contains \"artifacts\" or tostring(pack_all()) contains \"ket\" | sort by _time desc | limit 80")
+    ("Gateway", "[\"bwf-prod-logs\"] | where [\"service.name\"] == \"bwf-edge-gateway\" | sort by _time desc | limit 80")
+]
+
+/// Someone who writes APL means it as it is. Anything else is looked for in all of what was written.
+pub fn is_apl(words: str) -> bool { words.starts_with("[") || std.text.contains(words, "|") }
+
+priv fn build_axiom_apl(preset: str, raw: str) -> str {
+    let q = std.text.trim(raw)
+    if q.len() == 0 { return preset.clone() }
+    if is_apl(q) { return q }
+    let escaped = std.text.replace(std.text.replace(q, "\\", "\\\\"), "\"", "\\\"")
+    std.text.replace(preset, " | sort by", " | where tostring(pack_all()) contains \"${escaped}\" | sort by")
+}
+
+/// `2026-12-30T21:35:02.118Z` as milliseconds.
+priv fn when_logged(ts: str) -> Option<u64> {
+    let at = std.time.parse_rfc3339(ts) ?? return .None
+    if at.ns > 0 { .Some((at.ns / 1_000_000).to_u64()) } else { .None }
+}
+
+/// The clock starts these. What they write down first is only when they run, such as `*/5 * * * *`.
+priv fn is_schedule(text: str) -> bool {
+    let all: [u8] = text
+    // Digits, spaces and `*,-/`.
+    text.split(" ").len() == 5 && all.all({ b => b >= 48u8 && b <= 57u8 || b == 32u8 || b == 42u8 || b >= 44u8 && b <= 47u8 })
+}
+
+priv fn first_non_empty(values: [str]) -> str {
+    for v in values {
+        let t = std.text.trim(v)
+        if t.len() > 0 { return t }
+    }
+    ""
+}
+
+priv fn parse_axiom_response(body: str) -> (Vec<AxiomLogRow>, str) {
+    let parsed = std.json.decode<std.json.Value>(body) ?? return ([], "Invalid JSON from Axiom.")
+    let err_msg = text_at(parsed, ["message"])
+    if err_msg.len() > 0 { return ([], err_msg) }
+    let rows: Vec<AxiomLogRow> = []
+    for item in list_at(parsed, ["matches"]) {
+        let service = first_non_empty([
+            text_at(item, ["data", "service.name"])
+            text_at(item, ["data", "service", "name"])
+            text_at(item, ["data", "attributes", "cloudflare", "scriptName"])
+            text_at(item, ["data", "domain"])
+            text_at(item, ["data", "source"])
+        ])
+        let level = first_non_empty([
+            text_at(item, ["data", "severity"])
+            text_at(item, ["data", "$$metadata", "level"])
+            text_at(item, ["data", "level"])
+            text_at(item, ["data", "outcome"])
+        ])
+        let req_method = text_at(item, ["data", "attributes", "http", "request", "method"])
+        let req_url = first_non_empty([
+            text_at(item, ["data", "attributes", "url", "path"])
+            text_at(item, ["data", "attributes", "http", "route"])
+            text_at(item, ["data", "attributes", "url", "full"])
+        ])
+        let req_status = text_at(item, ["data", "attributes", "http", "response", "status_code"])
+        let http_summary = if req_method.len() > 0 && req_url.len() > 0 {
+            if req_status.len() > 0 { "${req_method} ${req_url} (${req_status})" } else { "${req_method} ${req_url}" }
+        } else {
+            ""
+        }
+        let said = first_non_empty([
+            text_at(item, ["data", "body"])
+            text_at(item, ["data", "message"])
+            text_at(item, ["data", "$$metadata", "message"])
+            text_at(item, ["data", "attributes", "message"])
+        ])
+        let wrong = first_non_empty([
+            text_at(item, ["data", "attributes", "exception", "message"])
+            text_at(item, ["data", "stderr_tail"])
+        ])
+        let msg = first_non_empty([said.clone(), text_at(item, ["data", "event_name"]), text_at(item, ["data", "action_name"]), http_summary.clone(), wrong.clone()])
+        let raw = std.json.encode_pretty(item)
+        let failed = ["error", "fatal", "exception"].any({ x => x == std.text.lower(level) })
+        // What was asked for comes first, and what went wrong with it below.
+        let (message, reason) = if failed && http_summary.len() > 0 { (http_summary, first_non_empty([wrong, said])) } else { (msg.clone(), if wrong != msg { wrong } else { "" }) }
+        let took = if number_in(item, ["data", "duration_ms"]) is .Some(ms) { Option.Some(ms) } else { number_in(item, ["data", "attributes", "duration_ms"]) }
+        rows.push(AxiomLogRow {
+            at: when_logged(text_at(item, ["_time"]))
+            service: if service.starts_with("bwf-") { service[4..].clone() } else if service.len() > 0 { service } else { "Server" }
+            failed
+            message: if is_schedule(message) { "Scheduled run" } else if message.len() > 0 { message.lines()[0].clone() } else { raw[..raw.floor_char_boundary(140)].clone() }
+            reason: if reason.len() > 0 { reason.lines()[0].clone() } else { "" }
+            took_ms: took
+            raw
+        })
+    }
+    (rows, "")
+}
+
+priv fn number_in(json: std.json.Value, path: [str]) -> Option<u64> {
+    if path.len() == 0 { return json.as_u64() }
+    number_in(json.get_view(path[0])?, path[1..])
+}
+
+pub fn read_axiom_proxy_url() -> str needs { std.sys.Env, std.sys.Fs } {
+    let direct = std.sys.Env.var("AXIOM_API_TOKEN_PROXY_URL") ?? ""
+    if direct.len() > 0 { return direct }
+    let path = std.sys.Env.var("TERCES_FILE") ?? return ""
+    if path.len() == 0 { return "" }
+    let raw = (try std.sys.Fs.read_text(path)).ok() ?? return ""
+    if raw.len() == 0 { return "" }
+    let parsed = std.json.decode<std.json.Value>(raw) ?? return ""
+    text_at(parsed, ["secrets", "AXIOM_API_TOKEN", "proxyUrl"])
+}
+
+priv fn find_local_axiom_secret_id() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("bwf")
+    std.sys.arg(mut cmd, "secret")
+    std.sys.arg(mut cmd, "find")
+    std.sys.arg(mut cmd, "AXIOM_API_TOKEN")
+    std.sys.arg(mut cmd, "--local")
+    let out = std.sys.Process.run(cmd) ?? return ""
+    if !(out.status is .Code(0)) { return "" }
+    let parsed = std.json.decode<std.json.Value>(out.stdout) ?? return ""
+    for item in list_at(parsed, ["matches"]) {
+        let id = text_at(item, ["id"])
+        if id.len() > 0 { return id }
+    }
+    ""
+}
+
+priv struct AxiomAuth {
+    org_id: str
+    proxy_url: str
+    secret_id: str
+}
+
+priv fn query_axiom(apl: str, auth: AxiomAuth) -> (Vec<AxiomLogRow>, str) needs { std.sys.Process } {
+    let payload = std.json.encode(AxiomAplBody { apl: apl.clone() })
+    if auth.proxy_url.len() > 0 {
+        let cmd = std.sys.command("curl")
+        std.sys.arg(mut cmd, "-sS")
+        std.sys.arg(mut cmd, "-X")
+        std.sys.arg(mut cmd, "POST")
+        std.sys.arg(mut cmd, "${auth.proxy_url}/v1/datasets/_apl?format=legacy")
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Accept-Encoding: identity")
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "X-Axiom-Org-Id: ${auth.org_id}")
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Content-Type: application/json")
+        std.sys.arg(mut cmd, "--data-raw")
+        std.sys.arg(mut cmd, payload)
+        let out = std.sys.Process.run(cmd) ?? return ([], "Failed to run curl for Axiom.")
+        if out.stdout.len() == 0 { return ([], "Empty response from Axiom.") }
+        return parse_axiom_response(out.stdout)
+    }
+    if auth.secret_id.len() == 0 {
+        return ([], NO_TOKEN)
+    }
+    let script = "URL=$$(env | grep '^[A-Z0-9_]*_PROXY_URL=' | head -1 | cut -d= -f2-); curl -sS -X POST \"$$URL/v1/datasets/_apl?format=legacy\" -H 'Accept-Encoding: identity' -H \"X-Axiom-Org-Id: $$1\" -H 'Content-Type: application/json' --data-raw \"$$2\""
+    let cmd = std.sys.command("bwf")
+    std.sys.arg(mut cmd, "secret")
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, "--local")
+    std.sys.arg(mut cmd, "--secret")
+    std.sys.arg(mut cmd, auth.secret_id)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "axiom")
+    std.sys.arg(mut cmd, auth.org_id)
+    std.sys.arg(mut cmd, payload)
+    let out = std.sys.Process.run(cmd) ?? return ([], "Failed to run bwf secret for Axiom.")
+    if out.stdout.len() == 0 {
+        return ([], if out.stderr.len() > 0 { out.stderr } else { "Empty response from Axiom." })
+    }
+    parse_axiom_response(out.stdout)
+}
+
+pub fn axiom_logs_worker(move org_id: str, move proxy_url: str, asks: std.sync.Channel<AxiomLogsAsk>, results: std.sync.Channel<AxiomLogsNews>) needs { std.sys.Process } {
+    let secret_id = ""
+    while (try asks.recv()).ok() is .Some(ask) {
+        if proxy_url.len() == 0 && secret_id.len() == 0 { secret_id = find_local_axiom_secret_id() }
+        let (rows, error) = query_axiom(ask.apl, AxiomAuth { org_id: org_id.clone(), proxy_url: proxy_url.clone(), secret_id: secret_id.clone() })
+        let _ = results.send(AxiomLogsNews { turn: ask.turn, rows, error })
+    }
+}
+
+pub fn App.hear_axiom_logs(mut s: App, move news: AxiomLogsNews) {
+    if news.turn != s.sync_explorer.logs_turn { return }
+    s.sync_explorer.logs_loading = false
+    s.sync_explorer.logs_error = news.error
+    s.sync_explorer.logs_at = s.now
+    // The one that is open stays open when it is still there.
+    let open = if s.sync_explorer.picked is .Some(i) && i < s.sync_explorer.logs_rows.len() { s.sync_explorer.logs_rows[i].raw.clone() } else { "" }
+    s.sync_explorer.logs_rows = news.rows
+    if !(s.sync_explorer.place is .Server(_)) { return }
+    s.sync_explorer.picked = if open.len() > 0 { s.sync_explorer.logs_rows.find_index({ row => row.raw == open }) } else { .None }
+    if s.sync_explorer.picked is .None { s.sync_explorer.code = .None }
+}
+
+pub fn App.run_axiom_logs(mut s: App) {
+    let .Server(preset) = s.sync_explorer.place else { return }
+    s.sync_explorer.logs_turn += 1
+    s.sync_explorer.logs_loading = true
+    s.sync_explorer.logs_error = ""
+    s.sync_explorer.logs_asks.push(AxiomLogsAsk { turn: s.sync_explorer.logs_turn, apl: build_axiom_apl(AXIOM_LOG_PRESETS[preset].1, s.sync_explorer.search.value) })
+}

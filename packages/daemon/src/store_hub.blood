@@ -1,0 +1,645 @@
+/// Hub snapshot, channel, message, tenant, and invite commits for the SQLite sync store.
+namespace daemon
+
+/// Commits an authoritative `/u/state` snapshot atomically:
+/// - Updates `sync_hub_cursor` (`epoch`, `seq`)
+/// - Revokes and wipes any previously cached space absent from `spaces`
+/// - Upserts authorized spaces and marks their `sync_access_epoch` verified (advancing epoch on re-join)
+/// - Replaces cached invites for `(server_url, account_id)`
+/// Returns the list of tenant IDs that were revoked and wiped.
+pub fn SyncStore.commit_hub_snapshot(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    hub_epoch: str,
+    hub_seq: i64,
+    spaces: [SpaceRecord],
+    invites: [InviteRecord],
+    attention: [AttentionRecord],
+    now: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        let _ = tx.exec_params(
+            "INSERT INTO sync_hub_cursor (server_url, account_id, epoch, seq, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(server_url, account_id) DO UPDATE SET
+               epoch = excluded.epoch,
+               seq = excluded.seq,
+               updated_at = excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(hub_epoch),
+                bsqlite.OwnedVal.Int(hub_seq),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+
+        let existing = tx.query_params(
+            "SELECT tenant_id FROM sync_space WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        let revoked_tenants: Vec<str> = []
+        for idx in 0..existing.len() {
+            let tid = cell_str(existing, idx, 0)
+            let still_member = for sp in spaces {
+                if sp.id == tid { break true }
+            } else { false }
+            if !still_member {
+                let _ = revoke_space_tx(mut tx, server_url, account_id, tid, now)?
+                revoked_tenants.push(tid)
+            }
+        }
+
+        for sp in spaces {
+            let cur = read_access_state_tx(mut tx, server_url, account_id, sp.id)?
+            let next_epoch = if cur.revoked { cur.epoch + 1 } else { cur.epoch }
+            let _ = tx.exec_params(
+                "INSERT INTO sync_access_epoch (server_url, account_id, tenant_id, access_epoch, revoked, verified_at)
+                 VALUES (?, ?, ?, ?, 0, ?)
+                 ON CONFLICT(server_url, account_id, tenant_id) DO UPDATE SET
+                   access_epoch = excluded.access_epoch,
+                   revoked = 0,
+                   verified_at = excluded.verified_at",
+                [
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(sp.id),
+                    bsqlite.OwnedVal.Int(next_epoch),
+                    bsqlite.OwnedVal.Int(now),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO sync_space (
+                    server_url, account_id, tenant_id, slug, name, plan, role, landing_channel_id, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(server_url, account_id, tenant_id) DO UPDATE SET
+                   slug = excluded.slug,
+                   name = excluded.name,
+                   plan = excluded.plan,
+                   role = excluded.role,
+                   landing_channel_id = excluded.landing_channel_id,
+                   updated_at = excluded.updated_at",
+                [
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(sp.id),
+                    bsqlite.OwnedVal.text(sp.slug),
+                    bsqlite.OwnedVal.text(sp.name),
+                    bsqlite.OwnedVal.text(sp.plan),
+                    bsqlite.OwnedVal.text(sp.role),
+                    bsqlite.OwnedVal.text(sp.landing_channel_id),
+                    bsqlite.OwnedVal.Int(sp.created_at),
+                    bsqlite.OwnedVal.Int(sp.updated_at),
+                ],
+            )?
+        }
+
+        let _ = tx.exec_params(
+            "DELETE FROM sync_invite WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        for inv in invites {
+            let _ = tx.exec_params(
+                "INSERT INTO sync_invite (
+                    server_url, account_id, tenant_id, invite_id, tenant_name, email, role, created_at, expires_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(inv.tenant_id),
+                    bsqlite.OwnedVal.text(inv.id),
+                    bsqlite.OwnedVal.text(inv.tenant_name),
+                    bsqlite.OwnedVal.text(inv.email),
+                    bsqlite.OwnedVal.text(inv.role),
+                    bsqlite.OwnedVal.Int(inv.created_at),
+                    bsqlite.OwnedVal.Int(inv.expires_at),
+                ],
+            )?
+        }
+
+        let _ = tx.exec_params(
+            "DELETE FROM sync_attention_item WHERE server_url = ? AND account_id = ?",
+            [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+        )?
+        for item in attention {
+            let allowed = if item.space_id.len() == 0 {
+                true
+            } else {
+                for sp in spaces {
+                    if sp.id == item.space_id { break true }
+                } else { false }
+            }
+            if allowed {
+                upsert_attention_tx(mut tx, server_url, account_id, item)?
+            }
+        }
+
+        revoked_tenants
+    })?
+}
+
+/// Upserts channels for a space only if `expected_epoch` still matches the active non-revoked
+/// `sync_access_epoch`, preserving each channel's existing `last_message_id` and `last_created_at`.
+pub fn SyncStore.commit_channels_with_epoch(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+    expected_epoch: i64,
+    channels: [ChannelRecord],
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        let state = read_access_state_tx(mut tx, server_url, account_id, tenant_id)?
+        if state.revoked || state.epoch != expected_epoch {
+            return false
+        }
+        for ch in channels {
+            let _ = tx.exec_params(
+                "INSERT INTO sync_channel (
+                    server_url, account_id, tenant_id, channel_id, slug, name, kind,
+                    open_code_session_id, last_message_id, last_created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?)
+                 ON CONFLICT(server_url, account_id, tenant_id, channel_id) DO UPDATE SET
+                   slug = excluded.slug,
+                   name = excluded.name,
+                   kind = excluded.kind,
+                   open_code_session_id = excluded.open_code_session_id,
+                   updated_at = excluded.updated_at",
+                [
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(tenant_id),
+                    bsqlite.OwnedVal.text(ch.id),
+                    bsqlite.OwnedVal.text(ch.slug),
+                    bsqlite.OwnedVal.text(ch.name),
+                    bsqlite.OwnedVal.text(ch.kind),
+                    bsqlite.OwnedVal.text(ch.open_code_session_id),
+                    bsqlite.OwnedVal.Int(ch.updated_at),
+                ],
+            )?
+        }
+        true
+    })?
+}
+
+/// Atomically commits confirmed messages for a channel only when `expected_epoch` matches the
+/// current non-revoked `access_epoch`.
+///
+/// Deduplicates by stable server `id` AND by non-empty `(author_user_id, client_message_id)`, and
+/// advances `sync_channel.last_message_id` and `last_created_at` in the same transaction.
+pub fn SyncStore.commit_messages_with_epoch(
+    mut store: SyncStore,
+    scope: ChannelScope,
+    expected_epoch: i64,
+    messages: [MessageRecord],
+) -> CommitResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let server_url = scope.server_url
+    let account_id = scope.account_id
+    let tenant_id = scope.tenant_id
+    let channel_id = scope.channel_id
+    store.db.transaction_immediate(|mut tx| {
+        let state = read_access_state_tx(mut tx, server_url, account_id, tenant_id)?
+        if state.revoked || state.epoch != expected_epoch {
+            return CommitResult {
+                accepted: false
+                stale_rejected: true
+                inserted: 0
+                deduplicated: 0
+                access_epoch: state.epoch
+            }
+        }
+
+        let inserted: i64 = 0
+        let deduplicated: i64 = 0
+        let high_created: i64 = 0
+        let high_id: str = ""
+
+        let chan_rows = tx.query_params(
+            "SELECT last_message_id, last_created_at FROM sync_channel
+             WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(tenant_id),
+                bsqlite.OwnedVal.text(channel_id),
+            ],
+        )?
+        if !chan_rows.is_empty() {
+            high_id = cell_str(chan_rows, 0, 0)
+            high_created = cell_i64(chan_rows, 0, 1)
+        }
+
+        for msg in messages {
+            if msg.id.len() == 0 { continue }
+
+            // Check dedup by stable server message ID.
+            let by_id = tx.query_params(
+                "SELECT id FROM sync_message
+                 WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ? AND id = ?
+                 LIMIT 1",
+                [
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(tenant_id),
+                    bsqlite.OwnedVal.text(channel_id),
+                    bsqlite.OwnedVal.text(msg.id),
+                ],
+            )?
+            if !by_id.is_empty() {
+                deduplicated += 1
+                if msg.created_at > high_created || (msg.created_at == high_created && msg.id > high_id) {
+                    high_created = msg.created_at
+                    high_id = msg.id.clone()
+                }
+                continue
+            }
+
+            // Check dedup by non-empty (author_user_id, client_message_id).
+            if msg.client_message_id.len() > 0 {
+                let by_client = tx.query_params(
+                    "SELECT id FROM sync_message
+                     WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?
+                       AND author_user_id = ? AND client_message_id = ?
+                     LIMIT 1",
+                    [
+                        bsqlite.OwnedVal.text(server_url),
+                        bsqlite.OwnedVal.text(account_id),
+                        bsqlite.OwnedVal.text(tenant_id),
+                        bsqlite.OwnedVal.text(channel_id),
+                        bsqlite.OwnedVal.text(msg.author_user_id),
+                        bsqlite.OwnedVal.text(msg.client_message_id),
+                    ],
+                )?
+                if !by_client.is_empty() {
+                    deduplicated += 1
+                    continue
+                }
+            }
+
+            let _ = tx.exec_params(
+                "INSERT INTO sync_message (
+                    server_url, account_id, tenant_id, channel_id, id, client_message_id,
+                    author_user_id, author_name, author_avatar_url, body, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(tenant_id),
+                    bsqlite.OwnedVal.text(channel_id),
+                    bsqlite.OwnedVal.text(msg.id),
+                    bsqlite.OwnedVal.text(msg.client_message_id),
+                    bsqlite.OwnedVal.text(msg.author_user_id),
+                    bsqlite.OwnedVal.text(msg.author_name),
+                    bsqlite.OwnedVal.text(msg.author_avatar_url),
+                    bsqlite.OwnedVal.text(msg.body),
+                    bsqlite.OwnedVal.Int(msg.created_at),
+                ],
+            )?
+            inserted += 1
+            if msg.created_at > high_created || (msg.created_at == high_created && msg.id > high_id) {
+                high_created = msg.created_at
+                high_id = msg.id.clone()
+            }
+        }
+
+        if high_id.len() > 0 {
+            let _ = tx.exec_params(
+                "UPDATE sync_channel
+                 SET last_message_id = ?, last_created_at = ?
+                 WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?",
+                [
+                    bsqlite.OwnedVal.text(high_id),
+                    bsqlite.OwnedVal.Int(high_created),
+                    bsqlite.OwnedVal.text(server_url),
+                    bsqlite.OwnedVal.text(account_id),
+                    bsqlite.OwnedVal.text(tenant_id),
+                    bsqlite.OwnedVal.text(channel_id),
+                ],
+            )?
+        }
+
+        CommitResult {
+            accepted: true
+            stale_rejected: false
+            inserted
+            deduplicated
+            access_epoch: state.epoch
+        }
+    })?
+}
+
+priv fn advance_hub_seq_tx(
+    mut tx: bsqlite.Database,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT seq FROM sync_hub_cursor WHERE server_url = ? AND account_id = ?",
+        [bsqlite.OwnedVal.text(server_url), bsqlite.OwnedVal.text(account_id)],
+    )?
+    let cur_seq = if rows.is_empty() { 0 } else { cell_i64(rows, 0, 0) }
+    if seq > 0 && seq <= cur_seq {
+        return false
+    }
+    if seq > cur_seq {
+        let _ = tx.exec_params(
+            "INSERT INTO sync_hub_cursor (server_url, account_id, epoch, seq, updated_at)
+             VALUES (?, ?, '', ?, ?)
+             ON CONFLICT(server_url, account_id) DO UPDATE SET
+               seq = excluded.seq,
+               updated_at = excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+    }
+    true
+}
+
+/// Applies `tenant.joined` from the User Hub stream idempotently within one transaction.
+pub fn SyncStore.commit_hub_tenant_joined(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    sp: SpaceRecord,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let cur = read_access_state_tx(mut tx, server_url, account_id, sp.id)?
+        let next_epoch = if cur.revoked { cur.epoch + 1 } else { cur.epoch }
+        let _ = tx.exec_params(
+            "INSERT INTO sync_access_epoch (server_url, account_id, tenant_id, access_epoch, revoked, verified_at)
+             VALUES (?, ?, ?, ?, 0, ?)
+             ON CONFLICT(server_url, account_id, tenant_id) DO UPDATE SET
+               access_epoch = excluded.access_epoch,
+               revoked = 0,
+               verified_at = excluded.verified_at",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(sp.id),
+                bsqlite.OwnedVal.Int(next_epoch),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO sync_space (
+                server_url, account_id, tenant_id, slug, name, plan, role, landing_channel_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(server_url, account_id, tenant_id) DO UPDATE SET
+               slug = excluded.slug,
+               name = excluded.name,
+               plan = excluded.plan,
+               role = excluded.role,
+               landing_channel_id = excluded.landing_channel_id,
+               updated_at = excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(sp.id),
+                bsqlite.OwnedVal.text(sp.slug),
+                bsqlite.OwnedVal.text(sp.name),
+                bsqlite.OwnedVal.text(sp.plan),
+                bsqlite.OwnedVal.text(sp.role),
+                bsqlite.OwnedVal.text(sp.landing_channel_id),
+                bsqlite.OwnedVal.Int(sp.created_at),
+                bsqlite.OwnedVal.Int(sp.updated_at),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Applies `tenant.left` from the User Hub stream atomically: advances hub seq, bumps access_epoch,
+/// marks revoked, and wipes all SQLite rows for that space. Returns `None` if already applied.
+pub fn SyncStore.commit_hub_tenant_left(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    tenant_id: str,
+    now: i64,
+) -> Option<RevokeResult> needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return .None
+        }
+        .Some(revoke_space_tx(mut tx, server_url, account_id, tenant_id, now)?)
+    })?
+}
+
+/// Applies `tenant.updated` from the User Hub stream idempotently, preserving existing member role.
+pub fn SyncStore.commit_hub_tenant_updated(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    sp: SpaceRecord,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO sync_space (
+                server_url, account_id, tenant_id, slug, name, plan, role, landing_channel_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(server_url, account_id, tenant_id) DO UPDATE SET
+               slug = excluded.slug,
+               name = excluded.name,
+               plan = excluded.plan,
+               landing_channel_id = excluded.landing_channel_id,
+               updated_at = excluded.updated_at",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(sp.id),
+                bsqlite.OwnedVal.text(sp.slug),
+                bsqlite.OwnedVal.text(sp.name),
+                bsqlite.OwnedVal.text(sp.plan),
+                bsqlite.OwnedVal.text(sp.role),
+                bsqlite.OwnedVal.text(sp.landing_channel_id),
+                bsqlite.OwnedVal.Int(sp.created_at),
+                bsqlite.OwnedVal.Int(sp.updated_at),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Applies `tenant.role_changed` from the User Hub stream idempotently.
+pub fn SyncStore.commit_hub_tenant_role_changed(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    tenant_id: str,
+    role: str,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let _ = tx.exec_params(
+            "UPDATE sync_space SET role = ?, updated_at = ?
+             WHERE server_url = ? AND account_id = ? AND tenant_id = ?",
+            [
+                bsqlite.OwnedVal.text(role),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(tenant_id),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Applies `invite.received` from the User Hub stream idempotently.
+pub fn SyncStore.commit_hub_invite_received(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    inv: InviteRecord,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO sync_invite (
+                server_url, account_id, tenant_id, invite_id, tenant_name, email, role, created_at, expires_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(server_url, account_id, tenant_id, invite_id) DO UPDATE SET
+               tenant_name = excluded.tenant_name,
+               email = excluded.email,
+               role = excluded.role,
+               expires_at = excluded.expires_at",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(inv.tenant_id),
+                bsqlite.OwnedVal.text(inv.id),
+                bsqlite.OwnedVal.text(inv.tenant_name),
+                bsqlite.OwnedVal.text(inv.email),
+                bsqlite.OwnedVal.text(inv.role),
+                bsqlite.OwnedVal.Int(inv.created_at),
+                bsqlite.OwnedVal.Int(inv.expires_at),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Applies `invite.accepted` or `invite.cancelled` from the User Hub stream idempotently.
+pub fn SyncStore.commit_hub_invite_removed(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    seq: i64,
+    invite_id: str,
+    tenant_id: str,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        if !advance_hub_seq_tx(mut tx, server_url, account_id, seq, now)? {
+            return false
+        }
+        let _ = tx.exec_params(
+            "DELETE FROM sync_invite
+             WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND invite_id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(tenant_id),
+                bsqlite.OwnedVal.text(invite_id),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Deletes a single channel and its cached messages if `expected_epoch` still matches.
+pub fn SyncStore.delete_channel_with_epoch(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+    expected_epoch: i64,
+    channel_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        let state = read_access_state_tx(mut tx, server_url, account_id, tenant_id)?
+        if state.revoked || state.epoch != expected_epoch {
+            return false
+        }
+        let _ = tx.exec_params(
+            "DELETE FROM sync_message
+             WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(tenant_id),
+                bsqlite.OwnedVal.text(channel_id),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM sync_channel
+             WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?",
+            [
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(tenant_id),
+                bsqlite.OwnedVal.text(channel_id),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Updates a channel's bound OpenCode session ID if `expected_epoch` still matches.
+pub fn SyncStore.bind_channel_session_with_epoch(
+    mut store: SyncStore,
+    server_url: str,
+    account_id: str,
+    tenant_id: str,
+    expected_epoch: i64,
+    channel_id: str,
+    open_code_session_id: str,
+    now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction_immediate(|mut tx| {
+        let state = read_access_state_tx(mut tx, server_url, account_id, tenant_id)?
+        if state.revoked || state.epoch != expected_epoch {
+            return false
+        }
+        let _ = tx.exec_params(
+            "UPDATE sync_channel
+             SET open_code_session_id = ?, updated_at = ?
+             WHERE server_url = ? AND account_id = ? AND tenant_id = ? AND channel_id = ?",
+            [
+                bsqlite.OwnedVal.text(open_code_session_id),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(server_url),
+                bsqlite.OwnedVal.text(account_id),
+                bsqlite.OwnedVal.text(tenant_id),
+                bsqlite.OwnedVal.text(channel_id),
+            ],
+        )?
+        true
+    })?
+}

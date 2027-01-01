@@ -1,0 +1,225 @@
+/// One thing of the person's inbox as bwf.chat keeps it, and what the app asks about it.
+/// The list itself comes with the account's own feed (`sync.blood`).
+namespace desktop
+
+@derive(Eq)
+pub struct AttentionOption { id: str, label: str, description: str = "", recommended: bool = false }
+
+@derive(Eq)
+pub struct AttentionStep { text: str, state: str = "pending" }
+
+@derive(Eq)
+pub struct AttentionItem {
+    id: str
+    /// The same for everyone in the space who has it.
+    key: str = ""
+    /// "decision", "thread", "mention", "board" or "external".
+    kind: str = "thread"
+    provider: str = ""
+    space_id: str = ""
+    project_id: str = ""
+    /// The session of a thread, or the channel of a mention.
+    thread_id: str = ""
+    decision_id: str = ""
+    /// "needs_you", "in_progress", "later" or "done".
+    bucket: str = "needs_you"
+    urgency: i64 = 5
+    /// How much its bot asks before it acts: "review_when_done", "act_and_notify" or "background".
+    freedom: str = ""
+    snoozed_until: i64 = 0
+    holder_id: str = ""
+    holder: str = ""
+    title: str = ""
+    sender: str = ""
+    text: str = ""
+    steps: Vec<AttentionStep> = []
+    options: Vec<AttentionOption> = []
+    draft: str = ""
+    /// It was sorted out before the person saw it, and why.
+    hidden: bool = false
+    hidden_reason: str = ""
+    /// Changes when the sender does something new, and not when the person does.
+    epoch: i64 = 0
+    updated_at: i64 = 0
+}
+
+pub const URGENT: i64 = 9
+
+priv fn whole_at(v: std.json.Value, name: str) -> i64 {
+    let at = v.get_view(name) ?? return 0
+    if at.as_i64() is .Some(whole) { whole } else if at.as_f64() is .Some(number) { number.to_i64() } else { 0 }
+}
+
+priv fn true_at(v: std.json.Value, name: str) -> bool {
+    let at = v.get_view(name) ?? return false
+    at.as_bool() ?? false
+}
+
+pub fn decode_attention(v: std.json.Value) -> Option<AttentionItem> {
+    let id = text_at(v, ["id"])
+    if id.len() == 0 { return .None }
+    let steps: Vec<AttentionStep> = []
+    for x in list_at(parsed(text_at(v, ["summary_done_json"])) ?? .Null, []) {
+        let text = text_at(x, ["text"])
+        if text.len() > 0 { steps.push(AttentionStep { text, state: text_at(x, ["state"]) }) }
+    }
+    let options: Vec<AttentionOption> = []
+    for x in list_at(parsed(text_at(v, ["options_json"])) ?? .Null, []) {
+        let label = text_at(x, ["label"])
+        if label.len() > 0 { options.push(AttentionOption { id: text_at(x, ["id"]), label, description: text_at(x, ["description"]), recommended: true_at(x, "recommended") }) }
+    }
+    .Some(AttentionItem {
+        id
+        key: text_at(v, ["dedup_key"])
+        kind: text_at(v, ["source_kind"])
+        provider: text_at(v, ["source_provider"])
+        space_id: text_at(v, ["space_id"])
+        project_id: text_at(v, ["project_id"])
+        thread_id: text_at(v, ["thread_id"])
+        decision_id: text_at(v, ["decision_id"])
+        bucket: text_at(v, ["bucket"])
+        urgency: whole_at(v, "urgency")
+        freedom: text_at(v, ["autonomy_mode"])
+        snoozed_until: whole_at(v, "snoozed_until")
+        holder_id: text_at(v, ["claimed_by_user_id"])
+        holder: text_at(v, ["claimed_by_name"])
+        title: text_at(v, ["title"])
+        sender: text_at(v, ["sender_name"])
+        text: text_at(v, ["summary_context"])
+        steps
+        options
+        draft: text_at(v, ["draft_text"])
+        hidden: true_at(v, "hidden")
+        hidden_reason: text_at(v, ["hidden_reason"])
+        epoch: whole_at(v, "agent_epoch")
+        updated_at: whole_at(v, "updated_at")
+    })
+}
+
+@derive(Eq)
+pub struct Teammate { user_id: str, name: str }
+
+/// Each names its item, so that the app puts back what it showed when bwf.chat refuses.
+@derive(Eq)
+pub enum InboxAsk {
+    /// `change` has more fields of the request, each with a comma before it.
+    Change { id: str, action: str, change: str = "" }
+    /// Puts it between two others. Either can be empty.
+    Place { id: str, above: str, below: str }
+    /// Tells everyone in the space who is on it.
+    Hold { id: str, space_id: str, key: str, held: bool }
+    Answer { id: str, space_id: str, project_id: str, decision_id: str, option_id: str = "", text: str = "" }
+    /// It goes out a few seconds later, and can be taken back until then. Without a project it goes into a channel.
+    Reply { id: str, space_id: str, project_id: str, thread_id: str, text: str }
+    TakeBack { id: str, space_id: str, reply_id: str }
+    HandTo { id: str, space_id: str, who: Teammate }
+    ListPeople { space_id: str }
+    /// The messages around a mention, which was written at `at`.
+    ReadTalk { id: str, space_id: str, channel_id: str, message_id: str, at: i64 }
+    /// Puts it into the memory of the project, which every bot there reads. `lesson` is what the request says.
+    Teach { id: str, space_id: str, project_id: str, lesson: str }
+    /// Whether this bwf.chat can hide and learn. An older one can't, and then the page doesn't offer it.
+    CanLearn
+}
+
+@derive(Eq)
+pub enum InboxNews {
+    Took
+    Scheduled { id: str, reply_id: str, at: i64 }
+    TookBack { id: str }
+    Handed { id: str, name: str }
+    People { space_id: str, people: Vec<Teammate> }
+    Talk { id: str, messages: Vec<desktop.replica.Message> }
+    Taught
+    CanLearn
+    Refused { id: str, error: GatewayError, ask: InboxAsk }
+}
+
+pub fn InboxAsk.item(ask: InboxAsk) -> str {
+    match ask {
+        .Change { id, .. } | .Place { id, .. } | .Hold { id, .. } | .Answer { id, .. } | .Reply { id, .. } | .TakeBack { id, .. } | .HandTo { id, .. } | .Teach { id, .. } | .ReadTalk { id, .. } => id.clone()
+        .ListPeople { .. } | .CanLearn => ""
+    }
+}
+
+pub fn Gateway.inbox(g: Gateway, mut tokens: Tokens, ask: InboxAsk) -> InboxNews needs { std.sys.Process } {
+    try { g.ask_inbox(mut tokens, ask)? } catch {
+        GatewayError { fault, status, message } => .Refused { id: ask.item(), error: GatewayError { fault, status, message }, ask: ask.clone() }
+    }
+}
+
+/// How many messages show before a mention, and how far back it can be to show with all that came after it.
+priv const TALK_BEFORE: u64 = 4
+priv const TALK_AFTER: u64 = 50
+
+/// The oldest one comes first.
+priv fn Gateway.messages(g: Gateway, mut tokens: Tokens, path: str) -> Vec<desktop.replica.Message> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: path.clone() })?
+    let messages = std.json.decode<Vec<desktop.replica.Message>>(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid messages response." }
+    messages.sort_by({ a, b => desktop.replica.order(a, b) })
+    messages
+}
+
+priv fn quoted_or_null(text: str) -> str { if text.len() > 0 { std.json.encode(text) } else { "null" } }
+
+priv fn Gateway.ask_inbox(g: Gateway, mut tokens: Tokens, ask: InboxAsk) -> InboxNews needs { std.sys.Process } fails { GatewayError } {
+    match ask {
+        .Change { id, action, change } => {
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/u/attention/action", body: "{\"id\":${std.json.encode(id)},\"action\":${std.json.encode(action)}${change}}" })?
+            .Took
+        }
+        .Place { id, above, below } => {
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/u/attention/reorder", body: "{\"id\":${std.json.encode(id)},\"before_id\":${quoted_or_null(above)},\"after_id\":${quoted_or_null(below)}}" })?
+            .Took
+        }
+        .Hold { space_id, key, held, .. } => {
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(space_id)}/social/attention/claim", body: "{\"dedupKey\":${std.json.encode(key)},\"claimed\":${held}}" })?
+            .Took
+        }
+        .Answer { space_id, project_id, decision_id, option_id, text, .. } => {
+            let body = if option_id.len() > 0 { "{\"optionID\":${std.json.encode(option_id)}}" } else { "{\"text\":${std.json.encode(text)}}" }
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(space_id)}/social/projects/${escaped(project_id)}/decisions/${escaped(decision_id)}/answer", body })?
+            .Took
+        }
+        .Reply { id, space_id, project_id, thread_id, text } => {
+            let project = if project_id.len() > 0 { ",\"project_id\":${std.json.encode(project_id)}" } else { "" }
+            let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(space_id)}/social/outbound", body: "{\"action_kind\":\"reply\",\"attention_id\":${std.json.encode(id)},\"thread_id\":${std.json.encode(thread_id)},\"draft_snapshot\":${std.json.encode(text)},\"payload\":{\"text\":${std.json.encode(text)}${project}}}" })?
+            let reply = parsed(answer.body) ?? .Null
+            let reply_id = text_at(reply, ["id"])
+            if reply_id.len() == 0 { fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid reply response." } }
+            // The two clocks can differ, so only how long it takes counts.
+            .Scheduled { id: id.clone(), reply_id, at: whole_at(reply, "execute_at") - whole_at(reply, "created_at") }
+        }
+        .TakeBack { id, space_id, reply_id } => {
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(space_id)}/social/outbound/${escaped(reply_id)}/cancel", body: "{}" })?
+            .TookBack { id: id.clone() }
+        }
+        .HandTo { id, space_id, who } => {
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(space_id)}/social/attention/${escaped(id)}/handoff", body: "{\"target_user_id\":${std.json.encode(who.user_id)}}" })?
+            .Handed { id: id.clone(), name: who.name.clone() }
+        }
+        .Teach { space_id, project_id, lesson, .. } => {
+            let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(space_id)}/social/projects/${escaped(project_id)}/memory/teach", body: lesson.clone() })?
+            .Taught
+        }
+        .CanLearn => {
+            // Probe `/u/preferences/view` to check whether this backend supports attention preferences and learning.
+            let _ = g.call(mut tokens, GatewayRequest { method: "GET", path: "/u/preferences/view" })?
+            .CanLearn
+        }
+        .ReadTalk { id, space_id, channel_id, message_id, at } => {
+            let path = "/t/${escaped(space_id)}/social/messages/${escaped(channel_id)}"
+            let messages = g.messages(mut tokens, "${path}?limit=${TALK_AFTER}")?
+            // It is from long ago, so what came after it is left out.
+            if !messages.any({ x => x.id == message_id }) { messages = g.messages(mut tokens, "${path}?limit=${TALK_BEFORE + 1}&before=${at + 1}")? }
+            let from = (messages.find_index({ x => x.id == message_id }) ?? 0).saturating_sub(TALK_BEFORE)
+            .Talk { id: id.clone(), messages: [messages[i].clone() for i in from..messages.len()] }
+        }
+        .ListPeople { space_id } => {
+            let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(space_id)}/members" })?
+            let people: Vec<Teammate> = []
+            for x in list_at(parsed(answer.body) ?? .Null, []) { people.push(Teammate { user_id: text_at(x, ["userID"]), name: text_at(x, ["name"]) }) }
+            .People { space_id: space_id.clone(), people }
+        }
+    }
+}

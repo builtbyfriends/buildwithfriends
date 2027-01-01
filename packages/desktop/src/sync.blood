@@ -1,0 +1,387 @@
+/// One writer commits contiguous socket deliveries and repairs gaps with an authorized read.
+namespace desktop
+
+pub bundle SyncHost = { std.sys.Fs, Secrets, WinVault, MacStreams, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+
+/// How many thoughts of bots in voice rooms the app keeps.
+priv const MOST_THOUGHTS: u64 = 24
+/// How often what Ket runs is read while someone looks at it, in milliseconds, and while nothing runs.
+priv const RUNS_SOON: u64 = 2_000
+priv const RUNS_QUIET: u64 = 3_000
+/// It doesn't change any more.
+priv const NEVER: u64 = 1 << 62
+
+@derive(Eq)
+pub struct Roster {
+    channel: str
+    people: Vec<desktop.replica.Author>
+    epoch: u64 = 0
+    floor_state: VoiceFloorState = .Idle
+    floor_holder_user_id: str = ""
+    ai_raised_hand: bool = false
+    meta: Vec<VoiceParticipantMeta> = []
+}
+struct Listener { tenant: str, lease: u64, online: bool = false, reconnect: u64 = 0 }
+struct Background { tenant: str, due: u64 = 0 }
+struct Head { tenant: str, channel: str, epoch: str, head: u64 }
+struct Typer { channel: str, user_id: str, name: str, expires: u64 }
+struct UnreadEntry { tenant: str, channel: str, count: u64 = 0, mention: bool = false }
+struct Flight { id: str, place: str, text: str, expires: u64 }
+struct Worker {
+    owner: Owner
+    view: SharedView
+    hub: u64 = 0
+    social: u64 = 0
+    listeners: Vec<Listener> = []
+    background: Vec<Background> = []
+    background_due: u64 = 0
+    subscriptions_changed: bool = true
+    heads: Vec<Head> = []
+    started: Vec<str> = []
+    tenant: str = ""
+    resource: str = ""
+    main: Following = Following {}
+    /// The thread that is open next to the chat of its project, in `view.thread`, and when it is read again.
+    aside: Following = Following {}
+    aside_due: u64 = 0
+    role: str = ""
+    online: bool = false
+    people: Vec<desktop.replica.Author> = []
+    present: Vec<str> = []
+    voice: Vec<Roster> = []
+    voice_hands: Vec<VoiceAiHand> = []
+    voice_thoughts: Vec<VoiceAiThought> = []
+    voice_channel: str = ""
+    voice_lease: u64 = 0
+    typers: Vec<Typer> = []
+    cursors: Vec<RemoteCursor> = []
+    cursor_page: str = ""
+    unreads: Vec<UnreadEntry> = []
+    read_pending: str = ""
+    history: Vec<desktop.replica.Message> = []
+    replace_history: bool = true
+    /// Those before `history`, and how many of all of them show.
+    earlier: Vec<desktop.replica.Message> = []
+    showing: u64 = PAGE
+    oldest: str = ""
+    more: bool = true
+    pending: Vec<Flight> = []
+    /// What was read since the sign-in, for a place that opens while there is no connection.
+    pages: Vec<ReadPage> = []
+    /// Spaces whose membership and inventory were already verified in this session.
+    authorized_tenants: Vec<str> = []
+    /// Rooms in the active space queued for background SQLite sync.
+    prefetch: Vec<Destination> = []
+    /// Project child thread sessions `(project_id, session_id)` queued for background SQLite sync.
+    prefetch_threads: Vec<(str, str)> = []
+    /// Change IDs in the active space queued for background SQLite sync.
+    prefetch_changes: Vec<str> = []
+    /// Other spaces queued for background inventory/members/changes SQLite sync.
+    prefetch_spaces: Vec<str> = []
+    prefetch_due: u64 = 0
+    changes_due: u64 = 0
+    open_change: str = ""
+    open_change_due: u64 = 0
+    /// How the page looks at what Ket runs: not at all, now and then, or closely.
+    runs_watch: str = ""
+    runs_due: u64 = 0
+    /// The run whose steps can be seen, and the workflow of it whose log can be. Either can be empty.
+    run_open: str = ""
+    run_due: u64 = 0
+    log_open: str = ""
+    log_due: u64 = 0
+    /// Where the log goes on, in bytes.
+    log_next: u64 = 0
+    /// What the space's issues were read up to, or 0 before the first time.
+    issues_head: u64 = 0
+    issues_due: u64 = 0
+    /// When all of them are read again, so that the kept copy doesn't fall behind. 0 for never.
+    issues_all_due: u64 = 0
+    stats_due: u64 = 0
+    open_issue: str = ""
+    open_issue_due: u64 = 0
+    providers_due: u64 = 0
+    account_due: u64 = 0
+    inventory_due: u64 = 0
+    page_due: u64 = 0
+    retry: u64 = 0
+    backoff: u64 = 1000
+    hub_open: bool = false
+    /// Frames that wait, because the network is slow on purpose.
+    held: Vec<HeldFrame> = []
+    /// What the clock of the worker started at, in milliseconds since 1970.
+    debug_began: u64 = 0
+    debug_due: u64 = 0
+    debug_seq: u64 = 0
+    debug_reconnects: u64 = 0
+    debug_last_http_ms: u64 = 0
+    debug_errors: u64 = 0
+}
+
+/// How many places keep what was read in them.
+priv const PAGES: u64 = 20
+
+struct ReadPage {
+    place: str
+    title: str
+    session: str
+    rows: Vec<SharedRow>
+    project: Option<ProjectSnapshot>
+    history: Vec<desktop.replica.Message>
+    oldest: str
+}
+
+pub fn sync_work(origin: str, issuer: str, folder: str, requests: std.sync.Channel<SyncRequest>, results: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, social_limit: u64 = 1, ca_file: str = "") needs { SyncHost } {
+    let hub = std.sync.Channel.new<Wire>(8)
+    let stream = std.sync.Channel.new<Wire>(8)
+    let beside = std.sync.Channel.new<Wire>(8)
+    let feeds: Vec<std.sync.Channel<Wire>> = Vec.with_capacity(social_limit)
+    for _ in 0..social_limit { feeds.push_linear(std.sync.Channel.new<Wire>(16)) }
+    let frames = std.sync.Channel.new<Frame>(64)
+    scope {
+        let account = fork { listen(hub, frames, ca_file.clone()) }
+        let sessions = fork { listen(stream, frames, ca_file.clone()) }
+        let threads = fork { listen(beside, frames, ca_file.clone()) }
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(feeds.len())
+        for i in 0..feeds.len() {
+            let job = fork { listen(feeds[i], frames, ca_file.clone()) }
+            jobs.push_linear(move job)
+        }
+        sync_accounts(origin, issuer, folder, requests, results, keys, hub, feeds, stream, beside, frames)
+        account.cancel()
+        sessions.cancel()
+        threads.cancel()
+        for job in move jobs { job.cancel() }
+    }
+    (move frames).release()
+    for feed in move feeds { feed.release() }
+    (move hub).release()
+    (move stream).release()
+    (move beside).release()
+}
+
+priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.Channel<SyncRequest>, results: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, hub: std.sync.Channel<Wire>, feeds: Vec<std.sync.Channel<Wire>>, stream: std.sync.Channel<Wire>, beside: std.sync.Channel<Wire>, frames: std.sync.Channel<Frame>) needs { SyncHost } {
+    let lease = 0u64
+    while !std.tasks.scope_cancelled() {
+        let login = requests.recv() ?? return
+        let identity = account_key(origin, issuer, login.value)
+        let key = if origin == GATEWAY && issuer == BWF { identity.clone() } else { "" }
+        if login.action == "logout" {
+            if key.len() > 0 { let _ = keyring(key, "clear", "") }
+            if folder.len() > 0 { std.sys.Fs.remove("${folder}/${identity}.sqlite") ?? () }
+        }
+        if login.action != "login" || login.value.len() == 0 { continue }
+        let ticket = if login.ticket is .Some(t) { t.clone() } else {
+            let saved = if key.len() > 0 { keyring(key, "lookup", "") ?? "" } else { "" }
+            let restored = std.json.decode<Ticket>(saved) ?? {
+                let _ = results.send(SharedView { turn: login.turn, locked: true, status: "Sign in again to connect." })
+                continue
+            }
+            restored
+        }
+        let person = person_in(ticket.access) ?? continue
+        if std.text.lower(person.1) != std.text.lower(login.value) { continue }
+        let user_id = ticket.user.clone()
+        let prefix = std.sys.Random.bytes(16) ?? {
+            let _ = results.send(SharedView { turn: login.turn, status: "Cannot generate secure send IDs." })
+            continue
+        }
+        let path = "${folder}/${identity}.sqlite"
+        let worker = Worker { owner: Owner { origin: origin.clone(), issuer: issuer.clone(), key, ticket }, view: SharedView { turn: login.turn, user_id, origin: origin.clone(), db_path: path.clone(), prefix: std.text.to_hex(prefix) } }
+        worker.owner.persist = !(std.os.target() is .MacOs) && login.ticket is .Some(_)
+        if folder.len() == 0 || !private_folder(folder) {
+            log_storage("make its folder", "")
+            let _ = results.send(SharedView { turn: login.turn, status: "Cannot create the private sync folder." })
+            continue
+        }
+        let db = bsqlite.Database.open_rw(path) catch { why => {
+            log_storage("open", "${why}")
+            let _ = results.send(SharedView { turn: login.turn, status: "Cannot open local sync storage." })
+            continue
+        } }
+        let erase = false
+        defer {
+            bsqlite.Database.close(move db)
+            if erase { std.sys.Fs.remove(path) ?? () }
+        }
+        desktop.replica.setup(mut db) catch { why => {
+            log_storage("make the tables", "${why}")
+            let _ = results.send(SharedView { turn: login.turn, status: "Cannot initialize local sync storage." })
+            continue
+        } }
+        // bsqlite creates the file at the first schema commit, inside the private directory.
+        if !private_mode(path, 0o600u32) {
+            log_storage("make it private", "")
+            let _ = results.send(SharedView { turn: login.turn, status: "Cannot protect local sync storage." })
+            continue
+        }
+        let clock = std.time.Timer.start()
+        worker.debug_began = wall_ms()
+        let previous = SharedView {}
+        while !std.tasks.scope_cancelled() {
+            let now = clock.elapsed_ns() / 1_000_000
+            let request = SyncRequest { turn: login.turn, action: "" }
+            if requests.recv_timeout(40_000_000) is .Ok(r) {
+                if r.action == "logout" && r.turn > login.turn && std.text.lower(r.value) == std.text.lower(login.value) {
+                    erase = true
+                    if worker.owner.key.len() > 0 { let _ = keyring(worker.owner.key, "clear", "") }
+                    desktop.replica.forget(mut db, desktop.replica.ForgetScope { origin: origin.clone(), user: worker.owner.ticket.user.clone() }) ?? ()
+                    break
+                }
+                if r.turn != login.turn { continue }
+                if r.action != "select" && r.selection != worker.view.selection { continue }
+                request = move r
+                if request.action == "send" && request.id.len() == 0 {
+                    let id = std.sys.Random.bytes(16) ?? continue
+                    request.id = "msg_${std.text.to_hex(id)}"
+                }
+            }
+            let expired = false
+            try {
+                worker.step(mut db, request, now, mut lease, hub, feeds, frames)?
+                if now >= worker.retry {
+                    worker.backoff = 1000
+                    if worker.online { worker.view.link = .Live }
+                }
+            } catch {
+                SyncFailure { status, denied_read } => {
+                    // The read that failed is already there.
+                    if status == 502 { std.Log.warn("answer couldn’t be read") }
+                    if status == 502 && !worker.owner.notes.any({ x => x.failed }) { worker.log_sync(now, SyncLog { kind: "ERR", source: "http", detail: "An answer couldn’t be read", failed: true }) }
+                    expired = status == 401
+                    if denied_read && worker.tenant.len() > 0 {
+                        // The account hub may still be unavailable when a fresh
+                        // tenant read reports membership loss.
+                        let tenant = worker.tenant.clone()
+                        worker.removed(mut db, tenant) ?? ()
+                        worker.account_due = 0
+                    } else if status == 403 || status == 404 {
+                        desktop.replica.forget(mut db, desktop.replica.ForgetScope { origin: origin.clone(), user: worker.owner.ticket.user.clone(), tenant: worker.tenant.clone(), resource: worker.resource.clone() }) ?? ()
+                        let place = worker.view.place.clone()
+                        worker.pages.retain({ x => x.place != place })
+                        worker.clear_page()
+                        worker.view.removed = true
+                        worker.view.rooms = []
+                        worker.account_due = 0
+                        worker.inventory_due = 0
+                        worker.view.talk.title = ""
+                    }
+                    if status == 0 || status >= 500 { worker.view.link = .Lost }
+                    worker.stale(now, if status == 413 { "Too large to sync" } else { "Disconnected · retrying" })
+                }
+                bsqlite.Error.Full => {
+                    log_storage("sync", "Full")
+                    worker.log_sync(now, SyncLog { kind: "ERR", source: "database", detail: "The database is full", failed: true })
+                    worker.stale(now, "Local sync storage is full")
+                }
+                bsqlite.Error.Busy => {
+                    worker.log_sync(now, SyncLog { kind: "ERR", source: "database", detail: "The database is busy", failed: true })
+                    worker.stale(now, "Local sync storage is busy · retrying")
+                }
+                error => {
+                    log_storage("sync", "${error}")
+                    worker.log_sync(now, SyncLog { kind: "ERR", source: "database", detail: "${error}", failed: true })
+                    worker.stale(now, "Local sync storage unavailable: ${error}")
+                }
+            }
+            if expired {
+                erase = true
+                if worker.owner.key.len() > 0 { let _ = keyring(worker.owner.key, "clear", "") }
+                if std.os.target() is .MacOs && worker.owner.key.len() > 0 { let _ = keys.send(Credential { turn: login.turn, key: worker.owner.key.clone(), value: "" }) }
+                let _ = results.send(SharedView { turn: login.turn, expired: true, status: "Sign in again to connect." })
+                break
+            }
+            if request.action == "send" {
+                if !worker.pending.any({ x => x.id == request.id }) && !has(worker.view.delivered, request.id) {
+                    worker.view.rejected.push(request.id.clone())
+                }
+            } else { worker.view.handled = request.id.clone() }
+            worker.main.follow(mut worker.view.talk, worker.owner, worker.tenant, worker.online, now, mut lease, stream)
+            worker.aside.follow(mut worker.view.thread, worker.owner, worker.tenant, worker.online, now, mut lease, beside)
+            if worker.owner.persist && worker.owner.key.len() > 0 {
+                let value = std.json.encode(worker.owner.ticket)
+                if std.os.target() is .MacOs {
+                    let _ = keys.send(Credential { turn: login.turn, key: worker.owner.key.clone(), value })
+                } else if keyring(worker.owner.key, "store", value) is .None {
+                    worker.view.notice = "Sign-in is available for this window only."
+                }
+                worker.owner.persist = false
+            }
+            if worker.view.tokens.access_token != worker.owner.ticket.access {
+                worker.view.tokens = Tokens { access_token: worker.owner.ticket.access.clone() }
+            }
+            if worker.view.rooms.len() == 0 {
+                worker.view.projects = []
+                worker.view.channels = []
+            }
+            if worker.view.present != worker.present { worker.view.present = worker.present.clone() }
+            if worker.view.people != worker.people { worker.view.people = worker.people.clone() }
+            if worker.view.voice != worker.voice { worker.view.voice = worker.voice.clone() }
+            worker.typers.retain({ t => t.expires > now })
+            let typing_names: Vec<str> = []
+            for t in worker.typers {
+                if t.channel == worker.resource && !has(typing_names, t.name) { typing_names.push(t.name.clone()) }
+            }
+            if worker.view.typing != typing_names { worker.view.typing = move typing_names }
+            worker.cursors.retain({ c => now < c.updated_at + 6000 })
+            if worker.view.cursors != worker.cursors { worker.view.cursors = worker.cursors.clone() }
+            let unread_views: Vec<ChannelUnread> = []
+            for u in worker.unreads {
+                if u.tenant == worker.tenant && u.count > 0 {
+                    unread_views.push(ChannelUnread { channel: u.channel.clone(), count: u.count, mention: u.mention })
+                }
+            }
+            if worker.view.unreads != unread_views { worker.view.unreads = move unread_views }
+            // Only a bot that is in the room wants to speak. While the connection is away nobody knows who is there, so its hand
+            // waits for the room's next roster.
+            let hands = [h.clone() for h in worker.voice_hands if worker.voice.any({ r => r.channel == h.channel_id && r.ai_raised_hand && r.meta.any({ m => m.user_id == h.ai_id }) })]
+            if worker.view.voice_hands != hands { worker.view.voice_hands = move hands }
+            if worker.view.voice_thoughts != worker.voice_thoughts { worker.view.voice_thoughts = worker.voice_thoughts.clone() }
+            if worker.owner.watched && now >= worker.debug_due {
+                worker.view.debug = worker.snapshot_debug(now)
+                worker.debug_due = now + DEBUG_PACE
+            }
+            if worker.view.delivered.len() > 0 {
+                for delivered_id in worker.view.delivered {
+                    desktop.replica.ack_outbox(mut db, origin, worker.owner.ticket.user, delivered_id) ?? ()
+                }
+            }
+            if worker.view != previous {
+                let _ = results.send(worker.view.clone())
+                worker.view.notice = ""
+                worker.view.mention = ""
+                worker.view.sent = ""
+                worker.view.failed = false
+                worker.view.delivered = []
+                worker.view.rejected = []
+                worker.view.rejected_change = false
+                worker.view.handled = ""
+                worker.view.wanted = ""
+                worker.view.found = []
+                worker.view.issues = .None
+                worker.view.issue_detail = .None
+                worker.view.run_log = .None
+                worker.view.roster_updates = []
+                worker.view.debug.events = []
+                previous = worker.view.clone()
+            }
+        }
+        let _ = hub.send(.Stop)
+        let _ = stream.send(.Stop)
+        let _ = beside.send(.Stop)
+        for feed in feeds { let _ = feed.send(.Stop) }
+    }
+}
+
+priv fn private_folder(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) ?? return false
+    private_mode(path, 0o700u32)
+}
+
+priv fn private_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return true }
+    let fd = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode) ?? return false
+    true
+}

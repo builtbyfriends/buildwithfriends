@@ -1,0 +1,113 @@
+/// The files of a repo, as they are at the head of trunk.
+namespace ket_hub
+
+priv const MOST_LISTED_PATHS: u64 = 20_000
+priv const MOST_FILE: u64 = 200_000
+priv const MOST_SEARCH_HITS: u64 = 100
+priv const MOST_HIT_LINE: u64 = 240
+priv const MOST_LOGGED_COMMITS: u64 = 200
+
+@derive(std.Json)
+pub struct FileEntry {
+    pub name: str
+    pub path: str
+    pub kind: str
+    pub size: u64
+}
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub path: str
+    pub line: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct CommitRow {
+    pub sha: str
+    pub author: str
+    pub committed_at: u64
+    pub title: str
+    pub body: str
+}
+
+pub fn tree_of(git: Git, repo: str, sha: str) -> ket_hub.wire.Tree needs { std.sys.Process } {
+    let paths = std.text.split(git.text(["ls-tree", "-r", "-z", "--name-only", sha.clone()]) ?? "", "\0")
+    paths.retain({ path => !path.is_empty() })
+    let more = std.u64.saturating_sub(paths.len(), MOST_LISTED_PATHS)
+    paths.truncate(MOST_LISTED_PATHS)
+    ket_hub.wire.Tree { repo: repo.clone(), sha: sha.clone(), paths, more }
+}
+
+/// Immediate children of `dir` (or the repo root when `dir` is empty) at `sha`.
+pub fn entries_of(git: Git, sha: str, dir: str) -> Vec<FileEntry> needs { std.sys.Process } {
+    let clean = dir.trim()
+    while clean.starts_with("/") { clean = clean[1..].clone() }
+    while clean.ends_with("/") { clean = clean[..clean.len() - 1].clone() }
+    let args: Vec<str> = if clean.is_empty() { ["ls-tree", "-l", sha.clone()] } else { ["ls-tree", "-l", sha.clone(), "--", "${clean}/"] }
+    let text = git.text(args) ?? ""
+    let out: Vec<FileEntry> = []
+    for line in std.text.split(text, "\n") {
+        if line.is_empty() { continue }
+        let parts = std.text.split(line, "\t")
+        if parts.len() < 2 { continue }
+        let meta = parts[0]
+        let path = parts[1].clone()
+        let fields = [w.clone() for w in std.text.split(meta, " ") if !w.is_empty()]
+        if fields.len() < 4 { continue }
+        let kind = if fields[1] == "tree" { "dir" } else if fields[1] == "commit" { "submodule" } else { "file" }
+        let size = if kind == "file" { std.text.parse_u64(fields[3]) ?? 0 } else { 0 }
+        let name = try { path[std.text.rfind(path, "/")? + 1..].clone() } catch { std.NotFound { .. } => path.clone() }
+        out.push(FileEntry { name, path, kind, size })
+    }
+    out
+}
+
+pub fn commits_of(git: Git, sha: str, limit: u64) -> Vec<CommitRow> needs { std.sys.Process } {
+    let take = std.num.min(MOST_LOGGED_COMMITS, std.num.max(1, limit))
+    let raw = git.text(["log", "-n", "$take", "--format=%H%x1f%an%x1f%at%x1f%s%x1f%b%x1e", sha.clone()]) ?? return []
+    let out: Vec<CommitRow> = []
+    for record in std.text.split(raw, "\x1e") {
+        let trimmed = std.text.trim(record)
+        if trimmed.is_empty() { continue }
+        let fields = std.text.split(trimmed, "\x1f")
+        if fields.len() < 4 { continue }
+        let commit_sha = std.text.trim(fields[0]).clone()
+        if commit_sha.is_empty() { continue }
+        let author = fields[1].clone()
+        let committed_at = (std.text.parse_u64(std.text.trim(fields[2])) ?? 0) * 1000
+        let title = fields[3].clone()
+        let body = if fields.len() > 4 { ket_hub.wire.clip(std.text.trim(fields[4]).clone(), 2000) } else { "" }
+        out.push(CommitRow { sha: commit_sha, author, committed_at, title, body })
+    }
+    out
+}
+
+pub fn file_of(git: Git, sha: str, path: str) -> ket_hub.wire.File needs { std.sys.Process } {
+    let missing = ket_hub.wire.File { path: path.clone(), text: "", note: "This file isn't in the latest version, or it is too large to show." }
+    if path.is_empty() || !(git.word(["cat-file", "-t", "$sha:$path"]) == "blob") { return missing }
+    let bytes = git.bytes(["cat-file", "blob", "$sha:$path"]) ?? return missing
+    for i in 0..std.num.min(bytes.len(), 8000) { if bytes[i] == 0 { return ket_hub.wire.File { path: path.clone(), text: "", note: "This file isn't text." } } }
+    let note = if bytes.len() > MOST_FILE { "Only the first 200 KB are here." } else { "" }
+    ket_hub.wire.File { path: path.clone(), text: ket_hub.wire.clip(std.text.from_utf8_lossy(bytes), MOST_FILE), note }
+}
+
+/// Fixed-string search across tracked text files at `sha` via `git grep`.
+pub fn search_of(git: Git, sha: str, query: str, limit: u64) -> Vec<SearchHit> needs { std.sys.Process } {
+    let q = query.trim()
+    if q.is_empty() { return [] }
+    let cap = std.num.min(MOST_SEARCH_HITS, std.num.max(1, limit))
+    let text = git.text(["grep", "-n", "-I", "-F", "--max-count", "5", "-e", q, sha.clone()]) ?? ""
+    let prefix = "${sha}:"
+    let out: Vec<SearchHit> = []
+    for raw in std.text.split(text, "\n") {
+        if out.len() >= cap { break }
+        if !raw.starts_with(prefix) { continue }
+        let rest = raw[prefix.len()..].clone()
+        let first = try { std.text.split_once(rest, ":")? } catch { std.NotFound { .. } => continue }
+        let second = try { std.text.split_once(first.after, ":")? } catch { std.NotFound { .. } => continue }
+        let line = std.text.parse_u64(second.before) ?? 0
+        out.push(SearchHit { path: first.before.clone(), line, text: ket_hub.wire.clip(second.after, MOST_HIT_LINE) })
+    }
+    out
+}

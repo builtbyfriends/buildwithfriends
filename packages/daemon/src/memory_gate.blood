@@ -1,0 +1,506 @@
+/// Fail-open local daemon memory-pressure gate.
+///
+/// Reads real OS memory pressure on Linux (`/proc/meminfo` + `/proc/pressure/memory` PSI, with
+/// configurable `BWF_MEMINFO_PATH` / `BWF_PSI_PATH` overrides) and macOS (`vm_stat` /
+/// `memory_pressure`), tracks rolling per-command peak RSS, queues newly requested heavy CLI
+/// commands in `(urgency DESC, arrival_seq ASC)` order under memory pressure without ever pausing
+/// running jobs (`paused_count == 0`), fails open on unreadable telemetry / unreachable socket /
+/// timeout, and serves HTTP/1.1 over a Unix-domain socket (`$BWF_MEMORY_GATE_SOCK`).
+namespace daemon
+
+pub struct MemoryGateConfig {
+    meminfo_path: str = "/proc/meminfo"
+    meminfo_explicit: bool = false
+    psi_path: str = "/proc/pressure/memory"
+    psi_explicit: bool = false
+    sock_path: str = "/tmp/bwf-memory-gate.sock"
+    min_available_mb: i64 = 1536
+    psi_threshold: f64 = 20.0
+    wait_timeout_ms: i64 = 1200
+    lease_ttl_ms: i64 = 5000
+}
+
+pub struct MemoryTelemetry {
+    readable: bool = true
+    mem_available_mb: i64 = 0
+    mem_total_mb: i64 = 0
+    psi_some_avg10: f64 = 0.0
+    pressure: str = "normal"
+}
+
+pub struct CommandRssHistory {
+    key: str
+    samples_mb: Vec<i64> = []
+    peak_mb: i64 = 256
+}
+
+pub struct GateWaiter {
+    id: u64
+    seq: u64
+    profile: str
+    command: str
+    urgency: i64
+    enqueued_at_ms: i64
+}
+
+pub struct ActiveJobLease {
+    id: u64
+    profile: str
+    command: str
+    urgency: i64
+    started_at_ms: i64
+    expires_at_ms: i64
+    explicit_release: bool = false
+}
+
+pub struct MemoryGateDecision {
+    admit: bool = true
+    queued_ms: i64 = 0
+    pressure: str = "normal"
+    fail_open: bool = false
+    lease_id: u64 = 0
+}
+
+pub struct MemoryGateState {
+    config: MemoryGateConfig
+    last_telemetry: MemoryTelemetry = MemoryTelemetry {}
+    waiters: Vec<GateWaiter> = []
+    active: Vec<ActiveJobLease> = []
+    rss_history: Vec<CommandRssHistory> = []
+    next_id: u64 = 1
+    next_seq: u64 = 1
+    admitted_count: u64 = 0
+    fail_open_count: u64 = 0
+    next_admit_at_ms: i64 = 0
+    synthetic_pressure: str = ""
+    synthetic_max_concurrent: i64 = 0
+    simulate_unreadable_meminfo: bool = false
+    reset_epoch: u64 = 0
+}
+
+pub struct MemoryGate {
+    inner: std.sync.Shared<std.sync.Mutex<MemoryGateState>>
+    config: MemoryGateConfig
+}
+
+pub struct SyntheticPressurePatch {
+    pressure: Option<str> = .None
+    max_concurrent: Option<i64> = .None
+    simulate_unreadable_meminfo: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct SyntheticPressureResponse {
+    ok: bool = true
+    pressure: str = "normal"
+    max_concurrent: i64 = 0
+    simulate_unreadable_meminfo: bool = false
+}
+
+@derive(std.Json, Copy)
+pub struct GateResetResponse {
+    ok: bool = true
+}
+
+@derive(std.Json)
+priv struct GateValidationError {
+    error: str = "invalid_gate_request"
+    message: str
+}
+
+pub fn MemoryGate.new(config: MemoryGateConfig) -> MemoryGate {
+    let state = MemoryGateState { config: config.clone() }
+    MemoryGate {
+        inner: std.sync.Shared.new_mutex(move state)
+        config: config.clone()
+    }
+}
+
+pub fn MemoryGate.share(gate: MemoryGate) -> MemoryGate {
+    MemoryGate {
+        inner: gate.inner.share()
+        config: gate.config.clone()
+    }
+}
+
+pub fn MemoryGate.release(move gate: MemoryGate) {
+    std.sync.Shared.release_mutex(move gate.inner)
+}
+
+priv fn prune_expired_leases(mut state: MemoryGateState, now: i64) {
+    state.active.retain({ lease => lease.explicit_release || lease.expires_at_ms > now })
+}
+
+priv fn effective_pressure(state: MemoryGateState, telemetry: MemoryTelemetry) -> str {
+    if state.simulate_unreadable_meminfo || !telemetry.readable {
+        return "unknown"
+    }
+    if state.synthetic_pressure.len() > 0 {
+        return state.synthetic_pressure.clone()
+    }
+    telemetry.pressure.clone()
+}
+
+priv fn is_under_pressure(pressure: str) -> bool {
+    pressure == "high" || pressure == "critical"
+}
+
+priv fn insert_waiter_sorted(mut waiters: Vec<GateWaiter>, waiter: GateWaiter) {
+    let out: Vec<GateWaiter> = []
+    let inserted = false
+    for existing in waiters {
+        if !inserted && (waiter.urgency > existing.urgency || (waiter.urgency == existing.urgency && waiter.seq < existing.seq)) {
+            out.push(waiter.clone())
+            inserted = true
+        }
+        out.push(existing.clone())
+    }
+    if !inserted {
+        out.push(waiter.clone())
+    }
+    waiters = out
+}
+
+priv fn waiter_index(waiters: Vec<GateWaiter>, id: u64) -> Option<u64> {
+    let idx: u64 = 0
+    for w in waiters {
+        if w.id == id {
+            return .Some(idx)
+        }
+        idx += 1
+    }
+    .None
+}
+
+priv fn record_rss_sample(mut state: MemoryGateState, profile: str, command: str, peak_rss_mb: i64) {
+    if peak_rss_mb <= 0 { return }
+    let key = "${profile}:${command}"
+    let found = for entry in mut state.rss_history {
+        if entry.key == key {
+            entry.samples_mb.push(peak_rss_mb)
+            if entry.samples_mb.len() > 8 {
+                let trimmed: Vec<i64> = []
+                let start = entry.samples_mb.len() - 8
+                for i in start..entry.samples_mb.len() {
+                    trimmed.push(entry.samples_mb[i])
+                }
+                entry.samples_mb = trimmed
+            }
+            let max_mb: i64 = 0
+            for s in entry.samples_mb {
+                if s > max_mb { max_mb = s }
+            }
+            entry.peak_mb = max_mb
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        state.rss_history.push(CommandRssHistory {
+            key
+            samples_mb: [peak_rss_mb]
+            peak_mb: peak_rss_mb
+        })
+    }
+}
+
+pub fn MemoryGate.set_synthetic_pressure(
+    gate: MemoryGate,
+    patch: SyntheticPressurePatch,
+) -> SyntheticPressureResponse {
+    gate.inner.with_mutex(|mut state| {
+        if patch.pressure is .Some(pressure) {
+            if pressure == "normal" || pressure.len() == 0 {
+                state.synthetic_pressure = ""
+                state.synthetic_max_concurrent = 0
+            } else {
+                state.synthetic_pressure = pressure.clone()
+            }
+        }
+        if patch.max_concurrent is .Some(max_concurrent) {
+            state.synthetic_max_concurrent = max_concurrent
+        }
+        if patch.simulate_unreadable_meminfo is .Some(sim_unreadable) {
+            state.simulate_unreadable_meminfo = sim_unreadable
+        }
+        SyntheticPressureResponse {
+            ok: true
+            pressure: if state.synthetic_pressure.len() > 0 { state.synthetic_pressure.clone() } else { "normal" }
+            max_concurrent: state.synthetic_max_concurrent
+            simulate_unreadable_meminfo: state.simulate_unreadable_meminfo
+        }
+    })
+}
+
+pub fn MemoryGate.reset(gate: MemoryGate) -> GateResetResponse {
+    gate.inner.with_mutex(|mut state| {
+        state.synthetic_pressure = ""
+        state.synthetic_max_concurrent = 0
+        state.simulate_unreadable_meminfo = false
+        state.next_admit_at_ms = 0
+        state.active.retain({ lease => lease.explicit_release })
+        state.reset_epoch += 1
+        GateResetResponse { ok: true }
+    })
+}
+
+pub fn MemoryGate.record_fail_open(gate: MemoryGate, pressure: str) -> MemoryGateDecision {
+    gate.inner.with_mutex(|mut state| {
+        state.fail_open_count += 1
+        state.admitted_count += 1
+        MemoryGateDecision {
+            admit: true
+            queued_ms: 0
+            pressure: if pressure.len() > 0 { pressure.clone() } else { "unknown" }
+            fail_open: true
+            lease_id: 0
+        }
+    })
+}
+
+pub fn MemoryGate.request_admission(
+    gate: MemoryGate,
+    profile: str,
+    command: str,
+    urgency: i64,
+    explicit_release: bool,
+) -> MemoryGateDecision needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start_ms = now_ms()
+    let initial_telemetry = read_os_telemetry(gate.config)
+
+    // Fast path or enqueue under mutex.
+    let (immediate, waiter_id, start_reset_epoch) = gate.inner.with_mutex(|mut state| {
+        prune_expired_leases(mut state, start_ms)
+        state.last_telemetry = initial_telemetry.clone()
+        let lease_id = state.next_id
+        state.next_id += 1
+
+        if state.simulate_unreadable_meminfo || !initial_telemetry.readable {
+            state.fail_open_count += 1
+            state.admitted_count += 1
+            state.active.push(ActiveJobLease {
+                id: lease_id
+                profile: profile.clone()
+                command: command.clone()
+                urgency
+                started_at_ms: start_ms
+                expires_at_ms: start_ms + state.config.lease_ttl_ms
+                explicit_release
+            })
+            return (
+                Option<MemoryGateDecision>.Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: 0
+                    pressure: "unknown"
+                    fail_open: true
+                    lease_id
+                }),
+                0u64,
+                state.reset_epoch,
+            )
+        }
+
+        let eff = effective_pressure(state, initial_telemetry)
+        if !is_under_pressure(eff) && state.waiters.len() == 0 {
+            state.admitted_count += 1
+            state.active.push(ActiveJobLease {
+                id: lease_id
+                profile: profile.clone()
+                command: command.clone()
+                urgency
+                started_at_ms: start_ms
+                expires_at_ms: start_ms + state.config.lease_ttl_ms
+                explicit_release
+            })
+            return (
+                Option<MemoryGateDecision>.Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: 0
+                    pressure: eff
+                    fail_open: false
+                    lease_id
+                }),
+                0u64,
+                state.reset_epoch,
+            )
+        }
+
+        let seq = state.next_seq
+        state.next_seq += 1
+        insert_waiter_sorted(
+            mut state.waiters,
+            GateWaiter {
+                id: lease_id
+                seq
+                profile: profile.clone()
+                command: command.clone()
+                urgency
+                enqueued_at_ms: start_ms
+            },
+        )
+        (Option<MemoryGateDecision>.None, lease_id, state.reset_epoch)
+    })
+
+    if immediate is .Some(decision) {
+        return decision
+    }
+
+    // Under pressure: wait in priority queue `(urgency DESC, arrival_seq ASC)` with a brief 30ms
+    // burst-coalescing window and 25ms pacing so simultaneous bursts deterministically admit
+    // highest urgency first and equal urgency FIFO, while never deadlocking.
+    loop {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let now = now_ms()
+        let elapsed = if now > start_ms { now - start_ms } else { 0 }
+        let telemetry = read_os_telemetry(gate.config)
+
+        let outcome: Option<MemoryGateDecision> = gate.inner.with_mutex(|mut state| {
+            prune_expired_leases(mut state, now)
+            state.last_telemetry = telemetry.clone()
+
+            if state.reset_epoch != start_reset_epoch {
+                state.waiters.retain({ w => w.id != waiter_id })
+                state.admitted_count += 1
+                return .Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: elapsed
+                    pressure: "normal"
+                    fail_open: false
+                    lease_id: waiter_id
+                })
+            }
+
+            if state.simulate_unreadable_meminfo || !telemetry.readable {
+                state.waiters.retain({ w => w.id != waiter_id })
+                state.fail_open_count += 1
+                state.admitted_count += 1
+                state.active.push(ActiveJobLease {
+                    id: waiter_id
+                    profile: profile.clone()
+                    command: command.clone()
+                    urgency
+                    started_at_ms: now
+                    expires_at_ms: now + state.config.lease_ttl_ms
+                    explicit_release
+                })
+                return .Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: elapsed
+                    pressure: "unknown"
+                    fail_open: true
+                    lease_id: waiter_id
+                })
+            }
+
+            let eff = effective_pressure(state, telemetry)
+            let idx = waiter_index(state.waiters, waiter_id) ?? 0
+
+            if idx == 0 && !is_under_pressure(eff) {
+                state.waiters.retain({ w => w.id != waiter_id })
+                state.admitted_count += 1
+                state.active.push(ActiveJobLease {
+                    id: waiter_id
+                    profile: profile.clone()
+                    command: command.clone()
+                    urgency
+                    started_at_ms: now
+                    expires_at_ms: now + state.config.lease_ttl_ms
+                    explicit_release
+                })
+                return .Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: elapsed
+                    pressure: eff
+                    fail_open: false
+                    lease_id: waiter_id
+                })
+            }
+
+            if idx == 0 && elapsed >= 30 && now >= state.next_admit_at_ms {
+                state.waiters.retain({ w => w.id != waiter_id })
+                state.admitted_count += 1
+                state.next_admit_at_ms = now + 25
+                state.active.push(ActiveJobLease {
+                    id: waiter_id
+                    profile: profile.clone()
+                    command: command.clone()
+                    urgency
+                    started_at_ms: now
+                    expires_at_ms: now + state.config.lease_ttl_ms
+                    explicit_release
+                })
+                return .Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: elapsed
+                    pressure: eff
+                    fail_open: false
+                    lease_id: waiter_id
+                })
+            }
+
+            if elapsed >= state.config.wait_timeout_ms {
+                state.waiters.retain({ w => w.id != waiter_id })
+                state.fail_open_count += 1
+                state.admitted_count += 1
+                state.active.push(ActiveJobLease {
+                    id: waiter_id
+                    profile: profile.clone()
+                    command: command.clone()
+                    urgency
+                    started_at_ms: now
+                    expires_at_ms: now + state.config.lease_ttl_ms
+                    explicit_release
+                })
+                return .Some(MemoryGateDecision {
+                    admit: true
+                    queued_ms: elapsed
+                    pressure: eff
+                    fail_open: true
+                    lease_id: waiter_id
+                })
+            }
+
+            .None
+        })
+
+        if outcome is .Some(decision) {
+            return decision
+        }
+    }
+}
+
+pub fn MemoryGate.release_slot(
+    gate: MemoryGate,
+    lease_id: u64,
+    profile: str,
+    command: str,
+    peak_rss_mb: i64,
+) {
+    if lease_id == 0 { return }
+    gate.inner.with_mutex(|mut state| {
+        state.active.retain({ lease => lease.id != lease_id })
+        record_rss_sample(mut state, profile, command, peak_rss_mb)
+    })
+}
+
+pub fn MemoryGate.snapshot(gate: MemoryGate) -> MemoryGateMetrics needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let telemetry = read_os_telemetry(gate.config)
+    gate.inner.with_mutex(|mut state| {
+        prune_expired_leases(mut state, now)
+        state.last_telemetry = telemetry.clone()
+        let eff = effective_pressure(state, telemetry)
+        MemoryGateMetrics {
+            mem_available_mb: if state.simulate_unreadable_meminfo || !telemetry.readable { 0 } else { telemetry.mem_available_mb }
+            psi_some_avg10: telemetry.psi_some_avg10
+            pressure: eff
+            queued_count: state.waiters.len()
+            admitted_count: state.admitted_count
+            fail_open_count: state.fail_open_count
+            paused_count: 0
+            running_count: state.active.len()
+            sock_path: state.config.sock_path.clone()
+        }
+    })
+}

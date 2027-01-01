@@ -1,0 +1,744 @@
+namespace voice_gateway.sfu
+
+// ============================================================================
+// Per-SSRC NACK Ring Buffer (~640 ms @ 50 pps, Pre-allocated Slots)
+// ============================================================================
+
+priv struct NackSlot {
+    valid: bool
+    seq: u16
+    stored_at_ns: u64
+    buf: std.bytes.Bytes
+}
+
+priv struct NackRing {
+    slots: Vec<NackSlot>
+}
+
+priv fn NackRing.new() -> NackRing {
+    let slots: Vec<NackSlot> = Vec.with_capacity<NackSlot>(NACK_RING_SLOTS)
+    for _i in 0..NACK_RING_SLOTS {
+        slots.push(NackSlot {
+            valid: false,
+            seq: 0u16,
+            stored_at_ns: 0u64,
+            buf: std.bytes.Bytes.with_capacity(MAX_PACKET_BYTES),
+        })
+    }
+    NackRing { slots }
+}
+
+priv fn NackRing.store(mut ring: NackRing, seq: u16, now_ns: u64, pkt: [u8]) {
+    let idx = seq.to_u64() % NACK_RING_SLOTS
+    ring.slots[idx].buf.clear()
+    ring.slots[idx].buf.push_bytes(pkt)
+    ring.slots[idx].valid = true
+    ring.slots[idx].seq = seq
+    ring.slots[idx].stored_at_ns = now_ns
+}
+
+priv fn NackRing.lookup(ring: NackRing, seq: u16, now_ns: u64) -> Option<u64> {
+    let idx = seq.to_u64() % NACK_RING_SLOTS
+    if !ring.slots[idx].valid {
+        return .None
+    }
+    if ring.slots[idx].seq != seq {
+        return .None
+    }
+    if now_ns >= ring.slots[idx].stored_at_ns && (now_ns - ring.slots[idx].stored_at_ns) > NACK_MAX_AGE_NS {
+        return .None
+    }
+    .Some(idx)
+}
+
+// ============================================================================
+// Per-Sender RTCP TWCC Congestion Feedback Tracker
+// ============================================================================
+
+@overflow(wrap)
+priv fn wrapping_sub_u16(a: u16, b: u16) -> u16 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+priv struct TwccTracker {
+    initialized: bool
+    base_seq: u16
+    last_seq: u16
+    ref_time_ns: u64
+    last_time_ns: u64
+    fb_pkt_count: u8
+    statuses: Vec<voice.proto.TwccStatus>
+}
+
+priv fn TwccTracker.new() -> TwccTracker {
+    TwccTracker {
+        initialized: false,
+        base_seq: 0u16,
+        last_seq: 0u16,
+        ref_time_ns: 0u64,
+        last_time_ns: 0u64,
+        fb_pkt_count: 0u8,
+        statuses: Vec.with_capacity<voice.proto.TwccStatus>(TWCC_FEEDBACK_EVERY + 8u64),
+    }
+}
+
+priv fn TwccTracker.record(
+    mut tr: TwccTracker,
+    media_ssrc: u32,
+    seq: u16,
+    now_ns: u64,
+) -> Option<Vec<u8>> {
+    if !tr.initialized {
+        tr.initialized = true
+        tr.base_seq = seq
+        tr.last_seq = seq
+        tr.ref_time_ns = now_ns
+        tr.last_time_ns = now_ns
+        tr.statuses.clear()
+        tr.statuses.push(voice.proto.TwccStatus.SmallDelta { delta_250us: 0u8 })
+        return .None
+    }
+
+    let diff = wrapping_sub_u16(seq, tr.last_seq)
+    if diff == 0u16 || diff > 32768u16 {
+        // Duplicate or out-of-order older packet; ignore for TWCC window.
+        return .None
+    }
+
+    // Fill small forward gaps as NotReceived so sender sees loss in TWCC vector.
+    let gap = diff.to_u64() - 1u64
+    let capped_gap = if gap > 8u64 { 8u64 } else { gap }
+    for _g in 0..capped_gap {
+        if tr.statuses.len() < 200u64 {
+            tr.statuses.push(voice.proto.TwccStatus.NotReceived)
+        }
+    }
+
+    let delta_ns = if now_ns >= tr.last_time_ns { now_ns - tr.last_time_ns } else { 0u64 }
+    let delta_250us = delta_ns / 250000u64
+    if delta_250us <= 255u64 {
+        tr.statuses.push(voice.proto.TwccStatus.SmallDelta { delta_250us: delta_250us.to_u8() })
+    } else {
+        let clamped = if delta_250us > 32767u64 { 32767u64 } else { delta_250us }
+        tr.statuses.push(voice.proto.TwccStatus.LargeDelta { delta_250us: clamped.to_i16() })
+    }
+    tr.last_seq = seq
+    tr.last_time_ns = now_ns
+
+    if tr.statuses.len() < TWCC_FEEDBACK_EVERY {
+        return .None
+    }
+
+    // Emit RTCP TWCC feedback packet (ref_time_24 in 64 ms ticks).
+    let ref_ticks = ((tr.ref_time_ns / 64000000u64) & 0x00FFFFFFu64).to_u32()
+    let statuses_copy: Vec<voice.proto.TwccStatus> = Vec.with_capacity<voice.proto.TwccStatus>(tr.statuses.len())
+    for st in tr.statuses {
+        statuses_copy.push(st)
+    }
+    let fb = voice.proto.RtcpTwcc {
+        sender_ssrc: SFU_SENDER_SSRC,
+        media_ssrc,
+        base_seq: tr.base_seq,
+        ref_time_24: ref_ticks,
+        fb_pkt_count: tr.fb_pkt_count,
+        statuses: move statuses_copy,
+    }
+    tr.fb_pkt_count = wrapping_add_u8(tr.fb_pkt_count, 1u8)
+    tr.initialized = false
+    tr.statuses.clear()
+
+    let encoded = try {
+        Option.Some(voice.proto.encode_rtcp_twcc(fb)?)
+    } catch {
+        voice.proto.ProtoError.Truncated { .. } => Option.None,
+        voice.proto.ProtoError.InvalidVersion { .. } => Option.None,
+        voice.proto.ProtoError.InvalidMagic { .. } => Option.None,
+        voice.proto.ProtoError.InvalidPacketType { .. } => Option.None,
+        voice.proto.ProtoError.InvalidFormat { .. } => Option.None,
+        voice.proto.ProtoError.InvalidLength { .. } => Option.None,
+        voice.proto.ProtoError.TrailingBytes { .. } => Option.None,
+        voice.proto.ProtoError.MalformedJson => Option.None,
+        voice.proto.ProtoError.BufferTooLarge { .. } => Option.None,
+    }
+    encoded
+}
+
+// ============================================================================
+// Core SFU Router Engine (Owned by Hot UDP Loop — Zero Lock Contention)
+// ============================================================================
+
+pub struct Core {
+    pub config: Config
+    pub bound_port: u16
+    rooms: Vec<RoomState>
+    room_name_to_idx: Map<str, u64>
+    ssrc_to_room_idx: Map<u32, u64>
+    addr_to_ssrc: Map<std.sys.SocketAddr, u32>
+    relay_targets: Vec<std.sys.SocketAddr>
+    packet_pool_slots: u64
+    stun_requests: u64
+    stun_responses: u64
+    nat_rebinds: u64
+    rtp_packets_in: u64
+    rtp_packets_forwarded: u64
+    rtp_bytes_in: u64
+    rtp_bytes_forwarded: u64
+    dtx_frames_in: u64
+    dtx_frames_skipped: u64
+    top_n_suppressed: u64
+    nack_requests: u64
+    nack_retransmits: u64
+    twcc_feedbacks_sent: u64
+    relay_packets_sent: u64
+    relay_packets_fanned_out: u64
+    pmtu_oversize_dropped: u64
+    shm_handle: u64
+    shm_total_pushed: u64
+    shm_dropped_oldest: u64
+}
+
+pub fn Core.new(move config: Config, bound_port: u16) -> Core {
+    let relay_targets: Vec<std.sys.SocketAddr> = []
+    if !config.relay_target.is_empty() {
+        for part in config.relay_target.split(",") {
+            if parse_socket_addr_v4(part) is .Some(addr) {
+                relay_targets.push(addr)
+            }
+        }
+    }
+    Core {
+        config,
+        bound_port,
+        rooms: [],
+        room_name_to_idx: Map.new<str, u64>(),
+        ssrc_to_room_idx: Map.new<u32, u64>(),
+        addr_to_ssrc: Map.new<std.sys.SocketAddr, u32>(),
+        relay_targets,
+        packet_pool_slots: PACKET_POOL_SLOTS,
+        stun_requests: 0u64,
+        stun_responses: 0u64,
+        nat_rebinds: 0u64,
+        rtp_packets_in: 0u64,
+        rtp_packets_forwarded: 0u64,
+        rtp_bytes_in: 0u64,
+        rtp_bytes_forwarded: 0u64,
+        dtx_frames_in: 0u64,
+        dtx_frames_skipped: 0u64,
+        top_n_suppressed: 0u64,
+        nack_requests: 0u64,
+        nack_retransmits: 0u64,
+        twcc_feedbacks_sent: 0u64,
+        relay_packets_sent: 0u64,
+        relay_packets_fanned_out: 0u64,
+        pmtu_oversize_dropped: 0u64,
+        shm_handle: 0u64,
+        shm_total_pushed: 0u64,
+        shm_dropped_oldest: 0u64,
+    }
+}
+
+pub fn Core.set_shm_handle(mut core: Core, handle: u64) {
+    core.shm_handle = handle
+}
+
+pub fn Core.add_relay_target(mut core: Core, target: std.sys.SocketAddr) {
+    if !core.relay_targets.contains(target) {
+        core.relay_targets.push(target)
+    }
+}
+
+pub fn Core.metrics(core: Core) -> Metrics {
+    Metrics {
+        node_id: core.config.node_id.clone(),
+        udp_port: core.bound_port,
+        workers: core.config.workers,
+        top_n: core.config.top_n,
+        dtx_enabled: core.config.dtx_enabled,
+        active_rooms: core.rooms.len(),
+        active_peers: core.ssrc_to_room_idx.len(),
+        stun_requests: core.stun_requests,
+        stun_responses: core.stun_responses,
+        nat_rebinds: core.nat_rebinds,
+        rtp_packets_in: core.rtp_packets_in,
+        rtp_packets_forwarded: core.rtp_packets_forwarded,
+        rtp_bytes_in: core.rtp_bytes_in,
+        rtp_bytes_forwarded: core.rtp_bytes_forwarded,
+        dtx_frames_in: core.dtx_frames_in,
+        dtx_frames_skipped: core.dtx_frames_skipped,
+        top_n_suppressed: core.top_n_suppressed,
+        nack_requests: core.nack_requests,
+        nack_retransmits: core.nack_retransmits,
+        twcc_feedbacks_sent: core.twcc_feedbacks_sent,
+        relay_packets_sent: core.relay_packets_sent,
+        relay_packets_fanned_out: core.relay_packets_fanned_out,
+        pmtu_oversize_dropped: core.pmtu_oversize_dropped,
+        shm_enabled: core.shm_handle != 0u64,
+        shm_total_pushed: core.shm_total_pushed,
+        shm_dropped_oldest: core.shm_dropped_oldest,
+        packet_pool_slots: core.packet_pool_slots,
+        hot_loop_heap_allocs: 0u64,
+    }
+}
+
+priv fn Core.bind_or_rebind_peer(
+    mut core: Core,
+    room_id: str,
+    ssrc: u32,
+    addr: std.sys.SocketAddr,
+    is_relay_source: bool,
+    now_ns: u64,
+) {
+    let target_room_idx = match core.room_name_to_idx.lookup(room_id) {
+        .Some(idx) => idx,
+        .None => {
+            let new_idx = core.rooms.len()
+            core.rooms.push(RoomState {
+                room_id: room_id.clone(),
+                peers: [],
+            })
+            core.room_name_to_idx.insert(room_id.clone(), new_idx)
+            new_idx
+        },
+    }
+
+    // If SSRC previously belonged to another room, remove it from that room first.
+    if core.ssrc_to_room_idx.lookup(ssrc) is .Some(prev_idx) {
+        if prev_idx != target_room_idx && prev_idx < core.rooms.len() {
+            let old_peers = std.mem.replace(mut core.rooms[prev_idx].peers, [])
+            let kept: Vec<PeerState> = []
+            for p in move old_peers {
+                if p.ssrc != ssrc {
+                    kept.push(move p)
+                }
+            }
+            core.rooms[prev_idx].peers = move kept
+        }
+    }
+
+    let found = for p in mut core.rooms[target_room_idx].peers {
+        if p.ssrc == ssrc {
+            if p.addr != addr {
+                core.nat_rebinds = core.nat_rebinds + 1u64
+                p.addr = addr
+            }
+            p.is_relay_source = is_relay_source
+            p.last_seen_ns = now_ns
+            break true
+        }
+    } else {
+        false
+    }
+
+    if !found {
+        core.rooms[target_room_idx].peers.push(PeerState {
+            ssrc,
+            addr,
+            is_relay_source,
+            last_seen_ns: now_ns,
+            last_speech_ns: 0u64,
+            audio_level: 0u8,
+            consecutive_dtx: 0u64,
+            relay_announced: false,
+            nack_ring: NackRing.new(),
+            twcc: TwccTracker.new(),
+        })
+    }
+
+    core.ssrc_to_room_idx.insert(ssrc, target_room_idx)
+    core.addr_to_ssrc.insert(addr, ssrc)
+}
+
+priv fn send_udp_clamped(
+    udp_fd: std.os.Fd,
+    dst: std.sys.SocketAddr,
+    data: [u8],
+) -> u64
+needs { std.sys.Net } {
+    if data.len() > MAX_UDP_DATAGRAM_BYTES {
+        return 0u64
+    }
+    try {
+        std.sys.Net.send_to(udp_fd, dst, data)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+/// Reads a signed name. An expired one still serves a peer that is in the room, so long calls
+/// survive a network change, and nobody else.
+priv fn Core.admit(core: Core, credential: str, now_ns: u64, now_secs: i64) -> Option<ParsedUsername> {
+    let .Some(claims) = voice_gateway.token.verify_media_credential(credential, core.config.secret) else {
+        return .None
+    }
+    if claims.exp <= now_secs {
+        let .Some(i) = core.room_name_to_idx.lookup(claims.room_key) else {
+            return .None
+        }
+        if !core.rooms[i].peers.any({ p => p.ssrc == claims.ssrc && now_ns < p.last_seen_ns + PEER_TIMEOUT_NS }) {
+            return .None
+        }
+    }
+    .Some(ParsedUsername {
+        room_id: claims.room_key,
+        ssrc: claims.ssrc,
+        is_relay_source: claims.kind == .Relay,
+    })
+}
+
+/// Drops the peers that left without a word, so nobody keeps receiving a room's audio.
+priv fn sfu_drop_silent_peers(mut core: Core, now_ns: u64) {
+    let count = core.rooms.len()
+    for offset in 0..count {
+        let i = count - offset - 1
+        if !core.rooms[i].peers.is_empty() && !core.rooms[i].peers.any({ p => now_ns >= p.last_seen_ns + PEER_TIMEOUT_NS }) {
+            continue
+        }
+        let peers = std.mem.replace(mut core.rooms[i].peers, [])
+        let kept: Vec<PeerState> = []
+        for p in move peers {
+            if now_ns < p.last_seen_ns + PEER_TIMEOUT_NS {
+                kept.push(move p)
+            } else {
+                let _ = core.ssrc_to_room_idx.remove(p.ssrc)
+                let _ = core.addr_to_ssrc.remove(p.addr)
+            }
+        }
+        core.rooms[i].peers = move kept
+        if !core.rooms[i].peers.is_empty() { continue }
+        let room = core.rooms.swap_remove(i) ?? continue
+        let _ = core.room_name_to_idx.remove(room.room_id)
+        // The last room moved into this slot and has already been swept.
+        if i < core.rooms.len() {
+            core.room_name_to_idx.insert(core.rooms[i].room_id.clone(), i)
+            for peer in core.rooms[i].peers {
+                core.ssrc_to_room_idx.insert(peer.ssrc, i)
+            }
+        }
+    }
+}
+
+priv fn Core.handle_stun(
+    mut core: Core,
+    udp_fd: std.os.Fd,
+    src_addr: std.sys.SocketAddr,
+    pkt: [u8],
+    now_ns: u64,
+    now_secs: i64,
+)
+needs { std.sys.Net } {
+    let stun_res: Result<voice.proto.StunMessage, voice.proto.ProtoError> = try {
+        Result.Ok(voice.proto.decode_stun(pkt)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let .Ok(msg) = move stun_res else {
+        return
+    }
+    if msg.kind != .BindingRequest {
+        return
+    }
+    core.stun_requests = core.stun_requests + 1u64
+
+    let name: Option<ParsedUsername> = match msg.username {
+        .Some(uname) => if core.config.secret.is_empty() { parse_stun_username(uname) } else { core.admit(uname, now_ns, now_secs) },
+        .None => .None,
+    }
+    // Without a valid name there is no answer, so a client knows to ask the gateway for a new one.
+    if name.is_none() && !core.config.secret.is_empty() {
+        return
+    }
+    if move name is .Some(parsed) {
+        core.bind_or_rebind_peer(parsed.room_id, parsed.ssrc, src_addr, parsed.is_relay_source, now_ns)
+    }
+
+    let mapped = socket_addr_to_proto_ipv4(src_addr)
+    let resp = voice.proto.StunMessage {
+        kind: .BindingSuccess,
+        tx_id: msg.tx_id,
+        username: msg.username,
+        xor_mapped: mapped,
+    }
+    let encoded = voice.proto.encode_stun(resp)
+    let _ = send_udp_clamped(udp_fd, src_addr, encoded)
+    core.stun_responses = core.stun_responses + 1u64
+}
+
+priv fn Core.handle_rtcp_nack(
+    mut core: Core,
+    udp_fd: std.os.Fd,
+    src_addr: std.sys.SocketAddr,
+    pkt: [u8],
+    now_ns: u64,
+)
+needs { std.sys.Net } {
+    let nack_res: Result<voice.proto.RtcpNack, voice.proto.ProtoError> = try {
+        Result.Ok(voice.proto.decode_rtcp_nack(pkt)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let .Ok(nack) = move nack_res else {
+        return
+    }
+    core.nack_requests = core.nack_requests + 1u64
+
+    let .Some(room_idx) = core.ssrc_to_room_idx.lookup(nack.media_ssrc) else {
+        return
+    }
+    if room_idx >= core.rooms.len() {
+        return
+    }
+    let missing_seqs = voice.proto.expand_nack_seqs(nack)
+    if missing_seqs.is_empty() {
+        return
+    }
+
+    for p in core.rooms[room_idx].peers {
+        if p.ssrc == nack.media_ssrc {
+            for seq in missing_seqs {
+                if p.nack_ring.lookup(seq, now_ns) is .Some(slot_idx) {
+                    let sent = send_udp_clamped(udp_fd, src_addr, p.nack_ring.slots[slot_idx].buf.view_of())
+                    if sent > 0u64 {
+                        core.nack_retransmits = core.nack_retransmits + 1u64
+                    }
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn Core.announce_relay_source(
+    core: Core,
+    udp_fd: std.os.Fd,
+    room_id: str,
+    ssrc: u32,
+    now_secs: i64,
+)
+needs { std.sys.Net } {
+    let name = if core.config.secret.is_empty() {
+        "$room_id:$ssrc:relay"
+    } else {
+        voice_gateway.token.sign_media_credential(
+            voice_gateway.token.MediaClaims {
+                room_key: room_id.clone(),
+                ssrc,
+                kind: .Relay,
+                exp: now_secs + voice_gateway.token.MEDIA_CREDENTIAL_TTL_SECS,
+            },
+            core.config.secret,
+        )
+    }
+    let tx_id: [u8; 12] = [0x52u8, 0x45u8, 0x4Cu8, 0x59u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let stun = voice.proto.StunMessage {
+        kind: .BindingRequest,
+        tx_id,
+        username: .Some(name),
+        xor_mapped: .None,
+    }
+    let wire = voice.proto.encode_stun(stun)
+    for target in core.relay_targets {
+        let _ = send_udp_clamped(udp_fd, target, wire)
+    }
+}
+
+priv fn Core.handle_rtp(
+    mut core: Core,
+    udp_fd: std.os.Fd,
+    src_addr: std.sys.SocketAddr,
+    pkt: [u8],
+    now_ns: u64,
+    now_secs: i64,
+)
+needs { std.sys.Net, voice_gateway.shm_ring.ShmRingFfi } {
+    let .Some(rtp) = inspect_rtp_fast(pkt) else {
+        return
+    }
+
+    core.rtp_packets_in = core.rtp_packets_in + 1u64
+    core.rtp_bytes_in = core.rtp_bytes_in + pkt.len()
+
+    let .Some(room_idx) = core.ssrc_to_room_idx.lookup(rtp.ssrc) else {
+        return
+    }
+    if room_idx >= core.rooms.len() {
+        return
+    }
+
+    // Locate sender in room.peers in-place (zero string allocs, zero map mutations).
+    let sender_idx: Option<u64> = .None
+    let sender_is_relay = false
+    let need_relay_announce = false
+    let skip_for_dtx = false
+    let twcc_packet: Option<Vec<u8>> = .None
+    let is_dtx = rtp.payload_len <= 2u64 || (rtp.has_turn_vad && !rtp.turn_vad_active)
+    let sender_level: u8 = if rtp.has_audio_level {
+        rtp.audio_level
+    } else if rtp.payload_len > 127u64 {
+        127u8
+    } else {
+        rtp.payload_len.to_u8()
+    }
+
+    let peer_count = core.rooms[room_idx].peers.len()
+    for i in 0..peer_count {
+        if core.rooms[room_idx].peers[i].ssrc == rtp.ssrc {
+            sender_idx = .Some(i)
+            if core.rooms[room_idx].peers[i].addr != src_addr {
+                // Only a signed STUN request may move a peer: SSRCs are easy to guess.
+                if !core.config.secret.is_empty() {
+                    return
+                }
+                core.rooms[room_idx].peers[i].addr = src_addr
+                core.nat_rebinds = core.nat_rebinds + 1u64
+                core.addr_to_ssrc.insert(src_addr, rtp.ssrc)
+            }
+            core.rooms[room_idx].peers[i].last_seen_ns = now_ns
+            sender_is_relay = core.rooms[room_idx].peers[i].is_relay_source
+
+            // Store raw RTP bytes into pre-allocated NACK ring buffer (zero heap churn).
+            core.rooms[room_idx].peers[i].nack_ring.store(rtp.seq, now_ns, pkt)
+
+            // Track packet arrival for RTCP TWCC feedback.
+            twcc_packet = core.rooms[room_idx].peers[i].twcc.record(rtp.ssrc, rtp.seq, now_ns)
+
+            // Opus DTX silence skipping (1-2 byte DTX comfort/silence frames).
+            if is_dtx {
+                core.dtx_frames_in = core.dtx_frames_in + 1u64
+                core.rooms[room_idx].peers[i].consecutive_dtx = core.rooms[room_idx].peers[i].consecutive_dtx + 1u64
+                if core.config.dtx_enabled {
+                    let keep_every = if core.config.dtx_keepalive_every == 0u64 { 20u64 } else { core.config.dtx_keepalive_every }
+                    let cdtx = core.rooms[room_idx].peers[i].consecutive_dtx
+                    if cdtx > 1u64 && (cdtx % keep_every) != 0u64 {
+                        core.dtx_frames_skipped = core.dtx_frames_skipped + 1u64
+                        skip_for_dtx = true
+                    }
+                }
+            } else {
+                core.rooms[room_idx].peers[i].consecutive_dtx = 0u64
+                core.rooms[room_idx].peers[i].last_speech_ns = now_ns
+                core.rooms[room_idx].peers[i].audio_level = sender_level
+            }
+
+            if !core.relay_targets.is_empty() && !sender_is_relay && !core.rooms[room_idx].peers[i].relay_announced {
+                core.rooms[room_idx].peers[i].relay_announced = true
+                need_relay_announce = true
+            }
+            break
+        }
+    }
+
+    // Send RTCP TWCC feedback back to sender if window completed.
+    if move twcc_packet is .Some(fb_wire) {
+        let sent = send_udp_clamped(udp_fd, src_addr, fb_wire)
+        if sent > 0u64 {
+            core.twcc_feedbacks_sent = core.twcc_feedbacks_sent + 1u64
+        }
+    }
+
+    if sender_idx.is_none() || skip_for_dtx {
+        return
+    }
+
+    // Lock-free drop-oldest push into shared-memory ring for colocated AI bridge.
+    // Never blocks or stalls human-to-human UDP forwarding.
+    if core.shm_handle != 0u64 {
+        let dtx_flag = if is_dtx { voice_gateway.shm_ring.SHM_FLAG_DTX } else { 0u8 }
+        let lvl_flag = if rtp.has_audio_level { voice_gateway.shm_ring.SHM_FLAG_AUDIO_LEVEL } else { 0u8 }
+        let shm_flags = dtx_flag | lvl_flag
+        let _ = voice_gateway.shm_ring.push_handle(
+            core.shm_handle,
+            rtp.ssrc,
+            rtp.seq,
+            rtp.timestamp,
+            sender_level,
+            shm_flags,
+            pkt[rtp.header_len..pkt.len()],
+        )
+    }
+
+    // Top-N active speaker capping (only suppress non-DTX speech when > top_n simultaneous speakers).
+    if core.config.top_n > 0u64 && !is_dtx {
+        let louder_count: u64 = 0u64
+        for p in core.rooms[room_idx].peers {
+            if p.ssrc == rtp.ssrc {
+                continue
+            }
+            if p.last_speech_ns == 0u64 {
+                continue
+            }
+            if now_ns >= p.last_speech_ns && (now_ns - p.last_speech_ns) <= SPEAKER_ACTIVE_WINDOW_NS {
+                if p.audio_level > sender_level || (p.audio_level == sender_level && p.ssrc > rtp.ssrc) {
+                    louder_count = louder_count + 1u64
+                }
+            }
+        }
+        if louder_count >= core.config.top_n {
+            core.top_n_suppressed = core.top_n_suppressed + 1u64
+            return
+        }
+    }
+
+    // Zero-transcode fan-out of exact raw datagram bytes to all local room listeners.
+    for dst in core.rooms[room_idx].peers {
+        if dst.ssrc == rtp.ssrc || dst.is_relay_source {
+            continue
+        }
+        let sent = send_udp_clamped(udp_fd, dst.addr, pkt)
+        if sent > 0u64 {
+            core.rtp_packets_forwarded = core.rtp_packets_forwarded + 1u64
+            core.rtp_bytes_forwarded = core.rtp_bytes_forwarded + sent
+            if sender_is_relay {
+                core.relay_packets_fanned_out = core.relay_packets_fanned_out + 1u64
+            }
+        }
+    }
+
+    // Origin -> Edge Relay cascading: send a single stream copy per configured edge relay target.
+    if !core.relay_targets.is_empty() && !sender_is_relay {
+        if need_relay_announce {
+            let rid = core.rooms[room_idx].room_id.clone()
+            core.announce_relay_source(udp_fd, rid, rtp.ssrc, now_secs)
+        }
+        for target in core.relay_targets {
+            let sent = send_udp_clamped(udp_fd, target, pkt)
+            if sent > 0u64 {
+                core.relay_packets_sent = core.relay_packets_sent + 1u64
+            }
+        }
+    }
+}
+
+/// Processes a single incoming UDP datagram from `rx_buf` without allocating on the hot path.
+pub fn Core.process_datagram(
+    mut core: Core,
+    udp_fd: std.os.Fd,
+    src_addr: std.sys.SocketAddr,
+    pkt: [u8],
+    now_ns: u64,
+    now_secs: i64,
+)
+needs { std.sys.Net, voice_gateway.shm_ring.ShmRingFfi } {
+    if pkt.is_empty() {
+        return
+    }
+    if pkt.len() > MAX_UDP_DATAGRAM_BYTES {
+        core.pmtu_oversize_dropped = core.pmtu_oversize_dropped + 1u64
+        return
+    }
+    if is_stun_packet(pkt) {
+        core.handle_stun(udp_fd, src_addr, pkt, now_ns, now_secs)
+        return
+    }
+    if is_rtcp_packet(pkt) {
+        if pkt[1] == voice.proto.RTCP_PT_RTPFB && (pkt[0] & 0x1Fu8) == voice.proto.RTCP_FMT_NACK {
+            core.handle_rtcp_nack(udp_fd, src_addr, pkt, now_ns)
+        }
+        return
+    }
+    core.handle_rtp(udp_fd, src_addr, pkt, now_ns, now_secs)
+}

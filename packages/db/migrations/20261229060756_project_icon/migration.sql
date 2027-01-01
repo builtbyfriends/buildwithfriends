@@ -1,0 +1,1 @@
+ALTER TABLE "bwf_tenant"."project" ADD COLUMN "icon" text;

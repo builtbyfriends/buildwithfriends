@@ -1,0 +1,183 @@
+/// A bot's answer in the chat: what it did, what it says, and what it needs from the person.
+namespace desktop
+
+pub const TRYING_AGAIN: str = "The model doesn’t answer yet. Trying again"
+
+/// How long something took, or takes until now.
+pub fn duration(seconds: u64, loc: i18n.Locale = .En) -> str {
+    if seconds < 60 { i18n.fmt(loc, .AnswersDurationSeconds, [("seconds", std.text.show(seconds))]) } else if seconds < 3600 { i18n.fmt(loc, .AnswersDurationMinutes, [("minutes", std.text.show(seconds / 60)), ("seconds", std.text.show(seconds % 60))]) } else { i18n.fmt(loc, .AnswersDurationHours, [("hours", std.text.show(seconds / 3600)), ("minutes", std.text.show(seconds / 60 % 60))]) }
+}
+
+/// `newest` says that nothing follows it in the chat.
+pub fn bot_answer(mut v: ui.View<Msg>, s: App, reply: Reply, newest: bool, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let key = reply_key(reply.turn)
+    let author = s.reply_author(reply, if newest { .Page } else { .Portrait })
+    if reply.stage is .Waiting {
+        seven.message(mut v, look, on, key, author, "") { v => waiting(mut v, s, width) }
+        return
+    }
+    if reply.stage is .Failed && reply.used.len() == 0 && reply.text().len() == 0 {
+        // It never began, so there is no time to show.
+        seven.message(mut v, look, on, key, author, "") { v => trouble(mut v, s, reply, width) }
+        return
+    }
+    // Its helpers can go on after it has written something.
+    let going = reply.goes()
+    let seconds = if going { std.num.max(0, (s.now - reply.began) / 1000).to_u64() } else { reply.took }
+    // The steps are open while it works, and then they fold. A press turns that around.
+    let open = going == s.is_open(steps_of(reply.turn))
+    let work = seven.Work { time: duration(seconds, loc), going, open, bare: reply.steps().len() == 0, waits: reply.stage is .Needs }
+    let copy_text = reply.text()
+    let tools: Vec<seven.Tool> = if copy_text.len() > 0 { [seven.Tool { icon: .Copy, label: i18n.t(loc, .CommonCopy) }] } else { [] }
+    seven.with_toolbar(mut v, look, key, tools, { _ => .Copy(copy_text.clone()) }) { v =>
+        seven.answer(mut v, look, on, "a", author, work, .Fold(steps_of(reply.turn))) { v =>
+            if open || (going && reply.steps().len() == 0) { steps(mut v, s, reply) }
+            if reply.subagents.len() > 0 {
+                let name = helpers_of(reply.turn)
+                let all = [seven.Helper { text: if x.title.len() > 0 { x.title.clone() } else { i18n.t(loc, .AnswersHelperDefault) }, status: match x.status { "needs" => .Needs, "done" => .Done, "failed" => .Failed, _ => .Working } } for x in reply.subagents]
+                // Closed at first, so `folded` holds the open ones.
+                seven.helpers(mut v, look, on, "helpers", all, !s.is_open(name), .Fold(name))
+            }
+            if s.shown.find_index({ x => x.turn == reply.turn }) is .Some(at) && s.shown[at].blocks.len() > 0 {
+                answer_blocks(mut v, look, "text", s.shown[at].blocks, std.f32.min(width, COLUMN))
+            }
+            match reply.stage {
+                // Nobody would hear the answer while opencode is away.
+                .Needs => if s.online {
+                    if reply.wishes.len() > 0 {
+                        wish(mut v, s, reply, reply.wishes[0], width)
+                    } else if reply.questions.len() > 0 {
+                        question(mut v, s, reply.questions[0], s.main.question_draft, width) { move act => .Question(reply.turn, move act) }
+                    }
+                }
+                .Stopped => paragraph_of(mut v, look, "stopped", i18n.t(loc, .AnswersStopped), width)
+                .Failed => trouble(mut v, s, reply, width)
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Why a message didn't go out yet.
+priv fn waiting(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    if s.online { return paragraph_of(mut v, look, "text", i18n.t(loc, .AnswersWaitingQueued), width) }
+    if s.engine is .Failed { .. } | .Disconnected {
+        seven.prose(mut v, look, look.page, "trouble", [seven.plain(engine_words(s.engine))], .Message, look.page.ink, width)
+        seven.actions(mut v) { v => seven.button(mut v, look, look.page, "again", i18n.t(loc, .AnswersActionReconnect), seven.Button { kind: .Solid, size: .Large }, .Some(.Reconnect)) }
+    } else { seven.steps(mut v, look, look.page, [], engine_words(s.engine)) }
+}
+
+priv fn paragraph_of(mut v: ui.View<Msg>, look: seven.Look, key: str, text: str, width: f32) {
+    seven.prose(mut v, look, look.page, key, [seven.plain(text.clone())], .Message, look.page.second, width)
+}
+
+priv fn steps(mut v: ui.View<Msg>, s: App, reply: Reply) {
+    let loc = s.locale
+    let done: Vec<str> = []
+    let now = ""
+    for used in reply.steps() { if used.over { done.push(step_words(used, loc)) } else { now = step_words(used, loc) } }
+    if reply.is_open() {
+        if !s.online && !(reply.stage is .Sending) { now = i18n.t(loc, .AnswersStepsConnecting) } else if reply.stage is .Needs { now = "" } else if reply.subagents.any({ x => x.status == "running" }) && now.len() == 0 { now = "" } else if now.len() == 0 && !is_writing(reply) { now = if reply.again { i18n.t(loc, .AnswersTryingAgain) } else { i18n.t(loc, .AnswersThinking) } }
+    }
+    if done.len() > 0 || now.len() > 0 { seven.steps(mut v, s.look.own, s.look.own.page, done, now) }
+}
+
+/// The text itself shows that the bot goes on.
+priv fn is_writing(reply: Reply) -> bool { reply.used.len() == 0 && reply.text().len() > 0 }
+
+pub fn helpers_of(turn: u64) -> str { "work/helpers/${turn}" }
+
+/// What the bot, or one of its helpers, wants to know. It asks one thing at a time.
+pub fn question(mut v: ui.View<Msg>, s: App, q: PromptQuestion, words: ui.TextField, width: f32, act: |move seven.QuickAct| -> Msg) {
+    if q.step >= q.fields.len() { return }
+    let loc = s.locale
+    let field = q.fields[q.step]
+    let shape = seven.QuickAsk {
+        prompt: field.prompt.clone()
+        note: if q.fields.len() > 1 { i18n.fmt(loc, .AnswersQuestionProgress, [("step", std.text.show(q.step + 1)), ("total", std.text.show(q.fields.len()))]) } else { "" }
+        answers: [seven.Answer { title: x.label.clone(), text: x.description.clone() } for x in field.options]
+        many: field.kind == "multiselect"
+        picked: q.picked.clone()
+        hint: if !field.own { "" } else if field.options.len() > 0 { i18n.t(loc, .AnswersQuestionOtherHint) } else { i18n.t(loc, .AnswersQuestionAnswerHint) }
+        back: q.step > 0
+    }
+    choices(mut v, "asks", width) { v => seven.quick_ask(mut v, s.look.own, "question", shape, words, act) }
+}
+
+/// What the bot wants to do, all of it, and the two answers.
+priv fn wish(mut v: ui.View<Msg>, s: App, reply: Reply, wish: Wish, width: f32) {
+    let look = s.look.own
+    let on = look.tray
+    let loc = s.locale
+    let actor = if wish.from_subagent.len() > 0 { i18n.t(loc, .AnswersWishHelper) } else { s.reply_author(reply).name }
+    let wide = std.f32.min(width, COLUMN)
+    choices(mut v, "wish", width) { v =>
+        seven.tray(mut v, look, "tray") { v =>
+            v.row("head", bar(32.0, 8.0, sides(8.0, 8.0))) { v =>
+                seven.status_icon(mut v, look, on, "sign", .Needs)
+                seven.cut_words(mut v, "text", "${actor} ${wish_words(wish, loc)}", .BodyStrong, on.ink)
+            }
+            seven.code_block(mut v, look, "what", seven.Code.new("", wish_details(reply, wish)), wide - 2.0 * seven.GAP, .Raised) { move act => .Code(move act) }
+            v.row("decision", ui.Box { gap: seven.GAP }) { v =>
+                seven.button(mut v, look, on, "allow", i18n.t(loc, .AnswersWishAllowOnce), seven.Button { kind: .Solid, wide: true, on_tray: true }, .Some(.Decide(reply.turn, .Once)))
+                seven.button(mut v, look, on, "always", i18n.t(loc, .AnswersWishAllowAlways), seven.Button { wide: true, on_tray: true }, .Some(.Decide(reply.turn, .Always)))
+                seven.button(mut v, look, on, "refuse", i18n.t(loc, .AnswersWishReject), seven.Button { wide: true, on_tray: true }, .Some(.Decide(reply.turn, .Reject)))
+            }
+        }
+    }
+}
+
+priv fn trouble(mut v: ui.View<Msg>, s: App, reply: Reply, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let replacement: Option<ModelItem> = if is_gone(reply.why) {
+        let named = named_instead(reply.why)
+        if named.len() > 0 && s.models.find_index({ x => x.id == named }) is .Some(i) { .Some(s.models[i].clone()) } else { .None }
+    } else { .None }
+    let no = s.no_answer(reply.trouble, reply.why, reply.model, reply.provider)
+    seven.prose(mut v, look, on, "trouble", [seven.plain(if no is .Some(no) { no.words(s) } else { trouble_words(reply, loc) })], .Message, on.ink, width)
+    seven.actions(mut v) { v =>
+        if replacement is .Some(next) {
+            seven.button(mut v, look, on, "use", i18n.fmt(loc, .ChangesGuideUse, [("model", next.name.clone())]), seven.Button { kind: .Solid, size: .Large }, .Some(.Model(.Pick(next.clone()))))
+        } else if no is .Some(no) { no.help(mut v, s) }
+        seven.button(mut v, look, on, "again", i18n.t(loc, .ChatActionTryAgain), seven.Button { kind: if no is .Some(_) || replacement is .Some(_) { .Raised } else { .Solid }, size: .Large }, .Some(.Retry(reply.turn)))
+    }
+}
+
+/// How the bots of the space are connected.
+pub fn bot_connections(mut v: ui.View<Msg>, s: App) {
+    seven.settings_list(mut v, s.look.own, "bots", "") { v =>
+        engine_setting(mut v, s)
+        daemon_setting(mut v, s)
+    }
+}
+
+priv fn daemon_setting(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let on = look.card
+    let loc = s.locale
+    let detail = match s.daemon.link {
+        .Connected => i18n.fmt(loc, .AnswersDaemonConnectedAt, [("url", s.daemon.url.clone())])
+        .Checking => i18n.fmt(loc, .AnswersDaemonConnectingTo, [("url", s.daemon.url.clone())])
+        .Offline => i18n.fmt(loc, .AnswersDaemonNotRunningAt, [("url", s.daemon.url.clone())])
+    }
+    seven.setting(mut v, look, "daemon", seven.Setting { title: i18n.t(loc, .AnswersDaemonTitle), text: detail }) { v =>
+        match s.daemon.link {
+            .Connected => seven.pill(mut v, look, "status", i18n.t(loc, .AnswersTunnelStatusConnected), .Some(.Green))
+            .Checking => seven.spinner(mut v, look, "checking", on.second)
+            .Offline => seven.pill(mut v, look, "status", i18n.t(loc, .AnswersTunnelStatusOffline), .Some(.Red))
+        }
+        seven.button(mut v, look, on, "retry", i18n.t(loc, .CommonRefresh), seven.Button { size: .Small }, .Some(.RefreshDaemon))
+    }
+    if s.multiplayer.tokens.access_token.len() > 0 {
+        seven.setting(mut v, look, "replica", seven.Setting { title: i18n.t(loc, .AnswersDaemonSharedSpaces), text: if s.multiplayer.view.status.len() > 0 { s.multiplayer.view.status.clone() } else { i18n.t(loc, .AnswersDaemonUpToDate) } }) { v =>
+            seven.button(mut v, look, on, "sync", i18n.t(loc, .AnswersDaemonSyncNow), seven.Button { size: .Small }, .Some(.SyncDaemon))
+        }
+    }
+}

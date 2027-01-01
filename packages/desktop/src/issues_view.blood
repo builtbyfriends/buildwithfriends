@@ -1,0 +1,241 @@
+/// How the person looks at issues: one state for the list and the board, and what of the issues it shows in which group.
+namespace desktop
+
+@derive(std.Json, Copy, Eq)
+pub enum IssueProp { Status, Priority, Assignee, Labels, Project, Nothing }
+
+@derive(std.Json, Copy, Eq)
+pub enum IssueOrder { Manual, Priority, Updated, Created, Title }
+
+@derive(std.Json, Copy, Eq)
+pub enum FilterOp { Is, IsNot, Any, All }
+
+/// `values` are ids, `none`, or for labels also `g:` with the id of a group.
+@derive(std.Json, Eq)
+pub struct IssueFilter { prop: IssueProp, op: FilterOp, values: Vec<str> }
+
+/// What a row and a card show.
+@derive(std.Json, Copy, Eq)
+pub struct IssueShows {
+    key: bool = true
+    status: bool = true
+    priority: bool = true
+    assignee: bool = true
+    labels: bool = true
+    project: bool = true
+    subs: bool = true
+    links: bool = true
+    date: bool = true
+}
+
+/// The switches of the display options.
+@derive(Copy, Eq)
+pub enum IssueSwitch { Empty, Canceled, Key, Status, Priority, Assignee, Labels, Project, Subs, Links, Date }
+
+@derive(std.Json, Eq)
+pub struct IssuesViewState {
+    /// The project that it belongs to, or nothing for all issues.
+    scope: str = ""
+    board: bool = false
+    group: IssueProp = .Status
+    order: IssueOrder = .Manual
+    /// Groups without an issue show too.
+    empty: bool = true
+    canceled: bool = false
+    filters: Vec<IssueFilter> = []
+    folded: Vec<str> = []
+    /// Columns that the board shows only by name.
+    hidden: Vec<str> = []
+    shows: IssueShows = IssueShows {}
+    /// What is picked, and the issue that the keyboard is on with its group.
+    picked: Vec<str> = []
+    here: str = ""
+    lane: str = ""
+    /// Where a range of picked issues starts.
+    anchor: str = ""
+}
+
+/// The issues of a group. `rows` are places in `IssuesStore.all`.
+pub struct IssueLane { key: str, rows: Vec<u64>, hidden: bool = false, folded: bool = false }
+
+pub const NO_ONE: str = "none"
+
+priv const LIST_ORDER: [str; 6] = ["needs_you", "working", "blocked", "queued", "done", "canceled"]
+priv const BOARD_ORDER: [str; 6] = ["queued", "working", "needs_you", "blocked", "done", "canceled"]
+/// The levels as the server counts them, the most urgent first.
+pub const LEVELS: [str; 5] = ["1", "2", "3", "4", "0"]
+
+pub fn IssueProp.key(prop: IssueProp) -> str { match prop { .Status => "status", .Priority => "priority", .Assignee => "assignee", .Labels => "labels", .Project => "project", .Nothing => "none" } }
+
+pub fn IssueProp.name(prop: IssueProp, loc: i18n.Locale = .En) -> str {
+    match prop {
+        .Status => i18n.t(loc, .IssuesPropStatus)
+        .Priority => i18n.t(loc, .IssuesPropPriority)
+        .Assignee => i18n.t(loc, .IssuesPropAssignee)
+        .Labels => i18n.t(loc, .IssuesPropLabels)
+        .Project => i18n.t(loc, .IssuesPropProject)
+        .Nothing => i18n.t(loc, .IssuesPropNone)
+    }
+}
+
+pub fn IssueProp.keys(prop: IssueProp) -> str { match prop { .Status => "S", .Priority => "P", .Assignee => "A", .Labels => "L", .Project => "⇧P", .Nothing => "" } }
+
+pub fn IssueOrder.name(order: IssueOrder, loc: i18n.Locale = .En) -> str {
+    match order {
+        .Manual => i18n.t(loc, .IssuesOrderManual)
+        .Priority => i18n.t(loc, .IssuesOrderPriority)
+        .Updated => i18n.t(loc, .IssuesOrderUpdated)
+        .Created => i18n.t(loc, .IssuesOrderCreated)
+        .Title => i18n.t(loc, .IssuesOrderTitle)
+    }
+}
+
+pub fn FilterOp.name(op: FilterOp, loc: i18n.Locale = .En) -> str {
+    match op {
+        .Is => i18n.t(loc, .IssuesOpIs)
+        .IsNot => i18n.t(loc, .IssuesOpIsNot)
+        .Any => i18n.t(loc, .IssuesOpAny)
+        .All => i18n.t(loc, .IssuesOpAll)
+    }
+}
+
+/// The values that an issue has for a property.
+pub fn Issue.values(issue: Issue, prop: IssueProp) -> Vec<str> {
+    match prop {
+        .Status => [issue.status.wire()]
+        .Priority => ["${issue.priority}"]
+        .Assignee => [if issue.assignee_id.len() > 0 { issue.assignee_id.clone() } else { NO_ONE.clone() }]
+        .Project => [if issue.project_id.len() > 0 { issue.project_id.clone() } else { NO_ONE.clone() }]
+        .Labels => if issue.label_ids.len() > 0 { issue.label_ids.clone() } else { [NO_ONE.clone()] }
+        .Nothing => [""]
+    }
+}
+
+/// One of these is the value. A group of labels stands for each of its labels.
+priv fn IssuesStore.has_value(store: IssuesStore, own: Vec<str>, value: str) -> bool { if value.starts_with("g:") { own.any({ x => store.label(x) is .Some(label) && label.group_id == value[2..] }) } else { has(own, value) } }
+
+priv fn IssuesStore.fits(store: IssuesStore, issue: Issue, filter: IssueFilter) -> bool {
+    if filter.values.len() == 0 { return true }
+    let own = issue.values(filter.prop)
+    match filter.op {
+        .All => filter.values.all({ x => store.has_value(own, x) })
+        .IsNot => !filter.values.any({ x => store.has_value(own, x) })
+        .Is | .Any => filter.values.any({ x => store.has_value(own, x) })
+    }
+}
+
+/// An issue passes the filters and the search of a view. `query` is in small letters.
+pub fn IssuesStore.shows(store: IssuesStore, issue: Issue, view: IssuesViewState, query: str) -> bool {
+    if issue.archived_at > 0 || (view.scope.len() > 0 && issue.project_id != view.scope) { return false }
+    if !view.filters.all({ x => store.fits(issue, x) }) { return false }
+    query.len() == 0 || std.text.contains(std.text.lower("${issue.key} ${issue.title}"), query)
+}
+
+/// Canceled issues show when someone asked for them, also by a filter.
+pub fn IssuesViewState.shows_canceled(view: IssuesViewState) -> bool { view.canceled || view.filters.any({ x => x.prop is .Status && !(x.op is .IsNot) && has(x.values, "canceled") }) }
+
+priv fn compare_rank(a: u64, b: u64) -> std.Ordering { (if a == 0 { 5u64 } else { a }).cmp(if b == 0 { 5u64 } else { b }) }
+
+priv fn compare_issues(a: Issue, b: Issue, order: IssueOrder) -> std.Ordering {
+    let first: std.Ordering = match order {
+        .Manual => .Equal
+        .Priority => compare_rank(a.priority, b.priority)
+        .Updated => b.updated_at.cmp(a.updated_at)
+        .Created => b.created_at.cmp(a.created_at)
+        .Title => std.text.lower(a.title).cmp(std.text.lower(b.title))
+    }
+    if first is .Equal { by_hand(a, b) } else { first }
+}
+
+/// Every group of a view in its order, with its issues. `people` and `projects` are ids in the order that they show in.
+/// Also how many canceled issues the view leaves out.
+pub fn IssuesStore.lanes(store: IssuesStore, view: IssuesViewState, query: str, people: Vec<str>, projects: Vec<str>) -> (Vec<IssueLane>, u64) {
+    let all: Vec<u64> = []
+    let left_out = 0u64
+    let canceled = view.shows_canceled()
+    for i in 0..store.all.len() {
+        let issue = store.all[i]
+        if !store.shows(issue, view, query) { continue }
+        if issue.status is .Canceled && !canceled { left_out += 1 } else { all.push(i) }
+    }
+    all.sort_by({ a, b => compare_issues(store.all[a], store.all[b], view.order) })
+    let keys: Vec<str> = match view.group {
+        .Status => [x.clone() for x in if view.board { BOARD_ORDER } else { LIST_ORDER } if canceled || x != "canceled"]
+        .Priority => [x.clone() for x in LEVELS]
+        .Assignee => people.clone()
+        .Project => projects.clone()
+        .Labels => [x.id.clone() for x in store.labels]
+        .Nothing => [""]
+    }
+    if view.group is .Assignee | .Project | .Labels { keys.push(NO_ONE.clone()) }
+    let lanes = [IssueLane { key: x.clone(), rows: [], hidden: view.board && has(view.hidden, x), folded: !view.board && has(view.folded, x) } for x in keys]
+    for i in all {
+        let any = false
+        for value in store.all[i].values(view.group) {
+            if lanes.find_index({ x => x.key == value }) is .Some(at) {
+                lanes[at].rows.push(i)
+                any = true
+            }
+        }
+        // Someone who left, or a project that this person can't see.
+        if !any && lanes.len() > 0 { lanes[lanes.len() - 1].rows.push(i) }
+    }
+    let empty = view.empty && query.len() == 0 && (view.board || view.group is .Status)
+    lanes.retain({ x => x.rows.len() > 0 || empty || x.hidden })
+    (lanes, left_out)
+}
+
+/// The filter that one more value makes, or without it when it was there.
+pub fn IssuesViewState.toggle_value(mut view: IssuesViewState, prop: IssueProp, value: str) {
+    if view.filters.find_index({ x => x.prop == prop }) is .Some(at) {
+        let values = view.filters[at].values.clone()
+        if has(values, value) { values.retain({ x => x != value }) } else { values.push(value.clone()) }
+        view.filters[at].values = values
+        if view.filters[at].values.len() == 0 { let _ = view.filters.remove(at) ?? return }
+        return
+    }
+    view.filters.push(IssueFilter { prop, op: if prop is .Labels { .Any } else { .Is }, values: [value.clone()] })
+}
+
+/// What a new issue in this group starts with, so that it shows there: the group, and every filter that names one value.
+pub fn IssuesViewState.new_issue(view: IssuesViewState, lane: str) -> Issue {
+    let issue = Issue { id: "", title: "", project_id: view.scope.clone() }
+    for filter in view.filters {
+        if filter.op is .IsNot || (filter.values.len() != 1 && !(filter.op is .All)) { continue }
+        for value in filter.values { if !value.starts_with("g:") { issue.take_value(filter.prop, value) } }
+    }
+    if lane.len() > 0 { issue.take_value(view.group, lane) }
+    if view.scope.len() > 0 { issue.project_id = view.scope.clone() }
+    issue
+}
+
+pub fn Issue.take_value(mut issue: Issue, prop: IssueProp, value: str) {
+    let id = if value == NO_ONE { "" } else { value.clone() }
+    match prop {
+        .Status => issue.status = issue_status(value) ?? issue.status
+        .Priority => issue.priority = std.text.parse_u64(value) ?? 0
+        .Assignee => issue.assignee_id = id
+        .Project => issue.project_id = id
+        .Labels => if id.len() > 0 && !has(issue.label_ids, id) { issue.label_ids.push(id) }
+        .Nothing => ()
+    }
+}
+
+pub fn IssueShows.flip(mut shows: IssueShows, which: IssueSwitch) {
+    match which {
+        .Key => shows.key = !shows.key
+        .Status => shows.status = !shows.status
+        .Priority => shows.priority = !shows.priority
+        .Assignee => shows.assignee = !shows.assignee
+        .Labels => shows.labels = !shows.labels
+        .Project => shows.project = !shows.project
+        .Subs => shows.subs = !shows.subs
+        .Links => shows.links = !shows.links
+        .Date => shows.date = !shows.date
+        .Empty | .Canceled => ()
+    }
+}
+
+pub fn IssueShows.has(shows: IssueShows, which: IssueSwitch) -> bool {
+    match which { .Key => shows.key, .Status => shows.status, .Priority => shows.priority, .Assignee => shows.assignee, .Labels => shows.labels, .Project => shows.project, .Subs => shows.subs, .Links => shows.links, .Date => shows.date, .Empty | .Canceled => false }
+}

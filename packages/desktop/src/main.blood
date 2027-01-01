@@ -1,0 +1,647 @@
+/// The window: its fonts, its pictures and its loop.
+namespace desktop
+
+pub const WIDTH: f32 = 1344.0
+pub const HEIGHT: f32 = 812.0
+priv const SERVER: u64 = 72
+priv const SERVER_COLORS: [[u32; 3]; 6] = [
+    [0xff8f6bu32, 0xffc3a0, 0xc9a7f5]
+    [0x4f8cffu32, 0x7fd6f7, 0xa5b4ff]
+    [0x2fb980u32, 0xb7e27a, 0x6fd3c7]
+    [0xf2a93bu32, 0xffe08a, 0xff9f7a]
+    [0xe0559bu32, 0xffa9c6, 0xffc79a]
+    [0x7a5cf0u32, 0xb79bff, 0x7fc4ff]
+]
+
+pub fn draw(s: App, mut v: ui.View<Msg>) { draw_with(s, mut v) { v => dev_tools(mut v, s) } }
+
+priv fn dev_tools(mut v: ui.View<Msg>, s: App) {
+    dev_docks(mut v, s)
+    dev_bar(mut v, s)
+    dev_picker_layer(mut v, s)
+    alarm_card(mut v, s)
+}
+
+/// These work on every page, also on the one with the components.
+priv fn tool_keys(mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 100u32 }, ui.Mods { cmd: true, shift: true }, .Dev(.Design(.Components)))
+    v.key(.Char { ch: 112u32 }, ui.Mods { cmd: true, shift: true }, .Dev(.Toggle(.Performance)))
+    v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, .Dev(.Pick))
+    v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true, shift: true, opt: true }, .Dev(.Toggle(.Replay)))
+    v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true, shift: true, opt: true }, .Dev(.Design(.Numbers)))
+    v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true, shift: true, opt: true }, .Dev(.Drawer))
+    v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true, opt: true }, .Capture(.Take))
+}
+
+/// `tools` draws what is for developers, so that the loop can tell how long that takes.
+priv fn draw_with(s: App, mut v: ui.View<Msg>, tools: |mut ui.View<Msg>| -> ()) {
+    let (right, bottom) = s.docked(v.vp())
+    if s.stories.open {
+        tool_keys(mut v)
+        v.stack("window", ui.Box.fill()) { v =>
+            let room = s.free(v.vp())
+            v.col("page", ui.Box { w: .Fixed(room.w), h: .Fixed(room.h) }) { v => components(mut v, s, room) }
+            tools(mut v)
+            replay_layer(mut v, s)
+            story_over(mut v, s)
+            capture_layer(mut v, s)
+        }
+        return
+    }
+    if s.gate is .Some(page) {
+        v.stack("window", ui.Box.fill()) { v => gate_page(mut v, s, page) }
+        return
+    }
+    let t = s.look
+    let area = s.page_area(v.vp())
+    let width = area.w
+    if !s.voice_ptt.is_recording() && s.deleting is .Nothing && s.diagram is .None && s.lightbox is .None && s.inviting is .Closed && s.connect is .None && s.channel_modal is .None {
+        if s.voice is .Connected { .. } {
+            v.key(.Char { ch: 97u32 }, ui.Mods { cmd: true, shift: true }, .Voice(.TogglePushToAddress))
+        }
+        tool_keys(mut v)
+        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .Search(!s.searching))
+        v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true }, .NewChat)
+        global_keys(mut v, s)
+    }
+    v.stack("window", ui.Box.fill()) { v =>
+        if !s.sidebar_hidden { seven.window_ground(mut v, t.own, "ground") }
+        v.row("root", ui.Box { h: .Fill, pad: insets(0.0, 0.0, right, bottom) }) { v =>
+            sidebar_pane(mut v, s)
+            content_pane(mut v, s, width)
+        }
+        cursors_layer(mut v, s)
+        tools(mut v)
+        spotlight_layer(mut v, s)
+        menus(mut v, s)
+        inbox_menu(mut v, s)
+        runs_menu(mut v, s)
+        issues_bulk(mut v, s)
+        issues_held(mut v, s)
+        issue_labels(mut v, s)
+        issue_new(mut v, s)
+        issues_menu(mut v, s)
+        reaction_menu(mut v, s)
+        person_menu(mut v, s)
+        let (right_of, above) = model_menu_place(mut v, s, width)
+        model_menu(mut v, s, area.x + right_of, area.y + area.h - above)
+        search(mut v, s)
+        replay_layer(mut v, s)
+        story_over(mut v, s)
+        capture_layer(mut v, s)
+        compact_dialog(mut v, s)
+        notice(mut v, s)
+        delete_question(mut v, s)
+        issues_question(mut v, s)
+        channel_modal(mut v, s)
+        photo_dialog(mut v, s)
+        invite_dialog(mut v, s)
+        connect_dialog(mut v, s)
+        if s.diagram is .Some(open) { seven.diagram_window(mut v, t.own, "diagram", open) { act => .Look(act) } }
+        log_large(mut v, s)
+        if s.lightbox is .Some(lb) { media_lightbox_overlay(mut v, s, lb, v.vp().w, v.vp().h) }
+    }
+}
+
+priv fn page(mut v: ui.View<Msg>, s: App, width: f32) {
+    if s.board.composer is .Full { return issue_new_page(mut v, s, width) }
+    if s.place.starts_with("shared/") { return shared_page(mut v, s, width) }
+    if s.in_chat() { return chat_page(mut v, s, width) }
+    if s.place == CHANGES { return changes_page(mut v, s, width) }
+    if s.place == ISSUES_PLACE { return issues_page(mut v, s, width) }
+    if is_issue_place(s.place) { return issue_page(mut v, s, width) }
+    if s.place == INBOX_PLACE { return inbox_page(mut v, s, width) }
+    if s.place != "Settings" {
+        if s.active_channel() is .Some(_) { return channel_page(mut v, s, width) }
+        if s.active_project() is .Some(_) { return project_page(mut v, s, width) }
+        return first_chat(mut v, s, width)
+    }
+    match s.setting {
+        "Profiles" => profiles_page(mut v, s, width)
+        "Account" => account_page(mut v, s, width)
+        "Notifications" => notifications_page(mut v, s, width)
+        "Voice" => voice_settings_page(mut v, s, width)
+        "Experiments" => experiments_page(mut v, s, width)
+        "Space" => space_page(mut v, s, width)
+        "Linear" => linear_page(mut v, s, width)
+        "Models" => models_page(mut v, s, width)
+        "Developer" => developer_page(mut v, s, width)
+        _ => settings_page(mut v, s, width)
+    }
+}
+
+/// The spinner's own rate. More would only draw the same picture again.
+priv const FRAME: u64 = 33_000_000
+/// How many milliseconds the loop waits for the person: while something moves, while nothing does, and while nobody can
+/// see the window. A press or a key ends each of them at once, and news doesn't.
+priv const BUSY: u64 = 16
+priv const CALM: u64 = 40
+priv const COVERED: u64 = 250
+/// How long a window that only the inspector sees keeps moving after its last request.
+priv const UNWATCHED: u64 = 5_000_000_000
+/// How long after news the loop still expects more, such as the next words of an answer.
+priv const NEWS_AGE: u64 = 500_000_000
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.any({ x => x == "--list-stories" }) {
+        let paths = std.text.join([x.path.clone() for x in stories()], "\n")
+        provide { std.sys.Host } { let _ = std.sys.Stdio.write_out("${paths}\n") ?? () }
+        return 0
+    }
+    if args.any({ x => x == "--check-storage" }) { return provide { std.sys.Host } { storage_check() } }
+    if args.find_index({ x => x == "--inspect" }) is .Some(at) && at + 2 < args.len() {
+        let params = if at + 3 < args.len() { args[at + 3].clone() } else { "{}" }
+        let answer = provide { std.sys.Host } { inspect_ask(args[at + 1], args[at + 2], params) }
+        provide { std.sys.Host } { let _ = std.sys.Stdio.write_out("${answer ?? "Nobody answers at ${args[at + 1]}"}\n") ?? () }
+        return if answer is .Some(line) && !std.text.contains(line, "\"error\":{\"code\"") { 0 } else { 1 }
+    }
+    provide { ui.WindowHost, std.sys.Host, EnvSys, MacApp, MacAlerts, MacCrash, MacStreams, WinVault, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let flags = read_flags(args)
+        let reads = args.any({ x => x == "--tree" })
+        let motion_trace = args.any({ x => x == "--motion-trace" })
+        let unseen = reads || motion_trace || args.any({ x => x == "--no-window" })
+        let window = ui.Window.open(WIDTH, HEIGHT, "buildwithfriends", .Dark, if unseen { ui.SurfaceMode.Headless { scale: if args.any({ x => x == "--one-pixel" }) { .Scale1x } else { .Retina2x } } } else { ui.SurfaceMode.Standard {} })
+        if !window.is_open() { return 2 }
+        defer window.close()
+        let _ = window.set_min_size(LEAST_WIDTH, LEAST_HEIGHT)
+        let has_fonts = seven.load_fonts(mut window, "../seven/fonts")
+        // Only `ui` on a Mac blurs. Until this is compiled, or without it, the blur is the one of `ui`.
+        if std.os.target() is .MacOs { let _ = window.reload_shaders(std.sys.Fs.read("../seven/shaders/ui.metal") ?? []) }
+        let cast = Cast.new(mut window, "../glorb/data/characters.bin")
+        let servers: Vec<ui.ImageId> = []
+        for colors in SERVER_COLORS { servers.push(window.upload_image(seven.server_pixels(colors, SERVER), SERVER, SERVER)) }
+        let scene = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+        let state = App.new(.System, Pictures { servers, bots: cast.faces(), logos: logos_in(mut window, "assets/logos"), letters: letters_in(mut window, "assets") })
+        state.flags = move flags
+        state.system_locale = detect_system_locale()
+        state.locale = state.system_locale
+        state.show_pseudo_locales = (std.sys.Env.var("BWF_PSEUDO_LOCALE") ?? "") == "1"
+        state.recolor()
+        // Text has no colors in `ui`, and only here are there no icons of the system.
+        if std.os.target() is .Linux { state.look.own.emojis = emojis_in(mut window, "../seven/emoji") }
+        if args.find_index({ x => x == "--story" }) is .Some(at) && at + 1 < args.len() {
+            if !state.stories.open_at(args[at + 1], args[at + 2..]) { return 2 }
+        }
+        let headless = args.any({ x => x == "--headless-render" })
+        if motion_trace {
+            let trace_frames = if args.find_index({ x => x == "--frames" }) is .Some(i) && i + 1 < args.len() {
+                std.text.parse_u64(args[i + 1]) ?? 60u64
+            } else { 60u64 }
+            if trace_frames == 0 || trace_frames > 10_000 { return 2 }
+            let times: Vec<u64> = []
+            let clock = std.time.Timer.start()
+            let dt: f32 = 1.0 / 120.0
+            for turn in 0..trace_frames {
+                let start = clock.elapsed_ns()
+                state.look.own.live.seconds += dt
+                scene.invalidate()
+                let kind = scene.step_host_with(state, mut window, draw)
+                let _ = cast.play(mut window, state, seven.pictures_in_view(scene), 2.0, dt.to_f64())
+                let _ = window.present(mut scene, kind, false)
+                times.push((clock.elapsed_ns() - start) / 1000)
+                if turn == 1 {
+                    state.look.own.live.hear(.Key { key: .Tab })
+                    scene.input_with(mut state, .Key { key: .Tab }, draw, on)
+                }
+            }
+            times.sort_by({ a, b => a.cmp(b) })
+            let p50 = times[(trace_frames - 1) / 2]
+            let p95 = times[(trace_frames * 95 - 1) / 100]
+            let max_us = times[trace_frames - 1]
+            let _ = std.sys.Stdio.write_out("motion-trace: frames=${trace_frames} hz=120 p50=${p50}us p95=${p95}us max=${max_us}us\n") ?? ()
+            return 0
+        }
+        let show = args.find_index({ x => x == "--show" })
+        if (!headless && show is .Some(_)) || (state.stories.open && (reads || headless)) {
+            // For a picture: go through some presses, and draw what is there then.
+            let tabs = 0u64
+            let first = if show is .Some(at) { at + 1 } else { args.len() }
+            for word in args[first..] {
+                if word.starts_with("--") { break }
+                if word == "tab" { tabs += 1 } else if !state.try_out(word) { apply_show_word(mut state, word, false) }
+            }
+            let load = has(args, "shared-load")
+            let times: Vec<u64> = []
+            let clock = std.time.Timer.start()
+            let frames = if load && args.find_index({ x => x == "--frames" }) is .Some(i) && i + 1 < first {
+                std.text.parse_u64(args[i + 1]) ?? return 2
+            } else if load { 120u64 } else { 4u64 }
+            if frames == 0 || frames > 100_000 { return 2 }
+            for turn in 0..frames {
+                let start = clock.elapsed_ns()
+                if load {
+                    let update = state.multiplayer.view.clone()
+                    update.talk = state.main.view.clone()
+                    if update.talk.rows.len() == 0 { return 2 }
+                    update.talk.rows.drop_front(1)
+                    update.talk.rows.push(SharedRow { name: "Robin", text: "Update ${turn + 1}: the latest shared changes are available." })
+                    state.publish(move update)
+                }
+                scene.invalidate()
+                let kind = scene.step_host_with(state, mut window, draw)
+                let _ = cast.play(mut window, state, seven.pictures_in_view(scene), 2.0, 0.0)
+                let _ = window.present(mut scene, kind, false)
+                if turn == 0 {
+                    for _ in 0..tabs {
+                        state.look.own.live.hear(.Key { key: .Tab })
+                        scene.input_with(mut state, .Key { key: .Tab }, draw, on)
+                    }
+                }
+                let _ = state.follow_focus(scene)
+                if load {
+                    state.scroll_to_end(mut scene)
+                    times.push((clock.elapsed_ns() - start) / 1000)
+                }
+            }
+            if load {
+                times.sort_by({ a, b => a.cmp(b) })
+                std.sys.Stdio.eprintln("Shared chat, publish through present (us): n=${frames} p50=${times[(frames - 1) / 2]} p95=${times[(frames * 95 - 1) / 100]} p99=${times[(frames * 99 - 1) / 100]} max=${times[frames - 1]}")
+            }
+            if reads { let _ = std.sys.Stdio.write_out("${std.json.encode(nodes_of(scene, false))}\n") ?? () }
+            return 0
+        }
+        let state_dir = std.sys.state_dir() ?? ""
+        let self_path = provide { std.os.Libc } { std.os.self_path() ?? "" }
+        let built = made_at(self_path)
+        let run_id = std.time.wall_ns() / 1_000_000
+        state.tools.build = dev_build(built, current_app_version(self_path), current_app_build(self_path), is_from_source())
+        provide { http.LiteralLookup, http.TlsNone, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+            // Without a place for the log the app works all the same.
+            try {
+                provide { log.File(log.File.Config { path: log_file(state_dir), max_bytes: LOG_MOST, keep: 1, create_parent_dir: true }) } {
+                    provide { log.With([log.OwnedField.int("run", run_id)]) } {
+                        log_start(built)
+                        if !has_fonts { std.Log.warn("fonts are missing") }
+                        live(mut window, mut scene, mut state, mut cast, args, self_path, built, run_id)
+                        std.Log.info("app closed")
+                    }
+                }
+            } catch { std.sys.IoError { .. } => live(mut window, mut scene, mut state, mut cast, args, self_path, built, run_id) }
+        }
+        state.start_again(self_path, args)
+    }
+    0
+}
+
+/// Whoever works on the app starts it where its source is.
+pub fn is_from_source() -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat("src/main.blood") ?? return false
+    true
+}
+
+/// When the file with the app was made, which tells one build from another.
+priv fn made_at(path: str) -> str needs { std.sys.Fs } {
+    let file = std.sys.Fs.stat(path) ?? return ""
+    std.time.format_rfc3339(file.modified)
+}
+
+/// The app from when its window is open until it closes: the window's loop, and everything that works beside it.
+priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, mut cast: Cast, args: Vec<str>, self_path: str, built: str, run_id: i64) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacStreams, WinVault, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let news = std.sync.Channel.unbounded<Heard>()
+    let loopback_orders = std.sync.Channel.unbounded<LoopbackOrder>()
+    let loopback_ready = std.sync.Channel.new<bool>(1)
+    let remote_targets = std.sync.Channel.unbounded<RemoteTarget>()
+    let knocks = std.sync.Channel.unbounded<Knock>()
+    let gw_asks = std.sync.Channel.unbounded<GatewayAsk>()
+    let call_orders = std.sync.Channel.unbounded<CallOrder>()
+    let voice_preview_orders = std.sync.Channel.unbounded<VoicePreviewOrder>()
+    let voice_preview_news = std.sync.Channel.new<VoicePreviewNews>(64)
+    let dictation_orders = std.sync.Channel.unbounded<DictationOrder>()
+    let daemon_asks = std.sync.Channel.unbounded<DaemonAsk>()
+    let daemon_sessions = std.sync.Channel.unbounded<DaemonSession>()
+    let cli_tunnel_asks = std.sync.Channel.unbounded<CliTunnelAsk>()
+    let worker_asks = std.sync.Channel.unbounded<RemoteTarget>()
+    let requests = std.sync.Channel.new<SyncRequest>(32)
+    let updates = std.sync.Channel.new<SharedView>(4)
+    let keys = std.sync.Channel.new<Credential>(4)
+    let mentions = std.sync.Channel.new<Posted>(1)
+    let clicks = std.sync.Channel.new<Posted>(1)
+    let capture_asks = std.sync.Channel.unbounded<CaptureAsk>()
+    let capture_news = std.sync.Channel.unbounded<CaptureNews>()
+    let logs_asks = std.sync.Channel.unbounded<LogsAsk>()
+    let logs_news = std.sync.Channel.unbounded<str>()
+    let axiom_asks = std.sync.Channel.unbounded<AxiomLogsAsk>()
+    let axiom_news = std.sync.Channel.unbounded<AxiomLogsNews>()
+    let media_asks = std.sync.Channel.unbounded<MediaFetchAsk>()
+    let media_results = std.sync.Channel.unbounded<MediaFetchResult>()
+    let favicon_asks = std.sync.Channel.unbounded<FaviconAsk>()
+    let film_asks = std.sync.Channel.unbounded<FilmAsk>()
+    let film_pictures = std.sync.Channel.unbounded<FilmPicture>()
+    let favicon_results = std.sync.Channel.unbounded<FaviconResult>()
+    let build_asks = std.sync.Channel.unbounded<BuildAsk>()
+    let build_news = std.sync.Channel.unbounded<BuildHeard>()
+    let local_agent_asks = std.sync.Channel.unbounded<local_agent.TurnControl>()
+    let local_agent_events = std.sync.Channel.unbounded<local_agent.AgentEvent>()
+    let local_home = std.sys.Env.var("HOME") ?? ""
+    state.local_home = local_home.clone()
+    state.local_cwd = std.sys.Env.var("PWD") ?? local_home
+    let app_views = std.sync.Channel.unbounded<Option<AppView>>()
+    let app_deeds = std.sync.Channel.unbounded<AppDeed>()
+    let inspect_asks = std.sync.Channel.unbounded<InspectAsk>()
+    let inspect_replies = std.sync.Channel.unbounded<InspectReply>()
+    let telemetry_asks = std.sync.Channel.new<TelemetryAsk>(1024)
+    let update_asks = std.sync.Channel.unbounded<UpdateAsk>()
+    let update_news = std.sync.Channel.unbounded<UpdateNews>()
+    let dark_news = std.sync.Channel.new<bool>(2)
+    let dev_channel = current_update_channel(self_path) == .Dev
+    let dev_mode = args.any({ x => x == "--dev" }) || (std.sys.Env.var("BWF_DEV") ?? "") == "1" || dev_channel
+    state.developing = dev_mode
+    state.fit_tools()
+    let no_inspect = args.any({ x => x == "--no-inspect" })
+    let socket = if no_inspect {
+        ""
+    } else if args.find_index({ x => x == "--inspect-socket" }) is .Some(at) && at + 1 < args.len() {
+        args[at + 1].clone()
+    } else if std.sys.Env.var("BWF_INSPECT_SOCKET") is .Some(v) && v.len() > 0 {
+        v
+    } else if state.flags.is_on(.Agents) || dev_channel {
+        "/tmp/bwf-desktop.sock"
+    } else {
+        ""
+    }
+    let headless = args.any({ x => x == "--headless-render" })
+    let glass = !headless && !args.any({ x => x == "--no-window" })
+    let show_words: Vec<str> = []
+    if args.find_index({ x => x == "--show" }) is .Some(at) {
+        for word in args[at + 1..] {
+            if word.starts_with("--") { break }
+            show_words.push(word.clone())
+        }
+    }
+    let total_frames = 0u64
+    if args.find_index({ x => x == "--frames" }) is .Some(at) && at + 1 < args.len() {
+        total_frames = std.text.parse_u64(args[at + 1]) ?? 0u64
+    }
+    let steps: Vec<str> = []
+    if args.find_index({ x => x == "--steps" }) is .Some(at) {
+        for word in args[at + 1..] {
+            if word.starts_with("--") { break }
+            steps.push(word.clone())
+        }
+    }
+    let bwf = std.sys.Env.var("BWF_AUTH_URL") ?? BWF
+    let gw_url = std.sys.Env.var("BWF_GATEWAY_URL") ?? GATEWAY
+    let axiom_org = std.sys.Env.var("AXIOM_ORG_ID") ?? ""
+    let axiom_proxy_url = read_axiom_proxy_url()
+    let custom_daemon = std.sys.Env.var("BWF_DAEMON_URL") is .Some(v) && v.len() > 0
+    let daemon_url = std.sys.Env.var("BWF_DAEMON_URL") ?? DAEMON_URL
+    let folder = if std.sys.state_dir() is .Some(root) { "${root}/buildwithfriends/sync" } else { "" }
+    let daemon_dir = if std.sys.state_dir() is .Some(root) { "${root}/buildwithfriends/daemon" } else { "" }
+    let telemetry_dir = if std.sys.state_dir() is .Some(root) { "${root}/buildwithfriends/telemetry" } else { "" }
+    let updates_dir = if std.sys.state_dir() is .Some(root) { "${root}/buildwithfriends/updates" } else { "" }
+    let updater_cfg = make_updater_config(self_path, updates_dir, state.locale)
+    let tel_session = telemetry_session_id()
+    let tel_platform = telemetry_platform()
+    let tel_enabled = !headless && (std.sys.Env.var("BWF_TELEMETRY_DISABLED") ?? "") != "1"
+    if tel_enabled { install_crash_handler(telemetry_dir) }
+    let program = call_program()
+    let dictation_prog = dictation_program()
+    let daemon_bin = daemon_program()
+    let daemon_env = daemon_base_env()
+    let manage_daemon = !custom_daemon && !headless
+    let cli_tunnel_home = std.sys.Env.var("HOME") ?? state.home.clone()
+    let ca_file = own_authority_file()
+    let start_locale = state.locale
+    scope {
+        let ears = fork { keep_connected(remote_targets, asks, news) }
+        let hands = fork { work(asks, news, loopback_orders, loopback_ready) }
+        let oauth_loopback = fork { oauth_loopback_worker(loopback_orders, loopback_ready, asks) }
+        let door = fork { doorman(bwf, knocks, news) }
+        let gw = fork { gateway_worker(Gateway { url: gw_url.clone(), auth_url: bwf.clone() }, gw_asks, news) }
+        let call = fork { call_worker(program.clone(), call_orders, news) }
+        let voice_preview_w = fork { voice_preview_worker(program, voice_preview_orders, voice_preview_news) }
+        let dictation = fork { dictation_worker(dictation_prog, dictation_orders, news) }
+        let daemon_proc = fork {
+            if manage_daemon {
+                daemon_supervisor(daemon_bin, daemon_url.clone(), daemon_dir, daemon_env, DaemonSession { server_url: gw_url.clone() }, daemon_sessions, daemon_asks)
+            }
+        }
+        let daemon = fork { daemon_worker(daemon_url.clone(), daemon_asks, news) }
+        let cli_tunnel = fork { cli_tunnel_worker(cli_tunnel_home.clone(), ca_file.clone(), cli_tunnel_asks, news) }
+        let cloud = fork { watch_worker(worker_asks, news) }
+        let shared = fork { sync_work(gw_url, bwf, folder, requests, updates, keys, 1, ca_file.clone()) }
+        let notices = fork { linux_mentions(mentions, clicks, start_locale) }
+        let camera = fork { capture_worker(capture_asks, capture_news) }
+        let packer = fork { logs_worker(logs_asks, logs_news) }
+        let axiom_w = fork { axiom_logs_worker(axiom_org.clone(), axiom_proxy_url.clone(), axiom_asks, axiom_news) }
+        let media_dl = fork { media_worker(cli_tunnel_home.clone(), media_asks, media_results) }
+        let films = fork { film_worker(film_asks, film_pictures) }
+        let favicon_dl = fork { favicon_worker(cli_tunnel_home.clone(), favicon_asks, favicon_results) }
+        let builder = fork { build_worker(build_asks, build_news) }
+        let local_agents = fork { local_agent.run_worker(local_agent_asks, local_agent_events) }
+        let eyes = fork { app_eyes(cli_tunnel_home.clone(), app_views, build_news) }
+        let fingers = fork { app_hands(app_deeds) }
+        let inspector = fork { if socket.len() > 0 { inspect_worker(socket, inspect_asks, inspect_replies) } }
+        let tel = fork { if tel_enabled { telemetry_worker(TelemetryWorkerConfig { folder: telemetry_dir.clone(), built: updater_cfg.current_version.clone(), session_id: tel_session.clone(), platform: tel_platform.clone() }, telemetry_asks) } }
+        let updater = fork { if !headless { updater_worker(updater_cfg.clone(), update_asks, update_news) } }
+        let release_watch = fork {
+            if !headless && updater_cfg.auto_check && updater_cfg.release_watch_url.len() > 0 {
+                release_watch_worker(updater_cfg.release_watch_url, ca_file.clone(), update_asks)
+            }
+        }
+        let appearance = fork { if !headless { appearance_worker(dark_news) } }
+        run(mut window, mut scene, mut state, mut cast, asks, news, remote_targets, knocks, gw_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, cli_tunnel_asks, worker_asks, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
+        appearance.cancel()
+        release_watch.cancel()
+        updater.cancel()
+        tel.cancel()
+        notices.cancel()
+        shared.cancel()
+        ears.cancel()
+        hands.cancel()
+        oauth_loopback.cancel()
+        door.cancel()
+        gw.cancel()
+        call.cancel()
+        voice_preview_w.cancel()
+        dictation.cancel()
+        daemon.cancel()
+        daemon_proc.cancel()
+        cli_tunnel.cancel()
+        cloud.cancel()
+        camera.cancel()
+        packer.cancel()
+        axiom_w.cancel()
+        media_dl.cancel()
+        favicon_dl.cancel()
+        films.cancel()
+        builder.cancel()
+        local_agents.cancel()
+        eyes.cancel()
+        fingers.cancel()
+        inspector.cancel()
+    }
+    (move asks).release()
+    (move news).release()
+    (move loopback_orders).release()
+    (move loopback_ready).release()
+    (move remote_targets).release()
+    (move knocks).release()
+    (move gw_asks).release()
+    (move call_orders).release()
+    (move voice_preview_orders).release()
+    (move voice_preview_news).release()
+    (move dictation_orders).release()
+    (move daemon_asks).release()
+    (move daemon_sessions).release()
+    (move cli_tunnel_asks).release()
+    (move worker_asks).release()
+    (move requests).release()
+    (move updates).release()
+    (move keys).release()
+    (move mentions).release()
+    (move clicks).release()
+    (move capture_asks).release()
+    (move capture_news).release()
+    (move logs_asks).release()
+    (move logs_news).release()
+    (move axiom_asks).release()
+    (move axiom_news).release()
+    (move media_asks).release()
+    (move media_results).release()
+    (move favicon_asks).release()
+    (move film_asks).release()
+    (move film_pictures).release()
+    (move favicon_results).release()
+    (move build_asks).release()
+    (move build_news).release()
+    (move local_agent_asks).release()
+    (move local_agent_events).release()
+    (move app_views).release()
+    (move app_deeds).release()
+    (move inspect_asks).release()
+    (move inspect_replies).release()
+    (move telemetry_asks).release()
+    (move update_asks).release()
+    (move update_news).release()
+    (move dark_news).release()
+}
+
+
+/// Polls host events in `--headless-render` mode, forwarding only lifecycle/resize/tick events so synthetic demo inputs cannot interfere with `--steps`.
+priv fn poll_headless_events(
+    mut window: ui.Window,
+    wait_ms: u64,
+    mut events: [ui.engine.HostEvent],
+    mut scene: ui.Scene<Msg>,
+    mut state: App,
+) -> bool needs { ui.WindowHost } {
+    if scene.quit { return false }
+    let n = window.poll_window(wait_ms, mut events, mut scene, ui.OutlineText {})
+    for i in 0..n {
+        let ev = events[i]
+        if ev.kind == ui.engine.EV_QUIT { return false }
+        if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_TICK {
+            if !window.route_event_with(ev, mut scene, mut state, draw, on) { return false }
+        }
+    }
+    true
+}
+
+/// Computes how many `--steps` actions should have executed by `frame`, guaranteeing all steps complete before the final PNG capture.
+priv fn step_due_count(headless: bool, total_frames: u64, frame: u64, total_steps: u64, step_at: u64) -> u64 {
+    if total_steps == 0 || step_at >= total_steps { return step_at }
+    if headless && total_frames > 0 {
+        let usable = if total_frames > 2 { total_frames - 2 } else { 1 }
+        if total_steps * 15 <= usable {
+            return if frame >= (step_at + 1) * 15 { step_at + 1 } else { step_at }
+        }
+        if frame < 2 { return step_at }
+        if usable >= total_steps {
+            let interval = usable / total_steps
+            let next_frame = 2 + step_at * interval
+            return if frame >= next_frame { step_at + 1 } else { step_at }
+        }
+        let progressed = frame - 1
+        let target = std.num.min<u64>(total_steps, (progressed * total_steps + usable - 1) / usable)
+        return if target > step_at { target } else { step_at }
+    }
+    if frame >= (step_at + 1) * 15 { step_at + 1 } else { step_at }
+}
+
+/// Opens a web page in the browser of the person, and doesn't wait for it.
+priv fn open_page(url: str) needs { std.sys.Process } {
+    if !is_web_page(url) { return }
+    let command = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    std.sys.arg(mut command, url)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) ?? return
+    let_go(move child)
+}
+
+/// Draws the tools for developers, and adds how long that took.
+priv fn timed_tools(mut v: ui.View<Msg>, s: App, mut took: u64) {
+    let from = std.perf.now_ns()
+    dev_tools(mut v, s)
+    took += std.perf.now_ns() - from
+}
+
+/// Puts a file into the downloads of the person, and says what came of it.
+priv fn save_export(home: str, export: Export, locale: i18n.Locale = .En) -> str needs { std.sys.Fs } {
+    let folder = "${home}/Downloads"
+    let folder = if export.files.len() > 1 { "${folder}/${export.name}" } else { folder }
+    let _ = std.sys.Fs.make_dir_all(folder) ?? ()
+    for file in export.files { std.sys.Fs.write_atomic("${folder}/${file.name}", file.bytes.view_of()) catch { std.sys.IoError { .. } => return i18n.fmt(locale, .PaneNoticeExportFailed, [("name", export.name.clone())]) } }
+    i18n.fmt(locale, .PaneNoticeExportSaved, [("name", export.name.clone())])
+}
+
+priv const SECOND: u64 = 1_000_000_000
+/// How often one frame can be laid out.
+priv const TURNS: u64 = 3
+
+/// Writes what changed since the last time, and gives back what the file has now.
+priv fn keep(state: App, path: str, move written: str) -> str needs { std.sys.Fs } {
+    let text = std.json.encode(state.saved())
+    if path.len() > 0 && text != written { write_saved(path, text) }
+    text
+}
+
+/// The scene learns the time only while something moves. What starts to move with news would be at its end in the next picture.
+priv fn tell_time(mut scene: ui.Scene<Msg>, mut s: App, warped: Option<(u64, u64)>) {
+    let now_ns = if warped is .Some((shown, _)) { shown } else { std.perf.now_ns() }
+    scene.input_with(mut s, .Tick { now_ns }, draw, on)
+}
+
+/// The emojis that people add to a message. One that can't be read stays a sign in the font.
+priv fn emojis_in(mut window: ui.Window, folder: str) -> seven.Emojis needs { ui.WindowHost, std.sys.Fs } {
+    let all = seven.Emojis {}
+    for (emoji, name) in seven.EMOJIS {
+        let one = try { image.decode(std.sys.Fs.read_regular_bounded("${folder}/${name}.png", 1_000_000)?.view_of(), image.Caps {})? } catch {
+            std.sys.IoError { .. } => continue
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => continue
+        }
+        all.pictures.push((emoji.clone(), window.upload_image(one.pixels[..], one.w.to_u64(), one.h.to_u64())))
+    }
+    all
+}
+
+/// Brings the line that is chosen in the search into sight.
+pub fn scroll_found(mut scene: ui.Scene<Msg>, mut s: App) {
+    let dy = seven.search_turn(scene, SEARCH, s.chosen)
+    let .Some(at) = scene.rect_of(seven.search_field(SEARCH)) else { return }
+    if dy != 0.0 { scene.input_with(mut s, .Wheel { x: at.x + 60.0, y: at.y + 90.0, dy, precise: true }, draw, on) }
+}
+
+/// Brings the chosen command into sight.
+priv fn scroll_commands(mut scene: ui.Scene<Msg>, mut s: App) {
+    for t in [s.main.clone(), s.side.clone()] {
+        if !t.slash.moved { continue }
+        let .Some(rows) = s.slash_menu(t) else { continue }
+        let menu = s.talk_of(t).child("dock").child("commands").child("menu")
+        let dy = seven.command_turn(scene, menu, [x.shown.clone() for x in rows], t.slash.pick)
+        let .Some(at) = scene.rect_of(seven.command_list(menu)) else { continue }
+        if dy != 0.0 { scene.input_with(mut s, .Wheel { x: at.x + 60.0, y: at.y + at.h / 2.0, dy, precise: true }, draw, on) }
+    }
+    s.main.slash.moved = false
+    s.side.slash.moved = false
+}
+
+/// Where the messages scroll.
+pub fn App.talk(s: App) -> ui.Id { s.talk_of(s.main) }
+
+pub fn App.talk_of(s: App, t: Talk) -> ui.Id {
+    if t.is_thread() { return s.thread_page_id().child("talk") }
+    let page = if s.has_panes() { seven.main_pane(PANES) } else { OPEN_PAGE }
+    if s.in_build() { page.child("both").child("chat").child("talk") } else { page.child("chat").child("talk") }
+}

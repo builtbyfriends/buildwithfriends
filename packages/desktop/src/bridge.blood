@@ -1,0 +1,380 @@
+/// Background worker that sends OpenCode actions to the active space's remote `TenantOpenCodeDO`
+/// via `services/api` (`/t/:tenantID/api/...`) with Bearer auth.
+namespace desktop
+
+priv struct Problem { trouble: Trouble, why: str = "" }
+
+/// Only the signed-in sync worker has the refresh credential.
+priv fn call(mut target: RemoteTarget, out: std.sync.Channel<Heard>, method: str, path: str, body: str = "") -> str needs { std.sys.Process } fails { Problem } {
+    if target.tenant_id.len() == 0 { fail Problem { trouble: .NotRunning, why: i18n.t(.En, .GatewayNoActiveSpace) } }
+    let gateway = Gateway { url: target.gateway_url.clone(), auth_url: target.auth_url.clone() }
+    let answer = try {
+        gateway.call_raw(mut target.tokens, GatewayRequest { method: method.clone(), path: opencode_path(target.tenant_id, path), body: body.clone() })?
+    } catch {
+        GatewayError { fault, message, .. } => {
+            let trouble: Trouble = match fault {
+                .Unauthorized => .SignedOut
+                .Offline | .Unavailable => .NotRunning
+                _ => .Other
+            }
+            fail Problem { trouble, why: message }
+        }
+    }
+    if answer.status == 401 { let _ = out.send(.Unauthorized(target.tokens.access_token.clone())) }
+    if answer.status >= 400 {
+        let parsed_body = parsed(answer.body) ?? .Null
+        let why = text_at(parsed_body, ["message"])
+        let trouble: Trouble = match answer.status {
+            401 | 403 => .SignedOut
+            404 => .Lost
+            503 => .NotRunning
+            _ => .Other
+        }
+        fail Problem { trouble, why }
+    }
+    answer.body
+}
+
+priv fn json(text: str) -> std.json.Value fails { Problem } { parsed(text) ?? fail Problem { trouble: .Other } }
+
+/// Executes queued remote OpenCode actions in order.
+pub fn work(
+    asks: std.sync.Channel<Ask>,
+    out: std.sync.Channel<Heard>,
+    loopback_orders: std.sync.Channel<LoopbackOrder>,
+    loopback_ready: std.sync.Channel<bool>,
+) needs { std.sys.Process } {
+    let target: Option<RemoteTarget> = .None
+    loop {
+        let ask = asks.recv() ?? return
+        match move ask {
+            .Say { turn, session, title, about, text, model_provider, model_id, command, skill, tools } => {
+                try { say(mut target, out, SayRequest { turn, session, title, about, text, model_provider, model_id, command, skill, tools })? } catch {
+                    Problem { trouble, why } => { let _ = out.send(.Refused { turn, trouble, why }) }
+                }
+            }
+            .Decide { session, request, permit } => {
+                let decision = match permit {
+                    .Once => "once"
+                    .Always => "always"
+                    .Reject => "reject"
+                }
+                let body = std.json.encode(Decision { decision })
+                quietly(mut target, out, "/api/session/${escaped(session)}/permission/${escaped(request)}/reply", body)
+            }
+            .AnswerQuestion { session, request, answer } => quietly(mut target, out, "/api/session/${escaped(session)}/form/${escaped(request)}/reply", answer)
+            .DismissQuestion { session, request } => quietly(mut target, out, "/api/session/${escaped(session)}/form/${escaped(request)}", "", "DELETE")
+            .Compact { session } => quietly(mut target, out, "/api/session/${escaped(session)}/compact", "{}")
+            .Undo { session, message } => {
+                quietly(mut target, out, "/api/session/${escaped(session)}/revert/stage", "{\"messageID\":${std.json.encode(message)}}")
+                quietly(mut target, out, "/api/session/${escaped(session)}/revert/commit", "{}")
+            }
+            .Commands => tell_commands(mut target, out)
+            .Stop { session } => quietly(mut target, out, "/api/session/${escaped(session)}/interrupt", "")
+            .Forget { session } => {
+                let _ = try {
+                    let t = target.clone() ?? fail Problem { trouble: .NotRunning }
+                    let _ = call(mut t, out, "DELETE", "/api/session/${escaped(session)}")?
+                    target = .Some(t)
+                    let _ = out.send(.Forgotten { session: session.clone() })
+                    true
+                } catch {
+                    Problem { trouble: .Lost, .. } => {
+                        let _ = out.send(.Forgotten { session: session.clone() })
+                        true
+                    }
+                    Problem { .. } => false
+                }
+            }
+            .CatchUp { session, message } => {
+                let _ = try {
+                    let _ = out.send(retold(mut target, out, session, message)?)
+                    true
+                } catch {
+                    Problem { trouble: .Lost, .. } => {
+                        let _ = out.send(story_of(session, message, [], .Null, .Null, false))
+                        true
+                    }
+                    Problem { .. } => false
+                }
+            }
+            .Use { target: new } => {
+                target = .Some(move new)
+            }
+            .Providers => tell_providers(mut target, out)
+            .Models => tell_models(mut target, out)
+            .Key { provider, answers, key } => {
+                let news: SignNews = try {
+                    let _ = ask_provider(mut target, out, ProviderAsk { provider: provider.clone(), way: "key", first: "\"key\":${std.json.encode(key)}", answers })?
+                    .In
+                } catch { Problem { why, .. } => .No { why } }
+                tell_sign(mut target, out, move provider, move news)
+            }
+            .Visit { provider, way } => {
+                let _ = loopback_orders.send(.Stop)
+                let news: SignNews = try {
+                    visit_in(json(ask_provider(mut target, out, ProviderAsk { provider: provider.clone(), way: "oauth", first: "\"methodID\":${std.json.encode(way.id)}", answers: way.answers })?)?)?
+                } catch { Problem { why, .. } => .No { why } }
+                if news is .Page { visit }
+                    && visit.paste
+                    && place_of_tool(provider) != .Some(.Computer)
+                    && oauth_loopback_target(visit.url) is .Some(lo) {
+                    let _ = loopback_orders.send(.Start { provider: provider.clone(), attempt: visit.attempt.clone(), target: move lo })
+                    let _ = loopback_ready.recv() ?? false
+                }
+                tell_sign(mut target, out, move provider, move news)
+            }
+            .Look { provider, attempt } => if how_it_went(mut target, out, provider, attempt) is .Some(news) {
+                let _ = loopback_orders.send(.Stop)
+                tell_sign(mut target, out, move provider, move news)
+            }
+            .Code { provider, attempt, code } => {
+                try {
+                    let t = target.clone() ?? fail Problem { trouble: .NotRunning }
+                    let _ = call(mut t, out, "POST", "${visit_path(provider, attempt)}/complete", "{\"code\":${std.json.encode(code)}}")?
+                    target = .Some(t)
+                } catch {
+                    Problem { why, .. } => tell_sign(mut target, out, move provider, .No { why })
+                }
+            }
+            .Leave { provider, attempt } => {
+                let _ = loopback_orders.send(.Stop)
+                if target is .Some(t) {
+                    let copy = t.clone()
+                    let _ = try {
+                        let _ = call(mut copy, out, "DELETE", visit_path(provider, attempt))?
+                        true
+                    } catch { Problem { .. } => false }
+                    target = .Some(copy)
+                }
+            }
+            .SignOut { account } => {
+                if target is .Some(t) {
+                    let copy = t.clone()
+                    let _ = try {
+                        let _ = call(mut copy, out, "DELETE", "/api/credential/${escaped(account)}")?
+                        true
+                    } catch { Problem { .. } => false }
+                    target = .Some(copy)
+                }
+                tell_providers(mut target, out)
+            }
+            .UseAccount { account } => {
+                quietly(mut target, out, "/api/credential/${escaped(account)}/activate", "{}")
+                tell_providers(mut target, out)
+                tell_models(mut target, out)
+            }
+        }
+    }
+}
+
+/// Asks the worker in the cloud how its tools are. It may have to start first, so this never holds up what the bots do.
+pub fn watch_worker(targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+    loop {
+        let target = targets.recv() ?? return
+        let space = target.tenant_id.clone()
+        let (report, why): (Option<WorkerReport>, str) = try {
+            let answer = json(call(mut target, out, "GET", "/api/experimental/agent-cli-runner/status?target=container&accounts=active")?)?
+            if answer.get_view("profiles") is .None { fail Problem { trouble: .Other, why: text_at(answer, ["error"]) } }
+            (.Some(worker_report_in(answer)), "")
+        } catch { Problem { why, .. } => (.None, why) }
+        let _ = out.send(.Worker { space, report, why })
+    }
+}
+
+priv fn visit_path(provider: str, attempt: str) -> str { "/api/integration/${escaped(provider)}/connect/oauth/${escaped(attempt)}" }
+
+priv struct ProviderAsk {
+    provider: str
+    way: str
+    first: str
+    answers: str
+}
+
+priv fn ask_provider(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req: ProviderAsk) -> str needs { std.sys.Process } fails { Problem } {
+    let t = target.clone() ?? fail Problem { trouble: .NotRunning }
+    let more = if req.answers.len() > 0 { ",\"answer\":${req.answers}" } else { "" }
+    let res = call(mut t, out, "POST", "/api/integration/${escaped(req.provider)}/connect/${req.way}", "{${req.first}${more}}")?
+    target = .Some(t)
+    res
+}
+
+priv fn visit_in(answer: std.json.Value) -> SignNews fails { Problem } {
+    let data = answer.get_view("data") ?? fail Problem { trouble: .Other }
+    let attempt = text_at(data, ["attemptID"])
+    if attempt.len() == 0 { fail Problem { trouble: .Other } }
+    let can_paste = text_at(data, ["mode"]) == "code" || yes_at(data, "paste")
+    .Page { visit: Visit { attempt, url: text_at(data, ["url"]), text: text_at(data, ["instructions"]), paste: can_paste } }
+}
+
+priv fn how_it_went(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, provider: str, attempt: str) -> Option<SignNews> needs { std.sys.Process } {
+    let t = target.clone()?
+    let answer = try {
+        let body = call(mut t, out, "GET", visit_path(provider, attempt))?
+        target = .Some(t)
+        json(body)?
+    } catch { Problem { trouble, why } => { return if trouble is .Lost { .Some(.No { why }) } else { .None } } }
+    match text_at(answer, ["data", "status"]) {
+        "complete" => .Some(.In)
+        "failed" => .Some(.No { why: text_at(answer, ["data", "message"]) })
+        "expired" => .Some(.No { why: i18n.t(.En, .GatewayOauthExpired) })
+        _ => .None
+    }
+}
+
+priv fn tell_sign(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, move provider: str, move news: SignNews) needs { std.sys.Process } {
+    let _ = out.send(.Signs { provider, news })
+    tell_providers(mut target, out)
+    tell_models(mut target, out)
+}
+
+priv fn tell_providers(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+    if target is .Some(t) {
+        let copy = t.clone()
+        let _ = try {
+            let body = call(mut copy, out, "GET", "/api/integration")?
+            target = .Some(copy)
+            let _ = out.send(.Providers { all: providers_in(json(body)?) })
+            true
+        } catch { Problem { .. } => false }
+    }
+}
+
+priv fn tell_models(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+    if target is .Some(t) {
+        let copy = t.clone()
+        let _ = try {
+            let body = call(mut copy, out, "GET", "/api/model")?
+            let all = models_in(json(body)?)
+            let def: Option<ModelItem> = try {
+                let dbody = call(mut copy, out, "GET", "/api/model/default")?
+                default_model_in(json(dbody)?)
+            } catch { Problem { .. } => .None }
+            // Only one of several accounts has a name that the list of what to connect doesn't have.
+            if all.any({ m => std.text.contains(m.provider_id, ":") }) { let _ = out.send(.SourceNames { all: source_names_in(json(call(mut copy, out, "GET", "/api/provider")?)?) }) }
+            target = .Some(copy)
+            let _ = out.send(.Models { all, default_model: def })
+            true
+        } catch { Problem { .. } => false }
+    }
+}
+
+priv fn quietly(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, path: str, body: str, verb: str = "POST") needs { std.sys.Process } {
+    if target is .Some(t) {
+        let copy = t.clone()
+        let _ = try {
+            let _ = call(mut copy, out, verb, path, body)?
+            target = .Some(copy)
+            true
+        } catch { Problem { .. } => false }
+    }
+}
+
+priv struct SayRequest {
+    turn: u64
+    session: str
+    title: str
+    about: str
+    text: str
+    model_provider: str
+    model_id: str
+    command: str
+    skill: str
+    tools: bool
+}
+
+priv fn say(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req: SayRequest) needs { std.sys.Process } fails { Problem } {
+    let t = target.clone() ?? fail Problem { trouble: .NotRunning }
+    let id = req.session.clone()
+    let now = ""
+    if id.len() > 0 {
+        now = try {
+            let known = json(call(mut t, out, "GET", "/api/session/${escaped(id)}")?)?
+            "${text_at(known, ["data", "model", "providerID"])}/${text_at(known, ["data", "model", "id"])}"
+        } catch {
+            Problem { trouble: .Lost, .. } => { id = ""; "" }
+            _ => ?
+        }
+    }
+    if id.len() == 0 { id = begin(mut t, out, req.title, req.about, req.tools)? }
+    let _ = out.send(.Made { turn: req.turn, session: id.clone() })
+    // The session keeps its model, and a message can't carry one.
+    if req.model_id.len() > 0 && now != "${req.model_provider}/${req.model_id}" {
+        let _ = call(mut t, out, "POST", "/api/session/${escaped(id)}/model", "{\"model\":{\"id\":${std.json.encode(req.model_id)},\"providerID\":${std.json.encode(req.model_provider)}}}")?
+    }
+    let message = if req.command.len() > 0 { run_command(mut t, out, id, req.command, req.text)? } else {
+        let body = if req.skill.len() > 0 { "{\"text\":${std.json.encode(req.text)},\"skills\":[{\"id\":${std.json.encode(req.skill)}}]}" } else { std.json.encode(NewMessage { text: req.text.clone() }) }
+        text_at(json(call(mut t, out, "POST", "/api/session/${escaped(id)}/prompt", body)?)?, ["data", "id"])
+    }
+    target = .Some(t)
+    let _ = out.send(.Taken { turn: req.turn, message })
+}
+
+/// Runs a command, and gives back the message that it wrote for the bot. opencode doesn't name that one, so it is the newest.
+priv fn run_command(mut target: RemoteTarget, out: std.sync.Channel<Heard>, session: str, command: str, text: str) -> str needs { std.sys.Process } fails { Problem } {
+    let path = "/api/session/${escaped(session)}"
+    let _ = call(mut target, out, "POST", "${path}/command", "{\"name\":${std.json.encode(command)},\"text\":${std.json.encode(text)}}")?
+    let newest = ""
+    // It waits in the inbox until the bot reads it.
+    for item in list_at(json(call(mut target, out, "GET", "${path}/inbox")?)?, ["data"]) { newest = text_at(item, ["id"]) }
+    if newest.len() > 0 { return newest }
+    for message in list_at(json(call(mut target, out, "GET", "${path}/message?limit=20&order=desc")?)?, ["data"]) {
+        if text_at(message, ["type"]) == "user" || text_at(message, ["type"]) == "synthetic" { return text_at(message, ["id"]) }
+    }
+    ""
+}
+
+/// The commands and the skills that work in a session.
+priv fn tell_commands(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+    if target is .Some(t) {
+        let copy = t.clone()
+        let _ = try {
+            let here = "?location%5Bdirectory%5D=%2Fworkspace"
+            let commands = json(call(mut copy, out, "GET", "/api/command${here}")?)?
+            let skills = json(call(mut copy, out, "GET", "/api/skill${here}")?)?
+            target = .Some(copy)
+            let _ = out.send(.Commands { all: commands_in(commands, skills) })
+            true
+        } catch { Problem { .. } => false }
+    }
+}
+
+priv fn has_model(answer: std.json.Value) -> bool { if answer.get_view("data") is .Some(x) { !x.is_null() } else { false } }
+
+priv fn begin(mut target: RemoteTarget, out: std.sync.Channel<Heard>, title: str, about: str, tools: bool) -> str needs { std.sys.Process } fails { Problem } {
+    if !has_model(json(call(mut target, out, "GET", "/api/model/default")?)?) { fail Problem { trouble: .NoModel } }
+    let .Some(agent) = agent_in(json(call(mut target, out, "GET", "/api/agent")?)?) else { fail Problem { trouble: .Other } }
+    let wanted = NewSession { title: title.clone(), agent: text_at(agent, ["id"]), location: Place { directory: "/workspace" }, permissions: if tools { rules_for(agent) } else { [Rule { action: "*", resource: "*", effect: "deny" }] } }
+    let made = json(call(mut target, out, "POST", "/api/session", std.json.encode(wanted))?)?
+    let id = text_at(made, ["data", "id"])
+    if id.len() == 0 { fail Problem { trouble: .Other } }
+    let _ = call(mut target, out, "PUT", "/api/experimental/session/${escaped(id)}/instructions/entries/bot", std.json.encode(Entry { value: about.clone() }))?
+    id
+}
+
+priv fn retold(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, session: str, message: str) -> Heard needs { std.sys.Process } fails { Problem } {
+    let t = target.clone() ?? fail Problem { trouble: .NotRunning }
+    let active = json(call(mut t, out, "GET", "/api/session/active")?)?
+    let running = if active.get_view("data") is .Some(all) { all.get_view(session) is .Some(_) } else { false }
+    let asked = json(call(mut t, out, "GET", "/api/session/${escaped(session)}/permission")?)?
+    let questions = json(call(mut t, out, "GET", "/api/session/${escaped(session)}/form")?)?
+    let messages: Vec<std.json.Value> = []
+    let cursor = ""
+    let found = false
+    loop {
+        let query = if cursor.len() > 0 { "order=desc&limit=100&cursor=${escaped(cursor)}" } else { "order=desc&limit=100" }
+        let page = json(call(mut t, out, "GET", "/api/session/${escaped(session)}/message?${query}")?)?
+        let items = list_at(page, ["data"])
+        for item in items {
+            if text_at(item, ["id"]) == message { found = true }
+            messages.push(item.clone())
+        }
+        if found || items.len() < 100 { break }
+        let next = text_at(page, ["cursor", "next"])
+        if next.len() == 0 || next == cursor { break }
+        cursor = next
+    }
+    target = .Some(t)
+    messages.reverse()
+    story_of(session, message, messages, asked, questions, running)
+}

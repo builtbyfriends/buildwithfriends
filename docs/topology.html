@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Build with Friends topology</title>
+    <meta
+      name="description"
+      content="Multiplayer-by-default system topology for Build with Friends. Shows the two-process Blood desktop client (UI + local daemon), edge gateway, custom SFU, auth, Postgres control plane, sync engine, per-space OpenCode Durable Objects, CLI runner, per-build-channel sandbox container, git proxy to GitHub, and Axiom logging."
+    />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+    />
+    <style>
+      /* Layout: one wide layered diagram read top to bottom, then two short columns of notes. */
+      :root {
+        --paper: #f4f5f7;
+        --panel: #ffffff;
+        --ink: #1b2330;
+        --muted: #5d6878;
+        --line: #9aa4b2;
+        --accent: #b4490f;
+        --accent-soft: #fbe9dc;
+        --display: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+        --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          color-scheme: dark;
+          --paper: #12161d;
+          --panel: #1b212b;
+          --ink: #e6eaf0;
+          --muted: #9aa5b5;
+          --line: #5f6b7c;
+          --accent: #f59a5a;
+          --accent-soft: #3a2616;
+        }
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --paper: #12161d;
+        --panel: #1b212b;
+        --ink: #e6eaf0;
+        --muted: #9aa5b5;
+        --line: #5f6b7c;
+        --accent: #f59a5a;
+        --accent-soft: #3a2616;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 32px 20px 56px;
+        background: var(--paper);
+        color: var(--ink);
+        font: 400 16px/1.55 var(--display);
+      }
+      main {
+        max-width: 1120px;
+        margin: 0 auto;
+        display: grid;
+        gap: 28px;
+      }
+      h1 {
+        font-size: 26px;
+        font-weight: 600;
+        margin: 0;
+        text-wrap: balance;
+      }
+      .lede {
+        margin: 6px 0 0;
+        color: var(--muted);
+        max-width: 72ch;
+      }
+      figure {
+        margin: 0;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 16px;
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      svg {
+        display: block;
+        width: 100%;
+        min-width: 860px;
+        height: auto;
+        color: var(--ink);
+      }
+      figcaption {
+        margin-top: 12px;
+        color: var(--muted);
+        font-size: 14px;
+        max-width: 84ch;
+      }
+      .box {
+        fill: var(--paper);
+        stroke: var(--line);
+        stroke-width: 1.2;
+      }
+      .inner {
+        fill: var(--panel);
+        stroke: var(--line);
+        stroke-width: 1;
+      }
+      .hot {
+        fill: var(--accent-soft);
+        stroke: var(--accent);
+        stroke-width: 1.6;
+      }
+      .t {
+        font: 600 14px var(--display);
+        fill: currentColor;
+      }
+      .s {
+        font: 400 12px var(--display);
+        fill: var(--muted);
+      }
+      .tag {
+        font: 500 11px var(--mono);
+        fill: var(--muted);
+      }
+      .lbl {
+        font: 400 11.5px var(--mono);
+        fill: var(--muted);
+      }
+      .lbl-hot {
+        font: 500 11.5px var(--mono);
+        fill: var(--accent);
+      }
+      .wire {
+        stroke: var(--line);
+        stroke-width: 1.4;
+        fill: none;
+      }
+      .wire-hot {
+        stroke: var(--accent);
+        stroke-width: 2;
+        fill: none;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 28px;
+      }
+      h2 {
+        font-size: 16px;
+        font-weight: 600;
+        margin: 0 0 8px;
+      }
+      ol,
+      ul {
+        margin: 0;
+        padding-left: 20px;
+        display: grid;
+        gap: 6px;
+        max-width: 62ch;
+      }
+      code {
+        font: 500 13px var(--mono);
+      }
+      .key {
+        display: inline-block;
+        width: 22px;
+        height: 3px;
+        background: var(--accent);
+        vertical-align: middle;
+        margin-right: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Build with Friends topology</h1>
+        <p class="lede">
+          Multiplayer by default. A two-process Blood desktop client (UI + local daemon) connects to the edge gateway
+          and custom SFU. Every space (tenant) has synced channels, voice rooms, and build channels backed by an
+          OpenCode Durable Object and per-channel sandbox containers. The orange path is that compute: the agent and the
+          preview both reach the same container.
+        </p>
+      </header>
+
+      <figure>
+        <div class="scroll">
+          <svg
+            viewBox="0 0 1100 790"
+            role="img"
+            aria-label="The two-process Blood desktop client (UI and local daemon) talks to the edge gateway and custom SFU. The gateway routes to auth, a Postgres control plane, the sync engine, one OpenCode Durable Object per space, and the CLI runner. The OpenCode object and the preview route both reach one sandbox container per build channel. The sandbox reaches GitHub through a git proxy that adds a token. Every service sends logs to Axiom."
+          >
+            <title>Build with Friends system topology</title>
+            <defs>
+              <marker
+                id="arr"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M0 0L10 5L0 10z" fill="var(--line)" />
+              </marker>
+              <marker
+                id="arr-hot"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M0 0L10 5L0 10z" fill="var(--accent)" />
+              </marker>
+            </defs>
+
+            <!-- Row 1: two-process Blood desktop client -->
+            <rect class="box" x="40" y="24" width="770" height="114" rx="8" />
+            <text class="t" x="56" y="46">Desktop client</text>
+            <text class="tag" x="794" y="46" text-anchor="end">on each member's computer · two processes</text>
+
+            <rect class="inner" x="56" y="58" width="332" height="64" rx="6" />
+            <text class="t" x="72" y="81">Desktop UI (Blood)</text>
+            <text class="s" x="72" y="100">Windows, credentials, sync worker,</text>
+            <text class="s" x="72" y="114">SQLite history and live subscriptions</text>
+
+            <path class="wire" d="M388 90H454" marker-start="url(#arr)" marker-end="url(#arr)" />
+            <text class="lbl" x="421" y="82" text-anchor="middle">IPC</text>
+
+            <rect class="inner" x="454" y="58" width="340" height="64" rx="6" />
+            <text class="t" x="470" y="81">Local daemon</text>
+            <text class="s" x="470" y="100">Health and sync status for Settings;</text>
+            <text class="s" x="470" y="114">separate account and database</text>
+
+            <!-- Row 2: gateway + SFU -->
+            <rect class="box" x="40" y="204" width="770" height="88" rx="8" />
+            <text class="t" x="56" y="228">Edge gateway</text>
+            <text class="tag" x="794" y="228" text-anchor="end">Cloudflare Worker</text>
+            <text class="s" x="56" y="250">Checks sign-in and space membership, stamps your name on prompts,</text>
+            <text class="s" x="56" y="268">
+              then routes by path (API, sync, OpenCode, CLI runner) or by preview host name.
+            </text>
+
+            <rect class="box" x="870" y="204" width="190" height="88" rx="8" stroke-dasharray="5 4" />
+            <text class="t" x="886" y="228">SFU</text>
+            <text class="tag" x="1044" y="228" text-anchor="end">in progress</text>
+            <text class="s" x="886" y="250">custom voice &amp; media</text>
+            <text class="s" x="886" y="268">rooms, one per channel</text>
+
+            <!-- Row 3: core services -->
+            <rect class="box" x="40" y="360" width="144" height="126" rx="8" />
+            <text class="t" x="54" y="384">Auth</text>
+            <text class="s" x="54" y="406">OpenAuth + 6-digit</text>
+            <text class="s" x="54" y="424">email sign-in codes</text>
+            <text class="s" x="54" y="442">and tokens</text>
+
+            <rect class="box" x="196" y="360" width="144" height="126" rx="8" />
+            <text class="t" x="210" y="384">Control plane</text>
+            <text class="s" x="210" y="406">Postgres: users,</text>
+            <text class="s" x="210" y="424">spaces, members,</text>
+            <text class="s" x="210" y="442">invites, channels,</text>
+            <text class="s" x="210" y="460">GitHub connections</text>
+
+            <rect class="box" x="352" y="360" width="144" height="126" rx="8" stroke-dasharray="5 4" />
+            <text class="t" x="366" y="384">Social + Hub</text>
+            <text class="tag" x="366" y="401">Durable Objects</text>
+            <text class="s" x="366" y="424">Chat, presence,</text>
+            <text class="s" x="366" y="442">rosters, projects,</text>
+            <text class="s" x="366" y="460">account events</text>
+
+            <rect class="hot" x="508" y="360" width="146" height="126" rx="8" />
+            <text class="t" x="522" y="384">OpenCode object</text>
+            <text class="tag" x="522" y="401">one per space</text>
+            <text class="s" x="522" y="424">AI sessions,</text>
+            <text class="s" x="522" y="442">transcripts, prompt</text>
+            <text class="s" x="522" y="460">queue, idle alarm</text>
+
+            <rect class="box" x="666" y="360" width="144" height="126" rx="8" />
+            <text class="t" x="680" y="384">CLI runner</text>
+            <text class="tag" x="680" y="401">on-demand</text>
+            <text class="s" x="680" y="424">Claude, Codex, Agy</text>
+            <text class="s" x="680" y="442">containers &amp;</text>
+            <text class="s" x="680" y="460">desktop tunnel</text>
+
+            <!-- Row 4: sandbox stack, git proxy, GitHub -->
+            <rect class="box" x="216" y="586" width="430" height="116" rx="8" />
+            <rect class="box" x="208" y="578" width="430" height="116" rx="8" />
+            <rect class="hot" x="200" y="570" width="430" height="116" rx="8" />
+            <text class="t" x="216" y="594">Sandbox object + container</text>
+            <text class="tag" x="614" y="594" text-anchor="end">one per build channel</text>
+            <text class="s" x="216" y="616">
+              Runs the agent's commands and file edits, serves any port for preview.
+            </text>
+            <text class="s" x="216" y="634">Clones the channel's GitHub repo on first start, if it has one.</text>
+            <text class="s" x="216" y="652">Disposable: sleeps when idle, snapshots files, restores them on wake.</text>
+            <text class="s" x="216" y="670">Named from the channel, and removed when the channel is deleted.</text>
+
+            <rect class="box" x="720" y="616" width="150" height="76" rx="8" />
+            <text class="t" x="734" y="640">Git proxy</text>
+            <text class="s" x="734" y="660">adds a short-lived</text>
+            <text class="s" x="734" y="678">GitHub token</text>
+
+            <rect class="box" x="930" y="616" width="130" height="76" rx="8" />
+            <text class="t" x="944" y="640">GitHub</text>
+            <text class="s" x="944" y="660">repos the space</text>
+            <text class="s" x="944" y="678">connected</text>
+
+            <!-- Row 5: logs -->
+            <rect class="box" x="40" y="732" width="1020" height="38" rx="8" />
+            <text class="t" x="56" y="756">Axiom</text>
+            <text class="s" x="112" y="756">
+              logs and traces from all services: gateway, auth, sync engine, OpenCode, CLI runner, and sandbox
+            </text>
+
+            <!-- Wires -->
+            <path class="wire" d="M222 138V204" marker-end="url(#arr)" />
+            <text class="lbl" x="232" y="176">HTTPS, WebSocket, SSE</text>
+
+            <path class="wire" d="M810 90H965V204" marker-end="url(#arr)" />
+            <text class="lbl" x="955" y="148" text-anchor="end">audio / media</text>
+
+            <path class="wire" d="M810 248H870" marker-end="url(#arr)" />
+            <text class="lbl" x="886" y="312">gateway mints room tokens</text>
+
+            <path class="wire" d="M112 292V360" marker-end="url(#arr)" />
+            <text class="lbl" x="120" y="330">verify</text>
+            <path class="wire" d="M268 292V360" marker-end="url(#arr)" />
+            <text class="lbl" x="276" y="330">members</text>
+            <path class="wire" d="M424 292V360" marker-end="url(#arr)" />
+            <text class="lbl" x="432" y="330">sync</text>
+            <path class="wire-hot" d="M581 292V360" marker-end="url(#arr-hot)" />
+            <text class="lbl-hot" x="589" y="330">prompts</text>
+            <path class="wire" d="M738 292V360" marker-end="url(#arr)" />
+            <text class="lbl" x="746" y="330">cli auth</text>
+
+            <path class="wire" d="M496 423H508" marker-end="url(#arr)" />
+            <path class="wire" d="M654 423H666" marker-end="url(#arr)" />
+
+            <path class="wire-hot" d="M581 486V528H460V570" marker-end="url(#arr-hot)" />
+            <text class="lbl-hot" x="450" y="520" text-anchor="end">runs commands, edits files</text>
+
+            <path class="wire-hot" d="M810 272H840V592H630" marker-end="url(#arr-hot)" />
+            <text class="lbl-hot" x="850" y="420">preview</text>
+            <text class="lbl-hot" x="850" y="438">&lt;channel&gt;-&lt;space&gt;.bwf.software</text>
+            <text class="lbl-hot" x="850" y="456">3000-&lt;channel&gt;-&lt;space&gt;… for a port</text>
+
+            <path class="wire" d="M630 654H720" marker-end="url(#arr)" />
+            <text class="lbl" x="675" y="646" text-anchor="middle">git</text>
+            <path class="wire" d="M870 654H930" marker-end="url(#arr)" />
+          </svg>
+        </div>
+        <figcaption>
+          <span class="key"></span>The orange path is a build channel's compute. The agent's session and the channel's
+          preview address both resolve to the same container, because both are named from the channel. Dashed boxes (SFU
+          and sync engine) are currently in progress.
+        </figcaption>
+      </figure>
+
+      <section class="notes">
+        <div>
+          <h2>What happens when you prompt in a build channel</h2>
+          <ol>
+            <li>The desktop sync worker submits the prompt to the gateway with the current account’s access token.</li>
+            <li>The gateway checks sign-in and membership and stamps your name on the prompt.</li>
+            <li>
+              The space's OpenCode object queues it in the channel's session (routing model calls through the CLI runner
+              when configured).
+            </li>
+            <li>
+              The session's workspace is <code>wrk_&lt;channel&gt;</code>, so the provider connects to that channel's
+              sandbox and wakes the container if it is asleep.
+            </li>
+            <li>
+              On its first start, a channel with a repo clones it into <code>/workspace</code>. Git traffic passes
+              through the git proxy, which injects a short-lived token.
+            </li>
+            <li>Anyone in the space who opens the channel's preview address is routed to the same container.</li>
+          </ol>
+        </div>
+        <div>
+          <h2>Who owns what</h2>
+          <ul>
+            <li>
+              <strong>Desktop (Blood):</strong> the window renders committed SQLite views and live updates. Its sync
+              worker owns sign-in refresh, subscriptions and recovery.
+            </li>
+            <li>
+              <strong>Local daemon:</strong> serves health and sync status. Its independent sync process uses separate
+              credentials and storage.
+            </li>
+            <li>
+              <strong>Edge gateway &amp; auth:</strong> <code>services/api</code> (<code>app.bwf.chat</code>,
+              <code>*.bwf.software</code>) and <code>services/auth</code> (<code>auth.bwf.chat</code>).
+            </li>
+            <li>
+              <strong>Sync engine:</strong> Social owns chat, presence, rosters and project records per space. UserHub
+              delivers account and membership changes per user. OpenCode owns session history and live replies.
+            </li>
+            <li>
+              <strong>SFU:</strong> custom voice &amp; media rooms (protocol &amp; simulator in
+              <code>packages/voice</code>). The gateway mints scoped room tokens. A Social roster entry alone does not
+              confirm audio transport.
+            </li>
+            <li>
+              <strong>OpenCode object, CLI runner &amp; sandboxes:</strong> <code>services/ai</code>,
+              <code>services/agent-cli-runner</code>, and <code>services/app-sandbox</code> handle AI sessions, model
+              execution, and per-channel compute (no local <code>opencode</code> process required).
+            </li>
+            <li>
+              <strong>Postgres:</strong> people, spaces, invites, channels, repos, and GitHub connections
+              (<code>packages/core</code>). Compute has no row anywhere; it exists because a build channel does.
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

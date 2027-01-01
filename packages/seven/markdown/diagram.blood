@@ -1,0 +1,311 @@
+/// Diagrams that are written as text, in the language of Mermaid. The package `mermaid` reads them and finds the places.
+namespace seven
+
+/// A diagram that is ready to draw in light and dark, at any size. Make it once and keep it, because finding the places takes time.
+pub struct Diagram {
+    source: str
+    wide: mermaid.Scene
+    /// The same one from top to bottom, for a chart that goes from side to side and is too wide.
+    tall: Option<mermaid.Scene>
+}
+
+/// None for what can't be read, such as a kind that `mermaid` doesn't know.
+pub fn Diagram.new(source: str) -> Option<Diagram> {
+    let chart = mermaid.parse(source) catch { mermaid.Error.Empty | mermaid.Error.UnsupportedDiagram { .. } | mermaid.Error.Syntax { .. } | mermaid.Error.LimitExceeded { .. } => return .None }
+    let wide = mermaid.layout_with(chart, plan(0.0), Ruler {}) catch { mermaid.Error.Empty | mermaid.Error.UnsupportedDiagram { .. } | mermaid.Error.Syntax { .. } | mermaid.Error.LimitExceeded { .. } => return .None }
+    if !(wide.width > 0.0 && wide.height > 0.0) { return .None }
+    color_in(mut wide)
+    // Asked to be narrower than anything, it turns if it can.
+    let tall: Option<mermaid.Scene> = if chart is .Flowchart(_) { turned(chart) } else { .None }
+    .Some(Diagram { source: source.clone(), wide, tall })
+}
+
+/// How many of the last lines may be ones that nothing can be drawn from yet.
+priv const UNREADY_LINES: u64 = 6
+
+/// A diagram that still gets lines: what can be drawn of the ones that are complete.
+fn Diagram.growing(source: str) -> Option<Diagram> {
+    let end = source.len()
+    for _ in 0..UNREADY_LINES {
+        while end > 0 && source.byte(end - 1) != '\n' { end -= 1 }
+        if end == 0 { return .None }
+        let ready = source[..end].clone()
+        if mermaid.may_draw(ready) { if Diagram.new(ready) is .Some(diagram) { return .Some(diagram.clone()) } }
+        end -= 1
+    }
+    .None
+}
+
+/// How high the card is until there is something to draw. None if that can be drawn now, or never.
+fn Diagram.coming(source: str) -> Option<f32> {
+    let start = std.text.trim_start(source)
+    if std.text.starts_with(start, "pie") {
+        // Each slice changes all the others, so a pie waits for the last one.
+        let titled = std.text.contains(start, "title") || !std.text.contains(start, "\"")
+        let like = Diagram.new(if titled { "pie\n  title A\n  \"A\" : 1" } else { "pie\n  \"A\" : 1" })?
+        return .Some(like.wide.height + 2.0 * DRAWING_PAD)
+    }
+    // A chart from side to side may turn when it gets too wide, so it waits until its width is known.
+    if Diagram.growing(source) is .Some(ready) { return if ready.tall is .Some(_) { .Some(COMING) } else { .None } }
+    if std.text.contains(start, "\n") {
+        let known = try { let _ = mermaid.parse(source)?; true } catch { mermaid.Error.UnsupportedDiagram { .. } => false, mermaid.Error.Empty | mermaid.Error.Syntax { .. } | mermaid.Error.LimitExceeded { .. } => true }
+        if !known { return .None }
+    }
+    .Some(COMING)
+}
+
+priv const COMING: f32 = 120.0
+
+priv fn turned(chart: mermaid.Diagram) -> Option<mermaid.Scene> {
+    let scene = mermaid.layout_with(chart, plan(1.0), Ruler {}) catch { mermaid.Error.Empty | mermaid.Error.UnsupportedDiagram { .. } | mermaid.Error.Syntax { .. } | mermaid.Error.LimitExceeded { .. } => return .None }
+    if !scene.turned { return .None }
+    color_in(mut scene)
+    .Some(scene)
+}
+
+/// Its labels stay readable down to this size.
+priv const SMALLEST: f32 = 0.78
+/// Around the drawing in its card.
+const DRAWING_PAD: f32 = 16.0
+
+/// The drawing that is the easier one to read in this width, and its size there.
+priv fn Diagram.fit(d: Diagram, width: f32) -> (mermaid.Scene, f32) {
+    let size = std.f32.min(1.0, width / d.wide.width)
+    if d.tall is .Some(tall) && size < SMALLEST {
+        let other = std.f32.min(1.0, width / tall.width)
+        if other > size { return (tall.clone(), other) }
+    }
+    (d.wide.clone(), size)
+}
+
+/// What it is, for a screen reader.
+fn Diagram.kind(d: Diagram, locale: i18n.Locale = .En) -> str {
+    i18n.t(locale, match d.wide.kind {
+        .Flowchart => .UiMarkdownDiagramFlowchart
+        .Sequence => .UiMarkdownDiagramSequence
+        .State => .UiMarkdownDiagramState
+        .Pie => .UiMarkdownDiagramPie
+        .Class => .UiMarkdownDiagramClass
+    })
+}
+
+/// A diagram on a card. A press on it brings `open`, and a button with `copy` shows while the pointer or the keyboard is on it.
+pub fn diagram_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, d: Diagram, width: f32, move open: Option<Msg>, move copy: Option<Msg>) {
+    let (scene, size) = d.fit(width - 2.0 * DRAWING_PAD)
+    let height = scene.height * size + 2.0 * DRAWING_PAD
+    v.stack(key, ui.Box { style: v.style(raised(look, PANEL_RADIUS)), w: .Fixed(width), h: .Fixed(height) }) { v =>
+        let whole = v.scope_id()
+        let drawn = v.spring("drawn", 1.0, motion.REFLOW)
+        let shape = Press { radius: PANEL_RADIUS, ring: look.tone(.Accent).mark }
+        let kind = d.kind(look.locale)
+        if open is .Some(_) {
+            press(mut v, look, "open", i18n.fmt(look.locale, .UiMarkdownDiagramOpenLarger, [("kind", kind)]), shape, .Fixed(width), .Fixed(height), middle(), move open) { v, _ => draw_scene(mut v, look, "drawing", scene, size, drawn) }
+        } else {
+            v.row("still", ui.Box { h: .Fill, ..middle() }) { v => draw_scene(mut v, look, "drawing", scene, size, drawn) }
+            v.describe(ui.DISABLED, kind)
+        }
+        copy_button(mut v, look, whole, i18n.t(look.locale, .UiMarkdownCopySource), move copy)
+    }
+}
+
+/// The card of a diagram that still arrives. With the same key as its `diagram_card`, the drawing fades in where this was.
+fn coming_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, width: f32, height: f32) {
+    v.stack(key, ui.Box { style: v.style(raised(look, PANEL_RADIUS)), w: .Fixed(width), h: .Fixed(height) }) { v =>
+        let _ = v.spring("drawn", 0.0, motion.REFLOW)
+        v.row("still", ui.Box { h: .Fill, ..middle() }) { v => words(mut v, "text", i18n.t(look.locale, .UiMarkdownDiagramDrawing), look.kind(.Meta), look.card.second) }
+    }
+}
+
+/// `scene` at `size`, in a box of its own.
+priv fn draw_scene<Msg>(mut v: ui.View<Msg>, look: Look, key: str, scene: mermaid.Scene, size: f32, shown: f32) {
+    v.stack(key, ui.Box { style: v.style(ui.Style { opacity: shown }), w: .Fixed(scene.width * size), h: .Fixed(scene.height * size) }) { v => paint_scene(mut v, look, scene, size, 0.0, 0.0, ui.Size { w: scene.width * size, h: scene.height * size }) }
+    v.decorative()
+}
+
+/// `scene` with its corner at `left` and `top` of the open box, which may be outside of it. The box is as large as `all`.
+fn paint_scene<Msg>(mut v: ui.View<Msg>, look: Look, scene: mermaid.Scene, size: f32, left: f32, top: f32, all: ui.Size) {
+    for layer in 0..4 {
+        for fill in scene.fills {
+            match fill {
+                .Rect { x, y, w, h, radius, corners, color, layer: at } => if at.to_u64() == layer {
+                    let round = match corners { .Rounded => radius * size, .Capsule | .Circle => std.f32.min(w, h) * size / 2.0, .Sharp => 0.0 }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + x * size, y: top + y * size, w: w * size, h: h * size }, fill: tint_of(look, color), radius: round })
+                }
+                .Tris { from, len, color, layer: at } => if at.to_u64() == layer {
+                    let ink = tint_of(look, color)
+                    for i in from.to_u64()..(from + len).to_u64() {
+                        let t = scene.tris[i]
+                        v.tri(ui.engine.tri_solid(left + t.a.x * size, top + t.a.y * size, left + t.b.x * size, top + t.b.y * size, left + t.c.x * size, top + t.c.y * size, ink, 1.0, ui.engine.NO_CLIP, t.sharp_bits))
+                    }
+                }
+            }
+        }
+    }
+    // A canvas holds only so many lines.
+    let from = 0u64
+    while from < scene.strokes.len() {
+        let to = std.num.min<u64>(from + ui.canvas.CTX_STROKES, scene.strokes.len())
+        v.stack_ix(from, ui.Box.fill()) { v => v.canvas_static("lines", all) { c => for i in from..to { draw_stroke(mut c, look, scene.strokes[i], size, left, top) } } }
+        from = to
+    }
+    // The words lie on the lines, so they have a box after them.
+    v.stack("words", ui.Box.fill()) { v =>
+        for label in scene.labels {
+            let align = match label.align { .Left => ui.TextAlign.Left, .Center => ui.TextAlign.Center, .Right => ui.TextAlign.Right }
+            // A little more room than was measured, so that no letter goes missing.
+            let more = label.w * 0.1 + 8.0
+            let before = match label.align { .Left => 0.0, .Center => more / 2.0, .Right => more }
+            let font = ui.Font { align, line_height: label.h * size, trim_line_height: false, ..ui.Font.sized(label.font.size_pt * size, label_face(label.font.weight)) }
+            let _ = v.paint_text(label.text, ui.PaintText { at: ui.Rect { x: left + (label.x - before) * size, y: top + label.y * size, w: (label.w + more) * size, h: label.h * size }, color: tint_of(look, label.color), font })
+        }
+    }
+}
+
+priv fn draw_stroke(mut c: ui.canvas.Ctx, look: Look, s: mermaid.Stroke, size: f32, left: f32, top: f32) {
+    let caps = (if s.round_cap { ui.CAP_ROUND } else { 0 }) | (if s.dash_period > 0.0 { ui.CAP_DASH } else { 0 })
+    let style = ui.canvas.StrokeStyle { width: s.width * size, ink: tint_of(look, s.color), dash_period: s.dash_period * size, dash_duty: s.dash_duty, caps }
+    let (a, b, bend) = (ui.canvas.Pt.new(left + s.p0.x * size, top + s.p0.y * size), ui.canvas.Pt.new(left + s.p1.x * size, top + s.p1.y * size), ui.canvas.Pt.new(left + s.ctrl.x * size, top + s.ctrl.y * size))
+    match s.kind {
+        .Line => c.line(a, b, style)
+        .QuadBezier => c.quad_bezier(a, bend, b, style)
+        .Arc => c.arc(a, s.p1.x * size, s.ctrl.x, s.ctrl.y, style)
+    }
+}
+
+// The places are found once, and the colors depend on light and dark. So a scene has numbers for the colors of the library, which
+// are less than zero, where no color is that someone wrote into the diagram.
+
+priv const INK: i32 = 1
+priv const SECOND: i32 = 2
+priv const SURFACE: i32 = 3
+priv const NODE: i32 = 4
+priv const EDGE_OF_NODE: i32 = 5
+priv const WIRE: i32 = 6
+priv const GROUP: i32 = 7
+priv const EDGE_OF_GROUP: i32 = 8
+priv const DARK_INK: i32 = 9
+priv const LIGHT_INK: i32 = 10
+/// The slices of a pie start here.
+priv const SLICE: i32 = 20
+priv const SLICES: [Hue; 8] = [.Blue, .Green, .Orange, .Purple, .Cyan, .Red, .Yellow, .Magenta]
+
+priv fn number(n: i32) -> color.Rgba { color.Rgba { r: -n.to_f32(), g: 0.0, b: 0.0, a: 1.0 } }
+
+priv fn tint_of(look: Look, c: color.Rgba) -> ui.Color {
+    if !(c.r < 0.0) { return ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+    let on = look.card
+    match (-c.r).to_i32() {
+        INK => on.ink
+        SECOND => on.second
+        SURFACE => on.fill
+        NODE => on.pressed
+        EDGE_OF_NODE => on.fourth
+        WIRE => on.third
+        GROUP => on.hover
+        EDGE_OF_GROUP => on.strong_line
+        DARK_INK => ui.Color.srgb(24, 24, 27, 1.0)
+        LIGHT_INK => ui.Color.srgb(255, 255, 255, 1.0)
+        n => look.tone(SLICES[((n - SLICE).to_u64()) % SLICES.len()]).mark
+    }
+}
+
+/// `width` is what it may take, and 0 for as much as it wants.
+priv fn plan(width: f32) -> mermaid.Style {
+    mermaid.Style {
+        text: number(INK)
+        muted: number(SECOND)
+        surface: number(SURFACE)
+        surface_border: number(EDGE_OF_GROUP)
+        node_fill: number(NODE)
+        node_border: number(EDGE_OF_NODE)
+        line: number(WIRE)
+        cluster_fill: number(GROUP)
+        cluster_border: number(EDGE_OF_GROUP)
+        label_bg: number(SURFACE)
+        font_pt: 13.0
+        edge_font_pt: 12.0
+        title_font_pt: 14.0
+        max_width: width
+        padding: 0.0
+        stroke_width: 1.25
+        thick_stroke_width: 2.5
+    }
+}
+
+/// Finds the colors that depend on others: slices get those of the library, and words on a color that someone chose must stand out from it.
+priv fn color_in(mut scene: mermaid.Scene) {
+    if scene.kind is .Pie {
+        let seen: Vec<color.Rgba> = []
+        for i in 0..scene.fills.len() {
+            match scene.fills[i] {
+                .Tris { from, len, color, layer } => scene.fills[i] = .Tris { from, len, color: slice_of(color, mut seen), layer }
+                .Rect { x, y, w, h, radius, corners, color, layer } => scene.fills[i] = .Rect { x, y, w, h, radius, corners, color: slice_of(color, mut seen), layer }
+            }
+        }
+        for i in 0..scene.labels.len() { if scene.labels[i].color.r >= 0.0 { scene.labels[i].color = number(SURFACE) } }
+        return
+    }
+    for i in 0..scene.labels.len() {
+        let label = scene.labels[i]
+        if label.color != number(INK) { continue }
+        let (x, y) = (label.x + label.w / 2.0, label.y + label.h / 2.0)
+        let under: Option<color.Rgba> = .None
+        for group in scene.subgraphs { if group.style.fill is .Some(fill) && is_in(group.rect, x, y) { under = .Some(fill) } }
+        for node in scene.nodes { if is_in(node.rect, x, y) { under = node.style.fill } }
+        // Halfway between black and white, as an eye sees it.
+        if under is .Some(fill) && fill.r >= 0.0 && fill.a > 0.5 { scene.labels[i].color = number(if 0.2126 * fill.r + 0.7152 * fill.g + 0.0722 * fill.b > 0.18 { DARK_INK } else { LIGHT_INK }) }
+    }
+}
+
+priv fn slice_of(c: color.Rgba, mut seen: Vec<color.Rgba>) -> color.Rgba {
+    if c.r < 0.0 { return c }
+    let at = seen.find_index({ x => x == c }) ?? seen.len()
+    if at == seen.len() { seen.push(c) }
+    number(SLICE + at.to_i32())
+}
+
+priv fn is_in(r: mermaid.Rect, x: f32, y: f32) -> bool { x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h }
+
+priv fn label_face(weight: u16) -> u8 { if weight >= 600 { SEMIBOLD } else if weight >= 500 { MEDIUM } else { REGULAR } }
+
+/// How wide the letters of Inter are from the space to the tilde, in thousandths of its size.
+priv const WIDTHS: [u16; 95] = [
+    281, 288, 466, 633, 642, 982, 644, 300, 365, 365, 501, 662, 288, 460, 288, 360, 631, 407, 610, 618, 646, 593, 620, 566, 619, 620, 288, 302, 662, 662, 662, 511,
+    966, 690, 654, 730, 722, 601, 590, 746, 743, 269, 571, 672, 565, 903, 753, 765, 639, 765, 644, 642, 646, 744, 690, 985, 682, 679, 629, 365, 360, 365, 471, 456,
+    323, 562, 612, 571, 612, 583, 370, 613, 591, 242, 242, 549, 242, 876, 591, 600, 612, 612, 376, 528, 327, 591, 562, 818, 546, 562, 552, 426, 333, 426, 662,
+]
+
+/// Measures words without a window, so that a diagram can be made where the text is read.
+@derive(Copy)
+priv struct Ruler {}
+
+impl mermaid.TextMeasure for Ruler {
+    fn measure_line(_m: Ruler, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        let thousandths = 0u64
+        for c in text.chars() {
+            let letter = c
+            // Beyond the letters of Europe most signs are as wide as they are high.
+            thousandths += if letter >= 32 && letter < 127 { WIDTHS[(letter - 32).to_u64()].to_u64() } else if letter < 0x1100 { 640 } else { 1000 }
+        }
+        let stronger: f32 = if font.weight >= 500 { 1.05 } else { 1.0 }
+        mermaid.TextBox { w: thousandths.to_f32() / 1000.0 * font.size_pt * stronger, h: font.size_pt * 1.4 }
+    }
+
+    fn measure_wrap(m: Ruler, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let (wide, lines): (f32, f32) = (0.0, 0.0)
+        for line in text.lines() {
+            let x: f32 = 0.0
+            lines += 1.0
+            for word in std.text.split(line, " ") {
+                let w = mermaid.TextMeasure.measure_line(m, word, font).w
+                let gap = if x > 0.0 { mermaid.TextMeasure.measure_line(m, " ", font).w } else { 0.0 }
+                if x > 0.0 && max_w > 0.0 && x + gap + w > max_w {
+                    lines += 1.0
+                    x = w
+                } else { x += gap + w }
+                wide = std.f32.max(wide, x)
+            }
+        }
+        mermaid.TextBox { w: wide, h: lines * font.size_pt * 1.4, wrapped: lines > 1.0 }
+    }
+}

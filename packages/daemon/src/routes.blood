@@ -1,0 +1,344 @@
+/// HTTP route dispatch for the BWF Local Daemon.
+namespace daemon
+
+priv fn handle_sync_route(
+    mut engine: SyncEngine,
+    cmd_sink: std.sync.Sink<WsCommand>,
+    port: u16,
+    route: u32,
+    query: str,
+    body: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match route {
+        ROUTE_HEALTH => {
+            http.Response.json(
+                200,
+                HealthPayload {
+                    port
+                    db: engine.config.db_path.clone()
+                    server_url: engine.config.server_url.clone()
+                    account_id: engine.config.account_id.clone()
+                },
+            )
+        }
+        ROUTE_SYNC_MESSAGES => {
+            let tenant_id = query_param(query, "tenant_id")
+            let channel_id = query_param(query, "channel_id")
+            if tenant_id.len() == 0 || channel_id.len() == 0 {
+                return json_error(400, "Missing required query parameters: tenant_id and channel_id")
+            }
+            try {
+                let report = engine.read_messages(tenant_id, channel_id)?
+                let code = if report.status > 0 { report.status.to_u16() } else { 200 }
+                http.Response.json(code, report)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_CATCHUP => {
+            let only_tenant = match json_parse(body) {
+                .Some(v) => json_str_at(v, ["tenant_id"])
+                .None => ""
+            }
+            try {
+                let report = engine.verify_and_catchup(only_tenant)?
+                let code = if report.status > 0 { report.status.to_u16() } else { 200 }
+                http.Response.json(code, report)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_SEND => {
+            let root = json_parse(body) ?? return json_error(400, "Invalid JSON body")
+            let tenant_id = json_str_at(root, ["tenant_id"])
+            let channel_id = json_str_at(root, ["channel_id"])
+            let text = json_str_at(root, ["body"])
+            let client_id = json_str_at(root, ["client_message_id"])
+            if tenant_id.len() == 0 || channel_id.len() == 0 || text.len() == 0 {
+                return json_error(400, "Missing required fields: tenant_id, channel_id, body")
+            }
+            try {
+                let report = engine.send_message(
+                    SendMessageInput {
+                        tenant_id
+                        channel_id
+                        body: text
+                        client_message_id: client_id
+                    },
+                )?
+                let code = if report.status > 0 { report.status.to_u16() } else { 200 }
+                http.Response.json(code, report)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_APPLY => {
+            let root = json_parse(body) ?? return json_error(400, "Invalid JSON body")
+            let tenant_id = json_str_at(root, ["tenant_id"])
+            let channel_id = json_str_at(root, ["channel_id"])
+            let response_epoch = json_i64_at(root, ["access_epoch"]) ?? 0
+            if tenant_id.len() == 0 || channel_id.len() == 0 || response_epoch <= 0 {
+                return json_error(400, "Missing required fields: tenant_id, channel_id, access_epoch")
+            }
+            let batch: Vec<MessageRecord> = []
+            for item in json_array_at(root, ["messages"]) {
+                if decode_message_value(item, tenant_id, channel_id) is .Some(m) {
+                    batch.push(m)
+                }
+            }
+            try {
+                let commit = engine.apply_with_epoch(tenant_id, channel_id, response_epoch, batch[..])?
+                let code: u16 = if commit.stale_rejected { 409 } else { 200 }
+                http.Response.json(code, commit)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_REVOKE => {
+            let root = json_parse(body) ?? .Null
+            let tenant_id = json_str_at(root, ["tenant_id"])
+            let sign_out = json_bool_at(root, ["sign_out"]) ?? (tenant_id.len() == 0)
+            try {
+                let result = engine.revoke(tenant_id, sign_out)?
+                if sign_out || tenant_id.len() == 0 {
+                    let _ = cmd_sink.try_send(WsCommand.CloseAll)
+                } else {
+                    let _ = cmd_sink.try_send(WsCommand.CloseSpace { tenant_id: tenant_id.clone() })
+                }
+                http.Response.json(200, RevokePayload { tenant_id, sign_out, result })
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_EPHEMERAL => {
+            let root = json_parse(body) ?? return json_error(400, "Invalid JSON body")
+            let kind = json_str_at(root, ["kind"])
+            let tenant_id = json_str_at(root, ["tenant_id"])
+            if tenant_id.len() == 0 {
+                return json_error(400, "Missing tenant_id")
+            }
+            if kind == "presence" {
+                let users: Vec<str> = []
+                for item in json_array_at(root, ["online_user_ids"]) {
+                    if item.as_str() is .Some(u) { users.push(u) }
+                }
+                engine.set_presence(tenant_id, users)
+            } else if kind == "voice" {
+                let channel_id = json_str_at(root, ["channel_id"])
+                if channel_id.len() == 0 {
+                    return json_error(400, "Missing channel_id for voice roster")
+                }
+                let participants: Vec<VoiceParticipant> = []
+                for item in json_array_at(root, ["participants"]) {
+                    let uid = json_str_at(item, ["user_id"])
+                    let name = json_str_at(item, ["name"])
+                    if uid.len() > 0 {
+                        participants.push(VoiceParticipant { user_id: uid, name })
+                    }
+                }
+                engine.set_voice_roster(tenant_id, channel_id, participants)
+            } else {
+                return json_error(400, "Unknown ephemeral kind (expected 'presence' or 'voice')")
+            }
+            http.Response.json(
+                200,
+                EphemeralPayload {
+                    presence_count: engine.ephemeral.presence.len()
+                    voice_roster_count: engine.ephemeral.voice_rosters.len()
+                },
+            )
+        }
+        ROUTE_SYNC_SOCKETS_CONNECT => {
+            let root = json_parse(body) ?? return json_error(400, "Invalid JSON body")
+            let tenant_id = {
+                let tid = json_str_at(root, ["tenant_id"])
+                if tid.len() > 0 { tid } else { json_str_at(root, ["active_tenant_id"]) }
+            }
+            let _ = cmd_sink.try_send(WsCommand.ConnectSpace { tenant_id: tenant_id.clone() })
+            engine.ephemeral.sockets.active_tenant_id = tenant_id.clone()
+            http.Response.json(
+                200,
+                SocketCommandPayload {
+                    action: "connect"
+                    tenant_id
+                    sockets: engine.ephemeral.sockets.clone()
+                },
+            )
+        }
+        ROUTE_SYNC_SOCKETS_VOICE => {
+            let root = json_parse(body) ?? return json_error(400, "Invalid JSON body")
+            let action = json_str_at(root, ["action"])
+            let tenant_id = json_str_at(root, ["tenant_id"])
+            let channel_id = json_str_at(root, ["channel_id"])
+            if action == "join" {
+                if tenant_id.len() == 0 || channel_id.len() == 0 {
+                    return json_error(400, "Missing required fields for voice join: tenant_id, channel_id")
+                }
+                let _ = cmd_sink.try_send(WsCommand.VoiceJoin {
+                    tenant_id: tenant_id.clone()
+                    channel_id: channel_id.clone()
+                })
+                engine.ephemeral.sockets.voice_tenant_id = tenant_id.clone()
+                engine.ephemeral.sockets.voice_channel_id = channel_id.clone()
+                return http.Response.json(
+                    200,
+                    SocketCommandPayload {
+                        action: "join"
+                        tenant_id
+                        channel_id
+                        sockets: engine.ephemeral.sockets.clone()
+                    },
+                )
+            }
+            if action == "leave" {
+                let _ = cmd_sink.try_send(WsCommand.VoiceLeave { tenant_id: tenant_id.clone() })
+                if tenant_id.len() == 0 || tenant_id == engine.ephemeral.sockets.voice_tenant_id {
+                    engine.ephemeral.sockets.voice_tenant_id = ""
+                    engine.ephemeral.sockets.voice_channel_id = ""
+                }
+                return http.Response.json(
+                    200,
+                    SocketCommandPayload {
+                        action: "leave"
+                        tenant_id
+                        sockets: engine.ephemeral.sockets.clone()
+                    },
+                )
+            }
+            json_error(400, "Unknown voice action (expected 'join' or 'leave')")
+        }
+        ROUTE_SYNC_SIGNOUT => {
+            try {
+                let result = engine.revoke("", true)?
+                let _ = cmd_sink.try_send(WsCommand.CloseAll)
+                http.Response.json(200, RevokePayload { tenant_id: "", sign_out: true, result })
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_ATTENTION => {
+            let bucket = query_param(query, "bucket")
+            let source = query_param(query, "source")
+            let include_hidden_raw = query_param(query, "include_hidden")
+            let include_hidden = include_hidden_raw == "true" || include_hidden_raw == "1"
+            try {
+                let items = engine.list_attention(bucket, source, include_hidden)?
+                http.Response.json(200, AttentionListPayload { items })
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_ATTENTION_ACTION => {
+            try {
+                let report = engine.apply_attention_action(body)?
+                let code = if report.status > 0 { report.status.to_u16() } else { 200 }
+                http.Response.json(code, report)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_ATTENTION_REORDER => {
+            try {
+                let report = engine.reorder_attention(body)?
+                let code = if report.status > 0 { report.status.to_u16() } else { 200 }
+                http.Response.json(code, report)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_OUTBOUND => {
+            try {
+                let res = engine.schedule_outbound(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_OUTBOUND_CANCEL => {
+            try {
+                let res = engine.cancel_outbound(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_ATTENTION_HANDOFF => {
+            try {
+                let res = engine.handoff_attention(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_MEMBERS => {
+            let tenant_id = query_param(query, "tenant_id")
+            try {
+                let report = engine.list_members(tenant_id)?
+                let code = if report.status > 0 { report.status.to_u16() } else { 200 }
+                http.Response.json(code, report)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_PREF_VIEW_GET => {
+            try {
+                let res = engine.get_view_preference()?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_PREF_VIEW_PUT => {
+            try {
+                let res = engine.set_view_preference(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_MEMORY_PERSONAL_GET => {
+            try {
+                let res = engine.get_personal_memory()?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_MEMORY_PERSONAL_PUT => {
+            try {
+                let res = engine.put_personal_memory(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_MEMORY_TEACH => {
+            try {
+                let res = engine.teach_memory(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_MEMORY_PROJECT_GET => {
+            let tid_raw = query_param(query, "tenant_id")
+            let tenant_id = if tid_raw.len() > 0 { tid_raw } else { query_param(query, "space_id") }
+            let project_id = query_param(query, "project_id")
+            try {
+                let res = engine.get_project_memory(tenant_id, project_id)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        ROUTE_SYNC_MEMORY_PROJECT_PUT => {
+            try {
+                let res = engine.put_project_memory(body)?
+                raw_json_response(res.status, res.body)
+            } catch {
+                err => json_error(500, bsqlite.error_text(err))
+            }
+        }
+        _ => json_error(404, "Not found")
+    }
+}

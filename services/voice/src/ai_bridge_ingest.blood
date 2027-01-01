@@ -1,0 +1,578 @@
+namespace voice_gateway.ai_bridge
+
+// ============================================================================
+// Unified Frame Ingest (SHM Ring Consumer Primary & UDP Fallback)
+// ============================================================================
+
+priv fn bridge_process_audio_frame(
+    mut core: AiBridgeCore,
+    ssrc: u32,
+    seq: u16,
+    timestamp: u32,
+    has_audio_level: bool,
+    audio_level: u8,
+    is_dtx_flag: bool,
+    opus_payload: [u8],
+    now_ns: u64,
+    move backend: Option<BackendConn>,
+    move gateway_link: Option<GatewayLink>,
+) -> (Option<BackendConn>, Option<GatewayLink>)
+needs { std.sys.Net, std.sys.Clock, TurnControllerFfi } {
+    if ssrc == core.config.ai_ssrc {
+        return (move backend, move gateway_link)
+    }
+
+    core.total_human_frames_rx = core.total_human_frames_rx + 1u64
+
+    if core.deafened {
+        core.rx_suppressed_deafened = core.rx_suppressed_deafened + 1u64
+        return (move backend, move gateway_link)
+    }
+
+    let sp_idx = bridge_ensure_speaker_idx(mut core, ssrc)
+    core.speakers[sp_idx].frames_rx = core.speakers[sp_idx].frames_rx + 1u64
+    core.speakers[sp_idx].last_seq = seq
+
+    // Rate 1: Decode Opus -> 16 kHz PCM & run TEN-framework/ten-vad when payload > 2B DTX.
+    let vad = VadResult { is_speech: false, level: 0u8, prob_permille: 0u16 }
+    if !is_dtx_flag && opus_payload.len() > 2u64 {
+        let decoded_16k: [i16; 960] = [0i16; 960]
+        let n16 = if core.turn_ctx_handle != 0u64 {
+            TurnControllerFfi.opus_decode_16k(
+                core.turn_ctx_handle,
+                ssrc,
+                opus_payload,
+                opus_payload.len().to_u32(),
+                mut decoded_16k[0..960],
+                960u32,
+            )
+        } else {
+            -1i32
+        }
+
+        if n16 > 0i32 && core.turn_ctx_handle != 0u64 {
+            let p_out: [f32; 1] = [0.0f32; 1]
+            let f_out: [i32; 1] = [0i32; 1]
+            let vrc = TurnControllerFfi.ten_vad_step(
+                core.turn_ctx_handle,
+                ssrc,
+                decoded_16k[0..n16.to_u64()],
+                n16.to_u32(),
+                mut p_out[0..1],
+                mut f_out[0..1],
+            )
+            if vrc == 0i32 {
+                let pm = prob_to_permille(p_out[0])
+                // Schmitt-trigger hysteresis: hold speech open down to 65% of open threshold.
+                let open_pm = core.config.vad_prob_threshold_permille
+                let close_pm = (open_pm * 65u16) / 100u16
+                let active = if core.speakers[sp_idx].speaking {
+                    (f_out[0] != 0i32) || (pm >= close_pm)
+                } else {
+                    (f_out[0] != 0i32) || (pm >= open_pm)
+                }
+                let lvl = if has_audio_level {
+                    audio_level
+                } else {
+                    let s = (pm / 8u16)
+                    if s > 127u16 { 127u8 } else { s.to_u8() }
+                }
+                vad = VadResult { is_speech: active, level: lvl, prob_permille: pm }
+            } else {
+                vad = evaluate_fallback_vad(opus_payload, has_audio_level, audio_level, core.config.vad_threshold)
+            }
+        } else {
+            vad = evaluate_fallback_vad(opus_payload, has_audio_level, audio_level, core.config.vad_threshold)
+        }
+    }
+
+    core.speakers[sp_idx].last_audio_level = vad.level
+    core.speakers[sp_idx].last_vad_prob_permille = vad.prob_permille
+    core.last_vad_prob_permille = vad.prob_permille
+
+    if !vad.is_speech {
+        core.speakers[sp_idx].silence_frames_rx = core.speakers[sp_idx].silence_frames_rx + 1u64
+        core.speakers[sp_idx].speaking = false
+        core.speakers[sp_idx].consecutive_silence = core.speakers[sp_idx].consecutive_silence + 1u64
+        core.silence_frames_gated = core.silence_frames_gated + 1u64
+        core.cost_gated_frames = core.cost_gated_frames + 1u64
+
+        if core.turn_state == .SpeculativeDuck && core.speculative_speaker_ssrc == ssrc {
+            core.speculative_silence_frames = core.speculative_silence_frames + 1u64
+            return bridge_evaluate_speculative_window(mut core, now_ns, move backend, move gateway_link)
+        }
+
+        let is_addressed = core.channel_addressed || core.speakers[sp_idx].addressed || core.speakers[sp_idx].push_to_address || core.ai_invited
+        if is_addressed && core.turn_state == .Listening && core.active_speaker_ssrc == ssrc {
+            let hang = core.config.vad_hangover_frames
+            if hang > 0u64 && core.speakers[sp_idx].consecutive_silence >= hang {
+                let overlap = bridge_compute_overlap_ratio(core, now_ns)
+                let pause_ms = (core.speakers[sp_idx].consecutive_silence * 20u64).to_u32()
+                let r2 = bridge_evaluate_rate2_prosody(mut core, sp_idx, pause_ms, overlap)
+                if r2.yield_prob >= 0.40f32 || core.speakers[sp_idx].consecutive_silence >= hang + 5u64 {
+                    let nb = bridge_send_turn_end(mut core, move backend, now_ns)
+                    return (move nb, move gateway_link)
+                }
+            }
+            return (move backend, move gateway_link)
+        }
+
+        // Unaddressed banter / pause boundary -> evaluate Rate 2 & emit silent Inner Thought / Raise Hand.
+        if !is_addressed && core.speakers[sp_idx].speech_frames_rx > 0u64 && core.speakers[sp_idx].consecutive_silence == core.config.vad_hangover_frames {
+            let overlap = bridge_compute_overlap_ratio(core, now_ns)
+            let pause_ms = (core.speakers[sp_idx].consecutive_silence * 20u64).to_u32()
+            let r2 = bridge_evaluate_rate2_prosody(mut core, sp_idx, pause_ms, overlap)
+            let gw = bridge_emit_inner_thought_and_hand(mut core, sp_idx, overlap, r2, now_ns, move gateway_link)
+            return (move backend, move gw)
+        }
+
+        return (move backend, move gateway_link)
+    }
+
+    // Active human speech detected by Rate 1 ten-vad.
+    core.speakers[sp_idx].speech_frames_rx = core.speakers[sp_idx].speech_frames_rx + 1u64
+    core.speakers[sp_idx].speaking = true
+    core.speakers[sp_idx].consecutive_silence = 0u64
+    core.speakers[sp_idx].last_speech_ns = now_ns
+
+    // Two-phase speculative barge-in while AI is Speaking or Thinking!
+    if core.turn_state == .Speaking || core.turn_state == .Thinking {
+        let gw = bridge_begin_speculative_duck(mut core, ssrc, vad.prob_permille, now_ns, now_ns, move gateway_link)
+        return (move backend, move gw)
+    }
+    if core.turn_state == .SpeculativeDuck {
+        if core.speculative_speaker_ssrc == ssrc {
+            core.speculative_vad_active_frames = core.speculative_vad_active_frames + 1u64
+            core.speculative_last_speech_ns = now_ns
+            if vad.prob_permille > core.speculative_peak_vad_permille {
+                core.speculative_peak_vad_permille = vad.prob_permille
+            }
+        }
+        return bridge_evaluate_speculative_window(mut core, now_ns, move backend, move gateway_link)
+    }
+
+    // Address gating: unaddressed multi-human banter NEVER forwards audio or emits AI RTP.
+    let is_addressed = core.channel_addressed || core.speakers[sp_idx].addressed || core.speakers[sp_idx].push_to_address || core.ai_invited
+    if !is_addressed {
+        core.unaddressed_frames_gated = core.unaddressed_frames_gated + 1u64
+        core.cost_gated_frames = core.cost_gated_frames + 1u64
+
+        if now_ns >= core.speakers[sp_idx].last_rate2_eval_ns && (now_ns - core.speakers[sp_idx].last_rate2_eval_ns) >= 400000000u64 {
+            core.speakers[sp_idx].last_rate2_eval_ns = now_ns
+            let overlap = bridge_compute_overlap_ratio(core, now_ns)
+            let r2 = bridge_evaluate_rate2_prosody(mut core, sp_idx, 0u32, overlap)
+            let gw = bridge_emit_inner_thought_and_hand(mut core, sp_idx, overlap, r2, now_ns, move gateway_link)
+            return (move backend, move gw)
+        }
+        return (move backend, move gateway_link)
+    }
+
+    // Addressed + VAD-active speech -> transition to Listening and forward audio to backend.
+    if core.turn_state == .Idle || core.turn_state == .Interrupted {
+        core.turn_state = .Listening
+        core.active_turn_id = core.active_turn_id + 1u64
+        core.active_speaker_ssrc = ssrc
+        core.turn_first_audio_ns = now_ns
+        core.turn_end_ns = 0u64
+        core.ttfa_recorded_for_turn = false
+        core.turn_done_received = false
+    }
+
+    let payload_b64 = std.enc.base64_str(opus_payload, std.enc.Base64.Standard)
+    let next_backend: Option<BackendConn> = match move backend {
+        .Some(conn) => {
+            let msg = BridgeToBackendMsg {
+                kind: "audio_frame",
+                mode: backend_mode_str(core.config.backend_mode),
+                room_id: core.config.room_id.clone(),
+                ai_id: core.config.ai_id.clone(),
+                model: core.config.model.clone(),
+                turn_epoch: core.turn_epoch,
+                turn_id: core.active_turn_id,
+                speaker_ssrc: ssrc,
+                seq,
+                timestamp,
+                audio_level: vad.level,
+                vad_prob_permille: vad.prob_permille,
+                smart_turn_permille: core.speakers[sp_idx].last_smart_turn_permille,
+                payload_b64,
+                reason: "",
+            }
+            let sent = backend_conn_send_msg(mut conn, msg)
+            if sent {
+                core.ai_frames_forwarded = core.ai_frames_forwarded + 1u64
+                core.ai_bytes_forwarded = core.ai_bytes_forwarded + opus_payload.len()
+                core.speakers[sp_idx].frames_forwarded = core.speakers[sp_idx].frames_forwarded + 1u64
+            }
+            .Some(move conn)
+        },
+        .None => .None,
+    }
+    (move next_backend, move gateway_link)
+}
+
+priv fn bridge_handle_udp_packet(
+    mut core: AiBridgeCore,
+    pkt: [u8],
+    now_ns: u64,
+    shm_active: bool,
+    move backend: Option<BackendConn>,
+    move gateway_link: Option<GatewayLink>,
+) -> (Option<BackendConn>, Option<GatewayLink>)
+needs { std.sys.Net, std.sys.Clock, TurnControllerFfi } {
+    if pkt.is_empty() {
+        return (move backend, move gateway_link)
+    }
+    if is_stun_packet(pkt) {
+        let stun_res: Result<voice.proto.StunMessage, voice.proto.ProtoError> = try {
+            Result.Ok(voice.proto.decode_stun(pkt)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        if move stun_res is .Ok(msg) {
+            if msg.kind == .BindingSuccess {
+                core.stun_bound = true
+            }
+        }
+        return (move backend, move gateway_link)
+    }
+
+    // When SHM ring consumer is active, human audio enters exclusively via SHM ring.
+    if shm_active {
+        return (move backend, move gateway_link)
+    }
+
+    let .Some(rtp) = inspect_rtp(pkt) else {
+        return (move backend, move gateway_link)
+    }
+    bridge_process_audio_frame(mut core, 
+        rtp.ssrc,
+        rtp.seq,
+        rtp.timestamp,
+        rtp.has_audio_level,
+        rtp.audio_level,
+        rtp.payload_len <= 2u64,
+        pkt[rtp.header_len..pkt.len()],
+        now_ns,
+        move backend,
+        move gateway_link,
+    )
+}
+
+priv fn bridge_handle_backend_msg(
+    mut core: AiBridgeCore,
+    msg: BackendToBridgeMsg,
+    now_ns: u64,
+    move gateway_link: Option<GatewayLink>,
+) -> Option<GatewayLink>
+needs { std.sys.Net } {
+    let now_ms = now_ns / 1000000u64
+
+    if msg.kind == "transcript" {
+        core.transcripts_received = core.transcripts_received + 1u64
+        return gateway_link
+    }
+    if msg.kind == "cancelled" {
+        return gateway_link
+    }
+    if msg.kind == "tool_start" {
+        bridge_register_tool_call(mut core, msg.call_id, msg.tool_name, now_ms)
+        return gateway_link
+    }
+    if msg.kind == "tool_result" {
+        let msg_epoch = if msg.turn_epoch > 0u64 { msg.turn_epoch } else { core.turn_epoch }
+        let _ = bridge_commit_tool_result(mut core, msg.call_id, msg_epoch, now_ms)
+        return gateway_link
+    }
+    if msg.kind == "thought" {
+        let conf_pm = prob_to_permille(msg.confidence.to_f32())
+        let gw = bridge_emit_signal_frame(mut core, 
+            voice.proto.SignalPayload.AiInnerThought(voice.proto.AiInnerThoughtPayload {
+                ai_id: core.config.ai_id.clone(),
+                ai_ssrc: core.config.ai_ssrc,
+                turn_epoch: core.turn_epoch,
+                turn_id: core.active_turn_id,
+                thought_text: msg.text.clone(),
+                confidence_permille: conf_pm,
+                addressed_ssrc: msg.addressed_ssrc,
+                timestamp_ms: now_ms,
+            }),
+            move gateway_link,
+        )
+        if bridge_social_cfg(core) is .Some(scfg) {
+            let _ = voice_gateway.social_client.post_ai_thought(
+                scfg,
+                core.config.tenant_id,
+                core.config.room_id,
+                core.config.ai_id,
+                core.turn_epoch,
+                core.active_turn_id,
+                msg.text,
+                msg.confidence,
+                now_ms,
+            )
+        }
+        return gw
+    }
+    if msg.kind == "raise_hand" {
+        let conf_pm = prob_to_permille(msg.confidence.to_f32())
+        core.ai_raised_hand = true
+        let gw = bridge_emit_signal_frame(mut core, 
+            voice.proto.SignalPayload.AiRaiseHand(voice.proto.AiRaiseHandPayload {
+                ai_id: core.config.ai_id.clone(),
+                ai_ssrc: core.config.ai_ssrc,
+                turn_epoch: core.turn_epoch,
+                topic: msg.topic.clone(),
+                confidence_permille: conf_pm,
+                raised: true,
+                timestamp_ms: now_ms,
+            }),
+            move gateway_link,
+        )
+        if bridge_social_cfg(core) is .Some(scfg) {
+            let _ = voice_gateway.social_client.post_ai_raise_hand(
+                scfg,
+                core.config.tenant_id,
+                core.config.room_id,
+                core.config.ai_id,
+                core.turn_epoch,
+                msg.topic,
+                msg.confidence,
+                true,
+                now_ms,
+            )
+        }
+        return gw
+    }
+    if msg.kind == "turn_done" {
+        if msg.turn_id > core.cancelled_turn_id && (msg.turn_epoch == 0u64 || msg.turn_epoch == core.turn_epoch) {
+            core.turn_done_received = true
+        }
+        return gateway_link
+    }
+    if msg.kind != "audio_chunk" {
+        return gateway_link
+    }
+
+    if (msg.turn_epoch > 0u64 && msg.turn_epoch < core.turn_epoch) || msg.turn_id <= core.cancelled_turn_id || core.turn_state == .Interrupted {
+        core.stale_ai_chunks_dropped = core.stale_ai_chunks_dropped + 1u64
+        return gateway_link
+    }
+
+    let decoded_opt: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(
+            std.bytes.of_str(msg.payload_b64),
+            std.enc.Base64.Standard,
+        )?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(decoded) = move decoded_opt else {
+        return gateway_link
+    }
+    if decoded.is_empty() {
+        return gateway_link
+    }
+
+    core.ai_chunks_received = core.ai_chunks_received + 1u64
+    core.outbound_queue.push(OutboundAudioFrame {
+        turn_epoch: core.turn_epoch,
+        turn_id: msg.turn_id,
+        audio_level: msg.audio_level,
+        payload: move decoded,
+    })
+
+    if core.turn_state != .Speaking && core.turn_state != .SpeculativeDuck {
+        core.turn_state = .Speaking
+        core.ai_speaking = true
+        if !core.ttfa_recorded_for_turn {
+            let ref_ns = if core.turn_end_ns > 0u64 { core.turn_end_ns } else { core.turn_first_audio_ns }
+            core.last_ttfa_ns = if ref_ns > 0u64 && now_ns >= ref_ns { now_ns - ref_ns } else { 0u64 }
+            core.ttfa_recorded_for_turn = true
+        }
+        core.next_tx_ns = now_ns
+        let level_clamped = if msg.audio_level > 127u8 { 127u8 } else { msg.audio_level }
+        return bridge_emit_signal_frame(mut core, 
+            voice.proto.SignalPayload.Speaking(voice.proto.SpeakingPayload {
+                ssrc: core.config.ai_ssrc,
+                speaking: true,
+                audio_level_db: 127u8 - level_clamped,
+                is_ai: true,
+            }),
+            move gateway_link,
+        )
+    }
+    gateway_link
+}
+
+priv fn bridge_pump_outbound_queue(
+    mut core: AiBridgeCore,
+    udp_fd: std.os.Fd,
+    sfu_addr: std.sys.SocketAddr,
+    now_ns: u64,
+    move gateway_link: Option<GatewayLink>,
+) -> Option<GatewayLink>
+needs { std.sys.Net } {
+    if core.outbound_paused || core.turn_state == .SpeculativeDuck {
+        return gateway_link
+    }
+
+    if !core.outbound_queue.is_empty() && now_ns >= core.next_tx_ns {
+        let old = std.mem.replace(mut core.outbound_queue, [])
+        let remaining: Vec<OutboundAudioFrame> = Vec.with_capacity<OutboundAudioFrame>(old.len())
+        let first_opt: Option<OutboundAudioFrame> = .None
+        let idx: u64 = 0u64
+        for item in move old {
+            if idx == 0u64 {
+                first_opt = .Some(move item)
+            } else {
+                remaining.push(move item)
+            }
+            idx = idx + 1u64
+        }
+        core.outbound_queue = move remaining
+
+        if move first_opt is .Some(frame) {
+            if frame.turn_epoch < core.turn_epoch || frame.turn_id <= core.cancelled_turn_id {
+                core.stale_ai_chunks_dropped = core.stale_ai_chunks_dropped + 1u64
+            } else if core.muted {
+                core.tx_suppressed_muted = core.tx_suppressed_muted + 1u64
+            } else {
+                match encode_ai_rtp_packet(
+                    core.config.ai_ssrc,
+                    core.tx_seq,
+                    core.tx_timestamp,
+                    frame.audio_level,
+                    frame.payload,
+                ) {
+                    .Some(rtp) => {
+                        core.tx_seq = wrapping_add_u16(core.tx_seq, 1u16)
+                        core.tx_timestamp = wrapping_add_u32(core.tx_timestamp, OPUS_FRAME_SAMPLES_20MS)
+                        let sent = try {
+                            std.sys.Net.send_to(udp_fd, sfu_addr, rtp)?
+                        } catch {
+                            std.sys.IoError { .. } => 0u64
+                        }
+                        if sent > 0u64 {
+                            core.ai_rtp_packets_sent = core.ai_rtp_packets_sent + 1u64
+                            core.ai_rtp_bytes_sent = core.ai_rtp_bytes_sent + sent
+                        }
+                    },
+                    .None => {
+                        core.pmtu_oversize_dropped = core.pmtu_oversize_dropped + 1u64
+                    },
+                }
+            }
+        }
+        let pace_ns = if core.config.pace_ms == 0u64 { 20000000u64 } else { core.config.pace_ms * 1000000u64 }
+        core.next_tx_ns = now_ns + pace_ns
+    }
+
+    if core.outbound_queue.is_empty() && core.turn_done_received && core.turn_state == .Speaking {
+        core.turn_state = .Idle
+        core.ai_speaking = false
+        core.turn_done_received = false
+        return bridge_emit_signal_frame(mut core, 
+            voice.proto.SignalPayload.Speaking(voice.proto.SpeakingPayload {
+                ssrc: core.config.ai_ssrc,
+                speaking: false,
+                audio_level_db: 127u8,
+                is_ai: true,
+            }),
+            move gateway_link,
+        )
+    }
+    gateway_link
+}
+
+priv fn bridge_handle_gateway_signal(
+    mut core: AiBridgeCore,
+    move frame: voice.proto.SignalFrame,
+    now_ns: u64,
+    move backend: Option<BackendConn>,
+    move gateway_link: Option<GatewayLink>,
+) -> (Option<BackendConn>, Option<GatewayLink>)
+needs { std.sys.Net, std.sys.Clock } {
+    match move frame.payload {
+        .Ready(r) => {
+            if r.roster_epoch > core.floor_epoch {
+                core.floor_epoch = r.roster_epoch
+            }
+            (move backend, move gateway_link)
+        },
+        .PushToAddress(pta) => {
+            if pta.speaker_ssrc > 0u32 {
+                let idx = bridge_ensure_speaker_idx(mut core, pta.speaker_ssrc)
+                core.speakers[idx].push_to_address = pta.active
+                if pta.active {
+                    core.speakers[idx].role_u8 = 2u8
+                }
+            } else {
+                core.channel_addressed = pta.active
+            }
+            if pta.active {
+                core.ai_invited = true
+                core.ai_raised_hand = false
+            }
+            (move backend, move gateway_link)
+        },
+        .AiJoin(aj) => {
+            if aj.ai_id == core.config.ai_id || aj.ai_ssrc == core.config.ai_ssrc {
+                core.ai_invited = true
+                core.muted = false
+            }
+            (move backend, move gateway_link)
+        },
+        .AiInterrupt(ai) => {
+            if core.turn_state == .Speaking || core.turn_state == .Thinking || core.turn_state == .SpeculativeDuck {
+                return bridge_confirm_barge_in(mut core, 
+                    ai.interrupted_by_ssrc,
+                    ai.reason,
+                    now_ns,
+                    move backend,
+                    move gateway_link,
+                )
+            }
+            (move backend, move gateway_link)
+        },
+        .FloorStateUpdate(fsu) => {
+            if fsu.epoch >= core.floor_epoch {
+                core.floor_epoch = fsu.epoch
+                core.ai_raised_hand = fsu.ai_raised_hand
+                if fsu.state == .AiListening && fsu.holder_ssrc == core.config.ai_ssrc {
+                    core.ai_invited = true
+                }
+            }
+            (move backend, move gateway_link)
+        },
+        _ => (move backend, move gateway_link),
+    }
+}
+
+priv fn bridge_sync_from_social_do(mut core: AiBridgeCore)
+needs { std.sys.Net } {
+    let .Some(scfg) = bridge_social_cfg(core) else {
+        return
+    }
+    let outcome = voice_gateway.social_client.get_room(scfg, core.config.tenant_id, core.config.room_id)
+    if move outcome is .Ok { epoch, room: .Some(snap), .. } {
+        if epoch >= core.floor_epoch {
+            core.floor_epoch = epoch
+            core.ai_invited = snap.aiInvited
+            core.ai_raised_hand = snap.aiRaisedHand
+            for m in snap.members {
+                if !m.isAI && m.ssrc > 0u32 {
+                    let idx = bridge_ensure_speaker_idx(mut core, m.ssrc)
+                    core.speakers[idx].push_to_address = m.pushToAddress
+                    core.speakers[idx].role_u8 = if m.ssrc == snap.floorHolderSSRC {
+                        1u8
+                    } else if m.pushToAddress {
+                        2u8
+                    } else {
+                        0u8
+                    }
+                }
+            }
+        }
+    }
+}

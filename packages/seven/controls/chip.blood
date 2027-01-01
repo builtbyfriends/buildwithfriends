@@ -1,0 +1,105 @@
+/// Chips, pills, tags and dots: small facts next to something.
+namespace seven
+
+fn disc<Msg>(mut v: ui.View<Msg>, key: str, ink: ui.Color, size: f32) {
+    v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(ink), radius: size / 2.0 }), w: .Fixed(size), h: .Fixed(size) })
+}
+
+/// Unread, or `Orange` when it needs the person. It is never a number.
+pub fn dot<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, hue: Hue = .Gray) {
+    disc(mut v, key, if hue is .Gray { on.third } else { look.tone(hue).mark }, 6.0)
+}
+
+/// A state in words, with its color in the dot. A figure that stands alone, such as a percent, has the kind `Code`.
+pub fn pill<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, hue: Option<Hue> = .None, kind: Type = .Meta) {
+    let style = v.style(control(look, 10.0))
+    v.row(key, ui.Box { style, ..tight(20.0, 6.0, sides(if hue is .Some(_) { 7.0 } else { 9.0 }, 9.0)) }) { v =>
+        if hue is .Some(which) { dot(mut v, look, look.card, "dot", which) }
+        words(mut v, "text", text, kind, look.card.second)
+    }
+}
+
+/// How wide a `chip` with only words is.
+pub fn chip_width<Msg>(mut v: ui.View<Msg>, text: str) -> f32 { std.f32.ceil(v.measure_text(text, Type.Meta.font())) + 16.0 }
+
+/// How wide a `diff_chip` is.
+pub fn diff_chip_width<Msg>(mut v: ui.View<Msg>, added: u64, removed: u64) -> f32 {
+    let second = if removed > 0 { v.measure_text("−${removed}", Type.Code.font()) + 4.0 } else { 0.0 }
+    std.f32.ceil(v.measure_text("+${added}", Type.Code.font()) + second) + 16.0
+}
+
+/// A place or a tool, with its logo, or its icon when it has none. A `hue` colors only the icon.
+pub fn icon_chip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, which: Icon, hue: Option<Hue> = .None, logo: Option<Logo> = .None) {
+    v.row(key, ui.Box { style: v.style(control(look, 12.0)), ..tight(24.0, 4.0, sides(9.0, 9.0)) }) { v =>
+        logo_or_icon(mut v, look, logo, which, if hue is .Some(own) { look.tone(own).mark } else { look.card.second })
+        words(mut v, "text", text, .Figures, look.card.second)
+    }
+}
+
+/// One fact, such as a pull request or a date.
+pub fn chip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str, face: Option<Face> = .None) {
+    v.row(key, ui.Box { style: v.style(raised(look, 12.0)), ..tight(24.0, 4.0, sides(if face is .Some(_) { 4.0 } else { 8.0 }, 8.0)) }) { v =>
+        if face is .Some(who) { avatar(mut v, look, look.card, "face", who, 16.0) }
+        words(mut v, "text", text, .Meta, look.card.second)
+    }
+}
+
+/// Lines added and removed, in a row where they need no chip. With `both`, a zero shows too.
+pub fn diff_stat<Msg>(mut v: ui.View<Msg>, look: Look, key: str, added: u64, removed: u64, both: bool = false) {
+    v.row(key, tight(16.0, 4.0)) { v =>
+        words(mut v, "added", "+${added}", .Code, look.tone(.Green).text)
+        if removed > 0 || both { words(mut v, "removed", "−${removed}", .Code, look.tone(.Red).text) }
+    }
+}
+
+pub fn diff_chip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, added: u64, removed: u64) {
+    v.row(key, ui.Box { style: v.style(raised(look, 12.0)), ..tight(24.0, 0.0, sides(8.0, 8.0)) }) { v => diff_stat(mut v, look, "lines", added, removed) }
+}
+
+/// A file that changed, below the message that says so.
+pub fn changed_chip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, added: u64, removed: u64) {
+    v.row(key, ui.Box { style: v.style(raised(look, 12.0)), ..tight(24.0, 4.0, sides(8.0, 8.0)) }) { v =>
+        icon(mut v, "icon", .File, look.card.second)
+        words(mut v, "name", name, .Meta, look.card.second)
+        diff_stat(mut v, look, "lines", added, removed)
+    }
+}
+
+/// A file that will go with a message, and a button that takes it out again. In a composer, with `in_composer`, its
+/// corners follow the corners around it, and only a folder has a sign unless an icon or thumbnail is given.
+pub fn file_chip<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, size: str, move remove: Option<Msg>, sign: Option<Icon> = .Some(.File), in_composer: bool = false, thumb: Option<ui.ImageId> = .None) {
+    let style = v.style(control(look, if in_composer { 14.0 } else { CONTROL_RADIUS }))
+    v.row(key, ui.Box { style, ..tight(32.0, 6.0, sides(if thumb is .Some(_) { 6.0 } else { 9.0 }, 5.0)) }) { v =>
+        if thumb is .Some(id) {
+            let frame = v.style(ui.Style { bg: .Some(look.inset.fill), radius: 8.0, clip_children: true })
+            v.stack("thumb", ui.Box { style: frame, w: .Fixed(20.0), h: .Fixed(20.0) }) { v =>
+                v.image("img", ui.Size { w: 20.0, h: 20.0 }, id)
+            }
+        } else if sign is .Some(which) { icon(mut v, "icon", which, look.card.second) }
+        words(mut v, "name", name, .Meta, look.card.ink)
+        if size.len() > 0 { words(mut v, "size", size, .Meta, look.card.third) }
+        icon_button(mut v, look, look.card, "remove", i18n.fmt(look.locale, .UiActionRemoveItem, [("name", name.clone())]), .Close, move remove, .Ghost, .Small)
+    }
+}
+
+/// A reaction to a message. `mine` when the person is one of them.
+pub fn reaction<Msg>(mut v: ui.View<Msg>, look: Look, key: str, which: str, count: u64, mine: bool, move msg: Option<Msg>) {
+    let shape = if mine {
+        Press { fill: look.card.hover, hover: look.card.pressed, pressed: look.card.pressed, line: look.card.strong_line, radius: 12.0, ring: look.card.ink }
+    } else {
+        Press { fill: look.card.fill, hover: look.card.hover, pressed: look.card.pressed, line: look.card_line, radius: 12.0, shadow: look.card_shadow, ring: look.card.ink }
+    }
+    press(mut v, look, key, "${which} ${count}", shape, .Hug, .Fixed(24.0), ui.Box { gap: 6.0, align: .Center, pad: sides(9.0, 9.0) }, move msg) { v, _ =>
+        emoji(mut v, look, "emoji", which, 16.0)
+        words(mut v, "count", "${count}", if mine { .MetaStrong } else { .Figures }, if mine { look.card.ink } else { look.card.second })
+    }
+}
+
+/// What someone is, next to the name, or another word that has to stand apart.
+pub fn tag<Msg>(mut v: ui.View<Msg>, on: Ground, text: str) {
+    let style = v.style(ui.Style { radius: 4.0, border_w: HAIRLINE, border: .Some(on.strong_line) })
+    v.row("tag", ui.Box { style, ..tight(16.0, 0.0, sides(4.0, 4.0)) }) { v => words(mut v, "text", text, .Label, on.third) }
+}
+
+/// Keys that do the same, as in a menu or a tooltip. It is text without a box.
+pub fn shortcut<Msg>(mut v: ui.View<Msg>, keys: str, ink: ui.Color) { words(mut v, "keys", keys, .Meta, ink) }

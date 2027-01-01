@@ -1,0 +1,181 @@
+/// Who uses the app. Who they are comes from bwf.chat (`src/bwf.blood`). Everything else about an account is only on this computer.
+namespace desktop
+
+/// Access and refresh tokens issued by `services/auth` (`bwf.chat`).
+@derive(std.Json, Eq)
+pub struct Tokens {
+    access_token: str = ""
+    refresh_token: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Profile {
+    name: str
+    email: str
+    /// The first project that they made. Someone who came with an invite has none.
+    project: str
+    /// A model was signed in when opencode last told.
+    model: bool = false
+    /// They copied a link for a friend.
+    invited: bool = false
+}
+
+/// What the app had for an account when another one was opened, as in the file. The email is empty for what was there before anyone signed in.
+@derive(std.Json, Eq)
+pub struct Kept { email: str, state: str }
+
+/// Prefix for server-backed project rooms (`project/<id>`).
+pub const PROJECT_PREFIX: str = "project/"
+/// Prefix for server-backed channel rooms (`channel/<id>`).
+pub const CHANNEL_PREFIX: str = "channel/"
+
+pub fn project_place(id: str) -> str { "${PROJECT_PREFIX}${id}" }
+
+pub fn is_project_place(place: str) -> bool { place.starts_with(PROJECT_PREFIX) }
+
+pub fn channel_place(id: str) -> str { "${CHANNEL_PREFIX}${id}" }
+
+pub fn is_channel_place(place: str) -> bool { place.starts_with(CHANNEL_PREFIX) }
+
+/// The default server room in the active space (first project, else first channel, else empty).
+pub fn App.default_room(s: App) -> str {
+    if s.server_projects.len() > 0 { return project_place(s.server_projects[0].id) }
+    if s.channels.len() > 0 { return channel_place(s.channels[0].id) }
+    ""
+}
+
+pub fn App.tokens(s: App) -> Tokens {
+    s.multiplayer.tokens.clone()
+}
+
+/// The currently selected space from the Edge Gateway, if any.
+pub fn App.active_space(s: App) -> Option<Space> {
+    if s.spaces.len() == 0 { return .None }
+    if s.spaces.find_index({ x => x.id == s.active_space_id }) is .Some(i) { return .Some(s.spaces[i].clone()) }
+    .Some(s.spaces[0].clone())
+}
+
+/// The currently open server project, if any.
+pub fn App.active_project(s: App) -> Option<ProjectInfo> {
+    if s.server_projects.len() == 0 { return .None }
+    if is_project_place(s.place) && s.server_projects.find_index({ x => project_place(x.id) == s.place }) is .Some(i) {
+        return .Some(s.server_projects[i].clone())
+    }
+    .None
+}
+
+/// The currently open server channel, if any.
+pub fn App.active_channel(s: App) -> Option<ChannelInfo> {
+    if !is_channel_place(s.place) { return .None }
+    if s.channels.find_index({ x => channel_place(x.id) == s.place }) is .Some(i) {
+        return .Some(s.channels[i].clone())
+    }
+    if s.local_builds.find_index({ x => channel_place(x.id) == s.place }) is .Some(i) {
+        return .Some(s.local_builds[i].channel_info())
+    }
+    .None
+}
+
+/// The live sandbox preview URL for the active channel or project, if a Build channel is present.
+pub fn App.active_preview_url(s: App) -> str {
+    let sp = s.active_space()
+    if s.active_channel() is .Some(ch) {
+        return channel_preview_url(ch, sp)
+    }
+    if s.active_project() is .Some(proj) {
+        for ch in s.channels {
+            if (ch.slug == proj.slug || (proj.coordinator_session_id.len() > 0 && ch.open_code_session_id == proj.coordinator_session_id)) {
+                let url = channel_preview_url(ch, sp)
+                if url.len() > 0 { return url }
+            }
+        }
+    }
+    ""
+}
+
+/// The active space name, or a status label while spaces are loading.
+pub fn App.server_name(s: App) -> str {
+    if s.active_space() is .Some(sp) { sp.name.clone() } else if s.multiplayer.view.homeless { i18n.t(s.locale, .MenuServersJoinAnother) } else { i18n.t(s.locale, .WelcomeOpeningSpace) }
+}
+
+/// The mark of one of the person’s servers. When an older one has its mark already, it takes the next free one.
+pub fn App.server_face(s: App, id: str) -> seven.Face {
+    let ids = [x.id.clone() for x in s.spaces]
+    ids.sort()
+    let taken: Vec<u64> = []
+    for one in ids {
+        let .Some(at) = s.spaces.find_index({ x => x.id == one }) else { continue }
+        let mark = server_mark(s.spaces[at].name)
+        if taken.len() < SERVER_MARKS { while taken.contains(mark) { mark = (mark + 1) % SERVER_MARKS } }
+        if one == id { return s.look.server(mark) }
+        taken.push(mark)
+    }
+    s.look.server(server_mark(s.server_name()))
+}
+
+/// The project whose chat the bots answer in. It is also the name of the one who coordinates it.
+pub fn App.coordinator(s: App) -> str {
+    if s.active_channel() is .Some(ch) { ch.name.clone() } else if s.active_project() is .Some(p) { p.name.clone() } else { "" }
+}
+
+/// Small letters, digits and dashes.
+pub fn folder_name(text: str) -> str {
+    let name = std.bytes.Bytes.new()
+    let dash = false
+    for b in std.bytes.of_str(std.text.lower(text)).view_of() {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            if dash && name.len() > 0 { name.push_byte(45u8) }
+            dash = false
+            name.push_byte(b)
+        } else { dash = true }
+    }
+    if name.len() == 0 { "project" } else { std.text.from_utf8_lossy(name.view_of()) }
+}
+
+/// Puts away what is open and opens what belongs to this account. False if the app knows none with this email.
+/// The look of the app stays, because it belongs to the person and not to the account.
+pub fn App.open_account(mut s: App, email: str) -> bool {
+    let now = s.email()
+    if now == email { return true }
+    let .Some(at) = s.others.find_index({ x => x.email == email }) else { return email.len() == 0 && s.swap(now, Saved {}) }
+    let state = s.others[at].state.clone()
+    s.others.retain({ x => x.email != email })
+    s.swap(now, std.json.decode<Saved>(state) ?? Saved {})
+}
+
+/// Opens a new account.
+pub fn App.add_account(mut s: App, move account: Profile) {
+    let now = s.email()
+    let _ = s.swap(now, Saved { account: .Some(move account) })
+}
+
+priv fn App.swap(mut s: App, now: str, move next: Saved) -> bool {
+    // Nobody would see what the bots do now.
+    let turns: Vec<u64> = []
+    for x in s.sent { if x.reply is .Some(r) && (r.is_open() || r.stage is .Waiting) { turns.push(r.turn) } }
+    turns.reverse()
+    for turn in turns { s.stop(turn) }
+    let old = s.saved()
+    let others = std.mem.replace(mut old.others, [])
+    others.push(Kept { email: now.clone(), state: std.json.encode(old) })
+    next.theme = s.theme
+    next.locale = s.locale_saved
+    next.accent = s.accent
+    next.code_theme = s.code_theme
+    next.readable = s.readable
+    next.folded_code = s.folded_code
+    next.checks_worker = s.checks_worker
+    next.split_code = s.look.own.hands.split
+    next.notifications = s.notifications
+    next.mentions_quiet = s.mentions_quiet
+    next.sidebar_hidden = s.sidebar_hidden
+    next.others = move others
+    next.slow_unsaid = s.alarm.quiet
+    next.dev_bar_hidden = !s.tools.bar_open
+    // The tools belong to the app, so they stay as they are, open ones too.
+    let docks = s.tools.docks.clone()
+    s.restore(move next)
+    s.tools.docks = move docks
+    if s.online { s.catch_up() }
+    true
+}

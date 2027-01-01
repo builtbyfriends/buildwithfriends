@@ -1,0 +1,667 @@
+namespace voice.dave
+
+// ============================================================================
+// DAVE / MLS Constants & Error Types (Pure caps: [], Wasm-compatible)
+// ============================================================================
+
+pub const DAVE_PROTOCOL_VERSION: u16 = 1u16
+pub const DAVE_FRAME_VERSION: u8 = 1u8
+pub const DAVE_MAGIC_MARKER: u16 = 0xFAFAu16
+pub const DAVE_FOOTER_LEN: u64 = 10u64
+
+pub const DAVE_FLAG_DTX: u8 = 0x01u8
+pub const DAVE_FLAG_UNENCRYPTED_TOC: u8 = 0x02u8
+
+pub const DEFAULT_EPOCH_GRACE_MS: u64 = 2000u64
+pub const MAX_TRANSITION_WINDOW_MS: u64 = 5000u64
+
+@derive(Copy, Eq, Show)
+pub enum DaveError {
+    InvalidKeyLen { got: u64, expected: u64 }
+    InvalidNonceLen { got: u64, expected: u64 }
+    InvalidSignature
+    InvalidProtocolVersion { got: u16, expected: u16 }
+    InvalidEpoch { got: u32, expected: u32 }
+    MemberAlreadyExists
+    MemberNotFound
+    AiModelRequired
+    CommitNotAddressedToSelf
+    WelcomeNotAddressedToSelf
+    DecryptFailed
+    KeyDerivationFailed
+    DhFailed
+    MalformedFrame
+    RosterMismatch
+    EpochKeyUnavailable { epoch: u32 }
+    Proto(voice.proto.ProtoError)
+    UnauthorizedWelcomeRoster
+    TreeHashMismatch
+    ParentHashMismatch
+    SenderKeyUnavailable { epoch: u32, ssrc: u32 }
+    ContextMismatch
+    TransitionTimedOut { transition_id: u16, deadline_ms: u64, now_ms: u64 }
+    TransitionNotFound { transition_id: u16 }
+    TransitionAlreadyExists { transition_id: u16 }
+    TransitionWindowTooLarge { got_ms: u64, max_ms: u64 }
+}
+
+@derive(Eq, Show)
+pub struct Ed25519Keypair {
+    pub public_key: [u8; 32]
+    pub secret_key: [u8; 64]
+}
+
+@derive(Eq, Show)
+pub struct Sealed {
+    pub ciphertext: Vec<u8>
+    pub auth_tag: [u8; 16]
+}
+
+// ============================================================================
+// Pure Cryptographic Effect Boundary (Native: libsodium; Wasm: ChaCha20-Poly1305)
+// ============================================================================
+
+/// Pure cryptographic primitive service for DAVE / MLS.
+/// Keeps `packages/voice` strictly `caps: []` and Wasm-compilable while allowing
+/// `packages/voice/client` to back every operation with audited `libsodium`.
+pub service Crypto {
+    fn sha256(data: [u8]) -> [u8; 32];
+    fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32];
+    fn hkdf_expand(prk: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { DaveError };
+    fn x25519_base(secret: [u8]) -> [u8; 32] fails { DaveError };
+    fn x25519_dh(secret: [u8], peer_public: [u8]) -> [u8; 32] fails { DaveError };
+    fn ed25519_keypair_from_seed(seed: [u8]) -> Ed25519Keypair fails { DaveError };
+    fn ed25519_sign(secret_key: [u8], message: [u8]) -> [u8; 64] fails { DaveError };
+    fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) -> bool;
+    fn aead_encrypt(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Sealed fails { DaveError };
+    fn aead_decrypt(key: [u8], nonce: [u8], aad: [u8], ciphertext: [u8], auth_tag: [u8]) -> Vec<u8> fails { DaveError };
+}
+
+// ============================================================================
+// MLS Member Identity, KeyPackage & Explicit AI Attestation
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum MemberKind {
+    Human
+    Ai
+}
+
+@derive(Eq, Show)
+pub struct MemberIdentity {
+    pub participant_id: str
+    pub ssrc: u32
+    pub kind: MemberKind
+    pub model: str = ""
+    pub identity_pub: [u8; 32]
+}
+
+@derive(Eq, Show)
+pub struct KeyPackage {
+    pub protocol_version: u16
+    pub identity: MemberIdentity
+    pub init_pub: [u8; 32]
+    pub signature: [u8; 64]
+}
+
+@derive(Eq, Show)
+pub struct GroupMember {
+    pub leaf_index: u32
+    pub identity: MemberIdentity
+    pub leaf_pub: [u8; 32]
+    pub joined_epoch: u32
+    pub key_package_sig: [u8; 64]
+}
+
+/// Cryptographically attested AI voice participant visible in the group audit roster.
+@derive(Eq, Show)
+pub struct AiAttestation {
+    pub participant_id: str
+    pub ssrc: u32
+    pub model: str
+    pub identity_pub: [u8; 32]
+    pub joined_epoch: u32
+    pub signature: [u8; 64]
+}
+
+// ============================================================================
+// TreeKEM Left-Balanced Binary Ratchet Tree, Commits, Welcome & Sender Keys
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum TreeNode {
+    Blank
+    Leaf {
+        identity: MemberIdentity
+        leaf_pub: [u8; 32]
+        joined_epoch: u32
+        key_package_sig: [u8; 64]
+    }
+    Parent {
+        node_pub: [u8; 32]
+        parent_hash: [u8; 32]
+        unmerged_leaves: Vec<u32>
+    }
+}
+
+@derive(Eq, Show)
+pub struct PathSecretBox {
+    pub path_node_index: u32
+    pub recipient_node_index: u32
+    pub ephemeral_pub: [u8; 32]
+    pub ciphertext: Vec<u8>
+    pub auth_tag: [u8; 16]
+}
+
+@derive(Eq, Show)
+pub enum CommitAction {
+    Add {
+        member: GroupMember
+        key_package: KeyPackage
+    }
+    Remove {
+        participant_id: str
+        leaf_index: u32
+    }
+    Update
+}
+
+@derive(Eq)
+pub struct Commit {
+    pub group_id: str
+    pub epoch: u32
+    pub committer_leaf_index: u32
+    pub committer_new_leaf_pub: [u8; 32]
+    pub action: CommitAction
+    pub direct_path_pubs: Vec<[u8; 32]>
+    pub path_parent_hashes: Vec<[u8; 32]>
+    pub encrypted_path_secrets: Vec<PathSecretBox>
+    pub tree_hash: [u8; 32]
+    pub roster_hash: [u8; 32]
+    pub transcript_hash: [u8; 32]
+    pub signature: [u8; 64]
+}
+
+@derive(Eq, Show)
+pub struct Welcome {
+    pub group_id: str
+    pub epoch: u32
+    pub committer_leaf_index: u32
+    pub recipient_leaf_index: u32
+    pub members: Vec<GroupMember>
+    pub tree: Vec<TreeNode>
+    pub tree_hash: [u8; 32]
+    pub roster_hash: [u8; 32]
+    pub transcript_hash: [u8; 32]
+    pub ephemeral_pub: [u8; 32]
+    pub encrypted_joiner_secret: Vec<u8>
+    pub auth_tag: [u8; 16]
+    pub lca_node_index: u32
+    pub lca_ephemeral_pub: [u8; 32]
+    pub encrypted_lca_path_secret: Vec<u8>
+    pub lca_auth_tag: [u8; 16]
+    pub signature: [u8; 64]
+}
+
+@derive(Copy, Eq, Show)
+pub struct SenderKeySlot {
+    pub leaf_index: u32
+    pub ssrc: u32
+    pub epoch: u32
+    pub sender_key: [u8; 32]
+    pub base_nonce: [u8; 12]
+    pub expires_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct PendingTransition {
+    pub transition_id: u16
+    pub target_epoch: u32
+    pub started_at_ms: u64
+    pub deadline_ms: u64
+    pub commit_hash: [u8; 32]
+    pub acked_ssrcs: Vec<u32>
+}
+
+@derive(Eq, Show)
+priv struct NodeSecretEntry {
+    node_index: u32
+    secret: [u8; 32]
+    pub_key: [u8; 32]
+}
+
+@derive(Eq, Show)
+pub struct Group {
+    pub group_id: str
+    pub epoch: u32
+    pub next_leaf_index: u32
+    pub local_leaf_index: u32
+    pub local_identity: MemberIdentity
+    priv local_identity_secret: [u8; 64]
+    priv local_leaf_secret: [u8; 32]
+    pub members: Vec<GroupMember>
+    pub tree: Vec<TreeNode>
+    pub tree_hash: [u8; 32]
+    pub roster_hash: [u8; 32]
+    pub transcript_hash: [u8; 32]
+    priv init_secret: [u8; 32]
+    priv epoch_secret: [u8; 32]
+    priv node_secrets: Vec<NodeSecretEntry>
+    pub local_sender_slot: SenderKeySlot
+    pub current_senders: Vec<SenderKeySlot>
+    pub previous_epoch: u32
+    pub previous_expires_at_ms: u64
+    pub previous_senders: Vec<SenderKeySlot>
+    pub pending_transitions: Vec<PendingTransition>
+}
+
+// ============================================================================
+// Codec-Aware Opus Frame Envelope Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SfuFrameMetadata {
+    pub opus_toc: u8
+    pub epoch: u32
+    pub is_dtx: bool
+    pub unencrypted_len: u8
+    pub encrypted_body_len: u64
+    pub protocol_version: u8
+    pub magic: u16
+}
+
+@derive(Eq, Show)
+pub struct EncryptedFrame {
+    pub wire_payload: Vec<u8>
+    pub auth_tag: [u8; 16]
+    pub epoch: u32
+    pub opus_toc: u8
+    pub is_dtx: bool
+}
+
+// ============================================================================
+// Clone & Canonical Encoding Helpers
+// ============================================================================
+
+priv fn clone_identity(id: MemberIdentity) -> MemberIdentity {
+    MemberIdentity {
+        participant_id: id.participant_id.clone(),
+        ssrc: id.ssrc,
+        kind: id.kind,
+        model: id.model.clone(),
+        identity_pub: id.identity_pub,
+    }
+}
+
+priv fn clone_member(m: GroupMember) -> GroupMember {
+    GroupMember {
+        leaf_index: m.leaf_index,
+        identity: clone_identity(m.identity),
+        leaf_pub: m.leaf_pub,
+        joined_epoch: m.joined_epoch,
+        key_package_sig: m.key_package_sig,
+    }
+}
+
+priv fn clone_members(members: [GroupMember]) -> Vec<GroupMember> {
+    let out: Vec<GroupMember> = Vec.with_capacity<GroupMember>(members.len())
+    for m in members {
+        out.push(clone_member(m))
+    }
+    out
+}
+
+priv fn clone_u32_vec(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+priv fn clone_tree_node(n: TreeNode) -> TreeNode {
+    match n {
+        .Blank => TreeNode.Blank,
+        .Leaf { identity, leaf_pub, joined_epoch, key_package_sig } => TreeNode.Leaf {
+            identity: clone_identity(identity),
+            leaf_pub,
+            joined_epoch,
+            key_package_sig,
+        },
+        .Parent { node_pub, parent_hash, unmerged_leaves } => TreeNode.Parent {
+            node_pub,
+            parent_hash,
+            unmerged_leaves: clone_u32_vec(unmerged_leaves),
+        },
+    }
+}
+
+priv fn clone_tree(tree: [TreeNode]) -> Vec<TreeNode> {
+    let out: Vec<TreeNode> = Vec.with_capacity<TreeNode>(tree.len())
+    for n in tree {
+        out.push(clone_tree_node(n))
+    }
+    out
+}
+
+priv fn member_kind_byte(k: MemberKind) -> u8 {
+    match k {
+        .Human => 1u8,
+        .Ai => 2u8,
+    }
+}
+
+priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_be(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+priv fn encode_identity_into(mut b: std.bytes.Bytes, id: MemberIdentity) {
+    push_len_str(mut b, id.participant_id)
+    b.push_u32_be(id.ssrc)
+    b.push_byte(member_kind_byte(id.kind))
+    push_len_str(mut b, id.model)
+    b.push_bytes(id.identity_pub)
+}
+
+priv fn key_package_tbs(protocol_version: u16, id: MemberIdentity, init_pub: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("bwf-dave-kp-v1")
+    b.push_u16_be(protocol_version)
+    encode_identity_into(mut b, id)
+    b.push_bytes(init_pub)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ============================================================================
+// KeyPackage Creation & Verification
+// ============================================================================
+
+/// Creates a cryptographically signed MLS `KeyPackage` binding the member's
+/// `MemberKind` (`Human` or `Ai`), `model` (required for AI), `ssrc`, Ed25519 identity key,
+/// and X25519 `init_pub`.
+pub fn create_key_package(
+    identity: MemberIdentity,
+    identity_secret: [u8; 64],
+    init_secret: [u8; 32],
+) -> KeyPackage needs { Crypto } fails { DaveError } {
+    if identity.kind == MemberKind.Ai && identity.model.is_empty() {
+        fail DaveError.AiModelRequired
+    }
+    let init_pub = Crypto.x25519_base(init_secret)?
+    let tbs = key_package_tbs(DAVE_PROTOCOL_VERSION, identity, init_pub)
+    let signature = Crypto.ed25519_sign(identity_secret, tbs)?
+    KeyPackage {
+        protocol_version: DAVE_PROTOCOL_VERSION,
+        identity: clone_identity(identity),
+        init_pub,
+        signature,
+    }
+}
+
+/// Verifies a `KeyPackage`'s protocol version, AI model requirement, and Ed25519 signature.
+pub fn verify_key_package(kp: KeyPackage) needs { Crypto } fails { DaveError } {
+    if kp.protocol_version != DAVE_PROTOCOL_VERSION {
+        fail DaveError.InvalidProtocolVersion {
+            got: kp.protocol_version,
+            expected: DAVE_PROTOCOL_VERSION,
+        }
+    }
+    if kp.identity.kind == MemberKind.Ai && kp.identity.model.is_empty() {
+        fail DaveError.AiModelRequired
+    }
+    let tbs = key_package_tbs(kp.protocol_version, kp.identity, kp.init_pub)
+    if !Crypto.ed25519_verify(kp.identity.identity_pub, tbs, kp.signature) {
+        fail DaveError.InvalidSignature
+    }
+}
+
+// ============================================================================
+// Group Lifecycle: Create, Add, Remove, Update, Apply Commit, Join via Welcome
+// ============================================================================
+
+/// Creates a new MLS group at `epoch = 1` with the creator as leaf 0.
+pub fn Group.create(
+    group_id: str,
+    creator_identity: MemberIdentity,
+    creator_identity_secret: [u8; 64],
+    creator_leaf_secret: [u8; 32],
+    init_seed: [u8; 32],
+) -> Group needs { Crypto } fails { DaveError } {
+    let kp = create_key_package(creator_identity, creator_identity_secret, creator_leaf_secret)?
+    let creator_member = GroupMember {
+        leaf_index: 0u32,
+        identity: clone_identity(creator_identity),
+        leaf_pub: kp.init_pub,
+        joined_epoch: 1u32,
+        key_package_sig: kp.signature,
+    }
+    let members: Vec<GroupMember> = []
+    members.push(move creator_member)
+
+    let tree: Vec<TreeNode> = []
+    tree.push(TreeNode.Leaf {
+        identity: clone_identity(creator_identity),
+        leaf_pub: kp.init_pub,
+        joined_epoch: 1u32,
+        key_package_sig: kp.signature,
+    })
+
+    let tree_hash = compute_tree_hash(tree)
+    let roster_hash = compute_roster_hash(members)
+    let zero_hash: [u8; 32] = [0u8; 32]
+    let transcript_hash = compute_transcript_hash(
+        zero_hash,
+        group_id,
+        1u32,
+        0u32,
+        kp.init_pub,
+        tree_hash,
+        roster_hash,
+    )
+    let joiner_secret = Crypto.hkdf_extract(zero_hash, init_seed)
+    let derived = derive_epoch_secrets(
+        joiner_secret,
+        1u32,
+        tree_hash,
+        roster_hash,
+        transcript_hash,
+        members,
+        0u32,
+    )?
+
+    let node_secrets: Vec<NodeSecretEntry> = []
+    node_secrets.push(NodeSecretEntry {
+        node_index: 0u32,
+        secret: creator_leaf_secret,
+        pub_key: kp.init_pub,
+    })
+
+    Group {
+        group_id: group_id.clone(),
+        epoch: 1u32,
+        next_leaf_index: 1u32,
+        local_leaf_index: 0u32,
+        local_identity: clone_identity(creator_identity),
+        local_identity_secret: creator_identity_secret,
+        local_leaf_secret: creator_leaf_secret,
+        members,
+        tree,
+        tree_hash,
+        roster_hash,
+        transcript_hash,
+        init_secret: derived.next_init_secret,
+        epoch_secret: derived.epoch_secret,
+        node_secrets,
+        local_sender_slot: derived.local_sender_slot,
+        current_senders: derived.sender_slots,
+        previous_epoch: 0u32,
+        previous_expires_at_ms: 0u64,
+        previous_senders: [],
+        pending_transitions: [],
+    }
+}
+
+priv fn find_first_blank_leaf(tree: [TreeNode]) -> Option<u32> {
+    let n_leaves = tree_num_leaves(tree.len())
+    for l in 0..n_leaves {
+        let node_idx = (2u32 * l).to_u64()
+        if node_idx < tree.len() {
+            match tree[node_idx] {
+                .Blank => return .Some(l),
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_lca(path_a: [u32], path_b: [u32]) -> Option<u32> {
+    for a in path_a {
+        for b in path_b {
+            if a == b {
+                return .Some(a)
+            }
+        }
+    }
+    .None
+}
+
+priv fn contains_u32(xs: [u32], target: u32) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_u32_from(xs: [u32], target: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+    for x in xs {
+        if x != target {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv struct DirectPathCommitResult {
+    direct_path_pubs: Vec<[u8; 32]>
+    path_parent_hashes: Vec<[u8; 32]>
+    boxes: Vec<PathSecretBox>
+    root_path_secret: [u8; 32]
+    path_secrets_along_direct_path: Vec<[u8; 32]>
+    new_node_secrets: Vec<NodeSecretEntry>
+}
+
+/// Computes new X25519 keypairs along `committer_path`, updates `tree` parents,
+/// encrypts path secrets to `copath` resolution nodes (`O(log N)` boxes), and
+/// computes `parent_hash`es top-down.
+priv fn build_direct_path_commit(
+    mut tree: Vec<TreeNode>,
+    committer_leaf_index: u32,
+    new_committer_leaf_secret: [u8; 32],
+    commit_seed: [u8; 32],
+    new_epoch: u32,
+    exclude_leaf_node: Option<u32>,
+) -> DirectPathCommitResult needs { Crypto } fails { DaveError } {
+    let n_leaves = tree_num_leaves(tree.len())
+    let committer_node = 2u32 * committer_leaf_index
+    let c_path = direct_path(committer_node, n_leaves)
+
+    let path_aad = std.bytes.Bytes.with_capacity(64u64)
+    path_aad.push_str("bwf-dave-path-v2")
+    path_aad.push_u32_be(new_epoch)
+    path_aad.push_u32_be(committer_leaf_index)
+    let path_aad_view = path_aad.view_of()
+
+    let cur_ps = derive_initial_path_secret(commit_seed, new_committer_leaf_secret, new_epoch, committer_leaf_index)
+    let direct_path_pubs: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(c_path.len())
+    let path_secrets_along_direct_path: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(c_path.len())
+    let new_node_secrets: Vec<NodeSecretEntry> = Vec.with_capacity<NodeSecretEntry>(c_path.len())
+    let boxes: Vec<PathSecretBox> = []
+
+    for i in 0..c_path.len() {
+        let p_idx = c_path[i]
+        let child_on_path = if i == 0u64 { committer_node } else { c_path[i - 1u64] }
+        let copath_idx = copath_node(child_on_path, p_idx, n_leaves)
+        let res = resolution(tree, copath_idx, n_leaves)
+
+        for r_node in res {
+            let skip = match exclude_leaf_node {
+                .Some(ex) => r_node == ex,
+                .None => false,
+            }
+            if !skip {
+                if node_public_key(tree, r_node) is .Some(rec_pub) {
+                    let eph_sk = derive_sub_ephemeral(commit_seed, p_idx, r_node, "bwf-dave-path-eph-v2")
+                    let (eph_pub, sealed) = hpke_seal_32(eph_sk, rec_pub, path_aad_view, cur_ps)?
+                    boxes.push(PathSecretBox {
+                        path_node_index: p_idx,
+                        recipient_node_index: r_node,
+                        ephemeral_pub: eph_pub,
+                        ciphertext: move sealed.ciphertext,
+                        auth_tag: sealed.auth_tag,
+                    })
+                }
+            }
+        }
+
+        let node_sk = derive_node_secret(cur_ps, p_idx)?
+        let node_pk = Crypto.x25519_base(node_sk)?
+        tree[p_idx.to_u64()] = TreeNode.Parent {
+            node_pub: node_pk,
+            parent_hash: [0u8; 32],
+            unmerged_leaves: [],
+        }
+        direct_path_pubs.push(node_pk)
+        path_secrets_along_direct_path.push(cur_ps)
+        new_node_secrets.push(NodeSecretEntry {
+            node_index: p_idx,
+            secret: node_sk,
+            pub_key: node_pk,
+        })
+        cur_ps = derive_next_path_secret(cur_ps, p_idx)?
+    }
+
+    let path_parent_hashes = compute_and_apply_parent_hashes(
+        mut tree,
+        committer_leaf_index,
+        c_path,
+        n_leaves,
+    )?
+
+    DirectPathCommitResult {
+        direct_path_pubs,
+        path_parent_hashes,
+        boxes,
+        root_path_secret: cur_ps,
+        path_secrets_along_direct_path,
+        new_node_secrets,
+    }
+}
+
+priv fn rotate_grace_window(mut g: Group, now_ms: u64, grace_window_ms: u64) {
+    if grace_window_ms > 0u64 {
+        let prev: Vec<SenderKeySlot> = Vec.with_capacity<SenderKeySlot>(g.current_senders.len())
+        for s in g.current_senders {
+            prev.push(SenderKeySlot {
+                leaf_index: s.leaf_index,
+                ssrc: s.ssrc,
+                epoch: s.epoch,
+                sender_key: s.sender_key,
+                base_nonce: s.base_nonce,
+                expires_at_ms: now_ms + grace_window_ms,
+            })
+        }
+        g.previous_epoch = g.epoch
+        g.previous_expires_at_ms = now_ms + grace_window_ms
+        g.previous_senders = prev
+    } else {
+        g.previous_epoch = 0u32
+        g.previous_expires_at_ms = 0u64
+        g.previous_senders = []
+    }
+}

@@ -1,0 +1,556 @@
+/// Voice settings: input mode (voice activity or push to talk), arbitrary key-combo binding, and audio profile.
+namespace desktop
+
+pub const VOICE_MOD_CMD: u32 = 1u32
+pub const VOICE_MOD_SHIFT: u32 = 2u32
+pub const VOICE_MOD_OPT: u32 = 4u32
+pub const VOICE_MOD_CTRL: u32 = 8u32
+priv const VOICE_MOD_MASK: u32 = 15u32
+
+@derive(Copy, Eq, std.Json)
+pub enum VoiceInputMode {
+    VoiceActivity
+    PushToTalk
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum VoiceProfile {
+    Studio
+    Natural
+    Raw
+    Music
+}
+
+pub fn VoiceProfile.wire(p: VoiceProfile) -> str {
+    match p {
+        .Studio => "studio"
+        .Natural => "natural"
+        .Raw => "raw"
+        .Music => "music"
+    }
+}
+
+/// Neural TEN-VAD sensitivity preset.
+@derive(Copy, Eq, std.Json)
+pub enum VadSensitivity {
+    Sensitive
+    Balanced
+    Strict
+}
+
+pub fn VadSensitivity.threshold(s: VadSensitivity) -> f64 {
+    match s {
+        .Sensitive => 0.30f64
+        .Balanced => 0.50f64
+        .Strict => 0.72f64
+    }
+}
+
+/// AI full-duplex turn-taking & barge-in responsiveness preset.
+@derive(Copy, Eq, std.Json)
+pub enum BargeInMode {
+    Responsive
+    Balanced
+    Patient
+}
+
+pub fn BargeInMode.wire(m: BargeInMode) -> str {
+    match m {
+        .Responsive => "responsive"
+        .Balanced => "balanced"
+        .Patient => "patient"
+    }
+}
+
+/// Any key or combination of modifiers and keys used for push to talk.
+@derive(Eq, std.Json)
+pub struct KeyCombo {
+    /// Bit 0 Cmd/Super, bit 1 Shift, bit 2 Option/Alt, bit 3 Control.
+    mods: u32 = 0u32
+    /// Sorted, deduplicated `ui.engine.HOST_KEY_*` or lowercase Unicode scalar codes.
+    keys: Vec<i32> = []
+}
+
+pub fn KeyCombo.default_ptt() -> KeyCombo {
+    KeyCombo { mods: VOICE_MOD_OPT, keys: [ui.engine.HOST_KEY_SPACE] }
+}
+
+pub fn KeyCombo.is_empty(c: KeyCombo) -> bool {
+    (c.mods & VOICE_MOD_MASK) == 0u32 && c.keys.len() == 0
+}
+
+/// Persisted voice preferences.
+@derive(Eq, std.Json)
+pub struct VoiceSettings {
+    input_mode: VoiceInputMode = .VoiceActivity
+    ptt_key: KeyCombo = KeyCombo { mods: 4u32, keys: [32] }
+    profile: VoiceProfile = .Studio
+    vad_sensitivity: VadSensitivity = .Balanced
+    ignore_other_voices: bool = false
+    voiceprint: Vec<f64> = []
+    barge_in: BargeInMode = .Balanced
+}
+
+pub fn VoiceSettings.has_voiceprint(s: VoiceSettings) -> bool {
+    s.voiceprint.len() == 24u64
+}
+
+/// Whether the push-to-talk keybind recorder is idle or capturing keys.
+pub enum PttRecord {
+    Idle
+    Listening { mods: u32 = 0u32, keys: Vec<i32> = [], started: bool = false }
+}
+
+/// Live keyboard state for push-to-talk hold detection and keybind recording.
+pub struct VoicePtt {
+    record: PttRecord = .Idle
+    held_mods: u32 = 0u32
+    held_keys: Vec<i32> = []
+    active: bool = false
+}
+
+pub fn VoicePtt.is_recording(p: VoicePtt) -> bool { p.record is .Listening { .. } }
+
+@derive(Copy)
+pub enum VoiceSettingsAct {
+    InputMode(VoiceInputMode)
+    Profile(VoiceProfile)
+    VadSensitivity(VadSensitivity)
+    ToggleIgnoreOtherVoices
+    StartEnroll
+    CancelEnroll
+    ClearVoiceprint
+    BargeIn(BargeInMode)
+    TogglePreviewSound
+    StartRecord
+    CancelRecord
+    ClearPtt
+}
+
+pub fn App.voice_settings_act(mut s: App, move act: VoiceSettingsAct) {
+    match move act {
+        .InputMode(mode) => {
+            s.voice_settings.input_mode = mode
+            if mode is .VoiceActivity { s.voice_ptt.active = false } else { let _ = s.update_ptt_active() }
+        }
+        .Profile(profile) => {
+            s.voice_settings.profile = profile
+        }
+        .VadSensitivity(sens) => {
+            s.voice_settings.vad_sensitivity = sens
+        }
+        .ToggleIgnoreOtherVoices => {
+            if !s.voice_settings.has_voiceprint() && !s.voice_settings.ignore_other_voices {
+                s.voice_preview.enrolling = true
+                s.voice_preview.enroll_pct = 0.0
+                s.voice_preview.enroll_cmd = 1u8
+            } else {
+                s.voice_settings.ignore_other_voices = !s.voice_settings.ignore_other_voices
+                s.voice_preview.voiceprint_rev += 1u64
+            }
+        }
+        .StartEnroll => {
+            s.voice_preview.enrolling = true
+            s.voice_preview.enroll_pct = 0.0
+            s.voice_preview.enroll_cmd = 1u8
+        }
+        .CancelEnroll => {
+            s.voice_preview.enrolling = false
+            s.voice_preview.enroll_pct = 0.0
+            s.voice_preview.enroll_cmd = 2u8
+        }
+        .ClearVoiceprint => {
+            s.voice_settings.voiceprint = []
+            s.voice_settings.ignore_other_voices = false
+            s.voice_preview.enrolling = false
+            s.voice_preview.enroll_pct = 0.0
+            s.voice_preview.voiceprint_rev += 1u64
+        }
+        .BargeIn(mode) => {
+            s.voice_settings.barge_in = mode
+        }
+        .TogglePreviewSound => {
+            s.voice_preview.unmuted = !s.voice_preview.unmuted
+        }
+        .StartRecord => {
+            s.voice_ptt.held_mods = 0u32
+            s.voice_ptt.held_keys = []
+            s.voice_ptt.active = false
+            s.voice_ptt.record = .Listening {}
+        }
+        .CancelRecord => {
+            s.voice_ptt.record = .Idle
+            let _ = s.update_ptt_active()
+        }
+        .ClearPtt => {
+            s.voice_settings.ptt_key = KeyCombo {}
+            s.voice_ptt.record = .Idle
+            s.voice_ptt.active = false
+        }
+    }
+}
+
+/// Whether the microphone is effectively muted right now (including push-to-talk gating).
+pub fn App.voice_effective_muted(s: App) -> bool {
+    let .Connected { muted, deafened, .. } = s.voice else { return false }
+    if deafened || muted { return true }
+    if s.voice_settings.input_mode is .PushToTalk { return !s.voice_ptt.active }
+    false
+}
+
+/// Processes a raw host event for push-to-talk hold/release and keybind recording.
+/// Returns true if state changed and the scene should redraw.
+pub fn App.hear_voice_event(mut s: App, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind == ui.engine.EV_BLUR {
+        let changed = s.voice_ptt.active || s.voice_ptt.is_recording() || s.voice_ptt.held_mods != 0u32 || s.voice_ptt.held_keys.len() > 0
+        s.voice_ptt.held_mods = 0u32
+        s.voice_ptt.held_keys = []
+        s.voice_ptt.active = false
+        if s.voice_ptt.is_recording() { s.voice_ptt.record = .Idle }
+        return changed
+    }
+    if ev.kind == ui.engine.EV_MODS {
+        let next_mods = ev.mods & VOICE_MOD_MASK
+        s.voice_ptt.held_mods = next_mods
+        if s.voice_ptt.record is .Listening { mods, keys, started } {
+            let next_rec_mods = mods | next_mods
+            let next_keys = keys.clone()
+            let next_started = started || next_mods != 0u32
+            if next_started && s.voice_ptt.held_mods == 0u32 && s.voice_ptt.held_keys.len() == 0 {
+                s.voice_settings.ptt_key = KeyCombo { mods: next_rec_mods, keys: next_keys }
+                s.voice_ptt.record = .Idle
+                let _ = s.update_ptt_active()
+            } else {
+                s.voice_ptt.record = .Listening { mods: next_rec_mods, keys: next_keys, started: next_started }
+            }
+            return true
+        }
+        return s.update_ptt_active()
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { return false }
+        let next_mods = ev.mods & VOICE_MOD_MASK
+        s.voice_ptt.held_mods = next_mods
+        let code = normalize_key_code(ev.a)
+        if code != 0 { insert_sorted_key(mut s.voice_ptt.held_keys, code) }
+        if s.voice_ptt.record is .Listening { mods, keys, started } {
+            if code == ui.engine.HOST_KEY_ESCAPE && next_mods == 0u32 && !started {
+                s.voice_ptt.record = .Idle
+                let _ = s.update_ptt_active()
+                return true
+            }
+            let next_rec_mods = mods | next_mods
+            let next_keys = keys.clone()
+            if code != 0 { insert_sorted_key(mut next_keys, code) }
+            let next_started = started || code != 0 || next_mods != 0u32
+            s.voice_ptt.record = .Listening { mods: next_rec_mods, keys: next_keys, started: next_started }
+            return true
+        }
+        return s.update_ptt_active()
+    }
+    if ev.kind == ui.engine.EV_KEY_UP {
+        let next_mods = ev.mods & VOICE_MOD_MASK
+        s.voice_ptt.held_mods = next_mods
+        let code = normalize_key_code(ev.a)
+        if code != 0 { s.voice_ptt.held_keys.retain({ k => k != code }) }
+        if s.voice_ptt.record is .Listening { mods, keys, started } {
+            if started && s.voice_ptt.held_mods == 0u32 && s.voice_ptt.held_keys.len() == 0 {
+                s.voice_settings.ptt_key = KeyCombo { mods, keys: keys.clone() }
+                s.voice_ptt.record = .Idle
+                let _ = s.update_ptt_active()
+                return true
+            }
+            return false
+        }
+        return s.update_ptt_active()
+    }
+    false
+}
+
+/// Processes a batch of polled host events for push-to-talk when not recording.
+pub fn App.hear_voice_events(mut s: App, events: [ui.engine.HostEvent]) -> bool {
+    let changed = false
+    for i in 0..events.len() {
+        if events[i].kind == 0u32 { continue }
+        if s.hear_voice_event(events[i]) { changed = true }
+    }
+    changed
+}
+
+/// Captures a synthetic `ui.Input.Key` event (used by inspector / headless verification) while recording.
+pub fn App.record_voice_input(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !s.voice_ptt.is_recording() { return false }
+    let mod_bits = ui_mods_to_voice_bits(mods)
+    if key is .Escape && mod_bits == 0u32 {
+        s.voice_ptt.record = .Idle
+        return true
+    }
+    let code = key_in_to_code(key)
+    let keys: Vec<i32> = []
+    if code != 0 { keys.push(code) }
+    if mod_bits != 0u32 || keys.len() > 0 {
+        s.voice_settings.ptt_key = KeyCombo { mods: mod_bits, keys }
+        s.voice_ptt.record = .Idle
+        let _ = s.update_ptt_active()
+        return true
+    }
+    false
+}
+
+priv fn App.update_ptt_active(mut s: App) -> bool {
+    let before = s.voice_ptt.active
+    let combo = s.voice_settings.ptt_key
+    if !(s.voice_settings.input_mode is .PushToTalk) || combo.is_empty() || s.voice_ptt.is_recording() {
+        s.voice_ptt.active = false
+        return before != s.voice_ptt.active
+    }
+    let req_mods = combo.mods & VOICE_MOD_MASK
+    let mods_ok = if before {
+        (s.voice_ptt.held_mods & req_mods) == req_mods
+    } else if combo.keys.len() > 0 {
+        (s.voice_ptt.held_mods & VOICE_MOD_MASK) == req_mods
+    } else {
+        (s.voice_ptt.held_mods & VOICE_MOD_MASK) == req_mods
+    }
+    let keys_ok = for k in combo.keys {
+        if !s.voice_ptt.held_keys.any({ h => h == k }) { break false }
+    } else { true }
+    s.voice_ptt.active = mods_ok && keys_ok
+    before != s.voice_ptt.active
+}
+
+priv fn normalize_key_code(code: i32) -> i32 {
+    if code <= 0 { return 0 }
+    if code >= 65 && code <= 90 { return code + 32 }
+    code
+}
+
+priv fn insert_sorted_key(mut keys: Vec<i32>, code: i32) {
+    if keys.any({ k => k == code }) { return }
+    keys.push(code)
+    keys.sort()
+}
+
+priv fn ui_mods_to_voice_bits(m: ui.Mods) -> u32 {
+    let bits = 0u32
+    if m.cmd { bits = bits | VOICE_MOD_CMD }
+    if m.shift { bits = bits | VOICE_MOD_SHIFT }
+    if m.opt { bits = bits | VOICE_MOD_OPT }
+    if m.ctrl { bits = bits | VOICE_MOD_CTRL }
+    bits
+}
+
+priv fn key_in_to_code(key: ui.KeyIn) -> i32 {
+    match key {
+        .Tab => ui.engine.HOST_KEY_TAB
+        .Enter => ui.engine.HOST_KEY_ENTER
+        .Escape => ui.engine.HOST_KEY_ESCAPE
+        .Backspace => ui.engine.HOST_KEY_BACKSPACE
+        .Space => ui.engine.HOST_KEY_SPACE
+        .Insert => ui.engine.HOST_KEY_INSERT
+        .Delete => ui.engine.HOST_KEY_DELETE
+        .Home => ui.engine.HOST_KEY_HOME
+        .End => ui.engine.HOST_KEY_END
+        .PageUp => ui.engine.HOST_KEY_PAGE_UP
+        .PageDown => ui.engine.HOST_KEY_PAGE_DOWN
+        .Left => ui.engine.HOST_KEY_LEFT
+        .Right => ui.engine.HOST_KEY_RIGHT
+        .Up => ui.engine.HOST_KEY_UP
+        .Down => ui.engine.HOST_KEY_DOWN
+        .F { n } => if n >= 1u8 && n <= 12u8 { ui.engine.HOST_KEY_F1 + (n - 1u8).to_i32() } else { 0 }
+        .Char { ch } => normalize_key_code(ch.to_i32())
+        .Hotkey { .. } => 0
+    }
+}
+
+/// Human-readable label for a key combo (platform-aware modifiers + key names).
+pub fn KeyCombo.label(c: KeyCombo, locale: i18n.Locale) -> str {
+    if c.is_empty() { return i18n.t(locale, .SettingsVoicePttUnbound) }
+    let mac = is_macos()
+    let mod_parts: Vec<str> = []
+    if (c.mods & VOICE_MOD_CTRL) != 0u32 { mod_parts.push(if mac { "⌃" } else { "Ctrl" }) }
+    if (c.mods & VOICE_MOD_OPT) != 0u32 { mod_parts.push(if mac { "⌥" } else { "Alt" }) }
+    if (c.mods & VOICE_MOD_SHIFT) != 0u32 { mod_parts.push(if mac { "⇧" } else { "Shift" }) }
+    if (c.mods & VOICE_MOD_CMD) != 0u32 { mod_parts.push(if mac { "⌘" } else { "Super" }) }
+    let key_parts: Vec<str> = []
+    for k in c.keys { key_parts.push(key_code_label(k)) }
+    if mac {
+        let mod_text = std.text.join(mod_parts, "")
+        let key_text = std.text.join(key_parts, " + ")
+        if mod_text.len() > 0 && key_text.len() > 0 {
+            if key_parts.len() > 1 { "${mod_text} + ${key_text}" } else { "${mod_text}${key_text}" }
+        } else if mod_text.len() > 0 {
+            mod_text
+        } else {
+            key_text
+        }
+    } else {
+        for kp in key_parts { mod_parts.push(kp.clone()) }
+        std.text.join(mod_parts, "+")
+    }
+}
+
+priv fn key_code_label(code: i32) -> str {
+    match code {
+        ui.engine.HOST_KEY_SPACE => "Space"
+        ui.engine.HOST_KEY_TAB => "Tab"
+        ui.engine.HOST_KEY_ENTER => "Enter"
+        ui.engine.HOST_KEY_ESCAPE => "Esc"
+        ui.engine.HOST_KEY_BACKSPACE => "Backspace"
+        ui.engine.HOST_KEY_DELETE => "Delete"
+        ui.engine.HOST_KEY_INSERT => "Insert"
+        ui.engine.HOST_KEY_HOME => "Home"
+        ui.engine.HOST_KEY_END => "End"
+        ui.engine.HOST_KEY_PAGE_UP => "PgUp"
+        ui.engine.HOST_KEY_PAGE_DOWN => "PgDn"
+        ui.engine.HOST_KEY_UP => "↑"
+        ui.engine.HOST_KEY_DOWN => "↓"
+        ui.engine.HOST_KEY_LEFT => "←"
+        ui.engine.HOST_KEY_RIGHT => "→"
+        ui.engine.HOST_KEY_F1 => "F1"
+        ui.engine.HOST_KEY_F2 => "F2"
+        ui.engine.HOST_KEY_F3 => "F3"
+        ui.engine.HOST_KEY_F4 => "F4"
+        ui.engine.HOST_KEY_F5 => "F5"
+        ui.engine.HOST_KEY_F6 => "F6"
+        ui.engine.HOST_KEY_F7 => "F7"
+        ui.engine.HOST_KEY_F8 => "F8"
+        ui.engine.HOST_KEY_F9 => "F9"
+        ui.engine.HOST_KEY_F10 => "F10"
+        ui.engine.HOST_KEY_F11 => "F11"
+        ui.engine.HOST_KEY_F12 => "F12"
+        _ => {
+            let scalar = if code >= 97 && code <= 122 { code - 32 } else { code }
+            if scalar >= 33 && scalar <= 126 {
+                let bytes: Vec<u8> = [scalar.to_u8()]
+                std.text.from_utf8(bytes) ?? "#${code}"
+            } else {
+                "#${code}"
+            }
+        }
+    }
+}
+
+/// The Voice page in Settings: input mode, push-to-talk, neural VAD, audio profile, voiceprint isolation, and AI turn-taking.
+pub fn voice_settings_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.card
+    let loc = s.locale
+    let modes = [VoiceInputMode.VoiceActivity, VoiceInputMode.PushToTalk]
+    let profiles = [VoiceProfile.Studio, VoiceProfile.Natural, VoiceProfile.Raw, VoiceProfile.Music]
+    let vad_levels = [VadSensitivity.Sensitive, VadSensitivity.Balanced, VadSensitivity.Strict]
+    let barge_levels = [BargeInMode.Responsive, BargeInMode.Balanced, BargeInMode.Patient]
+    let wide = settings_width(width) - 2.0 * seven.GAP
+    settings_frame(mut v, s, width, i18n.t(loc, .SettingsPageVoice)) { v => settings_scroll(mut v) { v =>
+        seven.settings_list(mut v, look, "input", i18n.t(loc, .SettingsVoiceInputHeading)) { v =>
+            seven.setting(mut v, look, "mode", seven.Setting {
+                title: i18n.t(loc, .SettingsVoiceModeTitle)
+                text: i18n.t(loc, .SettingsVoiceModeDescription)
+                first: true
+            }) { v =>
+                let picked = modes.find_index({ m => m == s.voice_settings.input_mode }) ?? 0
+                seven.segmented(mut v, look, on, "pick", [
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceModeVad) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceModePtt) }
+                ], picked) { i => .VoiceSettings(.InputMode(modes[i])) }
+            }
+            seven.setting(mut v, look, "ptt", seven.Setting {
+                title: i18n.t(loc, .SettingsVoicePttTitle)
+                text: i18n.t(loc, .SettingsVoicePttDescription)
+            }) { v =>
+                match s.voice_ptt.record.clone() {
+                    .Listening { mods, keys, started } => {
+                        let preview = if started { KeyCombo { mods, keys }.label(loc) } else { i18n.t(loc, .SettingsVoicePttRecording) }
+                        seven.chip(mut v, look, "combo", preview)
+                        seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small }, .Some(.VoiceSettings(.CancelRecord)))
+                    }
+                    .Idle => {
+                        seven.chip(mut v, look, "combo", s.voice_settings.ptt_key.label(loc))
+                        seven.button(mut v, look, on, "record", i18n.t(loc, .SettingsVoicePttRecord), seven.Button { size: .Small }, .Some(.VoiceSettings(.StartRecord)))
+                        if !s.voice_settings.ptt_key.is_empty() {
+                            seven.button(mut v, look, on, "clear", i18n.t(loc, .SettingsVoicePttClear), seven.Button { size: .Small }, .Some(.VoiceSettings(.ClearPtt)))
+                        }
+                    }
+                }
+            }
+            seven.setting(mut v, look, "vad", seven.Setting {
+                title: i18n.t(loc, .SettingsVoiceVadTitle)
+                text: i18n.t(loc, .SettingsVoiceVadDescription)
+            }) { v =>
+                let picked = vad_levels.find_index({ x => x == s.voice_settings.vad_sensitivity }) ?? 1
+                seven.segmented(mut v, look, on, "pick", [
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceVadSensitive) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceVadBalanced) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceVadStrict) }
+                ], picked) { i => .VoiceSettings(.VadSensitivity(vad_levels[i])) }
+            }
+        }
+        seven.settings_list(mut v, look, "audio", i18n.t(loc, .SettingsVoiceAudioHeading)) { v =>
+            seven.setting(mut v, look, "profile", seven.Setting {
+                title: i18n.t(loc, .SettingsVoiceProfileTitle)
+                text: i18n.t(loc, .SettingsVoiceProfileDescription)
+                first: true
+            }) { v =>
+                let picked = profiles.find_index({ p => p == s.voice_settings.profile }) ?? 0
+                seven.segmented(mut v, look, on, "pick", [
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileStudio) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileNatural) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileRaw) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceProfileMusic) }
+                ], picked) { i => .VoiceSettings(.Profile(profiles[i])) }
+            }
+            voice_profile_preview(mut v, s, wide)
+        }
+        seven.settings_list(mut v, look, "isolation", i18n.t(loc, .SettingsVoiceIsolationHeading)) { v =>
+            seven.setting(mut v, look, "ignore", seven.Setting {
+                title: i18n.t(loc, .SettingsVoiceIsolationIgnoreTitle)
+                text: i18n.t(loc, .SettingsVoiceIsolationIgnoreDescription)
+                first: true
+            }) { v =>
+                seven.switch(
+                    mut v,
+                    look,
+                    on,
+                    "on",
+                    i18n.t(loc, .SettingsVoiceIsolationIgnoreTitle),
+                    s.voice_settings.ignore_other_voices && s.voice_settings.has_voiceprint(),
+                    .Some(.VoiceSettings(.ToggleIgnoreOtherVoices)),
+                )
+            }
+            seven.setting(mut v, look, "voiceprint", seven.Setting {
+                title: i18n.t(loc, .SettingsVoiceIsolationVoiceprintTitle)
+                text: i18n.t(loc, .SettingsVoiceIsolationVoiceprintDescription)
+            }) { v =>
+                if s.voice_preview.enrolling {
+                    let pct = (std.f32.clamp(s.voice_preview.enroll_pct.to_f32(), 0.0, 1.0) * 100.0).to_i64()
+                    seven.chip(mut v, look, "status", "${i18n.t(loc, .SettingsVoiceIsolationEnrolling)} ${pct}%")
+                    seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small }, .Some(.VoiceSettings(.CancelEnroll)))
+                } else if s.voice_settings.has_voiceprint() {
+                    seven.chip(mut v, look, "status", i18n.t(loc, .SettingsVoiceIsolationEnrolled))
+                    seven.button(mut v, look, on, "reenroll", i18n.t(loc, .SettingsVoiceIsolationReenroll), seven.Button { size: .Small }, .Some(.VoiceSettings(.StartEnroll)))
+                    seven.button(mut v, look, on, "clear", i18n.t(loc, .SettingsVoiceIsolationClear), seven.Button { size: .Small }, .Some(.VoiceSettings(.ClearVoiceprint)))
+                } else {
+                    seven.chip(mut v, look, "status", i18n.t(loc, .SettingsVoiceIsolationNotEnrolled))
+                    seven.button(mut v, look, on, "enroll", i18n.t(loc, .SettingsVoiceIsolationEnroll), seven.Button { size: .Small, kind: .Solid }, .Some(.VoiceSettings(.StartEnroll)))
+                }
+            }
+            if s.voice_preview.enrolling {
+                voice_enroll_panel(mut v, s, wide)
+            }
+        }
+        seven.settings_list(mut v, look, "ai", i18n.t(loc, .SettingsVoiceAiHeading)) { v =>
+            seven.setting(mut v, look, "barge", seven.Setting {
+                title: i18n.t(loc, .SettingsVoiceAiBargeInTitle)
+                text: i18n.t(loc, .SettingsVoiceAiBargeInDescription)
+                first: true
+            }) { v =>
+                let picked = barge_levels.find_index({ x => x == s.voice_settings.barge_in }) ?? 1
+                seven.segmented(mut v, look, on, "pick", [
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceAiBargeInResponsive) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceAiBargeInBalanced) }
+                    seven.Segment { label: i18n.t(loc, .SettingsVoiceAiBargeInPatient) }
+                ], picked) { i => .VoiceSettings(.BargeIn(barge_levels[i])) }
+            }
+        }
+    } }
+}

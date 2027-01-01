@@ -1,0 +1,364 @@
+/// The menus of the issues: filters, display options, and what a property can be. One of them is open at a time.
+namespace desktop
+
+/// A line of the open menu, and what a press on it does.
+pub struct IssueLine { look: seven.PickRow, does: IssuesAct = .Nothing }
+
+priv const PICKER: f32 = 264.0
+priv const DISPLAY: f32 = 300.0
+
+/// Opens a menu for what is picked, or for the issue that the keyboard is on. The same one a second time closes it.
+fn App.open_menu(mut s: App, mut cmds: ui.Cmds<Msg>, move menu: IssueMenu, move from: MenuFrom) {
+    let inner = from is .Same
+    if menu is .Set(_) | .About | .Unlabel && !inner {
+        let targets = s.issue_targets()
+        if targets.len() == 0 { return }
+        s.board.targets = targets
+    }
+    if !inner && from == s.board.menu_from && !(s.board.menu is .None) {
+        s.board.menu = .None
+        return
+    }
+    s.hang_menu(mut cmds, move menu, move from)
+}
+
+fn App.hang_menu(mut s: App, mut cmds: ui.Cmds<Msg>, move menu: IssueMenu, move from: MenuFrom) {
+    if from is .Point { x, y } { s.board.near = ui.Rect.new(x, y, 0.0, 0.0) }
+    if !(from is .Same) { s.board.menu_from = move from }
+    s.board.menu = move menu
+    s.board.query.set("")
+    let rows = [x.look.clone() for x in s.issue_lines()]
+    let now = rows.find_index({ x => x.checked }) ?? 0
+    s.board.at = if now < rows.len() && rows[now].can() { now } else { seven.pick_next(rows, 0, true) }
+    s.board.at_moved = true
+    s.focus_menu(mut cmds)
+}
+
+/// The keyboard goes to the field of the menu, or to its line where it has none.
+fn App.focus_menu(s: App, mut cmds: ui.Cmds<Msg>) { if s.issue_menu_finds() { cmds.focus(seven.pick_field(ISSUE_MENU)) } else if !(s.board.menu is .Display) { cmds.focus(seven.pick_place(ISSUE_MENU, s.board.at).child("press")) } }
+
+fn App.back_to_display(mut s: App, mut cmds: ui.Cmds<Msg>) { if s.board.menu is .Group | .Order { s.hang_menu(mut cmds, .Display, .Same) } }
+
+priv const MENU_LAYER: ui.Id = ui.key("window").child("issue-menu").child("place")
+pub const ISSUE_MENU: ui.Id = MENU_LAYER.child("menu")
+
+/// The menu has a field to look for something.
+fn App.issue_menu_finds(s: App) -> bool { s.board.menu is .Filter(_) | .Set(_) | .Unlabel }
+
+fn level_of(priority: u64) -> seven.Priority { match priority { 1 => .Urgent, 2 => .High, 3 => .Medium, 4 => .Low, _ => .None } }
+
+fn sign_of(status: IssueStatus) -> seven.IssueSign {
+    match status { .Queued => .Queued, .Working => .Working, .NeedsYou => .Needs, .Blocked => .Blocked, .Done => .Done, .Canceled => .Canceled }
+}
+
+/// The sign of a value, before its name.
+pub fn App.value_sign(s: App, prop: IssueProp, value: str) -> seven.PickSign {
+    match prop {
+        .Status => if issue_status(value) is .Some(x) { .Issue(sign_of(x)) } else { .None }
+        .Priority => .Level(level_of(std.text.parse_u64(value) ?? 0))
+        .Assignee => .Person(if value.len() == 0 || value == NO_ONE { .None } else { .Some(s.face(s.person_name(value))) })
+        .Labels => if s.issues.label(value) is .Some(x) { .Label(seven.label_color(s.look.own, x.color)) } else { .Icon(.Tag) }
+        .Project => if s.project_of(value) is .Some((project, hue)) { .Project(project.sign(), hue) } else { .Icon(.Board) }
+        .Nothing => .None
+    }
+}
+
+/// Every value that a property can have, in the order that they are offered.
+priv fn App.values_of(s: App, prop: IssueProp) -> Vec<str> {
+    match prop {
+        .Status => [x.wire() for x in [IssueStatus.Queued, .Working, .NeedsYou, .Blocked, .Done, .Canceled]]
+        .Priority => ["0", "1", "2", "3", "4"]
+        .Assignee => {
+            let me = s.multiplayer.view.user_id.clone()
+            let out: Vec<str> = [NO_ONE.clone()]
+            if me.len() > 0 { out.push(me.clone()) }
+            for x in s.multiplayer.view.people { if x.userID != me { out.push(x.userID.clone()) } }
+            out
+        }
+        .Project => {
+            let out: Vec<str> = [NO_ONE.clone()]
+            for x in s.server_projects { out.push(x.id.clone()) }
+            out
+        }
+        .Labels => {
+            let out = [x.id.clone() for x in s.issues.labels if s.issues.group(x.group_id) is .None]
+            for g in s.issues.groups { for x in s.issues.labels { if x.group_id == g.id { out.push(x.id.clone()) } } }
+            out
+        }
+        .Nothing => []
+    }
+}
+
+const PROPS: [IssueProp; 5] = [.Status, .Priority, .Assignee, .Labels, .Project]
+
+fn prop_icon(prop: IssueProp) -> seven.Icon { match prop { .Status => .Issues, .Priority => .Bolt, .Assignee => .Person, .Labels => .Tag, .Project => .Board, .Nothing => .List } }
+
+priv fn row_head(move label: str) -> IssueLine { IssueLine { look: seven.PickRow { label, head: true } } }
+
+/// The lines of the open menu that fit what is written in it.
+pub fn App.issue_lines(s: App) -> Vec<IssueLine> {
+    let loc = s.locale
+    let query = std.text.lower(std.text.trim(s.board.query.value))
+    let view = s.issue_view()
+    match s.board.menu {
+        .None | .Display => []
+        .Filter(.None) => {
+            let out: Vec<IssueLine> = []
+            for prop in PROPS {
+                let label = prop.name(loc)
+                if prop is .Project && view.scope.len() > 0 || !fits_words(label, query) { continue }
+                out.push(IssueLine { look: seven.PickRow { label, sign: .Icon(prop_icon(prop)), more: true }, does: .Menu(.Filter(.Some(prop)), .Same) })
+            }
+            // Whoever knows the value writes that.
+            if query.len() > 0 { for prop in PROPS {
+                if prop is .Project && view.scope.len() > 0 { continue }
+                let note = prop.name(loc)
+                for value in s.values_of(prop) {
+                    let name = s.lane_name(prop, value)
+                    if fits_words(name, query) { out.push(IssueLine { look: seven.PickRow { label: name, sign: s.value_sign(prop, value), note: note.clone() }, does: .Filter(prop, value.clone()) }) }
+                }
+            } }
+            out
+        }
+        .Filter(.Some(prop)) => s.filter_lines(view, prop, query)
+        .Op(at) => {
+            if at >= view.filters.len() { return [] }
+            let filter = view.filters[at]
+            let ops: Vec<FilterOp> = if filter.prop is .Labels { [.Any, .All, .IsNot] } else { [.Is, .IsNot] }
+            [IssueLine { look: seven.PickRow { label: x.name(loc), checked: filter.op == x }, does: .SetOp(at, x) } for x in ops]
+        }
+        .Group => [IssueLine { look: seven.PickRow { label: x.name(loc), sign: .Icon(prop_icon(x)), checked: view.group == x }, does: .Group(x) } for x in [IssueProp.Status, .Priority, .Assignee, .Labels, .Project, .Nothing] if !(x is .Project && view.scope.len() > 0)]
+        .Order => [IssueLine { look: seven.PickRow { label: x.name(loc), checked: view.order == x }, does: .Order(x) } for x in [IssueOrder.Manual, .Priority, .Updated, .Created, .Title]]
+        .Set(prop) => if prop is .Labels { s.label_lines(query) } else {
+            let targets = s.target_issues()
+            let out: Vec<IssueLine> = []
+            for value in s.values_of(prop) {
+                let name = s.lane_name(prop, value)
+                if !fits_words(name, query) { continue }
+                out.push(IssueLine { look: seven.PickRow { label: name, sign: s.value_sign(prop, value), checked: targets.len() > 0 && targets.all({ x => has(x.values(prop), value) }) }, does: .Set(prop, value.clone()) })
+            }
+            out
+        }
+        .Unlabel => {
+            let targets = s.target_issues()
+            [IssueLine { look: seven.PickRow { label: x.name.clone(), sign: s.value_sign(.Labels, x.id) }, does: .Unlabel(x.id.clone()) } for x in s.issues.labels if targets.any({ y => has(y.label_ids, x.id) }) && fits_words(x.name, query)]
+        }
+        .About => s.about_lines()
+        .Lane(key) => [
+            IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionNewIssue), sign: .Icon(.Add), keys: "C" }, does: .New(key.clone()) }
+            IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionSelectAll), sign: .Icon(.Check), keys: "${primary_mod_label()}⌥A" }, does: .CheckLane(key.clone()) }
+            IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionHideColumn), sign: .Icon(.Minus) }, does: .Hide(key.clone()) }
+        ]
+    }
+}
+
+priv fn App.target_issues(s: App) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    for id in s.board.targets { if s.issue_of(id) is .Some(x) { out.push(x) } }
+    out
+}
+
+priv fn fits_words(name: str, query: str) -> bool { query.len() == 0 || std.text.contains(std.text.lower(name), query) }
+
+priv fn App.filter_lines(s: App, view: IssuesViewState, prop: IssueProp, query: str) -> Vec<IssueLine> {
+    let loc = s.locale
+    let picked: Vec<str> = if view.filters.find_index({ x => x.prop == prop }) is .Some(at) { view.filters[at].values.clone() } else { [] }
+    let out: Vec<IssueLine> = []
+    for value in s.values_of(prop) { if fits_words(s.lane_name(prop, value), query) { out.push(s.filter_line(prop, value, picked)) } }
+    if !(prop is .Labels) { return out }
+    if fits_words(i18n.t(loc, .IssuesLaneNoLabel), query) { out.push(s.filter_line(prop, NO_ONE, picked)) }
+    // A group stands for all of its labels.
+    for g in s.issues.groups { if fits_words(g.name, query) {
+        let id = "g:${g.id}"
+        out.push(IssueLine { look: seven.PickRow { label: i18n.fmt(loc, .IssuesFilterAnyOf, [("group", g.name.clone())]), sign: .Icon(.Tag), state: .Some(if has(picked, id) { .On } else { .Off }) }, does: .Filter(.Labels, id) })
+    } }
+    out
+}
+
+priv fn App.filter_line(s: App, prop: IssueProp, value: str, picked: Vec<str>) -> IssueLine {
+    IssueLine { look: seven.PickRow { label: s.lane_name(prop, value), sign: s.value_sign(prop, value), state: .Some(if has(picked, value) { .On } else { .Off }) }, does: .Filter(prop, value.clone()) }
+}
+
+priv fn App.label_line(s: App, label: IssueLabel, targets: Vec<Issue>) -> IssueLine {
+    let n = [x.id.clone() for x in targets if has(x.label_ids, label.id)].len()
+    IssueLine { look: seven.PickRow { label: label.name.clone(), sign: .Label(seven.label_color(s.look.own, label.color)), state: .Some(if n == 0 { .Off } else if n == targets.len() { .On } else { .Some }) }, does: .Set(.Labels, label.id.clone()) }
+}
+
+/// The labels, each with how many of the targets have it, and the way to a new one.
+priv fn App.label_lines(s: App, query: str) -> Vec<IssueLine> {
+    let loc = s.locale
+    let targets = s.target_issues()
+    let out: Vec<IssueLine> = []
+    for x in s.issues.labels { if s.issues.group(x.group_id) is .None && fits_words(x.name, query) { out.push(s.label_line(x, targets)) } }
+    for g in s.issues.groups {
+        let own = [s.label_line(x, targets) for x in s.issues.labels if x.group_id == g.id && fits_words(x.name, query)]
+        if own.len() == 0 { continue }
+        out.push(row_head(if g.exclusive { i18n.fmt(loc, .IssuesLabelExclusiveHead, [("group", g.name.clone())]) } else { g.name.clone() }))
+        for x in own { out.push(x.clone()) }
+    }
+    if query.len() > 0 && !s.issues.labels.any({ x => std.text.lower(x.name) == query }) {
+        let name = std.text.trim(s.board.query.value).clone()
+        out.push(IssueLine { look: seven.PickRow { label: i18n.fmt(loc, .IssuesLabelCreateNew, [("name", name.clone())]), sign: .Icon(.Add) }, does: .NewLabel(name) })
+    }
+    out
+}
+
+/// Everything that can be done with the targets, and the key for each.
+priv fn App.about_lines(s: App) -> Vec<IssueLine> {
+    let loc = s.locale
+    let targets = s.board.targets
+    if targets.len() == 0 { return [] }
+    let one = targets.len() == 1
+    let id = targets[0].clone()
+    let out: Vec<IssueLine> = []
+    if one && s.open_issue() != id { out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionOpen), sign: .Icon(.Forward), keys: "↵" }, does: .Open(id.clone()) }) }
+    for prop in PROPS { out.push(IssueLine { look: seven.PickRow { label: prop.name(loc), sign: .Icon(prop_icon(prop)), keys: prop.keys(), more: true }, does: .Menu(.Set(prop), .Same) }) }
+    if one {
+        out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionAddSubIssue), sign: .Icon(.Subtask), keys: "${primary_mod_label()}⇧O" }, does: .NewSub(id.clone()) })
+        out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionCopyKey), sign: .Icon(.Copy) }, does: .CopyKey(id.clone()) })
+        out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionCopyBranch), sign: .Icon(.Branch) }, does: .CopyBranch(id.clone()) })
+    }
+    if !targets.all({ x => s.issues.issue(x) is .Some(issue) && issue.status is .Canceled }) { out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .CommonCancel), sign: .Issue(.Canceled) }, does: .Cancel }) }
+    out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionArchive), sign: .Icon(.Folder) }, does: .Archive })
+    out.push(IssueLine { look: seven.PickRow { label: i18n.t(loc, .IssuesActionDeleteEllipsis), sign: .Icon(.Trash), destructive: true }, does: .Delete })
+    out
+}
+
+/// What a menu can hang from, the best first. Not all of them are on the page.
+fn App.menu_anchors(s: App) -> Vec<ui.Id> {
+    let root = s.issues_root()
+    match s.board.menu_from {
+        .Tool(key) => [root.child("bar").child("in").child("tools").child(key), s.issue_page_id().child("bar").child("in").child(key)]
+        .Chip(at) => [root.child("filters").child("chip ${at}")]
+        .Row { id, part } => {
+            let view = s.issue_view()
+            let row = s.issue_row_id(if id.len() > 0 && view.here != id { s.lane_of(id) } else { view.lane }, if id.len() > 0 { id } else { view.here })
+            let sub = s.issue_words().child("subs").child("sides").child("card").child("issue/${id}")
+            let row = if view.board { row.child("card") } else { row }
+            [sub.child("in").child(part), row.child("in").child(part), row.child("in").child("facts").child(part), row.child("in").child("top").child(part), row]
+        }
+        .Head(key) => [s.issue_lane_id(key).child("head").child("more"), s.issue_list_id().child("stuck").child("more")]
+        .Prop(prop) => if s.board.composer is .Closed { [s.issue_page_id().child("body").child("side").child("in").child("properties").child("in").child("rows").child("in").child(prop.key()), pill(s.issue_words(), prop, 0), pill(s.issue_words(), prop, 1)] } else { [pill(s.composer_id().child("props"), prop, 0), pill(s.composer_id().child("props"), prop, 1)] }
+        .Bulk(key) => [ui.key("window").child("issue-bulk").child("place").child("bar").child(key)]
+        .Point { .. } | .Same => []
+    }
+}
+
+/// A pill, in the first line of them or the next.
+priv fn pill(place: ui.Id, prop: IssueProp, line: u64) -> ui.Id { place.child("pills").index(line).child(prop.key()) }
+
+fn App.lane_of(s: App, id: str) -> str { if s.issues_in_order().find_index({ x => x.0 == id }) is .Some(at) { s.issues_in_order()[at].1.clone() } else { "" } }
+
+/// Draw it over the page.
+pub fn issues_menu(mut v: ui.View<Msg>, s: App) {
+    if s.board.menu is .None { return }
+    let look = s.look.own
+    let loc = s.locale
+    let size = s.free(v.vp())
+    let near = s.board.near
+    if s.board.menu is .Display {
+        let x = std.f32.max(std.f32.min(near.x + near.w - DISPLAY, size.w - DISPLAY - 8.0), 8.0)
+        return seven.float_over(mut v, "issue-menu", x, near.y + near.h + seven.GAP, .Issues(.Shut)) { v => display_options(mut v, s) }
+    }
+    let lines = s.issue_lines()
+    let rows = [x.look.clone() for x in lines]
+    let finds = s.issue_menu_finds()
+    let title = match s.board.menu {
+        .Set(_) | .About | .Unlabel => if s.board.targets.len() > 1 { i18n.plural(loc, .IssuesCount, s.board.targets.len()) } else { "" }
+        _ => ""
+    }
+    let high = seven.pick_height(rows.len(), seven.PickParts { finds, title: title.len() > 0 })
+    let x = std.f32.max(std.f32.min(near.x, size.w - PICKER - 8.0), 8.0)
+    let below = near.y + near.h + seven.GAP
+    let y = if below + high <= size.h - 8.0 { below } else if near.y - seven.GAP - high >= 8.0 { near.y - seven.GAP - high } else { std.f32.max(size.h - 8.0 - high, 8.0) }
+    let hint = match s.board.menu {
+        .Filter(.None) => i18n.t(loc, .IssuesHintFilterBy)
+        .Filter(.Some(prop)) | .Set(prop) => if prop is .Labels && s.board.menu is .Set(_) { i18n.t(loc, .IssuesHintAddOrMakeLabels) } else { i18n.fmt(loc, .IssuesHintProp, [("prop", prop.name(loc))]) }
+        _ => i18n.t(loc, .IssuesHintRemoveLabel)
+    }
+    seven.float_over(mut v, "issue-menu", x, y, .Issues(.Shut)) { v =>
+        seven.pick_menu(mut v, look, "menu", title, hint, if finds { .Some(s.board.query.clone()) } else { .None }, rows, s.board.at, PICKER, { move change => .Issues(.Query(move change)) }, { at => .Issues(.Pick(at)) }) { at => .Issues(.At(at)) }
+    }
+}
+
+priv const SWITCHES: [(IssueSwitch, str, i18n.Key); 9] = [
+    (.Key, "key", .IssuesDisplaySwitchKey)
+    (.Status, "status", .IssuesPropStatus)
+    (.Priority, "priority", .IssuesPropPriority)
+    (.Assignee, "assignee", .IssuesPropAssignee)
+    (.Labels, "labels", .IssuesPropLabels)
+    (.Project, "project", .IssuesPropProject)
+    (.Subs, "subs", .IssuesDisplaySwitchSubs)
+    (.Links, "links", .IssuesDisplaySwitchLinks)
+    (.Date, "date", .IssuesDisplaySwitchDate)
+]
+
+/// How the view shows issues: as what, in which groups and order, and what of each.
+priv fn display_options(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let view = s.issue_view()
+    seven.base(mut v, look, "display", DISPLAY) { v =>
+        v.row("layout", ui.Box { pad: insets(0.0, 0.0, 0.0, 4.0) }) { v => seven.segmented(mut v, look, look.base, "pick", [seven.Segment { label: i18n.t(loc, .IssuesDisplayList) }, seven.Segment { label: i18n.t(loc, .IssuesDisplayBoard) }], if view.board { 1 } else { 0 }, .Some(DISPLAY - 2.0 * (seven.GAP + 1.0))) { at => .Issues(.Board(at == 1)) } }
+        seven.menu_panel(mut v, look, "order") { v =>
+            choice(mut v, look, "group", i18n.t(loc, .IssuesDisplayGrouping), view.group.name(loc), .Issues(.Menu(.Group, .Same)))
+            choice(mut v, look, "order", i18n.t(loc, .IssuesDisplayOrdering), view.order.name(loc), .Issues(.Menu(.Order, .Same)))
+            option(mut v, look, "empty", i18n.t(loc, .IssuesDisplayShowEmpty), view.empty, .Issues(.Flip(.Empty)))
+            option(mut v, look, "canceled", i18n.t(loc, .IssuesDisplayShowCanceled), view.canceled, .Issues(.Flip(.Canceled)))
+        }
+        seven.menu_panel(mut v, look, "shows") { v =>
+            v.row("label", bar(24.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", i18n.t(loc, .IssuesDisplayShowOnEach), .MetaStrong, on.third) }
+            // Each is as wide as its name, in as many lines as they need.
+            let lines: Vec<Vec<u64>> = [[]]
+            let used: f32 = 0.0
+            for i in 0..SWITCHES.len() {
+                if SWITCHES[i].0 is .Project && view.scope.len() > 0 { continue }
+                let wide = v.measure_text(i18n.t(loc, SWITCHES[i].2), seven.Type.Meta.font()) + 22.0
+                if used + wide > DISPLAY - 34.0 {
+                    lines.push([])
+                    used = 0.0
+                }
+                lines[lines.len() - 1].push(i)
+                used += wide
+            }
+            v.col("chips", ui.Box { gap: 4.0, pad: insets(8.0, 0.0, 8.0, 8.0) }) { v =>
+                for i in 0..lines.len() { v.row_ix(i, ui.Box { gap: 4.0 }) { v => for at in lines[i] { seven.toggle_chip(mut v, look, on, SWITCHES[at].1, i18n.t(loc, SWITCHES[at].2), view.shows.has(SWITCHES[at].0), .Issues(.Flip(SWITCHES[at].0))) } } }
+            }
+        }
+        v.row("end", ui.Box { justify: .End, ..bar(28.0, 0.0) }) { v => seven.button(mut v, look, look.base, "reset", i18n.t(loc, .IssuesDisplayReset), seven.Button { kind: .Ghost, size: .Small }, .Some(.Issues(.Reset))) }
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, look: seven.Look, key: str, name: str, value: str, move msg: Msg) {
+    let on = look.card
+    v.row(key, bar(34.0, 8.0, sides(8.0, 4.0))) { v =>
+        seven.words(mut v, "name", name, .Body, on.second)
+        push(mut v, "rest")
+        seven.button(mut v, look, on, "value", value, seven.Button { size: .Small }, .Some(move msg))
+    }
+}
+
+priv fn option(mut v: ui.View<Msg>, look: seven.Look, key: str, name: str, checked: bool, move msg: Msg) {
+    let on = look.card
+    v.row(key, bar(34.0, 8.0, sides(8.0, 6.0))) { v =>
+        seven.words(mut v, "name", name, .Body, on.second)
+        push(mut v, "rest")
+        seven.switch(mut v, look, on, "on", name, checked, .Some(move msg))
+    }
+}
+
+pub const DELETE_ISSUES: str = "delete-issues"
+
+/// Asks before issues are gone for good.
+pub fn issues_question(mut v: ui.View<Msg>, s: App) {
+    let n = s.board.deleting.len()
+    if n == 0 { return }
+    let loc = s.locale
+    let ask = seven.Question {
+        title: if n == 1 { i18n.fmt(loc, .IssuesDeleteTitleOne, [("issue", s.issue_name(s.board.deleting[0]))]) } else { i18n.plural(loc, .IssuesDeleteTitleMany, n) }
+        text: if n == 1 { i18n.t(loc, .IssuesDeleteBodyOne) } else { i18n.t(loc, .IssuesDeleteBodyMany) }
+        act: if n == 1 { i18n.t(loc, .IssuesDeleteConfirmOne) } else { i18n.t(loc, .IssuesDeleteConfirmMany) }
+    }
+    seven.confirm(mut v, s.look.own, DELETE_ISSUES, ask, .Issues(.DeleteNow(false)), .Issues(.DeleteNow(true)))
+}

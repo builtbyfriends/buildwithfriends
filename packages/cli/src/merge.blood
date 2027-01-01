@@ -1,0 +1,433 @@
+/// Brings a branch up to date with main. Git merges what it can, Ket merges the rest by function, and an agent of the
+/// person who lands answers for a function that both sides changed.
+namespace cli
+
+/// An agent whose model doesn't answer would otherwise try again for hours.
+const AGENT_NS: u64 = 180_000_000_000
+
+/// Where a merge notes what Git couldn't do by itself, until the landing takes it along.
+fn merges_path(root: str) -> str needs { std.sys.Process } {
+    let branch = git_text(root, ["rev-parse", "--abbrev-ref", "HEAD"]).trim().replace("/", "-")
+    let path = git_text(root, ["rev-parse", "--git-path", "bwf-merges-${branch}"]).trim()
+    if path.starts_with("/") { path } else { "${root}/${path}" }
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+fn write_or_not(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn remove_quietly(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) ?? ()
+}
+
+fn temp_dir() -> Option<str> needs { std.sys.Process } {
+    match run_capture("mktemp", ["-d"], "") {
+        .Some((0, out)) => .Some(out.trim())
+        _ => .None
+    }
+}
+
+/// What was merged by function or by an agent since the last landing of this branch.
+fn merges_json(notes: str) -> str {
+    let out: Vec<str> = []
+    for line in notes.lines() {
+        let words = line.split("\t")
+        if words.len() != 3 { continue }
+        out.push(json_obj([("by", json_str(words[0])), ("path", json_str(words[1])), ("name", json_str(words[2]))]))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+enum Synced {
+    /// It is on top of main now. An agent wrote some of it, or nobody did.
+    Done { by_agent: bool }
+    Failed { files: str }
+}
+
+struct SyncMainRequest {
+    root: str
+    ket_url: str
+    reason: str
+    log: str
+}
+
+/// Returns `true` if any path contains shell metacharacters, quotes, control chars, or whitespace
+/// that could cause unsafe expansion in Git's `/bin/sh -c` merge driver invocation.
+pub fn has_unsafe_shell_path(paths: [str]) -> bool {
+    for p in paths {
+        let bytes: [u8] = p
+        for b in bytes {
+            if b <= 32u8 || b == 127u8 { return true }
+            if b == '\'' || b == '"' || b == '`' || b == '$' || b == ';' || b == '|' || b == '&'
+                || b == '<' || b == '>' || b == '(' || b == ')' || b == '\\' || b == '*' || b == '?'
+                || b == '[' || b == ']' || b == '!' || b == '#' || b == '~'
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Determines whether the custom `bwf merge-file` driver may be enabled safely.
+/// Fails closed if `own_path` contains `%` (expanded by Git's merge driver), if either `git diff` failed,
+/// or if any changed path contains shell metacharacters.
+pub fn can_use_custom_merge_driver(own: str, diff_ours: Option<(u8, str)>, diff_theirs: Option<(u8, str)>) -> bool {
+    if own.contains("%") { return false }
+    let .Some((code_o, out_o)) = diff_ours else { return false }
+    if code_o != 0 { return false }
+    let .Some((code_t, out_t)) = diff_theirs else { return false }
+    if code_t != 0 { return false }
+    let candidate_paths: Vec<str> = []
+    for line in out_o.lines() {
+        let t = line.trim()
+        if !t.is_empty() { candidate_paths.push(t) }
+    }
+    for line in out_t.lines() {
+        let t = line.trim()
+        if !t.is_empty() { candidate_paths.push(t) }
+    }
+    !has_unsafe_shell_path(candidate_paths.view_of())
+}
+
+/// Puts the branch on top of origin/main. When something is left that nobody could merge, the branch stays as it was.
+/// What Git and the merges say goes to `log`, or to the person when that is empty.
+fn sync_with_main(req: SyncMainRequest) -> Synced needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let notes = merges_path(req.root)
+    let before = read_or_empty(notes)
+    let own = own_path()
+    let since = git_text(req.root, ["merge-base", "origin/main", "HEAD"]).trim()
+    let diff_ours = run_capture("git", ["-c", "core.quotePath=true", "diff", "--name-only", "origin/main...HEAD"], req.root)
+    let diff_theirs = run_capture("git", ["-c", "core.quotePath=true", "diff", "--name-only", "HEAD...origin/main"], req.root)
+    let use_custom_driver = can_use_custom_merge_driver(own, diff_ours, diff_theirs)
+    let attributes = "${notes}.attributes"
+    if use_custom_driver {
+        let endings: Vec<str> = []
+        for ending in ["blood", "ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs", "rs"] { endings.push("*.${ending} merge=bwf\n") }
+        if !write_or_not(attributes, std.text.join(endings, "")) { return .Failed { files: attributes } }
+    }
+    if req.log.is_empty() { stage_banner(i18n.t(locale, .CliStageMergeMain)) }
+    let argv: Vec<str> = if req.log.is_empty() { ["git"] } else { ["sh", "-c", "exec git \"$@\" >\"$0\" 2>&1", req.log.clone()] }
+    if use_custom_driver {
+        for a in [
+            "-c"
+            "core.attributesFile=${attributes}"
+            "-c"
+            "merge.bwf.name=Ket merges by function"
+            "-c"
+            "merge.bwf.driver='${own.replace("'", "'\\''")}' merge-file '%O' '%A' '%B' '%P'"
+        ] { argv.push(a.clone()) }
+    }
+    argv.push("rebase")
+    argv.push("origin/main")
+    let code = run_passthrough_env(
+        locale,
+        [("GIT_ADVICE", "0"), ("BWF_MERGE_NOTES", notes.clone()), ("BWF_MERGE_SINCE", since), ("BWF_MERGE_REASON", req.reason.clone()), ("KET_URL", req.ket_url.clone())],
+        argv[0],
+        argv[1..argv.len()],
+        req.root,
+    )
+    if use_custom_driver { remove_quietly(attributes) }
+    if code == 0 {
+        let added = read_or_empty(notes)
+        return .Done { by_agent: added[std.num.min(before.len(), added.len())..added.len()].contains("agent\t") }
+    }
+    let files = git_text(req.root, ["diff", "--name-only", "--diff-filter=U"]).trim().replace("\n", ", ")
+    let _ = run_capture("git", ["rebase", "--abort"], req.root)
+    let _ = write_or_not(notes, before)
+    .Failed { files }
+}
+
+/// How Git can call this program again.
+fn own_path() -> str needs { std.sys.Process } {
+    try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "bwf" }
+}
+
+pub fn run_sync_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliSyncHelp))
+        return 0
+    }
+    let root = repo_root ?? "."
+    if !git_text(root, ["status", "--porcelain"]).trim().is_empty() { return fail_msg(2, i18n.t(locale, .CliLandErrorDirtyTree), json_mode) }
+    if run_passthrough(locale, "git", ["fetch", "origin", "main"], root) != 0 { return fail_msg(1, i18n.t(locale, .CliLandErrorGitFetchFailed), json_mode) }
+    let reason = flag_value(args, "--intent") ?? git_text(root, ["log", "-1", "--pretty=%B"]).trim()
+    match sync_with_main(SyncMainRequest { root: root.clone(), ket_url: ket_gate_url(args), reason, log: "" }) {
+        .Failed { files } => fail_msg(1, i18n.fmt(locale, .CliSyncErrorConflict, [("files", files)]), json_mode)
+        .Done { by_agent } => {
+            if by_agent { write_stdout(i18n.t(locale, .CliSyncByAgent)) }
+            write_stdout(i18n.t(locale, .CliSyncDone))
+            0
+        }
+    }
+}
+
+/// Git calls this for every file that both sides changed: `bwf merge-file <base> <main> <change> <path>`. The answer goes
+/// into <main>. Anything but 0 leaves the conflict to a person.
+pub fn run_merge_file_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 4 { return 2 }
+    let path = args[3].clone()
+    let by_git = run_capture("git", ["merge-file", "-p", "--diff3", "-L", "main", "-L", "before", "-L", "change", args[1].clone(), args[0].clone(), args[2].clone()], "")
+    let marked = match by_git {
+        .Some((0, text)) => return if write_or_not(args[1], text) { 0 } else { 1 }
+        // From 128 on it isn't a count of conflicts but an error, such as for a file that isn't text.
+        .Some((code, text)) => if code < 128 { text } else { return 1 }
+        .None => return 1
+    }
+    let input = ket.MergeInput {
+        path: path.clone()
+        base: read_or_empty(args[0])
+        ours: read_or_empty(args[1])
+        theirs: read_or_empty(args[2])
+    }
+    let answers = Map.new<str, str>()
+    let notes: Vec<str> = []
+    for conflict in ket.merge_entities(input).conflicts {
+        if merge_lines(conflict) is .Some(text) {
+            answers.insert(conflict.key.clone(), text)
+        } else if ask_agent(input, conflict) is .Some(text) {
+            answers.insert(conflict.key.clone(), text)
+            notes.push("agent\t${path}\t${conflict.entity_name}\n")
+            std.sys.Stdio.eprintln(i18n.fmt(cli_locale(), .CliMergeByAgent, [("name", conflict.entity_name.clone()), ("path", path.clone())]))
+        } else {
+            std.sys.Stdio.eprintln(i18n.fmt(cli_locale(), .CliMergeConflict, [("name", conflict.entity_name.clone()), ("path", path.clone())]))
+            let _ = write_or_not(args[1], marked)
+            return 1
+        }
+    }
+    let result = ket.merge_entities_with(input, answers)
+    if result.status != .Clean {
+        let _ = write_or_not(args[1], marked)
+        return 1
+    }
+    if !write_or_not(args[1], result.merged) { return 1 }
+    if notes.is_empty() {
+        notes.push("function\t${path}\t\n")
+        std.sys.Stdio.eprintln(i18n.fmt(cli_locale(), .CliMergeByFunction, [("path", path)]))
+    }
+    if std.sys.Env.var_non_empty("BWF_MERGE_NOTES") is .Some(file) {
+        let _ = write_or_not(file, "${read_or_empty(file)}${std.text.join(notes, "")}")
+    }
+    0
+}
+
+/// Within one function, two edits at different lines still go together.
+fn merge_lines(conflict: ket.EntityConflict) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if conflict.base_body.is_empty() || conflict.ours_body.is_empty() || conflict.theirs_body.is_empty() { return .None }
+    let dir = temp_dir()?
+    let wrote = write_or_not("${dir}/base", "${conflict.base_body}\n")
+        && write_or_not("${dir}/main", "${conflict.ours_body}\n")
+        && write_or_not("${dir}/change", "${conflict.theirs_body}\n")
+    let merged: Option<(u8, str)> = if wrote { run_capture("git", ["merge-file", "-p", "${dir}/main", "${dir}/base", "${dir}/change"], "") } else { .None }
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+    match merged {
+        .Some((0, text)) => .Some(text)
+        _ => .None
+    }
+}
+
+/// The answer of an agent to one function that both sides changed. It has no tools and sees no files, so it can only
+/// answer with code, and that has to declare the same thing again.
+fn ask_agent(input: ket.MergeInput, conflict: ket.EntityConflict) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let command = merge_agent()?
+    let since = std.sys.Env.var_non_empty("BWF_MERGE_SINCE") ?? ""
+    let commits: Vec<str> = []
+    if !since.is_empty() {
+        for line in git_text("", ["log", "--format=%H", "${since}..origin/main", "--", input.path.clone()]).lines() { commits.push(line.clone()) }
+    }
+    let slice = ket.build_context([ket.ContextFile { path: input.path.clone(), source: input.ours.clone() }], conflict.entity_name, 3000)
+    let around: Vec<str> = []
+    for entity in slice.dependencies { around.push(entity.body.clone()) }
+    for entity in slice.dependents { around.push(entity.body.clone()) }
+    let asked = json_obj([
+        ("reason", json_str(std.sys.Env.var_non_empty("BWF_MERGE_REASON") ?? ""))
+        ("mainCommits", json_str_array(commits.view_of()))
+        ("context", json_str(std.text.join(around, "\n\n")))
+        ("conflicts", "[${json_obj([
+            ("file", json_str(input.path))
+            ("entityName", json_str(conflict.entity_name))
+            ("baseBody", json_str(conflict.base_body))
+            ("mainBody", json_str(conflict.ours_body))
+            ("changeBody", json_str(conflict.theirs_body))
+        ])}]")
+    ])
+    let gate_url = ket_gate_url([])
+    let plan = http_request("POST", "${gate_url}/merge/plan", ket_gate_headers(gate_url), asked, "", 30)?
+    if plan.status != 200 { return .None }
+    let prompt = json_text_at(json_parse(plan.body)?, ["prompt"])
+    if prompt.is_empty() { return .None }
+    let dir = temp_dir()?
+    std.sys.Stdio.eprintln(i18n.fmt(cli_locale(), .CliMergeAsking, [("name", conflict.entity_name.clone())]))
+    let answer = run_with_input("sh", ["-c", command], dir, prompt)
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+    let (exit, said) = answer ?? {
+        std.sys.Stdio.eprintln(i18n.t(cli_locale(), .CliMergeAgentSilent))
+        return .None
+    }
+    if exit != 0 {
+        let reason = std.text.split(said.trim(), "\n")
+        std.sys.Stdio.eprintln(i18n.fmt(cli_locale(), .CliMergeAgentFailed, [("code", "${exit}"), ("reason", if reason.is_empty() { "" } else { reason[0].clone() })]))
+        return .None
+    }
+    let code = fenced_code(said)?
+    if is_valid_agent_resolution(input.path, conflict.entity_name, code) {
+        return .Some(code)
+    }
+    .None
+}
+
+/// Verifies that an LLM-proposed conflict resolution contains exactly one entity matching `expected_entity`
+/// and no extra imports, statements, or declarations outside that entity's line span.
+pub fn is_valid_agent_resolution(path: str, expected_entity: str, code: str) -> bool {
+    if code.contains("<<<<<<<") || code.contains(">>>>>>>") { return false }
+    let entities = ket.extract_entities(path, code)
+    if entities.len() != 1 { return false }
+    let entity = entities[0]
+    if entity.name != expected_entity && !expected_entity.ends_with(".${entity.name}") {
+        return false
+    }
+    let lines = code.lines()
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let line_no = idx + 1
+        if line_no < entity.start_line || line_no > entity.end_line {
+            let t = lines[idx].trim()
+            if !t.is_empty() && !t.starts_with("//") && !t.starts_with("/*") && !t.starts_with("*") {
+                return false
+            }
+        }
+        idx += 1
+    }
+    true
+}
+
+/// The person's own agent, which answers on its output to what it reads. `BWF_MERGE_AGENT` names another one, or "off".
+fn merge_agent() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("BWF_MERGE_AGENT") is .Some(named) { return if named == "off" { .None } else { .Some(named) } }
+    if run_capture("sh", ["-c", "command -v opencode"], "") is .Some((0, _)) {
+        // Rules of one agent win over those for all, so both say no.
+        let rules = "{\"permission\":{\"*\":\"deny\"},\"agent\":{\"build\":{\"permission\":{\"*\":\"deny\"}}}}"
+        return .Some("OPENCODE_CONFIG_CONTENT='${rules}' exec opencode run")
+    }
+    if run_capture("sh", ["-c", "command -v claude"], "") is .Some((0, _)) { return .Some("exec claude -p --no-session-persistence --tools ''") }
+    .None
+}
+
+fn run_with_input(program: str, argv: [str], cwd: str, input: str) -> Option<(i64, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in argv { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, AGENT_NS)
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true },
+    ) ?? return .None
+    child.write_all(std.bytes.of_str(input)) ?? {
+        (move child).abort()
+        return .None
+    }
+    let done = (move child).close() ?? return .None
+    match done.status {
+        .Code { code } => .Some((code.to_i64(), done.stdout))
+        _ => .None
+    }
+}
+
+/// The lines of the only block of code in an answer.
+fn fenced_code(answer: str) -> Option<str> {
+    let out: Vec<str> = []
+    let inside = false
+    let closed = false
+    for line in answer.lines() {
+        if line.trim().starts_with("```") {
+            if closed { return .None }
+            closed = inside
+            inside = !inside
+            continue
+        }
+        if inside { out.push(line.clone()) }
+    }
+    if closed && !out.is_empty() { .Some(std.text.join(out, "\n")) } else { .None }
+}
+
+fn direct_ket_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Env.var_non_empty("KET_AUTH_TOKEN")
+        ?? std.sys.Env.var_non_empty("KET_AUTH")
+        ?? load_ket_token()
+        ?? ""
+}
+
+fn ket_gate_url(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    if flag_value(args, "--ket-url") is .Some(u) { return trim_trailing_slash(u) }
+    if std.sys.Env.var_non_empty("KET_URL") is .Some(u) { return trim_trailing_slash(u) }
+    if !direct_ket_token().is_empty() { return DEFAULT_KET_GATE_URL }
+    if load_saved_credentials() is .Some(creds) && !creds.host.is_empty() && !creds.token.is_empty() {
+        return "${trim_trailing_slash(creds.host)}/api/secrets/proxy/KET_AUTH_TOKEN"
+    }
+    DEFAULT_KET_GATE_URL
+}
+
+/// Extracts the URL authority (between `scheme://` and the first `/`, `?`, or `#`).
+priv fn url_authority(url: str, start: u64) -> str {
+    let bytes: [u8] = url
+    let end = start
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == '/' || b == '?' || b == '#' { break }
+        end += 1
+    }
+    slice_str(url, start, end)
+}
+
+/// Only `https://` URLs (plus loopback `http://localhost` / `http://127.0.0.1` for local dev) may receive bearer tokens.
+pub fn is_safe_ket_url(url: str) -> bool {
+    let bytes: [u8] = url
+    for b in bytes {
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    if url.starts_with("https://") {
+        let auth = url_authority(url, 8u64)
+        return !auth.is_empty() && !auth.contains("@")
+    }
+    if !url.starts_with("http://") { return false }
+    let auth = url_authority(url, 7u64)
+    if auth.is_empty() || auth.contains("@") { return false }
+    match try std.text.split_once(auth, ":") {
+        .Ok(pair) => {
+            if pair.before != "localhost" && pair.before != "127.0.0.1" { return false }
+            let port_bytes: [u8] = pair.after
+            if port_bytes.is_empty() { return false }
+            for b in port_bytes {
+                if b < '0' || b > '9' { return false }
+            }
+            true
+        }
+        .Err(_) => auth == "localhost" || auth == "127.0.0.1"
+    }
+}
+
+fn ket_gate_headers(url: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if !is_safe_ket_url(url) { return out }
+    let direct = direct_ket_token()
+    let token = if !direct.is_empty() {
+        direct
+    } else if load_saved_credentials() is .Some(creds) && !creds.host.is_empty() && !creds.token.is_empty() {
+        creds.token
+    } else {
+        ""
+    }
+    if !token.is_empty() { out.push(("Authorization", "Bearer ${token}")) }
+    out
+}

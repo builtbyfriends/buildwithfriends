@@ -1,0 +1,195 @@
+namespace voice_gateway.gateway
+
+// ============================================================================
+// Structured Concurrency Scopes & Heartbeat Race
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum SessionRaceEvent {
+    FrameArrived { data: Vec<u8> }
+    HeartbeatTimeout
+    SocketClosed
+}
+
+/// Structured concurrency scope for a single dedicated voice member session.
+/// Races incoming frame reads against the heartbeat timeout via Blood's `race`,
+/// with `defer` guaranteeing deterministic session and channel cleanup on any exit.
+pub fn run_member_session_scope(
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    move fd: std.os.Fd,
+    heartbeat_timeout_ms: u64,
+)
+needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    let session_id = std.sync.Shared.with_mutex<Core, u64>(state, |mut core: Core| {
+        core.alloc_session_id(0u64)
+    })
+    let disconnect_kind = DisconnectKind.TransientDrop
+
+    defer {
+        std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+            core.disconnect_session(session_id, disconnect_kind)
+        })
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let proto = voice_gateway.transport.ConnProtocol.Ndjson
+    let identified = false
+
+    scope {
+        loop {
+            let ev = race {
+                {
+                    let tmp = std.bytes.Bytes.with_capacity(2048u64)
+                    let n = try {
+                        std.sys.Net.recv_upto(fd, mut tmp, 2048u64)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64
+                    }
+                    if n == 0u64 {
+                        SessionRaceEvent.SocketClosed
+                    } else {
+                        SessionRaceEvent.FrameArrived { data: std.bytes.Bytes.into_vec(move tmp) }
+                    }
+                },
+                {
+                    let cancelled = try {
+                        std.tasks.sleep(std.time.millis(heartbeat_timeout_ms.to_i64()))?
+                        false
+                    } catch {
+                        std.tasks.Cancelled { .. } => true
+                    }
+                    if cancelled {
+                        SessionRaceEvent.SocketClosed
+                    } else {
+                        SessionRaceEvent.HeartbeatTimeout
+                    }
+                },
+            }
+
+            match move ev {
+                .SocketClosed => {
+                    disconnect_kind = .TransientDrop
+                    break
+                },
+                .HeartbeatTimeout => {
+                    disconnect_kind = .HeartbeatTimeout
+                    break
+                },
+                .FrameArrived { data } => {
+                    rx_buf.push_bytes(data)
+                    let now_ns = std.time.wall_ns()
+                    let now_secs = now_ns / 1000000000i64
+                    let now_ms = if now_ns > 0i64 { (now_ns / 1000000i64).to_u64() } else { 0u64 }
+                    while voice_gateway.transport.try_decode_ndjson_line(rx_buf.view_of()) is .Some(dec) {
+                        voice_gateway.transport.consume_prefix(mut rx_buf, dec.consumed)
+                        if dec.line == "__LEAVE__" {
+                            disconnect_kind = .ExplicitLeave
+                            break
+                        }
+                        let frame_res: Result<voice.proto.SignalFrame, voice.proto.ProtoError> = try {
+                            Result.Ok(voice.proto.decode_signal_frame(dec.line)?)
+                        } catch {
+                            err => Result.Err(err)
+                        }
+                        let .Ok(frame) = move frame_res else {
+                            continue
+                        }
+                        if !identified {
+                            match frame.payload {
+                                .Identify(idp) => {
+                                    let res = std.sync.Shared.with_mutex<Core, Result<str, GatewayError>>(state, |mut core: Core| {
+                                        let r = try {
+                                            core.handle_identify(session_id, 0u64, idp, now_ms, now_secs)?
+                                        } catch {
+                                            err => return .Err(err)
+                                        }
+                                        .Ok(voice.proto.encode_signal_frame(r))
+                                    })
+                                    match move res {
+                                        .Ok(ready_json) => {
+                                            identified = true
+                                            let wire = voice_gateway.transport.encode_outbound_wire(proto, ready_json)
+                                            let sent = try {
+                                                std.sys.Net.send(fd, wire)?
+                                                true
+                                            } catch {
+                                                std.sys.IoError { .. } => false
+                                            }
+                                            if !sent {
+                                                break
+                                            }
+                                        },
+                                        .Err(_) => {
+                                            disconnect_kind = .ExplicitLeave
+                                            break
+                                        },
+                                    }
+                                },
+                                _ => {},
+                            }
+                        } else {
+                            let _ = std.sync.Shared.with_mutex<Core, Vec<u64>>(state, |mut core: Core| {
+                                core.handle_signal_frame(session_id, move frame, now_ms)
+                            })
+                            let outbound = std.sync.Shared.with_mutex<Core, Vec<voice_gateway.fanout.OutboundFrame>>(state, |mut core: Core| {
+                                core.drain_session_outbound(session_id)
+                            })
+                            for out in outbound {
+                                let wire = voice_gateway.transport.encode_outbound_wire(proto, out.wire_json)
+                                let sent = try {
+                                    std.sys.Net.send(fd, wire)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false
+                                }
+                                if !sent {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if disconnect_kind == .ExplicitLeave {
+                        break
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Structured concurrency scope for a voice channel supervisor.
+/// Runs periodic liveness sweeps until shutdown cancellation.
+pub fn run_channel_scope(
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    shutdown: std.tasks.CancelSource,
+    sweep_interval_ms: u64,
+)
+needs { std.tasks.Tasks, std.sys.Clock } {
+
+    let tok = shutdown.token()
+    let step_ms: i64 = if sweep_interval_ms > 200u64 { 200i64 } else { sweep_interval_ms.to_i64() }
+    let elapsed_ms: u64 = 0u64
+    scope {
+        while !tok.is_cancelled() {
+            let cancelled = try {
+                std.tasks.sleep(std.time.millis(step_ms))?
+                false
+            } catch {
+                std.tasks.Cancelled { .. } => true
+            }
+            if cancelled || tok.is_cancelled() {
+                break
+            }
+            elapsed_ms = elapsed_ms + step_ms.to_u64()
+            if elapsed_ms >= sweep_interval_ms {
+                elapsed_ms = 0u64
+                let now_ns = std.time.wall_ns()
+                let now_ms = if now_ns > 0i64 { (now_ns / 1000000i64).to_u64() } else { 0u64 }
+                let _ = std.sync.Shared.with_mutex<Core, u64>(state, |mut core: Core| {
+                    core.sweep_expired(now_ms)
+                })
+            }
+        }
+    }
+}

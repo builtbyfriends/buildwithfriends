@@ -1,0 +1,99 @@
+/// Everything that code can do: fold to its types and signatures, show a change on both sides, and be read as a file.
+namespace seven.gallery
+
+priv const SHOP: str = """
+import { db } from "./db"
+import { clock } from "./clock"
+
+export type Friend = {
+  id: string
+  name: string
+  answeredAt: Date | null
+}
+
+const LIMIT = 20
+
+/** Everyone who still has to answer, those who wait longest first. */
+export async function waiting(room: string, limit = LIMIT): Promise<Friend[]> {
+  const rows = await db.query<Friend>("select * from friends where room = $1", [room])
+  const late = rows.filter((x) => x.answeredAt === null)
+  late.sort((a, b) => a.name.localeCompare(b.name))
+  return late.slice(0, limit)
+}
+
+export class Reminders {
+  private sent = new Map<string, Date>()
+
+  constructor(private readonly every: number) {}
+
+  isDue(friend: Friend): boolean {
+    const last = this.sent.get(friend.id)
+    return !last || clock.now() - last.getTime() > this.every && !friend.answeredAt // never twice in a row
+  }
+
+  async send(friends: Friend[]): Promise<void> {
+    for (const x of friends) {
+      if (this.isDue(x)) this.sent.set(x.id, new Date())
+    }
+  }
+}
+"""
+
+priv const PATCH: str = """
+@@ -14,9 +14,12 @@ export async function waiting
+ export async function waiting(room: string, limit = LIMIT): Promise<Friend[]> {
+-  const rows = await db.query("select * from friends where room = $1", [room])
+-  const late = rows.filter((x) => !x.answered)
+-  return late
++  const rows = await db.query<Friend>("select * from friends where room = $1", [room])
++  const late = rows.filter((x) => x.answeredAt === null)
++  // Those who wait longest come first.
++  late.sort((a, b) => a.name.localeCompare(b.name))
++  return late.slice(0, limit)
+ }
+ 
+ export class Reminders {
+@@ -40,5 +43,4 @@
+   async send(friends: Friend[]) {
+-    const now = new Date()
+-    for (const x of friends) this.sent.set(x.id, now)
++    for (const x of friends) this.sent.set(x.id, new Date())
+   }
+ }
+"""
+
+priv const WRITTEN: str = "--- a/src/limit.ts\n+++ b/src/limit.ts\n@@ -1,3 +1,3 @@\n // How many friends one page shows.\n-export const LIMIT = 10\n+export const LIMIT = 20\n export const PAGE = LIMIT * 2"
+
+/// Code that is read once.
+pub struct CodeSamples { shop: seven.Code, patch: seven.Code, written: seven.Code, file: seven.Code, marks: seven.CodeMarks, split: bool = false }
+
+pub fn CodeSamples.new() -> CodeSamples {
+    let file = seven.Code.new("ts", SHOP.clone()).numbered(1)
+    let _ = seven.take_note(mut file.rows, 13)
+    CodeSamples {
+        shop: seven.Code.new("ts", SHOP.clone())
+        patch: seven.Code.changed(seven.read_patch(PATCH, "src/friends.ts"))
+        written: seven.Code.new("diff", WRITTEN.clone())
+        file
+        marks: seven.CodeMarks { hits: [seven.CodeHit { row: 12, from: 52, to: 57 }, seven.CodeHit { row: 9, from: 6, to: 11 }], hues: [(15, .Orange), (16, .Orange)] }
+    }
+}
+
+fn codes(mut v: ui.View<Msg>, s: App) {
+    let look = s.look
+    let on = look.page
+    v.row("turns", ui.Box { gap: 16.0, align: .Center }) { v =>
+        seven.switch(mut v, look, on, "folds", "Fold code", look.folds_code, .Some(.Folds))
+        seven.words(mut v, "folds it", "Start with types and signatures", .Body, on.second)
+        seven.switch(mut v, look, on, "split", "Side by side", s.codes.split, .Some(.Split))
+        seven.words(mut v, "splits it", "Side by side", .Body, on.second)
+    }
+    v.row("codes", ui.Box { gap: 24.0 }) { v =>
+        v.col("written", ui.Box { w: .Fixed(428.0), gap: 24.0 }) { v =>
+            seven.code_block(mut v, look, "shop", s.codes.shop, 428.0, .Raised) { move act => .Hands(move act) }
+            seven.code_block(mut v, look, "diff", s.codes.written, 428.0, .Raised) { move act => .Hands(move act) }
+        }
+        seven.code_file(mut v, look, "file", s.codes.file, 460.0, s.codes.marks, { move act => .Hands(move act) }) { v, _ => seven.paragraph(mut v, "text", "The limit was added for the board, which showed hundreds of names.", .Body, on.second) }
+    }
+    seven.diff_lines(mut v, look, "change", s.codes.patch, 1000, 912.0, s.codes.split, .None, { move act => .Hands(move act) }) { _, _ => () }
+}

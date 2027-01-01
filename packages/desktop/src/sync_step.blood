@@ -1,0 +1,659 @@
+/// Sync worker request stepping, message sending, and page reads.
+namespace desktop
+
+fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, now: u64, mut lease: u64, hub: std.sync.Channel<Wire>, feeds: Vec<std.sync.Channel<Wire>>, frames: std.sync.Channel<Frame>) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    if w.develop(mut db, request, now, hub, feeds)? { return }
+    let off = w.owner.network is .Offline
+    if off && !has(["select", "find", "earlier", "aside", "change_open"], request.action) { return }
+    if request.action.len() > 0 && !has(["typing", "cursor_move", "cursor_leave", "cursor_page"], request.action) {
+        w.log_sync(now, SyncLog { kind: "REQ", source: "app", detail: asked_words(request), payload: request.value.clone() })
+    }
+    if request.action == "select" {
+        w.keep_page()
+        w.clear_page()
+        w.view.selection = request.selection
+        w.view.removed = false
+        w.view.place = request.place.clone()
+        let parts = request.place.split("/")
+        let tenant = if parts.len() >= 2 { parts[1].clone() } else { "" }
+        w.resource = if parts.len() >= 3 { parts[2].clone() } else { "" }
+        if tenant != w.tenant {
+            if w.online && w.cursor_page.len() > 0 {
+                let _ = w.write_social(feeds, "{\"type\":\"cursor.page\",\"page\":null}")
+            }
+            w.leave_voice(feeds)
+            w.subscriptions_changed = true
+            w.social = 0
+            w.online = false
+            w.present = []
+            w.people = []
+            w.voice = []
+            w.typers = []
+            w.cursors = []
+            w.read_pending = ""
+            w.voice_hands = []
+            w.voice_thoughts = []
+            w.view.rooms = []
+            w.view.changes = .None
+            w.view.change_detail = .None
+            w.view.change_trouble = ""
+            w.view.change_detail_trouble = ""
+            w.watch_runs("")
+            w.view.runs = .None
+            w.view.runs_trouble = ""
+            w.view.issues = .None
+            w.view.issue_detail = .None
+            w.view.issue_stats = []
+            w.view.issues_trouble = ""
+            w.issues_head = 0
+            w.issues_due = 0
+            w.issues_all_due = 0
+            w.stats_due = 0
+            w.open_issue = ""
+            w.open_issue_due = 0
+            w.view.providers = []
+            w.view.models = []
+            w.view.default_model = .None
+            w.prefetch = []
+            w.prefetch_threads = []
+            w.prefetch_changes = []
+            w.changes_due = 0
+            w.open_change = ""
+            w.open_change_due = 0
+            w.providers_due = 0
+            w.tenant = move tenant
+            w.inventory_due = 0
+            if w.tenant.len() > 0 && w.view.spaces.any({ x => x.place == "shared/${w.tenant}" }) {
+                let _ = w.hydrate_inventory(mut db)?
+                w.hydrate_space_cache(mut db)?
+            }
+        }
+        if w.tenant.len() > 0 && w.resource.len() > 0 {
+            w.clear_unread(w.tenant, w.resource)
+            w.read_pending = w.resource.clone()
+        }
+        if w.view.link is .Lost && w.show_page() { return }
+        if w.tenant.len() > 0 && w.resource.len() > 0 && has(w.authorized_tenants, w.tenant) && w.hydrate_page(mut db, now)? { return }
+    }
+    if request.action == "voice" {
+        if request.value.len() == 0 { w.leave_voice(feeds) }
+        else if w.view.channels.any({ c => c.id == request.value && c.kind is .Voice }) {
+            w.voice_channel = request.value.clone()
+            w.voice_lease = 0
+        }
+    }
+    if request.action == "find" {
+        w.view.found = w.find(mut db, request.value)?
+        w.view.wanted = request.value.clone()
+        w.view.found_remote = w.find_remote(request.value)
+    }
+    if request.action == "typing" && w.online && w.resource.len() > 0 {
+        let on_str = if request.value == "1" { "true" } else { "false" }
+        let _ = w.write_social(feeds, "{\"type\":\"typing.set\",\"channelID\":${std.json.encode(w.resource)},\"typing\":${on_str}}")
+    }
+    if request.action == "cursor_page" {
+        w.cursor_page = request.value.clone()
+        w.cursors.retain({ c => w.cursor_page.len() > 0 && c.page == w.cursor_page })
+        if w.online {
+            let page_json = if request.value.len() > 0 { std.json.encode(request.value) } else { "null" }
+            let _ = w.write_social(feeds, "{\"type\":\"cursor.page\",\"page\":${page_json}}")
+        }
+    }
+    if request.action == "cursor_leave" && w.online {
+        let page_part = if request.value.len() > 0 { ",\"page\":${std.json.encode(request.value)}" } else { "" }
+        let _ = w.write_social(feeds, "{\"type\":\"cursor.leave\"${page_part}}")
+    }
+    if request.action == "cursor_move" && w.online {
+        let parts = request.value.split("|")
+        if parts.len() >= 3 && parts[0].len() > 0 {
+            let x = (std.num.parse_i64(parts[1]) ?? 0i64).to_f64() / 10_000.0
+            let y = (std.num.parse_i64(parts[2]) ?? 0i64).to_f64() / 10_000.0
+            let anchor_part = if parts.len() >= 6 && parts[3].len() > 0 {
+                let ax = (std.num.parse_i64(parts[4]) ?? 0i64).to_f64() / 10_000.0
+                let ay = (std.num.parse_i64(parts[5]) ?? 0i64).to_f64() / 10_000.0
+                ",\"anchor\":${std.json.encode(parts[3])},\"ax\":${ax},\"ay\":${ay}"
+            } else { "" }
+            let _ = w.write_social(feeds, "{\"type\":\"cursor.move\",\"page\":${std.json.encode(parts[0])},\"x\":${x},\"y\":${y}${anchor_part}}")
+        }
+    }
+    if w.online && w.social > 0 {
+        if request.action == "voice_pta" {
+            let parts = request.value.split("|")
+            if parts.len() >= 2 && parts[0].len() > 0 {
+                let epoch = if parts.len() >= 3 { std.text.parse_u64(parts[2]) ?? 0 } else { 0u64 }
+                w.send_social(feeds, encode_voice_push_to_address(parts[0], parts[1] == "1", epoch))
+            }
+        } else if request.action == "voice_ai_invite" {
+            let parts = request.value.split("|")
+            if parts.len() >= 2 && parts[0].len() > 0 && parts[1].len() > 0 {
+                let epoch = if parts.len() >= 3 { std.text.parse_u64(parts[2]) ?? 0 } else { 0u64 }
+                w.send_social(feeds, encode_voice_ai_invite(parts[0], parts[1], epoch))
+            }
+        } else if request.action == "voice_ai_dismiss" {
+            let parts = request.value.split("|")
+            if parts.len() >= 2 && parts[0].len() > 0 && parts[1].len() > 0 {
+                let epoch = if parts.len() >= 3 { std.text.parse_u64(parts[2]) ?? 0 } else { 0u64 }
+                w.send_social(feeds, encode_voice_ai_dismiss(parts[0], parts[1], epoch))
+            }
+        }
+    }
+    if request.action == "refresh" { w.account_due = 0; w.inventory_due = 0; w.page_due = 0; w.aside_due = 0; w.replace_history = true }
+    if request.action == "dismiss" {
+        w.pending.retain({ x => x.id != request.id })
+        desktop.replica.ack_outbox(mut db, w.owner.origin, w.owner.ticket.user, request.id) ?? ()
+    }
+    if request.action == "send" { w.pending.retain({ x => x.id != request.id }) }
+    if request.action == "changes_refresh" { w.changes_due = 0 }
+    if request.action == "runs_watch" { w.watch_runs(request.value) }
+    if request.action == "issues_refresh" { w.issues_due = 0 }
+    if request.action == "issue_open" {
+        w.open_issue = request.value.clone()
+        w.open_issue_due = 0
+    }
+    if request.action == "change_open" {
+        w.open_change = request.value.clone()
+        w.open_change_due = 0
+        w.view.change_detail_trouble = ""
+        if w.open_change.len() == 0 {
+            w.view.change_detail = .None
+        } else if has(w.authorized_tenants, w.tenant) && w.hydrate_change_detail(mut db, w.open_change)? {
+            return
+        }
+    }
+    if request.action == "aside" && request.place == w.view.place {
+        w.open_aside(request.value)
+        if request.value.len() > 0 && has(w.authorized_tenants, w.tenant) && w.hydrate_aside(mut db)? {
+            w.aside_due = 0
+            return
+        }
+    }
+    let changes: Vec<desktop.replica.Message> = []
+    for _ in 0..64 {
+        let .Some(frame) = w.next_frame(frames, now) else { break }
+        if frame.lease == w.main.stream {
+            w.log_sync(now, SyncLog { kind: "SSE", source: "chat", detail: stream_words(frame.state.clone()), payload: frame.text.clone() })
+            w.session_event(frame, now)
+        } else if frame.lease == w.aside.stream {
+            w.log_sync(now, SyncLog { kind: "SSE", source: "thread", detail: stream_words(frame.state.clone()), payload: frame.text.clone() })
+            if w.aside.hear(mut w.view.thread, frame, now) is .Some(due) { w.aside_due = std.num.min(w.aside_due, due) }
+        } else if frame.lease == w.hub {
+            if frame.state == "offline" {
+                w.log_sync(now, SyncLog { kind: "WS", source: "account", detail: "Connection lost", failed: true })
+                w.hub = 0
+                w.hub_open = false
+                w.debug_reconnects += 1
+                w.account_due = std.num.min(w.account_due, now + 3000)
+            }
+            if frame.state == "open" {
+                w.hub_open = true
+                w.log_sync(now, SyncLog { kind: "WS", source: "account", detail: "Connected" })
+            }
+            let json = parsed(frame.text) ?? continue
+            let kind = text_at(json, ["type"])
+            w.log_frame(now, "account", frame.text)
+            if kind == "resync" { w.hub = 0 }
+            if kind == "resync" {
+                w.account_due = 0
+                w.inventory_due = 0
+                w.page_due = 0
+                w.aside_due = 0
+            } else if kind == "events" {
+                let needs_account_reload = false
+                for item in list_at(json, ["events"]) {
+                    let ptype = text_at(item, ["payload", "type"])
+                    if ptype == "space.poke" {
+                        let poke_tenant = text_at(item, ["payload", "tenantID"])
+                        let poke_channel = text_at(item, ["payload", "channelID"])
+                        let poke_mention = json_bool_at(item.get_view("payload") ?? item, "mention")
+                        if poke_tenant.len() > 0 && poke_tenant != w.tenant {
+                            if poke_channel.len() > 0 { w.bump_unread(poke_tenant, poke_channel, poke_mention) }
+                            if w.background.find_index({ bg => bg.tenant == poke_tenant }) is .Some(bi) {
+                                w.background[bi].due = 0
+                            }
+                            w.background_due = std.num.min(w.background_due, now)
+                        }
+                        continue
+                    }
+                    needs_account_reload = true
+                    if ptype == "tenant.left" {
+                        let tenant = text_at(item, ["payload", "tenantID"])
+                        if tenant.len() > 0 { w.removed(mut db, tenant)? }
+                    }
+                }
+                if needs_account_reload {
+                    w.account_due = 0
+                    w.inventory_due = 0
+                    w.page_due = 0
+                    w.aside_due = 0
+                }
+            }
+        } else if w.listeners.find_index({ x => x.lease == frame.lease }) is .Some(pos) {
+            let tenant = w.listeners[pos].tenant.clone()
+            if frame.state == "revoked" {
+                w.log_sync(now, SyncLog { kind: "WS", source: w.socket_of(tenant), detail: "Connection closed, no longer a member", failed: true })
+                w.removed(mut db, tenant)?
+                w.account_due = 0
+            } else if frame.state == "offline" {
+                w.log_sync(now, SyncLog { kind: "WS", source: w.socket_of(tenant), detail: "Connection lost", failed: true })
+                w.debug_reconnects += 1
+                w.listeners[pos].online = false
+                w.listeners[pos].reconnect = now + jittered_delay(3000)
+                if tenant != w.tenant { continue }
+                w.online = false
+                w.social = 0
+                w.present = []
+                w.voice = []
+                w.typers = []
+                w.cursors = []
+                w.view.talk.writable = false
+                w.view.thread.writable = false
+                w.view.link = .Lost
+                if w.resource.len() == 0 || w.view.rooms.any({ r => r.place == w.view.place && r.kind == "voice" }) { w.view.talk.rows = [] }
+                w.inventory_due = now + 2000
+                w.page_due = 0
+                w.view.failed = true
+                w.reject_pending()
+            } else if frame.state == "open" {
+                w.log_sync(now, SyncLog { kind: "WS", source: w.socket_of(tenant), detail: "Connected" })
+                w.listeners[pos].online = true
+                if tenant != w.tenant { continue }
+                w.online = true
+                if w.cursor_page.len() > 0 {
+                    let _ = w.write_social(feeds, "{\"type\":\"cursor.page\",\"page\":${std.json.encode(w.cursor_page)}}")
+                }
+                w.replace_history = true
+                w.retry = 0
+                w.inventory_due = 0
+                w.page_due = 0
+                w.aside_due = 0
+                w.flush_outbox(mut db, feeds, now)?
+            } else {
+                w.log_frame(now, w.socket_of(tenant), frame.text)
+                w.events(mut db, tenant, frame.text, now, mut changes)?
+            }
+        }
+    }
+    if changes.len() > 0 && w.online && now < w.page_due {
+        if !w.append_chat(mut db, changes)? { w.page_due = 0 }
+    }
+    // What was read stays readable when account or inventory refreshes are backing off.
+    if !w.online && w.history.len() > 0 && request.action == "earlier" {
+        w.chat(mut db, request.action)?
+        w.view.talk.writable = false
+        return
+    }
+    if off { return }
+    // A hub outage must not hide a denial from an unselected space. Keep its
+    // independent poll schedule even while account reads are backing off.
+    if request.action == "" && !w.subscriptions_changed && now >= w.background_due &&
+        (w.tenant.len() == 0 || now < w.page_due || now < w.retry) {
+        w.check_background(mut db, now)?
+    }
+    // HTTP backoff must not prevent a socket revocation from clearing the view,
+    // or delay a healthy socket from waking the reader after the network returns.
+    if now < w.retry && request.action == "" {
+        w.watch(now, mut lease, feeds)
+        return
+    }
+    // What the person does belongs to the chat of the page, or to the thread next to it.
+    let aside = w.view.thread.place.len() > 0 && request.place == w.view.thread.place
+    let writable = if aside { w.view.thread.writable } else { w.view.talk.writable && request.place == w.view.place }
+    let sends = request.action == "send" || request.action == "run" || request.action == "skill"
+    if sends && (!w.online || !writable) {
+        w.view.failed = true
+        return
+    }
+    if request.action.starts_with("accept/") {
+        let id = request.action[7..].clone()
+        if w.view.spaces.any({ x => x.kind == "invite" && x.place == id }) {
+            try {
+                let _ = w.owner.request("/api/invites/${escaped(id)}/accept", RequestOptions { body: "{}" })?
+            } catch {
+                SyncFailure { status, .. } => {
+                    if status != 403 && status != 404 && status != 409 { fail SyncFailure { status } }
+                    w.view.notice = "This invitation is no longer available."
+                }
+            }
+            w.account_due = 0
+        }
+    }
+    if now >= w.account_due || w.owner.rotated {
+        let answer = w.owner.request("/u/state")?
+        let state = parsed(answer.body) ?? fail SyncFailure { status: 502 }
+        if !array_at(state, "tenants") || !array_at(state, "invites") { fail SyncFailure { status: 502 } }
+        let spaces: Vec<Destination> = []
+        for item in list_at(state, ["tenants"]) {
+            let id = text_at(item, ["id"])
+            if !id.starts_with("ten_") || id.contains("/") || spaces.any({ x => x.place == "shared/${id}" }) { fail SyncFailure { status: 502 } }
+            spaces.push(Destination { place: "shared/${id}", kind: "space", name: text_at(item, ["name"]), role: text_at(item, ["role"]), slug: text_at(item, ["slug"]), plan: text_at(item, ["plan"]) })
+        }
+        for invite in list_at(state, ["invites"]) {
+            spaces.push(Destination { place: text_at(invite, ["id"]), name: "Join ${text_at(invite, ["tenantName"])}", kind: "invite" })
+        }
+        let before = w.view.spaces.clone()
+        let allowed: Vec<str> = []
+        for space in spaces { if space.kind == "space" { allowed.push(space.place.clone()) } }
+        for space in before {
+            if space.kind == "space" && !spaces.any({ item => item.place == space.place }) { w.removed(mut db, space.place[7..])? }
+        }
+        w.view.spaces = move spaces
+        w.prefetch_spaces = [space.place[7..].clone() for space in w.view.spaces if space.kind == "space" && space.place != "shared/${w.tenant}"]
+        w.view.no_inbox = !array_at(state, "attention")
+        if !w.view.no_inbox { w.view.attention = .Some([item for value in list_at(state, ["attention"]) if decode_attention(value) is .Some(item)]) }
+        w.subscriptions_changed = true
+        desktop.replica.retain(mut db, w.owner.origin, w.owner.ticket.user, "", allowed)?
+        if w.hub == 0 || w.owner.rotated {
+            let resume = "{\"type\":\"resume\",\"epoch\":${std.json.encode(text_at(state, ["epoch"]))},\"after\":${number_at(state, "seq")}}"
+            lease += 1
+            w.hub = lease
+            w.hub_open = false
+            let _ = hub.send(.Bind(Listen { lease, origin: w.owner.origin.clone(), path: "/u/ws", access: w.owner.ticket.access.clone(), resume }))
+        }
+        if w.owner.rotated {
+            for item in mut w.listeners { item.reconnect = 1 }
+            w.social = 0
+            w.inventory_due = 0
+            w.online = false
+            w.authorized_tenants = []
+            w.prefetch = []
+        }
+        w.owner.rotated = false
+        w.account_due = now + 300_000
+        w.page_due = 0
+    }
+    w.watch(now, mut lease, feeds)
+    let .Some(index) = w.view.spaces.find_index({ x => x.place == "shared/${w.tenant}" }) else {
+        w.view.removed = w.view.place.len() > 0
+        w.view.homeless = w.view.spaces.len() == 0
+        w.view.status = if w.view.spaces.len() == 0 { "No shared spaces yet." } else { "" }
+        return
+    }
+    w.view.homeless = false
+    w.role = w.view.spaces[index].role.clone()
+    if now >= w.inventory_due {
+        let inventory = w.owner.snapshot(mut db, w.tenant, "inventory", "/social/inventory")?
+        let rooms: Vec<Destination> = []
+        let projects: Vec<ProjectInfo> = []
+        let channels: Vec<ChannelInfo> = []
+        for key in ["channels", "projects"] {
+            for item in list_at(inventory, [key.clone()]) {
+                if text_at(item, ["tenantID"]) != w.tenant { fail SyncFailure { status: 502 } }
+                if key == "projects" { projects.push(decode_project_value(item) ?? fail SyncFailure { status: 502 }) }
+                else { channels.push(decode_channel_value(item) ?? fail SyncFailure { status: 502 }) }
+                let kind = if key == "projects" { "project" } else { text_at(item, ["kind"]) }
+                let session = text_at(item, [if key == "projects" { "coordinatorSessionID" } else { "openCodeSessionID" }])
+                rooms.push(Destination { place: "shared/${w.tenant}/${text_at(item, ["id"])}", name: text_at(item, ["name"]), kind, session })
+            }
+        }
+        for old in w.view.rooms {
+            if !rooms.any({ x => x.place == old.place && x.session == old.session }) {
+                w.pages.retain({ x => x.place != old.place && !x.place.starts_with("${old.place}/") })
+                if old.place == "shared/${w.tenant}/${w.resource}" {
+                    w.clear_page()
+                    w.view.removed = true
+                    w.view.failed = true
+                }
+                // Deleted rooms are purged together below. A rebound room keeps
+                // its ID, so discard the old session explicitly.
+                if rooms.any({ x => x.place == old.place }) {
+                    desktop.replica.forget(mut db, desktop.replica.ForgetScope { origin: w.owner.origin.clone(), user: w.owner.ticket.user.clone(), tenant: w.tenant.clone(), resource: old.place.split("/")[2].clone() })?
+                }
+            }
+        }
+        let allowed: Vec<str> = []
+        for room in rooms { allowed.push(room.place.clone()) }
+        desktop.replica.retain(mut db, w.owner.origin, w.owner.ticket.user, w.tenant, allowed)?
+        w.view.rooms = move rooms
+        w.view.projects = move projects
+        w.view.channels = move channels
+        if w.voice_channel.len() > 0 && !w.view.channels.any({ c => c.id == w.voice_channel && c.kind is .Voice }) {
+            w.leave_voice(feeds)
+        }
+        let members_body = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "members", query: "members" }, "/api/tenants/${w.tenant}/members")?
+        w.people = std.json.decode<Vec<desktop.replica.Author>>(members_body) ?? []
+        w.hydrate_space_cache(mut db)?
+        if !has(w.authorized_tenants, w.tenant) { w.authorized_tenants.push(w.tenant.clone()) }
+        w.prefetch = [room.clone() for room in w.view.rooms if room.place != w.view.place && (room.kind == "text" || room.kind == "project" || room.kind == "build")]
+        w.prefetch_due = now + 150
+        w.inventory_due = now + 60_000
+        w.page_due = 0
+        w.aside_due = 0
+    }
+    if w.online && w.voice_channel.len() > 0 && w.voice_lease != w.social {
+        if w.listeners.find_index({ x => x.lease == w.social }) is .Some(i) {
+            let text = "{\"type\":\"voice.join\",\"channelID\":${std.json.encode(w.voice_channel)}}"
+            if feeds[i].try_send(.Write { lease: w.social, text }) is .Ok(_) { w.voice_lease = w.social }
+        }
+    }
+    if w.online && w.read_pending.len() > 0 && w.read_pending == w.resource {
+        if w.view.rooms.any({ r => r.place == "shared/${w.tenant}/${w.resource}" && r.kind == "text" }) {
+            let text = "{\"type\":\"channel.read\",\"channelID\":${std.json.encode(w.read_pending)}}"
+            if w.write_social(feeds, text) { w.read_pending = "" }
+        }
+    }
+    for item in mut w.pending {
+        if item.expires == 0 || now < item.expires { continue }
+        item.expires = 0
+        w.view.rejected.push(item.id.clone())
+        w.view.failed = true
+        w.view.notice = "Delivery unconfirmed. Check the conversation before retrying."
+        w.page_due = 0
+        w.aside_due = 0
+    }
+    let session = if aside { w.view.thread.session.clone() } else { w.view.talk.session.clone() }
+    let write = w.online && (w.role == "owner" || w.role == "member" || w.role == "admin")
+    if request.action == "edit" || request.action == "delete_msg" || request.action == "react" {
+        let target = "\"channelID\":${std.json.encode(w.resource)},\"messageID\":${std.json.encode(request.id)}"
+        let text = match request.action {
+            "edit" => "{\"type\":\"chat.edit\",${target},\"body\":${std.json.encode(request.value)}}"
+            "react" => "{\"type\":\"chat.react\",${target},\"emoji\":${std.json.encode(request.value)}}"
+            _ => "{\"type\":\"chat.delete\",${target}}"
+        }
+        if !write || !w.view.talk.writable || request.place != w.view.place || !w.write_social(feeds, text) {
+            w.view.rejected_change = true
+            w.view.notice = "Couldn’t send the message change."
+        }
+    }
+    if sends {
+        if !write || !writable || (request.value.len() == 0 && request.files.len() == 0) {
+            w.view.failed = true
+            return
+        }
+        let uploaded: Vec<desktop.replica.Attachment> = []
+        for file in request.files {
+            try {
+                let att = w.owner.upload_media(w.tenant, w.resource, file)?
+                uploaded.push(move att)
+            } catch {
+                SyncFailure { status, .. } => {
+                    w.view.failed = true
+                    w.view.notice = if status == 413 { "File exceeds the 25 MB limit." } else { "Couldn’t upload ${file.name}." }
+                    return
+                }
+            }
+        }
+        if session.len() > 0 {
+            w.say(session, request, uploaded)?
+            w.view.sent = request.value.clone()
+            if aside { w.aside_due = 0 } else { w.page_due = 0 }
+        } else {
+            let mentions: Vec<desktop.replica.Author> = []
+            for person in w.people { if person.name.len() > 0 && std.text.contains(request.value, "@${person.name}") { mentions.push(person.clone()) } }
+            let refs_part = if request.references.len() > 0 { ",\"references\":${std.json.encode(request.references)}" } else { "" }
+            let att_part = if uploaded.len() > 0 { ",\"attachments\":${std.json.encode(uploaded)}" } else { "" }
+            let text = "{\"type\":\"chat.send\",\"channelID\":${std.json.encode(w.resource)},\"body\":${std.json.encode(request.value)},\"clientMessageID\":${std.json.encode(request.id)},\"mentions\":${std.json.encode(mentions)}${refs_part}${att_part}}"
+            let scope = w.owner.query(w.tenant, w.resource, "chat")
+            desktop.replica.enqueue_outbox(mut db, scope, desktop.replica.OutboxEntry { id: request.id.clone(), place: request.place.clone(), body: request.value.clone(), payload: text.clone(), created_at: now })?
+            let pos = w.listeners.find_index({ x => x.lease == w.social }) ?? fail SyncFailure { status: 0 }
+            if feeds[pos].try_send(.Write { lease: w.social, text }) is .Err(_) {
+                w.view.failed = true
+                w.view.notice = "Connection busy. Saved in outbox and will retry on reconnect."
+                return
+            }
+        }
+        w.pending.push(Flight { id: request.id.clone(), place: request.place.clone(), text: request.value.clone(), expires: now + 12_000 })
+    }
+    if request.action.starts_with("bot/") && write && writable && session.len() > 0 {
+        let session = "/t/${w.tenant}/api/session/${escaped(session)}"
+        try {
+            match request.action {
+                "bot/model" => {
+                    let _ = w.owner.request("${session}/model", RequestOptions { body: request.value.clone() })?
+                    if parsed(request.value) is .Some(picked) { if aside { w.view.thread.take_model(picked) } else { w.view.talk.take_model(picked) } }
+                }
+                "bot/compact" => { let _ = w.owner.request("${session}/compact", RequestOptions { body: "{}" })? }
+                "bot/stop" => { let _ = w.owner.request("${session}/interrupt", RequestOptions { body: "{}" })? }
+                "bot/skip" => { let _ = w.owner.request("${session}/form/${escaped(request.id)}", RequestOptions { method: "DELETE" })? }
+                "bot/delivery" => { let _ = w.owner.request("${session}/inbox/${escaped(request.id)}", RequestOptions { body: "{\"delivery\":${std.json.encode(request.value)}}", method: "PATCH" })? }
+                "bot/cancel_inbox" => { let _ = w.owner.request("${session}/inbox/${escaped(request.id)}", RequestOptions { method: "DELETE" })? }
+                _ => { let _ = w.owner.request("${session}/form/${escaped(request.id)}/reply", RequestOptions { body: request.value.clone() })? }
+            }
+        } catch {
+            SyncFailure { status, .. } => {
+                let refused = if request.action == "bot/model" { status == 400 || status == 404 || status == 409 || status == 500 } else { status == 404 || status == 409 }
+                if !refused { fail SyncFailure { status } }
+                // Someone else in the space was faster.
+                w.view.notice = if request.action == "bot/model" { "Couldn’t change the model." } else { "The bot already has an answer." }
+            }
+        }
+        if aside { w.aside_due = 0 } else { w.page_due = 0 }
+    }
+    let earlier = request.action == "earlier"
+    if now >= w.page_due || earlier && !aside { w.read_page(mut db, request.action, now, write, w.view.spaces[index].name)? }
+    read_aside(mut w, mut db, now, write, earlier && aside)?
+    if now >= w.issues_due {
+        w.sync_issues(mut db, now)?
+    } else if w.open_issue.len() > 0 && now >= w.open_issue_due {
+        w.sync_open_issue(now)?
+    } else if now >= w.stats_due {
+        w.sync_issue_stats(now)?
+    } else if w.open_change.len() > 0 && now >= w.open_change_due {
+        w.sync_open_change(mut db, now)?
+    } else if w.runs_watch.len() > 0 && now >= std.num.min(w.runs_due, std.num.min(if w.run_open.len() > 0 { w.run_due } else { NEVER }, if w.log_open.len() > 0 { w.log_due } else { NEVER })) {
+        w.sync_runs(now)?
+    } else if now >= w.changes_due && (request.action == "changes_refresh" || request.action == "" && w.online && now < w.page_due && now < w.inventory_due) {
+        w.sync_changes(mut db, now)?
+    } else if request.action == "" && w.online && now >= w.providers_due && now < w.page_due && now < w.inventory_due {
+        w.sync_providers(mut db, now)?
+    } else if request.action == "" && w.online && now >= w.prefetch_due && now < w.page_due && now < w.inventory_due &&
+        (w.prefetch.len() > 0 || w.prefetch_threads.len() > 0 || w.prefetch_changes.len() > 0 || w.prefetch_spaces.len() > 0) {
+        w.prefetch_next(mut db, now)?
+    }
+}
+
+/// Gives the session what the person wrote. opencode only takes the words behind a command, and puts a long text for the
+/// model in their place, so what the person wrote goes ahead of it for everyone who reads the talk.
+fn Worker.say(mut w: Worker, session: str, request: SyncRequest, uploaded: Vec<desktop.replica.Attachment> = []) needs { SyncHost } fails { SyncFailure } {
+    let to = "/t/${w.tenant}/api/session/${escaped(session)}"
+    let prompt_text = if uploaded.len() > 0 {
+        let names: Vec<str> = ["${a.name} (${a.mimeType}, ${a.url})" for a in uploaded]
+        if request.value.len() > 0 { "${request.value}\n\nAttached files: ${std.text.join(names, ", ")}" } else { "Attached files: ${std.text.join(names, ", ")}" }
+    } else { request.value.clone() }
+    let meta_fields: Vec<str> = []
+    if uploaded.len() > 0 { meta_fields.push("\"bwfAttachments\":${std.json.encode(uploaded)}") }
+    if request.references.len() > 0 {
+        meta_fields.push("\"bwfReferences\":${std.json.encode(request.references)}")
+        for r in request.references {
+            if r.kind == "model" {
+                meta_fields.push("\"bwfModelOverride\":${std.json.encode(r.id)}")
+                break
+            }
+        }
+    }
+    let meta_part = if meta_fields.len() > 0 { ",\"metadata\":{${std.text.join(meta_fields, ",")}}" } else { "" }
+    let delivery_part = if request.delivery.len() > 0 { ",\"delivery\":${std.json.encode(request.delivery)}" } else { "" }
+    let said = "\"id\":${std.json.encode(request.id)},\"text\":${std.json.encode(prompt_text)}"
+    let .Some((name, words)) = slash_parts(request.value) else {
+        let _ = w.owner.request("${to}/prompt", RequestOptions { body: "{${said}${delivery_part}${meta_part}}" })?
+        return
+    }
+    if request.action == "send" || request.action == "skill" {
+        let skills = if request.action == "skill" { ",\"skills\":[{\"id\":${std.json.encode(name)}}]" } else { "" }
+        let _ = w.owner.request("${to}/prompt", RequestOptions { body: "{${said}${skills}${delivery_part}${meta_part}}" })?
+        return
+    }
+    let _ = w.owner.request("${to}/synthetic", RequestOptions { body: "{${said},\"metadata\":{\"${COMMAND_MARK}\":${std.json.encode(name)}},\"resume\":false}" })?
+    try {
+        let _ = w.owner.request("${to}/command", RequestOptions { body: "{\"name\":${std.json.encode(name)},\"text\":${std.json.encode(words)}}" })?
+    } catch {
+        SyncFailure { status, .. } => {
+            if status != 400 && status != 404 && status != 500 { fail SyncFailure { status } }
+            w.view.notice = "The bots couldn’t run /${name}"
+        }
+    }
+}
+
+/// Reads the page that is open, and for a project what stands next to its chat.
+fn Worker.read_page(mut w: Worker, mut db: bsqlite.Database, action: str, now: u64, write: bool, space: str) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    w.view.status = if w.online { "" } else { "Reconnecting…" }
+    if w.resource.len() == 0 {
+        w.view.talk.title = space.clone()
+        w.view.talk.rows = []
+        for person in w.people {
+            w.view.talk.rows.push(SharedRow { name: person.name.clone(), text: if !w.online { "Unknown" } else if has(w.present, person.userID) { "Online" } else { "Offline" } })
+        }
+        w.page_due = now + 60_000
+        return
+    }
+    let .Some(at) = w.view.rooms.find_index({ x => x.place == "shared/${w.tenant}/${w.resource}" }) else {
+        w.clear_page()
+        w.view.removed = true
+        return
+    }
+    w.view.removed = false
+    let room = w.view.rooms[at].clone()
+    w.view.talk.title = room.name.clone()
+    w.view.talk.writable = false
+    if room.kind == "text" {
+        if action == "select" {
+            w.history = w.owner.cached(mut db, w.tenant, w.resource)?
+            if w.history.len() > 0 {
+                w.view.status = "Catching up…"
+                w.chat_rows()
+                w.page_due = 0
+                return
+            }
+        }
+        w.chat(mut db, action)?
+        w.view.talk.writable = write
+    } else if room.kind == "voice" {
+        w.view.talk.rows = []
+        for roster in w.voice {
+            if roster.channel == w.resource {
+                for person in roster.people { w.view.talk.rows.push(SharedRow { name: person.name.clone(), text: "In voice" }) }
+            }
+        }
+        if w.view.talk.rows.len() == 0 && w.online { w.view.talk.rows.push(SharedRow { text: "Nobody is in voice." }) }
+    } else {
+        let session = room.session.clone()
+        if room.kind == "project" {
+            let project = w.owner.snapshot(mut db, w.tenant, w.resource, "/social/projects/${w.resource}/sync")?
+            w.queue_project_threads(w.resource.clone(), project.clone())
+            let snapshot = ProjectSnapshot { id: w.resource.clone() }
+            for issue in list_at(project, ["issues"]) { snapshot.issues.push(decode_issue(issue) ?? fail SyncFailure { status: 502 }) }
+            for file in list_at(project, ["memory"]) { snapshot.memory.push(decode_memory_file_value(file) ?? fail SyncFailure { status: 502 }) }
+            let active = parsed(w.owner.request("/t/${w.tenant}/api/session/active")?.body) ?? fail SyncFailure { status: 502 }
+            for thread in list_at(project, ["threads"]) {
+                let one = decode_project_thread_value(thread) ?? fail SyncFailure { status: 502 }
+                one.running = active.get_view("data") is .Some(all) && all.get_view(one.session_id) is .Some(_)
+                snapshot.threads.push(move one)
+            }
+            for decision in list_at(project, ["decisions"]) { snapshot.decisions.push(decode_project_decision_value(decision) ?? fail SyncFailure { status: 502 }) }
+            snapshot.summary = text_at(project, ["status", "summary"])
+            snapshot.documents = decode_documents(project)
+            w.view.project = .Some(move snapshot)
+        }
+        if w.view.talk.session != session {
+            w.main.talk = []
+            w.main.next = ""
+        }
+        w.view.talk.session = move session
+        w.view.talk.with_steps = room.kind == "build"
+        if w.view.talk.session.len() > 0 {
+            w.main.read(mut w.view.talk, mut w.owner, mut db, w.tenant, w.resource, action == "earlier")?
+            w.view.talk.writable = write
+        } else { w.view.talk.rows = [] }
+        w.receipts()
+    }
+    w.page_due = now + if w.view.talk.session.len() > 0 && !w.view.talk.streaming { 5000 } else { 60_000 }
+}

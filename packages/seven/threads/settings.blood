@@ -1,0 +1,217 @@
+/// Settings, and facts about one thing.
+namespace seven
+
+/// Settings that belong together: one card, with a line between them, and an optional name in capitals. Put `setting`,
+/// `tall_setting`, `setting_link` and `setting_part` in the body, and tell the first one that it is the first.
+@inline
+pub fn settings_list<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    tray(mut v, look, key) { v =>
+        if title.len() > 0 { v.row("label", bar(28.0, 0.0, sides(8.0, 8.0))) { v => words(mut v, "text", title.upper(), .Label, look.tray.second) } }
+        card(mut v, look, "rows") { v => body(mut v) }
+    }
+}
+
+priv const SETTING_LOGO: f32 = 20.0
+
+pub struct Setting {
+    title: str
+    /// What it does, in a few words, unless the title says it all.
+    text: str = ""
+    face: Option<Face> = .None
+    /// The logo of the company that it is about. `Some(None)` is one without a logo, which keeps the words of a list in line.
+    logo: Option<Option<Logo>> = .None
+    /// It can't be changed now. Give its control no message.
+    disabled: bool = false
+    /// There is no line above the first one.
+    first: bool = false
+}
+
+/// A part of a `settings_list` that the body fills, with a line above every one but the first.
+@inline
+pub fn setting_part<Msg>(mut v: ui.View<Msg>, look: Look, key: str, first: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box {}) { v =>
+        if !first { v.row("above", ui.Box { pad: sides(HAIRLINE, HAIRLINE) }) { v => across(mut v, "line", look.card.strong_line) } }
+        body(mut v)
+    }
+}
+
+/// The body draws the control at the end.
+@inline
+pub fn setting<Msg>(mut v: ui.View<Msg>, look: Look, key: str, shape: Setting, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.card
+    setting_part(mut v, look, key, shape.first) { v =>
+        v.row("in", ui.Box { min_h: 48.0, gap: 12.0, align: .Center, pad: insets(12.0, 6.0, 12.0, 6.0) }) { v =>
+            if shape.face is .Some(face) { avatar(mut v, look, on, "face", face, 30.0) }
+            if shape.logo is .Some(logo) { logo_or_icon(mut v, look, logo, .Bot, on.third, SETTING_LOGO) }
+            v.col("words", ui.Box {}) { v =>
+                cut_words(mut v, "title", shape.title, .BodyStrong, if shape.disabled { on.fourth } else { on.ink })
+                if shape.text.len() > 0 { paragraph(mut v, "text", shape.text, .Meta, if shape.disabled { on.fourth } else { on.third }) }
+            }
+            body(mut v)
+        }
+    }
+}
+
+/// A setting that needs all the room of a phone: its control is below the words.
+@inline
+pub fn tall_setting<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, text: str, first: bool, body: |mut ui.View<Msg>| -> ()) {
+    let on = look.card
+    setting_part(mut v, look, key, first) { v =>
+        v.col("in", ui.Box { gap: 12.0, pad: insets(12.0, 12.0, 12.0, 12.0) }) { v =>
+            v.col("words", ui.Box {}) { v =>
+                cut_words(mut v, "title", title, look.kind(.BodyStrong), on.ink)
+                paragraph(mut v, "text", text, .Meta, on.third)
+            }
+            v.row("control", ui.Box { gap: 12.0, align: .Center, justify: .End }) { v => body(mut v) }
+        }
+    }
+}
+
+/// What a bot works with: a name, and what the body draws at the end, such as chips.
+/// With `add` there is a button for more of them.
+@inline
+pub fn choices<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, move add: Option<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let more = add is .Some(_)
+    v.row(key, bar(if more { 40.0 } else { 36.0 }, GAP, sides(8.0, if more { 16.0 } else { 8.0 }))) { v =>
+        cut_words(mut v, "name", name, look.kind(.Body), look.card.second)
+        body(mut v)
+        if more { icon_button(mut v, look, look.card, "add", i18n.fmt(look.locale, .UiActionAddTo, [("name", name.clone())]), .Add, move add, .Ghost, .Small) }
+    }
+}
+
+/// Facts in a side panel, closer together than settings. Put `fact` rows in the body.
+@inline
+pub fn facts<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    settings_list(mut v, look, key, title) { v => v.col("facts", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { v => body(mut v) } }
+}
+
+/// One fact: its name, and what the body draws at the end.
+@inline
+pub fn fact<Msg>(mut v: ui.View<Msg>, look: Look, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(name, bar(28.0, 6.0, sides(8.0, 8.0))) { v =>
+        cut_words(mut v, "name", name, .Body, look.card.second)
+        body(mut v)
+    }
+}
+
+/// What there is to know about someone, with a line between the rows. Put `data_row`s in the body.
+@inline
+pub fn data_list<Msg>(mut v: ui.View<Msg>, look: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    tray(mut v, look, key) { v => card(mut v, look, "rows") { v => v.col("in", ui.Box { pad: ui.Insets.xy(12.0, 4.0) }) { v => body(mut v) } } }
+}
+
+pub fn data_row<Msg>(mut v: ui.View<Msg>, look: Look, name: str, value: str, first: bool) {
+    let on = look.card
+    v.stack(name, ui.Box { h: .Fixed(look.fit(32.0, 44.0)) }) { v =>
+        if !first { across(mut v, "line", on.strong_line) }
+        v.row("in", ui.Box { h: .Fill, gap: 12.0, align: .Center }) { v =>
+            cut_words(mut v, "name", name, look.kind(.Body), on.third)
+            words(mut v, "value", value, look.kind(.Body), on.ink)
+        }
+    }
+}
+
+priv const STEPS: u64 = 36
+
+/// The color that a person picks for themselves. `hue` goes from 0 to 360, and so does what `pick` gets. The arrow keys
+/// move it a little, and Page Up and Page Down more.
+pub fn hue_slider<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, hue: f32, width: f32, pick: |f32| -> Msg) {
+    let part = std.f32.clamp(hue / 360.0, 0.0, 1.0)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(16.0) }) { v =>
+        v.canvas_static("colors", ui.Size { w: width, h: 16.0 }) { c =>
+            let step = width / STEPS.to_f32()
+            for i in 0..STEPS {
+                let ink = look.accent_at((i.to_f32() + 0.5) * 360.0 / STEPS.to_f32())
+                // The ends are round, and the rest touch.
+                let edge = i == 0 || i + 1 == STEPS
+                let from = step * i.to_f32() + if i == 0 { 4.0 } else { 0.0 }
+                let to = step * (i.to_f32() + 1.0) - if i + 1 == STEPS { 4.0 } else { 0.0 }
+                c.line(ui.canvas.Pt.new(from, 8.0), ui.canvas.Pt.new(to, 8.0), ui.canvas.StrokeStyle { width: 8.0, ink, caps: if edge { ui.CAP_ROUND } else { 0u32 } })
+            }
+        }
+        v.decorative()
+        v.row("place", ui.Box { h: .Fill, pad: sides(part * (width - 16.0), 0.0) }) { v =>
+            let thumb = v.style(ui.Style { bg: .Some(look.accent_at(hue)), radius: 8.0, border_w: 2.0, border: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.24 })
+            v.rect("thumb", ui.Box { style: thumb, w: .Fixed(16.0), h: .Fixed(16.0) })
+        }
+        let clear = ui.Color.clear()
+        let quiet = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), color: .Some(clear), hover_color: .Some(clear), pressed_color: .Some(clear), radius: 8.0 })
+        v.button_box("press", "", .Fill, .Fill, quiet, pick(hue))
+        v.describe_label(i18n.t(look.locale, .UiSettingsYourColor))
+        v.describe(0u8, "${std.f32.round(hue).to_u64()}")
+        for (arrow, by) in [(ui.KeyIn.Left, -5.0f32), (ui.KeyIn.Right, 5.0), (ui.KeyIn.PageDown, -30.0), (ui.KeyIn.PageUp, 30.0), (ui.KeyIn.Home, -360.0), (ui.KeyIn.End, 360.0)] {
+            v.on_key(arrow, ui.Mods {}, pick(std.f32.clamp(hue + by, 0.0, 360.0)))
+        }
+        v.on_drag({ e => .Some(pick(e.ratio_x() * 360.0)) })
+        ring(mut v, look, v.scope_id().child("press"), on.ink, 8.0, RING_FIELD)
+    }
+}
+
+/// Leads to a page of its own, or with `open` shows and hides what follows it.
+pub struct SettingLink {
+    title: str
+    text: str
+    icon: Option<Icon> = .None
+    /// As in a `Setting`.
+    logo: Option<Option<Logo>> = .None
+    open: Option<bool> = .None
+    /// What it leads to is on or off as a whole, and has a switch.
+    on: Option<bool> = .None
+    /// How it is doing, with the color of its dot.
+    state: Option<(Hue, str)> = .None
+    /// The ends of the card.
+    first: bool = false
+    last: bool = false
+}
+
+/// `turn` is what its switch sends.
+pub fn setting_link<Msg: std.Clone>(mut v: ui.View<Msg>, look: Look, key: str, shape: SettingLink, move msg: Msg, turn: Option<Msg> = .None) {
+    let on = look.card
+    // Its color goes up to the edge of the card, and not over it.
+    let end = PANEL_RADIUS - HAIRLINE
+    let (top, bottom): (f32, f32) = (if shape.first { end } else { 0.0 }, if shape.last { end } else { 0.0 })
+    let flat = Press { hover: on.hover, pressed: on.pressed, ring: on.ink, out: RING_IN, radius: 0.0, radii: .Some(ui.CornerRadii { tl: top, tr: top, br: bottom, bl: bottom }) }
+    let after = if shape.on is .Some(_) { 12.0 + SWITCH_WIDTH + 12.0 } else { 12.0 }
+    let high = if shape.text.len() > 0 { 48.0 } else { 44.0 }
+    setting_part(mut v, look, key, shape.first) { v => v.stack("edge", ui.Box { pad: insets(HAIRLINE, if shape.first { HAIRLINE } else { 0.0 }, HAIRLINE, if shape.last { HAIRLINE } else { 0.0 }) }) { v =>
+        press(mut v, look, "row", shape.title, flat, .Fill, .Fixed(high), ui.Box { gap: if shape.logo is .Some(_) { 12.0 } else { 8.0 }, align: .Center, pad: sides(12.0, after) }, .Some(move msg)) { v, _ =>
+            if shape.logo is .Some(logo) { logo_or_icon(mut v, look, logo, .Bot, on.third, SETTING_LOGO) }
+            if shape.icon is .Some(which) { icon(mut v, "icon", which, on.second) }
+            v.col("words", ui.Box {}) { v =>
+                cut_words(mut v, "title", shape.title, .BodyStrong, on.ink)
+                if shape.text.len() > 0 { cut_words(mut v, "text", shape.text, .Meta, on.third) }
+            }
+            if shape.state is .Some((hue, text)) { state_words(mut v, look, "state", hue, text) }
+            icon(mut v, "chevron", if shape.open is .Some(open) && open { .ChevronDown } else { .ChevronRight }, on.third)
+        }
+        if shape.open is .Some(open) { v.describe(if open { ui.EXPANDED } else { 0u8 }, "") }
+        // It lies over the row, so that the color of the row goes up to its end.
+        row_switch(mut v, look, high, i18n.fmt(look.locale, .UiSettingsAllOf, [("name", shape.title.clone())]), shape.on, turn.clone())
+    } }
+}
+
+/// How something is doing, at the end of its row in a card.
+pub fn state_words<Msg>(mut v: ui.View<Msg>, look: Look, key: str, hue: Hue, text: str) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { v =>
+        dot(mut v, look, look.card, "dot", hue)
+        words(mut v, "text", text, .Meta, look.card.second)
+    }
+}
+
+priv fn row_switch<Msg>(mut v: ui.View<Msg>, look: Look, high: f32, label: str, on: Option<bool>, move msg: Option<Msg>) {
+    let .Some(checked) = on else { return }
+    v.row("turn", ui.Box { h: .Fixed(high), align: .Center, justify: .End, pad: sides(0.0, 12.0) }) { v => switch(mut v, look, look.card, "on", label, checked, move msg) }
+}
+
+/// Where a row stands in a stacked list of settings.
+@derive(Copy, Eq)
+pub enum RowPlace { First, After }
+
+/// One of many things that are on or off, closer together than a `setting`.
+pub fn switch_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, note: str, checked: bool, place: RowPlace, move msg: Msg) {
+    setting_part(mut v, look, key, place is .First) { v => v.row("in", bar(36.0, 12.0, sides(12.0, 12.0))) { v =>
+        cut_words(mut v, "label", label, look.kind(.Body), look.card.ink)
+        if note.len() > 0 { words(mut v, "note", note, .Meta, look.card.third) }
+        switch(mut v, look, look.card, "on", label, checked, .Some(move msg))
+    } }
+}

@@ -1,0 +1,369 @@
+/// The Threads tab: every thread of a project, in groups, with what the issue that it works on says about it. Work without a
+/// thread is in the Issues tab.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum ThreadState { Needs, Working, Idle, Resolved }
+
+pub fn ThreadState.name(state: ThreadState) -> str {
+    match state { .Needs => "Needs you", .Working => "Working", .Idle => "Idle", .Resolved => "Resolved" }
+}
+
+priv fn ThreadState.label(state: ThreadState, loc: i18n.Locale) -> str {
+    match state {
+        .Needs => i18n.t(loc, .ThreadsStateNeeds)
+        .Working => i18n.t(loc, .ThreadsStateWorking)
+        .Idle => i18n.t(loc, .ThreadsStateIdle)
+        .Resolved => i18n.t(loc, .ThreadsStateResolved)
+    }
+}
+
+/// A line of the list: a thread with its issue, if it has one.
+pub struct ThreadEntry {
+    id: str
+    title: str
+    /// What happens in it now.
+    text: str
+    state: ThreadState
+    updated_at: u64
+    thread: ProjectThread
+    issue: Option<Issue>
+}
+
+priv fn ThreadEntry.has_asked(entry: ThreadEntry, d: ProjectDecision) -> bool { entry.thread.asked(d) }
+
+/// Issues and decisions name a thread by either of its ids.
+priv fn ProjectThread.is_named(thread: ProjectThread, id: str) -> bool { id.len() > 0 && (id == thread.thread_id || id == thread.session_id) }
+
+priv fn ProjectThread.asked(thread: ProjectThread, d: ProjectDecision) -> bool { thread.is_named(d.thread_id) || thread.is_named(d.session_id) }
+
+/// The steps that a bot writes down, one on each line, start with a sign.
+@derive(Copy, Eq)
+priv enum StepSign { Done, Now, Next, Failed }
+
+priv fn thread_steps(checklist: str, loc: i18n.Locale = .En) -> Vec<(StepSign, str)> {
+    let steps: Vec<(StepSign, str)> = []
+    for line in checklist.split("\n") {
+        let text = std.text.trim(line)
+        for (sign, mark) in [(StepSign.Done, "✓"), (.Now, "✱"), (.Next, "○"), (.Failed, "✗")] {
+            if text.starts_with(mark) { steps.push((sign, step_text(std.text.trim(text[mark.len()..]), loc))) }
+        }
+    }
+    steps
+}
+
+/// The server writes the first step itself, in its own words.
+priv fn step_text(text: str, loc: i18n.Locale = .En) -> str { if text.starts_with("Starting ") && std.text.contains(text, " thread") && text.ends_with("...") { i18n.t(loc, .ThreadsStepStarting) } else { text.clone() } }
+
+/// A bot can end without saying so in its steps. Then none of them goes on.
+priv fn steps_in(thread: ProjectThread, loc: i18n.Locale = .En) -> Vec<(StepSign, str)> {
+    let steps = thread_steps(thread.checklist, loc)
+    if thread.running { return steps }
+    [(if x.0 is .Now { StepSign.Next } else { x.0 }, x.1.clone()) for x in steps]
+}
+
+/// How a thread goes. What the issue says comes first, then if its bot works, and the steps say the rest.
+priv fn state_of(steps: Vec<(StepSign, str)>, issue: Option<Issue>, asks: bool, thread: ProjectThread) -> ThreadState {
+    if asks { return .Needs }
+    if issue is .Some(known) {
+        if known.status.is_over() { return .Resolved }
+        if known.status is .NeedsYou | .Blocked { return .Needs }
+    }
+    if thread.running { return .Working }
+    if steps.len() == 0 { return .Idle }
+    if issue is .None && !steps.any({ x => x.0 is .Next | .Failed }) { .Resolved } else { .Idle }
+}
+
+/// One line about a thread: the step it is at, or what it is for.
+priv fn line_about(steps: Vec<(StepSign, str)>, issue: Option<Issue>, loc: i18n.Locale = .En) -> str {
+    for (sign, text) in steps { if sign is .Now { return text.clone() } }
+    if issue is .Some(known) && known.description.len() > 0 { return first_line(known.description) }
+    let done = [true for x in steps if x.0 is .Done].len()
+    if done > 0 { i18n.fmt(loc, .ThreadsStepsDone, [("done", std.text.show(done)), ("total", std.text.show(steps.len()))]) } else { "" }
+}
+
+priv fn latest(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// All of it, the latest first.
+pub fn ProjectWorkspace.entries(w: ProjectWorkspace, loc: i18n.Locale = .En) -> Vec<ThreadEntry> {
+    let entries: Vec<ThreadEntry> = []
+    for thread in w.threads {
+        let issue: Option<Issue> = if w.issues.find_index({ x => thread.is_named(x.linked_thread_id) }) is .Some(at) { .Some(w.issues[at].clone()) } else { .None }
+        let asks = w.decisions.any({ d => d.status is .Open && thread.asked(d) })
+        let steps = steps_in(thread, loc)
+        entries.push(ThreadEntry {
+            id: thread.thread_id.clone()
+            title: thread.title.clone()
+            text: if w.decisions.find_index({ d => d.status is .Open && thread.asked(d) }) is .Some(at) { w.decisions[at].question.clone() } else { line_about(steps, issue, loc) }
+            state: state_of(steps, issue, asks, thread)
+            updated_at: latest(thread.updated_at, if issue is .Some(known) { known.updated_at } else { 0 })
+            thread: thread.clone()
+            issue: move issue
+        })
+    }
+    entries.sort_by({ a, b => b.updated_at.cmp(a.updated_at) })
+    entries
+}
+
+/// Whether any decision is open or any thread needs a person.
+pub fn ProjectWorkspace.waits(w: ProjectWorkspace) -> bool { w.decisions.any({ d => d.status is .Open }) || w.entries().any({ x => x.state is .Needs }) }
+
+/// A question is open that no thread asked, so it is the bot of the project that waits.
+pub fn ProjectWorkspace.asks(w: ProjectWorkspace) -> bool { w.decisions.any({ d => d.status is .Open && !w.threads.any({ x => x.asked(d) }) }) }
+
+/// The names of other open work that changes the same files, with commas.
+pub fn App.overlapping(s: App, entry: ThreadEntry) -> str {
+    let issue = entry.issue ?? return ""
+    std.text.join([x.0.clone() for x in s.issues.overlaps(issue)], ", ")
+}
+
+/// The key under which a group is folded.
+priv fn group_key(state: ThreadState) -> str { "threads/${state.name()}" }
+
+/// Resolved threads are folded at first, so for them `folded` holds the ones that a person opened.
+priv fn App.shows_group(s: App, state: ThreadState) -> bool { s.is_open(group_key(state)) != (state is .Resolved) }
+
+priv fn finds(text: str, query: str) -> bool { query.len() == 0 || std.text.lower(text).contains(query) }
+
+pub fn threads_pane(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let w = s.workspace
+    let query = std.text.lower(std.text.trim(w.thread_query.value))
+    let entries = [x.clone() for x in w.entries(loc) if finds(x.title, query) || finds(x.text, query)]
+    let asked = [d.clone() for d in w.decisions if finds(d.question, query)]
+    if w.finding_threads {
+        v.col("find", ui.Box {}) { v =>
+            v.key(.Escape, ui.Mods {}, .Project(.SearchThreads))
+            seven.text_field(mut v, look, look.page, "query", seven.Field { label: "", hint: i18n.t(loc, .ThreadsSearchPlaceholder), icon: .Some(.Search) }, w.thread_query, .None) { move c => .Project(.FindThreads(move c)) }
+        }
+    }
+    let shown = 0u64
+    v.col("groups", ui.Box { gap: 8.0 }) { v =>
+        for state in [ThreadState.Needs, ThreadState.Working, ThreadState.Idle, ThreadState.Resolved] {
+            let lines = [x.clone() for x in entries if x.state == state]
+            let questions = [d.clone() for d in asked if if state is .Needs { d.status is .Open } else { state is .Resolved && !(d.status is .Open) }]
+            // The line of its thread says the question, when that is in the group too.
+            questions.retain({ d => !lines.any({ x => x.has_asked(d) }) })
+            let count = lines.len() + questions.len()
+            if count == 0 { continue }
+            shown += count
+            // While a person searches, nothing that fits is hidden.
+            let open = query.len() > 0 || s.shows_group(state)
+            v.col(state.name(), ui.Box { gap: 1.0 }) { v =>
+                // What is for all of them stands on the line of the first group.
+                seven.thread_section(mut v, look, "head", state.label(loc), count, open, .Fold(group_key(state))) { v => if shown == count { seven.icon_button(mut v, look, look.page, "search", i18n.t(loc, .ThreadsSearchPlaceholder), .Search, .Some(.Project(.SearchThreads))) } }
+                if !open { return }
+                if state is .Needs { for d in questions { asked_in_chat(mut v, s, d) } }
+                for entry in lines { thread_entry(mut v, s, entry, width) }
+                if state is .Resolved { for d in questions { answered(mut v, s, d) } }
+            }
+        }
+    }
+    if shown > 0 { return }
+    v.col("none", ui.Box { gap: 4.0, align: .Center, pad: insets(16.0, 40.0, 16.0, 0.0) }) { v =>
+        if query.len() > 0 {
+            seven.words(mut v, "title", i18n.t(loc, .ThreadsEmptyNothingFound), .Body, look.page.second)
+        } else if !w.loading {
+            seven.words(mut v, "title", i18n.t(loc, .ThreadsEmptyTitle), .BodyStrong, look.page.ink)
+            seven.words(mut v, "text", i18n.t(loc, .ThreadsEmptyDescription), .Meta, look.page.third)
+        }
+    }
+}
+
+/// Every question that waits for the person, except those that the open thread shows next to the chat.
+pub fn open_questions(mut v: ui.View<Msg>, s: App, width: f32) {
+    let beside: Option<ThreadEntry> = if s.sees_thread() { s.entry_of(s.thread_open) } else { .None }
+    let entries = s.workspace.entries(s.locale)
+    for d in s.workspace.decisions {
+        if !(d.status is .Open) || beside is .Some(entry) && entry.has_asked(d) { continue }
+        let from = if entries.find_index({ x => x.has_asked(d) }) is .Some(at) { entries[at].title.clone() } else { "" }
+        open_question(mut v, s, d, from, width)
+    }
+}
+
+/// A question of no thread. It is answered at the end of the chat, where a press leads.
+priv fn asked_in_chat(mut v: ui.View<Msg>, s: App, d: ProjectDecision) {
+    let line = seven.ThreadLine { title: d.question.clone(), time: when_came(d.created_at.to_i64(), s.now, s.inbox.zone), status: .Needs }
+    seven.thread_line(mut v, s.look.own, "ask ${d.id}", line, .Newest, .None) { _ => () }
+}
+
+/// A bot waits for this answer. One press gives it. `from` is the name of its thread, for a place that doesn't say it.
+priv fn open_question(mut v: ui.View<Msg>, s: App, d: ProjectDecision, from: str, width: f32) {
+    if s.workspace.decision_busy_id == d.id {
+        let answer = ""
+        for option in d.options { if option.id == s.workspace.choice { answer = option.label.clone() } }
+        let line = seven.ThreadLine { title: d.question.clone(), text: i18n.fmt(s.locale, .ThreadsDecisionSending, [("answer", answer)]), time: "", status: .Working, open: false }
+        return seven.thread_line(mut v, s.look.own, "ask ${d.id}", line, .Open(.None), .None) { _ => () }
+    }
+    let shape = seven.QuickAsk {
+        prompt: d.question.clone()
+        from: from.clone()
+        answers: [seven.Answer { title: x.label.clone(), text: x.description.clone() } for x in d.options]
+        picked: []
+        skips: false
+    }
+    v.col("ask ${d.id}", ui.Box { w: .Fixed(std.f32.min(width, COLUMN)), pad: insets(0.0, 2.0, 0.0, 8.0) }) { v =>
+        seven.quick_ask(mut v, s.look.own, "ask", shape, s.workspace.no_words) { move act => match move act {
+            .Choose(at) => .Project(.AnswerDecision(d.id.clone(), d.options[at].id.clone()))
+            .Go(id) => .Focus(id)
+            _ => .Open(.None)
+        } }
+    }
+}
+
+/// A question that has its answer, or that nobody has to answer any more.
+priv fn answered(mut v: ui.View<Msg>, s: App, d: ProjectDecision) {
+    let answer = if d.resolution.len() > 0 { d.resolution.clone() } else { d.selected_option_id.clone() }
+    for option in d.options { if option.id == d.selected_option_id { answer = option.label.clone() } }
+    let text = if d.status is .Expired { i18n.t(s.locale, .ThreadsDecisionExpired) } else if answer.len() == 0 { i18n.t(s.locale, .ThreadsDecisionClosed) } else if d.approved_by_name.len() > 0 { "${answer} · ${d.approved_by_name}" } else { answer.clone() }
+    let open = s.workspace.open_thread == d.id
+    let time = when_came((d.resolved_at ?? d.created_at).to_i64(), s.now, s.inbox.zone)
+    let shape = seven.ThreadLine { title: d.question.clone(), text: text.clone(), time, status: if d.status is .Expired { .Failed } else { .Done }, open }
+    seven.thread_line(mut v, s.look.own, "answered ${d.id}", shape, .Project(.ShowThread(d.id.clone())), .None) { v =>
+        // Both lines of the row can be cut.
+        seven.paragraph(mut v, "question", d.question, .Meta, s.look.own.page.second)
+        seven.paragraph(mut v, "answer", text, .Meta, s.look.own.page.ink)
+    }
+}
+
+priv fn thread_entry(mut v: ui.View<Msg>, s: App, entry: ThreadEntry, width: f32) {
+    let shape = seven.ThreadLine {
+        title: entry.title.clone()
+        text: entry.text.clone()
+        time: when_came(entry.updated_at.to_i64(), s.now, s.inbox.zone)
+        status: entry.status()
+        open: s.shows_details(entry)
+    }
+    let more: Msg = .Open(.Thread(entry.id.clone()))
+    seven.thread_line(mut v, s.look.own, "thread ${entry.id}", shape, .Go(s.thread_link_to(entry.thread.session_id)), .Some(move more)) { v => thread_details(mut v, s, entry, width - seven.THREAD_LINE_INSET) }
+}
+
+/// Where a bot started a thread in the chat. A press opens it at the side.
+pub fn thread_link(mut v: ui.View<Msg>, s: App, session: str) {
+    let entry = s.entry_of(session) ?? return
+    seven.thread_link(mut v, s.look.own, "thread ${session}", entry.title, entry.status(), .Go(s.thread_link_to(session)))
+}
+
+/// How far the open thread is, below its messages: its steps, and what it asks the person.
+pub fn thread_progress(mut v: ui.View<Msg>, s: App, session: str, width: f32) {
+    let entry = s.entry_of(session) ?? return
+    let steps = steps_in(entry.thread, s.locale)
+    if steps.len() > 0 {
+        choices(mut v, "steps", width) { v => seven.card(mut v, s.look.own, "card") { v =>
+            v.col("in", ui.Box { gap: 6.0, pad: ui.Insets.all(12.0) }) { v => for i in 0..steps.len() { step_line(mut v, s.look.own, i, steps[i].0, steps[i].1) } }
+        } }
+    }
+    for d in s.workspace.decisions { if d.status is .Open && entry.has_asked(d) { open_question(mut v, s, d, "", width) } }
+}
+
+priv fn ThreadEntry.status(entry: ThreadEntry) -> seven.Status {
+    let blocked = if entry.issue is .Some(issue) { issue.status is .Blocked } else { false }
+    match entry.state { .Needs => if blocked { .Failed } else { .Needs }, .Working => .Working, .Idle => .Queued, .Resolved => .Done }
+}
+
+/// The line of the thread with this session, when the project has it.
+pub fn App.entry_of(s: App, session: str) -> Option<ThreadEntry> {
+    for entry in s.workspace.entries(s.locale) { if entry.thread.session_id == session { return .Some(entry.clone()) } }
+    .None
+}
+
+/// Below the line of a thread: the words to it that the person writes, and what it answered.
+pub fn thread_details(mut v: ui.View<Msg>, s: App, entry: ThreadEntry, width: f32) {
+    let look = s.look.own
+    let w = s.workspace
+    let on = look.page
+    let thread = entry.thread.clone()
+    let asks = w.active_thread_session == thread.session_id && !(w.thread_action is .None)
+    let first = true
+    for i in 0..w.side_answers.len() {
+        let answer = w.side_answers[i]
+        if answer.session_id != thread.session_id { continue }
+        v.col("answer ${i}", ui.Box { gap: 4.0 }) { v =>
+            v.row("head", ui.Box { gap: 8.0 }) { v =>
+                v.col("words", ui.Box { pad: insets(0.0, 4.0, 0.0, 0.0) }) { v => seven.paragraph(mut v, "question", answer.question, .BodyStrong, on.ink) }
+                if first { seven.icon_button(mut v, look, on, "close", i18n.t(s.locale, .CommonClose), .Close, .Some(.Project(.ShowThread(entry.id.clone())))) }
+            }
+            answer_blocks(mut v, look, "text", seven.read_markdown(answer.text), width)
+        }
+        first = false
+    }
+    if asks { thread_words(mut v, s) }
+}
+
+/// Something shows below its line, or above its messages. A thread has that only while a person asks it something aside.
+pub fn App.shows_details(s: App, entry: ThreadEntry) -> bool {
+    let w = s.workspace
+    if w.open_thread != entry.id { return false }
+    let session = entry.thread.session_id.clone()
+    w.active_thread_session == session && !(w.thread_action is .None) || w.side_answers.any({ x => x.session_id == session })
+}
+
+pub fn ThreadEntry.branch(entry: ThreadEntry) -> str { if entry.thread.branch.len() > 0 { entry.thread.branch.clone() } else if entry.issue is .Some(issue) { issue.branch.clone() } else { "" } }
+
+pub fn ThreadEntry.pull_request(entry: ThreadEntry) -> str { if entry.issue is .Some(issue) { issue.pr_url.clone() } else { "" } }
+
+pub fn ThreadEntry.only_reads(entry: ThreadEntry) -> bool { entry.thread.mode is .Readonly }
+
+/// Where the menu of a thread opens: below its button in the thread, or below its line in the list.
+pub fn App.thread_menu_place(s: App, id: str) -> ui.Id { if s.reads_thread() { s.thread_page_id().child("bar").child("in").child("more") } else { s.thread_place(id).child("row") } }
+
+priv fn step_line(mut v: ui.View<Msg>, look: seven.Look, i: u64, sign: StepSign, text: str) {
+    let on = look.page
+    v.row_ix(i, ui.Box { gap: 6.0 }) { v =>
+        let status: seven.Status = match sign { .Done => .Done, .Now => .Working, .Next => .Queued, .Failed => .Failed }
+        seven.status_icon(mut v, look, on, "sign", status)
+        v.col("words", ui.Box {}) { v => seven.paragraph(mut v, "text", text, .Meta, if sign is .Now { on.ink } else { on.second }) }
+    }
+}
+
+/// The field for a note to a thread, or for a question that doesn't disturb it.
+priv fn thread_words(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let w = s.workspace
+    let notes = w.thread_action is .Steer
+    v.row("write", ui.Box { gap: 4.0, align: .Center }) { v =>
+        v.key(.Escape, ui.Mods {}, .Project(.CancelThreadAction))
+        seven.text_field(mut v, look, look.page, "input", seven.Field { label: "", hint: if notes { i18n.t(loc, .ThreadsInputSteerHint) } else { i18n.t(loc, .ThreadsInputAsideHint) } }, w.thread_input, .Some(.Project(.SubmitThreadAction))) { move c => .Project(.EditThreadInput(move c)) }
+        if w.thread_action_turn != 0 { seven.spinner(mut v, look, "busy", look.page.third) }
+        seven.icon_button(mut v, look, look.page, "cancel", i18n.t(loc, .CommonCancel), .Close, if w.thread_action_turn != 0 { .None } else { .Some(.Project(.CancelThreadAction)) })
+    }
+}
+
+/// Where the line of this thread is in the list, or none.
+pub fn App.thread_place(s: App, id: str) -> ui.Id {
+    let entries = s.workspace.entries()
+    let at = entries.find_index({ x => x.id == id }) ?? return ui.Id.none()
+    s.panes.body(PANES, "threads").child("scroll").child("center").child("pane").child("groups").child(entries[at].state.name()).child("thread ${id}")
+}
+
+/// What a person asked the open thread aside, above its messages.
+priv fn App.above_thread(s: App) -> ui.Id { s.talk_of(s.side).child("content").child("about") }
+
+/// The field for words to a thread, above its messages or below its line.
+priv fn App.thread_words_place(s: App) -> ui.Id {
+    if s.reads_thread() { return s.above_thread().child("write") }
+    if s.workspace.open_thread.len() == 0 { return ui.Id.none() }
+    s.thread_place(s.workspace.open_thread).child("more").child("write")
+}
+
+/// Where the caret goes in it.
+pub fn App.thread_words_field(s: App) -> ui.Id { s.thread_words_place().child("input").child("box").child("press") }
+
+/// Goes to that field when it opens.
+pub fn App.to_thread_words(mut s: App) {
+    s.show_thread_words()
+    s.workspace.to_words = true
+}
+
+/// Brings what is above the messages of the open thread, or below its line, into sight.
+pub fn App.show_thread_words(mut s: App) {
+    if s.reads_thread() { s.side.reel.follows = false }
+    s.opened = .Thread(if s.reads_thread() { s.above_thread() } else { s.thread_words_place() })
+}
+
+/// Goes back to the end of the open thread when nothing is above its messages any more.
+pub fn App.leave_thread_words(mut s: App) { if s.reads_thread() { s.side.to_end = true } }
+
+pub fn is_blank(field: ui.TextField) -> bool { std.text.trim(field.value).len() == 0 }

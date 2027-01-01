@@ -1,0 +1,53 @@
+/// Lightweight JSON encoding and field-extraction helpers for `--json` CLI output, credentials, and MCP payloads.
+namespace cli
+
+/// Encodes a string as a quoted JSON string literal.
+pub fn json_str(value: str) -> str {
+    std.json.encode(value)
+}
+
+pub fn json_str_array(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(json_str(item))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Encodes a JSON object from pre-encoded `(key, raw_json_value)` pairs.
+pub fn json_obj(fields: [(str, str)]) -> str {
+    let parts: Vec<str> = []
+    for (key, raw_val) in fields {
+        parts.push("${json_str(key)}:${raw_val}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Builds a JSON-RPC 2.0 request envelope for `POST /api/mcp`.
+pub fn jsonrpc_request(id: u64, method: str, params_json: str) -> str {
+    json_obj([
+        ("jsonrpc", json_str("2.0")),
+        ("id", "${id}"),
+        ("method", json_str(method)),
+        ("params", params_json.clone()),
+    ])
+}
+
+/// Encodes a structured CLI error object for `--json` mode.
+pub fn json_error_line(code: u8, message: str) -> str {
+    "${json_obj([("ok", "false"), ("code", "${code}"), ("error", json_str(message))])}\n"
+}
+
+/// Parses a JSON document or returns `.None` on invalid JSON.
+pub fn json_parse(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Extracts a string at a nested object key path, or `""` when missing or non-string.
+pub fn json_text_at(v: std.json.Value, names: [str]) -> str {
+    if names.is_empty() { return v.as_str() ?? "" }
+    match v.get_view(names[0]) {
+        .Some(next) => json_text_at(next, names[1..names.len()])
+        .None => ""
+    }
+}

@@ -1,0 +1,157 @@
+/// What a bot did for an answer in a build channel: its steps between two sentences, and the files that it changed.
+namespace seven
+
+pub struct Step { icon: Icon, text: str, failed: bool = false }
+
+/// The steps between two sentences in one quiet line, such as "Read 4 files and looked for colors". It opens a line for each of them.
+pub fn step_fold<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, text: str, steps: [Step], open: bool, move toggle: Msg) {
+    v.col(key, ui.Box {}) { v =>
+        v.row("line", ui.Box {}) { v =>
+            press(mut v, look, "toggle", text, Press { radius: 6.0, ring: on.ink }, .Hug, .Fixed(24.0), ui.Box { gap: 4.0, align: .Center }, .Some(move toggle)) { v, over =>
+                words(mut v, "text", text, look.kind(.Body), if over { on.ink } else { on.second })
+                icon(mut v, "chevron", if open { .ChevronDown } else { .ChevronRight }, if over { on.ink } else { on.third })
+            }
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        }
+        if open {
+            v.col("each", ui.Box { pad: insets(0.0, 2.0, 0.0, 2.0) }) { v =>
+                for i in 0..steps.len() {
+                    v.row_ix(i, bar(24.0, 8.0)) { v =>
+                        icon(mut v, "icon", steps[i].icon, if steps[i].failed { look.tone(.Red).text } else { on.third })
+                        cut_words(mut v, "text", steps[i].text, look.kind(.Body), on.second)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A file that a bot changed. `note` is a word such as "New".
+pub struct ChangedFile { path: str, note: str = "", added: u64 = 0, removed: u64 = 0 }
+
+/// How wide the bar of the file with the most lines is.
+priv const LINES_BAR: f32 = 44.0
+
+/// A file with this many changed lines has the whole bar, unless another one has more.
+priv const LONG: u64 = 12
+
+/// How many lines the longest bar stands for. Give it to `changed_file`.
+pub fn most_lines(files: [ChangedFile]) -> u64 {
+    // A change of a line or two is small, also when it is the only one.
+    let most = LONG
+    for x in files { most = std.num.max(most, x.added + x.removed) }
+    most
+}
+
+priv fn bar_of(lines: u64, most: u64) -> f32 { if lines == 0 { 0.0 } else { std.f32.max(2.0, std.f32.round(LINES_BAR * lines.to_f32() / most.to_f32())) } }
+
+/// One file: its name, and how much was added and removed, as long as that is next to the others.
+pub fn changed_file<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, file: ChangedFile, most: u64, open: bool, move msg: Option<Msg>) {
+    let cut = file.path.len()
+    while cut > 0 && file.path.byte(cut - 1) != '/' { cut -= 1 }
+    let name = file.path[cut..file.path.len()]
+    let shape = Press { fill: if open { on.pressed } else { ui.Color.clear() }, hover: if open { on.pressed } else { on.hover }, pressed: on.pressed, ring: on.ink, out: RING_IN }
+    row_of(mut v, look, key, "${file.path} +${file.added} −${file.removed}", shape, 28.0, ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, move msg) { v, _ =>
+        icon(mut v, "icon", .File, on.second)
+        words(mut v, "name", name, .Body, on.ink)
+        if file.note.len() > 0 { words(mut v, "note", file.note, .Meta, on.third) }
+        push(mut v, "rest")
+        for (part, lines, hue) in [("added", file.added, Hue.Green), ("removed", file.removed, Hue.Red)] {
+            if lines > 0 { v.rect(part, ui.Box { w: .Fixed(bar_of(lines, most)), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(look.tone(hue).mark), radius: 1.5 }) }) }
+        }
+    }
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+}
+
+/// Whose change it was and what for, in a line with its files below it: how many lines, and a quiet button at the end.
+pub fn change_totals<Msg>(mut v: ui.View<Msg>, look: Look, files: [ChangedFile]) {
+    let (added, removed) = (0u64, 0u64)
+    for x in files {
+        added += x.added
+        removed += x.removed
+    }
+    v.row("lines", tight(16.0, 4.0)) { v =>
+        if added > 0 { words(mut v, "added", "+${added}", .Figures, look.tone(.Green).text) }
+        if removed > 0 { words(mut v, "removed", "−${removed}", .Figures, look.tone(.Red).text) }
+    }
+}
+
+/// State of a `changed_card` or `change_head`.
+@derive(Copy)
+pub struct ChangeState {
+    open: bool = false
+    busy: bool = false
+}
+
+/// What an answer changed, at its end. `action` takes all of it back, without `act` nobody can now. `pick` gets the file that was pressed.
+pub fn changed_card<Msg: std.Clone>(mut v: ui.View<Msg>, look: Look, key: str, title: str, files: [ChangedFile], state: ChangeState, move toggle: Msg, action: str, move act: Option<Msg>, pick: |u64| -> Msg) {
+    let on = look.card
+    card(mut v, look, key) { v =>
+        v.row("head", bar(36.0, 0.0, sides(0.0, 6.0))) { v =>
+            press(mut v, look, "toggle", title, Press { ring: on.ink, radius: PANEL_RADIUS, out: RING_IN }, .Fill, .Fixed(36.0), ui.Box { gap: 6.0, align: .Center, pad: sides(12.0, 8.0) }, .Some(move toggle)) { v, over =>
+                icon(mut v, "chevron", if state.open { .ChevronDown } else { .ChevronRight }, if over { on.ink } else { on.third })
+                words(mut v, "title", title, .Body, on.ink)
+                change_totals(mut v, look, files)
+            }
+            v.describe(if state.open { ui.EXPANDED } else { 0u8 }, "")
+            quiet_button(mut v, look, on, "act", action, state.busy, act.clone())
+        }
+        if state.open {
+            let most = most_lines(files)
+            v.col("files", ui.Box { pad: insets(4.0, 0.0, 4.0, 4.0) }) { v =>
+                for i in 0..files.len() { changed_file(mut v, look, on, files[i].path, files[i], most, false, .Some(pick(i))) }
+            }
+        }
+    }
+}
+
+/// In the place of the card after someone took the change back.
+pub fn undone_card<Msg: std.Clone>(mut v: ui.View<Msg>, look: Look, key: str, text: str, action: str, busy: bool, move act: Option<Msg>) {
+    card(mut v, look, key) { v =>
+        v.row("head", bar(36.0, 8.0, sides(12.0, 6.0))) { v =>
+            cut_words(mut v, "text", text, .Body, look.card.second)
+            quiet_button(mut v, look, look.card, "act", action, busy, act.clone())
+        }
+    }
+}
+
+/// A word to press that stays behind what it is about, until the pointer is on it.
+pub fn quiet_button<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, key: str, label: str, busy: bool, move msg: Option<Msg>, hue: Option<Hue> = .None) {
+    let sent: Option<Msg> = if busy { .None } else { move msg }
+    press(mut v, look, key, label, Press { hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink, shrink: 0.97 }, .Hug, .Fixed(24.0), ui.Box { gap: 6.0, align: .Center, pad: sides(6.0, 6.0) }, move sent) { v, over =>
+        if busy { spinner(mut v, look, "busy", on.second) }
+        words(mut v, "label", label, .Body, if hue is .Some(own) { look.tone(own).text } else if over { on.ink } else { on.second })
+    }
+}
+
+/// Over the files of one change: whose it was, what they asked for, how many lines it has, and what can be done with all of it.
+pub fn change_head<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: Option<Face>, title: str, files: [ChangedFile], state: ChangeState, move toggle: Msg, action: str, move act: Option<Msg>) {
+    let on = look.page
+    v.row(key, bar(36.0, 4.0)) { v =>
+        press(mut v, look, "toggle", title, Press { hover: on.hover, pressed: on.pressed, ring: on.ink, out: RING_IN }, .Fill, .Fixed(32.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move toggle)) { v, _ =>
+            if face is .Some(who) { avatar(mut v, look, on, "face", who, 20.0) } else { icon(mut v, "icon", .Code, on.second) }
+            cut_words(mut v, "title", title, .BodyStrong, on.ink)
+            change_totals(mut v, look, files)
+        }
+        v.describe(if state.open { ui.EXPANDED } else { 0u8 }, "")
+        if action.len() > 0 { quiet_button(mut v, look, on, "act", action, state.busy, move act) }
+    }
+}
+
+/// What went wrong in someone's program, as it says that itself. A first line without spaces is where it was, such as "src/bring.tsx:9".
+pub fn error_box<Msg>(mut v: ui.View<Msg>, look: Look, key: str, text: str) {
+    let end = text.find("\n") ?? 0
+    let place = if text[..end].contains(" ") { "" } else { text[..end].clone() }
+    let said = if place.len() > 0 { std.text.trim(text[end..]) } else { std.text.trim(text) }
+    let code = said.find("\n") ?? said.len()
+    v.col(key, ui.Box { gap: 4.0, pad: insets(12.0, 10.0, 12.0, 10.0), style: v.style(ui.Style { bg: .Some(look.card.fill), radius: PANEL_RADIUS, border_w: HAIRLINE, border: .Some(look.card.line) }) }) { v =>
+        if place.len() > 0 { cut_words(mut v, "place", place, .Code, look.card.second) }
+        paragraph(mut v, "text", said[..code].clone(), .Code, look.card.ink)
+        if code < said.len() {
+            v.col("code", ui.Box { pad: insets(0.0, 4.0, 0.0, 0.0) }) { v =>
+                let lines = std.text.trim_end(said[code + 1..]).split("\n")
+                for i in 0..lines.len() { if std.text.trim(lines[i]).len() > 0 || i > 0 { cut_words(mut v, "${i}", lines[i], .Code, look.card.second) } }
+            }
+        }
+    }
+}

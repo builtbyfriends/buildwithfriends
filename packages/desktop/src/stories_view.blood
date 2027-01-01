@@ -1,0 +1,153 @@
+/// The components of Design: the list, the stage, and the controls.
+namespace desktop
+
+
+/// The look on the stage, which can have another theme than the app.
+priv fn App.story_look(s: App) -> seven.Look {
+    let dark = s.stories.dark ?? return s.look.own.clone()
+    let look = seven.Look.mixed(dark, s.accent, seven.Shades.of(dark))
+    look.code = s.code_theme
+    look.readable = s.readable
+    look.locale = s.locale
+    look.live = s.look.own.live
+    look.writing = s.look.own.writing.clone()
+    look
+}
+
+/// The components next to each other: which one, how it looks, and what it can look like. It fills the window with `--story`.
+pub fn components(mut v: ui.View<Msg>, s: App, room: ui.Size) {
+    let look = s.look.own
+    let on = look.page
+    if is_narrow(room) {
+        v.col("stories", ui.Box { h: .Fill }) { v =>
+            v.row("which", bar(40.0, 4.0, sides(8.0, 8.0))) { v => tool_choice(mut v, look, s.stories.story.name(), s.stories.listing, .Story(.List)) }
+            across(mut v, "which-line", on.line)
+            if s.stories.listing { return story_list(mut v, s, room.w) }
+            story_stage(mut v, s, room.w, std.f32.round(room.h * 0.4))
+            across(mut v, "stage-line", on.line)
+            story_controls(mut v, s, room.w)
+        }
+        return
+    }
+    v.row("stories", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(on.fill) }) }) { v =>
+        story_list(mut v, s, TOOL_LEFT)
+        down(mut v, "edge", on.line)
+        story_stage(mut v, s, room.w - TOOL_LEFT - tool_right(room) - 2.0, room.h)
+        down(mut v, "end", on.line)
+        story_controls(mut v, s, tool_right(room))
+    }
+}
+
+/// What a component puts over the window.
+pub fn story_over(mut v: ui.View<Msg>, s: App) { if s.stories.open || s.shows_tool(.Design) && s.tools.design is .Components { draw_story_over(mut v, s, s.story_look(), s.stories.story) } }
+
+priv fn story_stage(mut v: ui.View<Msg>, s: App, room: f32, high: f32) {
+    let stage = s.story_look()
+    let t = s.stories
+    let width = if t.width > 0.0 { std.f32.min(t.width, room - 48.0) } else { room - 48.0 }
+    v.col("middle", ui.Box { w: .Fixed(room), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(stage.page.fill) }) }) { v =>
+        v.scroll("room", ui.Box { h: .Fill }) { v =>
+            v.col("take ${t.at} ${t.take}", ui.Box { w: .Fixed(room), min_h: high - if t.times == 0 { 0.0 } else { 28.0 }, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { v => draw_story(mut v, s, stage, t.story, width) }
+        }
+        if t.times == 0 { return }
+        v.row("heard", bar(28.0, 8.0, sides(14.0, 14.0))) { v =>
+            seven.cut_words(mut v, "text", if t.times > 1 { i18n.fmt(s.locale, .StoriesHeardTimes, [("what", t.heard.clone()), ("count", "${t.times}")]) } else { t.heard.clone() }, .Meta, stage.page.second)
+        }
+    }
+}
+
+priv fn story_list(mut v: ui.View<Msg>, s: App, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let all = stories()
+    let found = s.stories.found(all)
+    v.scroll("list", ui.Box { w: .Fixed(wide), h: .Fill }) { v =>
+        v.col("rows", ui.Box { pad: insets(6.0, 4.0, 6.0, 8.0) }) { v =>
+            let group = ""
+            for i in found {
+                if all[i].group() != group {
+                    tool_group(mut v, look, all[i].group(), group.len() == 0)
+                    group = all[i].group()
+                }
+                tool_row(mut v, look, all[i].path, ToolRow { label: all[i].name(), picked: i == s.stories.at }, .Story(.Show(i)))
+            }
+            if found.len() == 0 { v.row("none", bar(32.0, 0.0, sides(8.0, 0.0))) { v => seven.words(mut v, "text", i18n.t(s.locale, .StoriesSearchEmpty), .Body, on.third) } }
+        }
+    }
+}
+
+priv fn story_controls(mut v: ui.View<Msg>, s: App, wide: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let t = s.stories
+    v.col("side", ui.Box { w: .Fixed(wide), h: .Fill }) { v =>
+        tool_title(mut v, look, t.story.name(), .None) { v =>
+            seven.button(mut v, look, on, "replay", i18n.t(loc, .StoriesActionReplay), seven.Button { size: .Small }, .Some(.Story(.Replay)))
+            seven.button(mut v, look, on, "reset", i18n.t(loc, .StoriesActionReset), seven.Button { size: .Small }, .Some(.Story(.Reset)))
+        }
+        v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+            v.col("in", ui.Box { gap: 10.0, pad: insets(14.0, 2.0, 14.0, 14.0) }) { v =>
+                for x in t.story.values { story_control(mut v, look, x, wide - 28.0) }
+                let theme = i18n.t(loc, .StoriesControlTheme)
+                in_line(mut v, look, "Theme", theme) { v => seven.segmented(mut v, look, on, "theme", [seven.Segment { label: i18n.t(loc, .MenuThemeLight) }, seven.Segment { label: i18n.t(loc, .MenuThemeDark) }], if s.story_look().dark { 1 } else { 0 }) { i => .Story(.Dark(i == 1)) } }
+                let slow = s.tuned(.SlowMotion) > 0.0
+                let slow_label = i18n.t(loc, .StoriesControlSlowMotion)
+                in_line(mut v, look, "Slow motion", slow_label) { v => seven.switch(mut v, look, on, "on", slow_label, slow, .Some(.Tune(.Set { id: .SlowMotion, value: if slow { 0.0 } else { 1.0 } }))) }
+            }
+        }
+    }
+}
+
+priv fn named(mut v: ui.View<Msg>, look: seven.Look, key: str, name: str, value: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 4.0 }) { v =>
+        v.row("line", ui.Box { gap: 8.0 }) { v =>
+            seven.words(mut v, "name", name, .Body, look.page.second)
+            push(mut v, "push")
+            if value.len() > 0 { seven.words(mut v, "value", value, .Figures, look.page.ink) }
+        }
+        body(mut v)
+    }
+}
+
+priv fn in_line(mut v: ui.View<Msg>, look: seven.Look, key: str, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, bar(28.0, 8.0)) { v =>
+        seven.words(mut v, "name", name, .Body, look.page.second)
+        push(mut v, "push")
+        body(mut v)
+    }
+}
+
+priv fn story_control(mut v: ui.View<Msg>, look: seven.Look, x: StoryValue, wide: f32) {
+    let on = look.page
+    let loc = look.locale
+    let name = x.control.name()
+    match x.control {
+        .Turn { .. } => in_line(mut v, look, name, name) { v => seven.switch(mut v, look, on, "on", name, x.value > 0.5, .Some(.Story(.Set { name: name.clone(), value: if x.value > 0.5 { 0.0 } else { 1.0 } }))) }
+        .Number { least, most, step, .. } => named(mut v, look, name, name, neat(x.value)) { v =>
+            seven.slider(mut v, look, on, "slider", seven.Slider { label: name.clone(), value: x.value, least, most, step }, wide) { to => .Story(.Set { name: name.clone(), value: to }) }
+        }
+        .Words { .. } => seven.text_field(mut v, look, on, name, seven.Field { label: name.clone() }, x.text, .None) { move change => .Story(.Write { name: name.clone(), change: move change }) }
+        .Pick { of, .. } => {
+            let at = x.value.to_u64()
+            let long: f32 = 4.0
+            for y in of { long += v.measure_text(y, seven.Type.Body.font()) + 22.0 }
+            if long <= wide {
+                let parts = [seven.Segment { label: y.clone() } for y in of]
+                // Next to its name when there is room for both, and else below it.
+                if long + v.measure_text(name, seven.Type.Body.font()) + 12.0 <= wide {
+                    in_line(mut v, look, name, name) { v => seven.segmented(mut v, look, on, "pick", parts, at) { i => .Story(.Set { name: name.clone(), value: i.to_f32() }) } }
+                } else {
+                    named(mut v, look, name, name, "") { v => seven.segmented(mut v, look, on, "pick", parts, at) { i => .Story(.Set { name: name.clone(), value: i.to_f32() }) } }
+                }
+                return
+            }
+            in_line(mut v, look, name, name) { v =>
+                let n = of.len()
+                seven.icon_button(mut v, look, on, "before", i18n.fmt(loc, .StoriesControlBefore, [("name", name.clone())]), .ChevronLeft, .Some(.Story(.Set { name: name.clone(), value: ((at + n - 1) % n).to_f32() })), .Ghost, .Small)
+                v.row("now", ui.Box { w: .Fixed(76.0), justify: .Center }) { v => seven.words(mut v, "text", of[at], .Body, on.ink) }
+                seven.icon_button(mut v, look, on, "after", i18n.fmt(loc, .StoriesControlAfter, [("name", name.clone())]), .ChevronRight, .Some(.Story(.Set { name: name.clone(), value: ((at + 1) % n).to_f32() })), .Ghost, .Small)
+            }
+        }
+    }
+}

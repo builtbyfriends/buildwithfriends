@@ -1,0 +1,185 @@
+namespace voice.client.verify
+
+// ============================================================================
+// Synthetic 48 kHz Tone / Speech-Cadence Generator & DSP Metrics
+// ============================================================================
+
+priv fn generate_tone_frame(
+    start_sample: u64,
+    freq_hz: f64,
+    amplitude: f64,
+) -> Vec<i16> {
+    let n = voice.client.FRAME_SAMPLES.to_u64()
+    let out: Vec<i16> = Vec.with_capacity<i16>(n)
+    let sr = voice.client.SAMPLE_RATE.to_f64()
+    for i in 0..n {
+        let t = (start_sample + i).to_f64() / sr
+        let v = std.f64.sin(std.f64.TAU * freq_hz * t) * amplitude
+        let clamped = std.f64.clamp(std.f64.round(v), -32768.0f64, 32767.0f64)
+        out.push(clamped.to_i64().to_i16())
+    }
+    out
+}
+
+priv fn generate_silence_frame() -> Vec<i16> {
+    let n = voice.client.FRAME_SAMPLES.to_u64()
+    let out: Vec<i16> = Vec.with_capacity<i16>(n)
+    for _ in 0..n {
+        out.push(0i16)
+    }
+    out
+}
+
+@derive(Copy, Show)
+priv struct DspMetrics {
+    best_lag_samples: u64
+    peak_xcorr: f64
+    snr_db: f64
+    gain_ratio: f64
+}
+
+/// Computes peak normalized cross-correlation and gain-aligned SNR (dB) between
+/// `ref_pcm[start..end]` and `out_pcm[start + lag..end + lag]` over `lag in 0..max_lag`.
+priv fn compute_dsp_metrics(
+    ref_pcm: [i16],
+    out_pcm: [i16],
+    window_start: u64,
+    window_len: u64,
+    max_lag: u64,
+) -> DspMetrics {
+    let best_lag: u64 = 0u64
+    let best_corr: f64 = -1.0f64
+    let best_gain: f64 = 1.0f64
+
+    let ref_energy: f64 = 0.0f64
+    for i in 0..window_len {
+        let r = ref_pcm[window_start + i].to_f64()
+        ref_energy = ref_energy + r * r
+    }
+    if ref_energy <= 1.0f64 {
+        return DspMetrics {
+            best_lag_samples: 0u64,
+            peak_xcorr: 0.0f64,
+            snr_db: -96.0f64,
+            gain_ratio: 0.0f64,
+        }
+    }
+
+    // Coarse-to-fine search: step by 4 samples first, then refine +-8 samples around peak.
+    let coarse_lag: u64 = 0u64
+    let lag: u64 = 0u64
+    while lag <= max_lag {
+        if window_start + lag + window_len <= out_pcm.len() {
+            let dot: f64 = 0.0f64
+            let out_energy: f64 = 0.0f64
+            for i in 0..window_len {
+                let r = ref_pcm[window_start + i].to_f64()
+                let o = out_pcm[window_start + lag + i].to_f64()
+                dot = dot + r * o
+                out_energy = out_energy + o * o
+            }
+            if out_energy > 1.0f64 {
+                let corr = dot / std.f64.sqrt(ref_energy * out_energy)
+                if corr > best_corr {
+                    best_corr = corr
+                    coarse_lag = lag
+                    best_gain = dot / ref_energy
+                }
+            }
+        }
+        lag = lag + 4u64
+    }
+
+    let refine_lo = if coarse_lag > 8u64 { coarse_lag - 8u64 } else { 0u64 }
+    let refine_hi = std.num.min(max_lag, coarse_lag + 8u64)
+    best_lag = coarse_lag
+    for rlag in refine_lo..(refine_hi + 1u64) {
+        if window_start + rlag + window_len <= out_pcm.len() {
+            let dot: f64 = 0.0f64
+            let out_energy: f64 = 0.0f64
+            for i in 0..window_len {
+                let r = ref_pcm[window_start + i].to_f64()
+                let o = out_pcm[window_start + rlag + i].to_f64()
+                dot = dot + r * o
+                out_energy = out_energy + o * o
+            }
+            if out_energy > 1.0f64 {
+                let corr = dot / std.f64.sqrt(ref_energy * out_energy)
+                if corr > best_corr {
+                    best_corr = corr
+                    best_lag = rlag
+                    best_gain = dot / ref_energy
+                }
+            }
+        }
+    }
+
+    // Compute gain-compensated SNR at optimal lag alignment.
+    let sig_pow: f64 = 0.0f64
+    let err_pow: f64 = 0.0f64
+    for i in 0..window_len {
+        let r_scaled = ref_pcm[window_start + i].to_f64() * best_gain
+        let o = out_pcm[window_start + best_lag + i].to_f64()
+        let diff = o - r_scaled
+        sig_pow = sig_pow + r_scaled * r_scaled
+        err_pow = err_pow + diff * diff
+    }
+    let snr_db = if err_pow <= 1e-6f64 {
+        60.0f64
+    } else {
+        10.0f64 * std.f64.log10(sig_pow / err_pow)
+    }
+
+    DspMetrics {
+        best_lag_samples: best_lag,
+        peak_xcorr: best_corr,
+        snr_db,
+        gain_ratio: best_gain,
+    }
+}
+
+priv struct ScheduledUdp {
+    deliver_at_ms: u64
+    datagram: Vec<u8>
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+priv fn close_socket_logged(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } {
+    try {
+        std.sys.Net.close(move fd)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("warn: socket close failed: $path")
+        }
+    }
+}
+
+priv fn bind_loopback_udp() -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    errdefer {
+        close_socket_logged(move fd)
+    }
+    let loopback = std.sys.Ipv4Addr { addr: 0x7F000001u32 }
+    std.sys.Net.bind(fd, std.sys.SocketAddr.V4 { ip: loopback, port: 0u16 })?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    (move fd, std.sys.SocketAddr.V4 { ip: loopback, port })
+}
+
+priv fn try_recv_datagram(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    buf.clear()
+    try {
+        let info = std.sys.Net.recv_from(fd, mut buf, 2048u64)?
+        info.len > 0u64
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false,
+        err => fail err,
+    }
+}

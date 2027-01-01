@@ -1,0 +1,375 @@
+/// What the sync worker tells the Sync Engine Explorer about itself, and what the Explorer asks of it (development builds only).
+namespace desktop
+
+/// How the network behaves for this app. Everything but `Normal` is put on by hand, to see what the app does.
+@derive(Copy, Eq)
+pub enum NetworkMode { Normal, Slow, Offline }
+
+pub const NETWORKS: [NetworkMode; 3] = [.Normal, .Slow, .Offline]
+
+pub fn NetworkMode.id(mode: NetworkMode) -> str {
+    match mode { .Normal => "normal", .Slow => "slow", .Offline => "offline" }
+}
+
+pub fn network_of(id: str) -> NetworkMode {
+    if NETWORKS.find_index({ x => x.id() == id }) is .Some(at) { NETWORKS[at] } else { .Normal }
+}
+
+pub fn NetworkMode.label(mode: NetworkMode) -> str { match mode { .Normal => "Normal", .Slow => "Slow", .Offline => "Offline" } }
+
+/// How many milliseconds everything takes longer.
+fn NetworkMode.delay(mode: NetworkMode) -> u64 { if mode is .Slow { 1000 } else { 0 } }
+
+@derive(std.Json, Eq)
+pub struct SyncListenerInfo {
+    tenant: str = ""
+    lease: u64 = 0
+    online: bool = false
+    /// When it connects again, in milliseconds since 1970, or 0.
+    reconnect_at: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SyncHeadInfo {
+    tenant: str = ""
+    channel: str = ""
+    epoch: str = ""
+    head: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SyncFlightInfo {
+    id: str = ""
+    place: str = ""
+    text: str = ""
+}
+
+/// One thing that the engine did or heard. `kind` is WS, SSE, HTTP, SQL, REQ or ERR, and `source` is the part of the engine that produced it.
+@derive(std.Json, Eq)
+pub struct SyncEventRow {
+    seq: u64 = 0
+    /// Milliseconds since 1970.
+    at_ms: u64 = 0
+    kind: str = ""
+    source: str = ""
+    detail: str = ""
+    /// Why it failed, when that is known.
+    reason: str = ""
+    payload: str = ""
+    /// How long it took. Only for what has a duration.
+    took_ms: Option<u64> = .None
+    status: u64 = 0
+    failed: bool = false
+}
+
+/// The times that end in `_at` are milliseconds since 1970. 0 is as soon as possible.
+@derive(std.Json, Eq)
+pub struct SyncEngineSnapshot {
+    online: bool = false
+    simulated_offline: bool = false
+    network: str = "normal"
+    tenant: str = ""
+    resource: str = ""
+    role: str = ""
+    hub_lease: u64 = 0
+    hub_online: bool = false
+    social_lease: u64 = 0
+    main_stream: u64 = 0
+    main_session: str = ""
+    aside_stream: u64 = 0
+    aside_session: str = ""
+    backoff_ms: u64 = 0
+    retry_at: u64 = 0
+    reconnect_count: u64 = 0
+    last_http_ms: u64 = 0
+    error_count: u64 = 0
+    issues_head: u64 = 0
+    prefetch_rooms: u64 = 0
+    prefetch_threads: u64 = 0
+    prefetch_changes: u64 = 0
+    prefetch_spaces: u64 = 0
+    cached_pages: u64 = 0
+    authorized_spaces: u64 = 0
+    cached_places: Vec<str> = []
+    prefetch_places: Vec<str> = []
+    listeners: Vec<SyncListenerInfo> = []
+    heads: Vec<SyncHeadInfo> = []
+    pending: Vec<SyncFlightInfo> = []
+    /// Those since the last snapshot. `SyncExplorer.events` keeps them.
+    events: Vec<SyncEventRow> = []
+    account_at: u64 = 0
+    inventory_at: u64 = 0
+    page_at: u64 = 0
+    changes_at: u64 = 0
+    issues_at: u64 = 0
+    prefetch_at: u64 = 0
+}
+
+/// How many the worker keeps until the app takes them.
+priv const MOST_WAITING: u64 = 200
+priv const MOST_PAYLOAD: u64 = 6000
+/// The app hears from the engine this often at most, in milliseconds.
+const DEBUG_PACE: u64 = 200
+
+fn clip_sync_payload(s: str) -> str {
+    if s.len() <= MOST_PAYLOAD { return s.clone() }
+    let end = s.floor_char_boundary(MOST_PAYLOAD)
+    "${s[..end]}…"
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
+
+/// What one read or write of the server or of the database was, for the Explorer.
+fn Owner.note(mut owner: Owner, move row: SyncEventRow) {
+    if !owner.watched { return }
+    if owner.notes.len() >= MOST_WAITING { let _ = owner.notes.remove(0) ?? return }
+    owner.notes.push(move row)
+}
+
+struct SyncLog {
+    kind: str
+    source: str
+    detail: str
+    payload: str = ""
+    failed: bool = false
+}
+
+fn Worker.log_sync(mut w: Worker, now: u64, entry: SyncLog) {
+    w.owner.note(SyncEventRow { at_ms: w.debug_began + now, kind: entry.kind.clone(), source: entry.source.clone(), detail: entry.detail.clone(), payload: clip_sync_payload(entry.payload), failed: entry.failed })
+}
+
+/// A frame of a socket, by what is in it.
+fn Worker.log_frame(mut w: Worker, now: u64, source: str, text: str) {
+    if !w.owner.watched { return }
+    let json = parsed(text) ?? return
+    let kind = text_at(json, ["type"])
+    if kind == "pong" || kind.len() == 0 && !array_at(json, "events") { return }
+    let events = list_at(json, ["events"])
+    let detail = if events.len() == 0 { w.told(json) } else {
+        let first = w.told(events[0])
+        if events.len() > 1 { "${first}, and ${events.len() - 1} more" } else { first }
+    }
+    w.log_sync(now, SyncLog { kind: "WS", source: source.clone(), detail, payload: text.clone() })
+}
+
+/// `New message from Maya in general`
+priv fn Worker.told(w: Worker, event: std.json.Value) -> str {
+    let kind = text_at(event, ["type"])
+    if kind.len() == 0 { kind = text_at(event, ["payload", "type"]) }
+    let channel = text_at(event, ["channelID"])
+    let place = if w.view.channels.find_index({ x => x.id == channel }) is .Some(at) { " in ${w.view.channels[at].name}" } else { "" }
+    let who = text_at(event, ["message", "author", "name"])
+    if who.len() == 0 { who = text_at(event, ["name"]) }
+    if who.len() == 0 && text_at(event, ["userID"]).len() > 0 {
+        let id = text_at(event, ["userID"])
+        if w.people.find_index({ x => x.userID == id }) is .Some(at) { who = w.people[at].name.clone() }
+    }
+    let by = if who.len() > 0 { " from ${who}" } else { "" }
+    match kind {
+        "hello" => "The server said hello"
+        "live" => "Caught up with the server"
+        "sync.heads" => "Where ${plural(list_at(event, ["channels"]).len(), "channel is", "channels are")} now"
+        "space.poke" => "Something is new in a space"
+        "chat.message" => "New message${by}${place}"
+        "chat.updated" => "Message changed${by}${place}"
+        "chat.deleted" => "Message deleted${place}"
+        "chat.reaction" => "Reaction${by}${place}"
+        "chat.error" => "A message was refused${place}"
+        "typing.updated" => "${if who.len() > 0 { who } else { "Someone" }} is typing${place}"
+        "presence.updated" => if who.len() > 0 { "${who} came or went" } else { "Someone came or went" }
+        "read.state" | "read.updated" => "Unread count changed${place}"
+        "inventory.changed" | "channel.created" | "channel.updated" | "channel.deleted" => "Channels changed"
+        "project.changed" => "A project changed"
+        "issues.changed" | "linear.changed" => "Issues changed"
+        _ => "${kind}${by}${place}"
+    }
+}
+
+/// What a chat's stream says, in words. The rest are the names that the server gives its events.
+pub fn stream_words(move state: str) -> str {
+    match state {
+        "open" => "Connected"
+        "offline" => "Connection lost"
+        _ => state
+    }
+}
+
+/// What the app asked the engine for.
+pub fn asked_words(request: SyncRequest) -> str {
+    let place = if request.place.len() > 0 { " ${request.place}" } else { "" }
+    if request.action == "select" { "Opened${place}" } else { "Asked for ${request.action}${place}" }
+}
+
+/// The part of the engine that listens to this space.
+fn Worker.socket_of(w: Worker, tenant: str) -> str { if tenant == w.tenant { "space" } else { "spaces" } }
+
+/// When that is on the clock of the wall. Zero when it isn’t planned.
+priv fn Worker.at_wall(w: Worker, due: u64) -> u64 { if due == 0 || due >= NEVER { 0 } else { w.debug_began + due } }
+
+fn Worker.snapshot_debug(mut w: Worker, now: u64) -> SyncEngineSnapshot {
+    let events: Vec<SyncEventRow> = []
+    for note in std.mem.replace(mut w.owner.notes, []) {
+        let row = note.clone()
+        w.debug_seq += 1
+        row.seq = w.debug_seq
+        if row.failed { w.debug_errors += 1 }
+        if row.took_ms is .Some(ms) && row.kind == "HTTP" && row.status > 0 { w.debug_last_http_ms = std.num.max(ms, 1) }
+        events.push(move row)
+    }
+    SyncEngineSnapshot {
+        online: w.online
+        simulated_offline: w.owner.network is .Offline
+        network: w.owner.network.id()
+        tenant: w.tenant.clone()
+        resource: w.resource.clone()
+        role: w.role.clone()
+        hub_lease: w.hub
+        hub_online: w.hub > 0 && w.hub_open
+        social_lease: w.social
+        main_stream: w.main.stream
+        main_session: w.view.talk.session.clone()
+        aside_stream: w.aside.stream
+        aside_session: w.view.thread.session.clone()
+        backoff_ms: w.backoff
+        retry_at: if w.retry > now { w.at_wall(w.retry) } else { 0 }
+        reconnect_count: w.debug_reconnects
+        last_http_ms: w.debug_last_http_ms
+        error_count: w.debug_errors
+        issues_head: w.issues_head
+        prefetch_rooms: w.prefetch.len()
+        prefetch_threads: w.prefetch_threads.len()
+        prefetch_changes: w.prefetch_changes.len()
+        prefetch_spaces: w.prefetch_spaces.len()
+        cached_pages: w.pages.len()
+        authorized_spaces: w.authorized_tenants.len()
+        cached_places: [x.place.clone() for x in w.pages]
+        prefetch_places: [x.place.clone() for x in w.prefetch]
+        listeners: [SyncListenerInfo { tenant: x.tenant.clone(), lease: x.lease, online: x.online, reconnect_at: if x.online || x.reconnect <= now { 0 } else { w.at_wall(x.reconnect) } } for x in w.listeners if x.tenant.len() > 0]
+        heads: [SyncHeadInfo { tenant: x.tenant.clone(), channel: x.channel.clone(), epoch: x.epoch.clone(), head: x.head } for x in w.heads]
+        pending: [SyncFlightInfo { id: x.id.clone(), place: x.place.clone(), text: x.text.clone() } for x in w.pending]
+        events
+        account_at: w.at_wall(w.account_due)
+        inventory_at: w.at_wall(w.inventory_due)
+        page_at: w.at_wall(w.page_due)
+        changes_at: w.at_wall(w.changes_due)
+        issues_at: w.at_wall(w.issues_due)
+        // It has a turn all the time, and only does something while there is something in the queue.
+        prefetch_at: if w.prefetch.len() + w.prefetch_threads.len() + w.prefetch_changes.len() + w.prefetch_spaces.len() == 0 { 0 } else { w.at_wall(w.prefetch_due) }
+    }
+}
+
+/// Everything is read again as soon as there is a connection.
+priv fn Worker.read_all(mut w: Worker) {
+    w.retry = 0
+    w.backoff = 1000
+    w.account_due = 0
+    w.inventory_due = 0
+    w.page_due = 0
+    w.aside_due = 0
+    w.subscriptions_changed = true
+}
+
+/// Closes the sockets. `watch` opens them again unless the network is off.
+priv fn Worker.hang_up(mut w: Worker, hub: std.sync.Channel<Wire>, feeds: Vec<std.sync.Channel<Wire>>) {
+    let _ = hub.send(.Stop)
+    for feed in feeds { let _ = feed.send(.Stop) }
+    w.hub = 0
+    w.hub_open = false
+    w.social = 0
+    w.online = false
+    for item in mut w.listeners { item.online = false; item.lease = 0; item.reconnect = 0 }
+    w.view.talk.writable = false
+    w.view.thread.writable = false
+    w.reject_pending()
+}
+
+/// What the Explorer asks for. False when the request is something else.
+fn Worker.develop(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, now: u64, hub: std.sync.Channel<Wire>, feeds: Vec<std.sync.Channel<Wire>>) -> bool needs { SyncHost } fails { bsqlite.Error } {
+    match request.action {
+        "debug_sync" => { w.owner.watched = request.value == "1" }
+        "inspect_sync" => ()
+        "dev_network" => {
+            let mode = network_of(request.value)
+            if w.owner.network == mode { return true }
+            let was_off = w.owner.network is .Offline
+            w.owner.network = mode
+            w.log_sync(now, SyncLog { kind: "REQ", source: "app", detail: "Network put to ${mode.label()}" })
+            if mode is .Offline {
+                w.hang_up(hub, feeds)
+                w.held = []
+                w.view.link = .Lost
+                w.view.status = "Offline on purpose"
+            } else if was_off {
+                w.view.link = .Connecting
+                w.view.status = ""
+                w.read_all()
+            }
+        }
+        "dev_reconnect" => {
+            if w.owner.network is .Offline { return true }
+            w.debug_reconnects += 1
+            w.log_sync(now, SyncLog { kind: "REQ", source: "app", detail: "Connecting again" })
+            w.hang_up(hub, feeds)
+            w.view.link = .Connecting
+            w.read_all()
+        }
+        "dev_force_resync" => {
+            w.log_sync(now, SyncLog { kind: "REQ", source: "app", detail: "Read everything again" })
+            w.read_all()
+            w.changes_due = 0
+            w.issues_due = 0
+            w.issues_all_due = 1
+            w.replace_history = true
+        }
+        "dev_due" => {
+            match request.value {
+                "account" => { w.account_due = 0 }
+                "inventory" => { w.inventory_due = 0 }
+                "page" => { w.page_due = 0 }
+                "changes" => { w.changes_due = 0 }
+                "issues" => { w.issues_due = 0 }
+                "prefetch" => {
+                    w.prefetch = [room.clone() for room in w.view.rooms if room.place != w.view.place && (room.kind == "text" || room.kind == "project" || room.kind == "build")]
+                    w.prefetch_due = 0
+                }
+                _ => return true
+            }
+            w.retry = 0
+        }
+        "dev_rewind" => {
+            let back = std.text.parse_u64(request.value) ?? return true
+            let scope = w.owner.query(w.tenant, request.id, "chat")
+            let .Some(position) = desktop.replica.rewind_cursor(mut db, scope, back)? else { return true }
+            w.log_sync(now, SyncLog { kind: "SQL", source: "database", detail: "Rolled a channel back by ${plural(back, "message", "messages")}", payload: position.clone() })
+            if request.id == w.resource {
+                w.view.position = position
+                w.page_due = 0
+            } else if w.view.rooms.find_index({ x => x.place == "shared/${w.tenant}/${request.id}" }) is .Some(at) {
+                w.prefetch.insert(0, w.view.rooms[at].clone()) ?? return true
+            }
+        }
+        "dev_vacuum" => {
+            let began = std.perf.now_ns()
+            let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            let _ = db.exec("VACUUM MAIN")?
+            let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            w.owner.note(SyncEventRow { at_ms: w.debug_began + now, kind: "SQL", source: "database", detail: "Compacted the database", took_ms: .Some((std.perf.now_ns() - began) / 1_000_000) })
+        }
+        _ => return false
+    }
+    w.debug_due = 0
+    true
+}
+
+struct HeldFrame { due: u64, frame: Frame }
+
+/// The next frame from the servers. A slow network that is put on by hand holds it back.
+fn Worker.next_frame(mut w: Worker, frames: std.sync.Channel<Frame>, now: u64) -> Option<Frame> {
+    while w.held.len() < 256 {
+        let .Ok(frame) = frames.try_recv() else { break }
+        w.held.push(HeldFrame { due: now + w.owner.network.delay(), frame })
+    }
+    if w.held.len() == 0 || w.held[0].due > now { return .None }
+    let item = w.held.remove(0) ?? return .None
+    .Some(item.frame)
+}

@@ -1,0 +1,233 @@
+/// Temporary local HTTP loopback listener for remote OAuth providers whose `redirect_uri`
+/// points at `127.0.0.1:<port>` or `localhost:<port>` (for example Google AI Plan's
+/// `http://127.0.0.1:49152/oauth2callback` or containerized CLI OAuth flows).
+///
+/// Because `TenantOpenCodeDO` and cloud workers cannot receive the user's browser redirect
+/// directly, the desktop app binds the loopback port right before opening the browser,
+/// captures the redirect URL, forwards it through `/connect/oauth/:attempt/complete`, and
+/// answers the browser with a clean confirmation page instead of `ERR_CONNECTION_REFUSED`.
+namespace desktop
+
+priv const LOOPBACK_TIMEOUT_NS: u64 = 600_000_000_000
+priv const LOOPBACK_POLL_NS: u64 = 25_000_000
+priv const LOOPBACK_READ_TIMEOUT_NS: u64 = 1_500_000_000
+priv const LOOPBACK_MAX_REQ_BYTES: u64 = 16_384
+
+@derive(Eq)
+pub struct LoopbackTarget {
+    host: str
+    port: u16
+    path: str
+}
+
+pub enum LoopbackOrder {
+    Start {
+        provider: str
+        attempt: str
+        target: LoopbackTarget
+    }
+    Stop
+}
+
+/// Extracts a loopback `redirect_uri` (`http://127.0.0.1:<port><path>` or
+/// `http://localhost:<port><path>`) from an OAuth authorization URL.
+pub fn oauth_loopback_target(auth_url: str) -> Option<LoopbackTarget> {
+    let parsed = std.url.parse(auth_url) catch { std.Malformed { .. } => return .None }
+    let .Some(query) = parsed.query else { return .None }
+    let raw_redirect = std.url.query_param(query, "redirect_uri") catch {
+        NotFound { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let redirect = std.url.parse(raw_redirect) catch { std.Malformed { .. } => return .None }
+    if redirect.scheme != "http" { return .None }
+    if redirect.host != "127.0.0.1" && redirect.host != "localhost" { return .None }
+    let .Some(port) = redirect.port else { return .None }
+    if port == 0u16 { return .None }
+    let path = if redirect.path.len() > 0 { redirect.path.clone() } else { "/" }
+    .Some(LoopbackTarget { host: redirect.host.clone(), port, path })
+}
+
+/// Extracts the request target from an HTTP/1.x `GET <target> HTTP/...` request buffer.
+pub fn oauth_loopback_request_target(raw: str) -> Option<str> {
+    let first_line = try {
+        let split = std.text.split_once(raw, "\n")?
+        std.text.trim(split.before)
+    } catch {
+        NotFound { .. } => std.text.trim(raw)
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2 || parts[0] != "GET" { return .None }
+    let target = std.text.trim(parts[1])
+    if !target.starts_with("/") { return .None }
+    .Some(target)
+}
+
+/// Checks whether a request target's path component (before `?`) matches `expected_path`.
+pub fn oauth_loopback_path_matches(request_target: str, expected_path: str) -> bool {
+    let req_path = try {
+        let split = std.text.split_once(request_target, "?")?
+        split.before
+    } catch {
+        NotFound { .. } => request_target.clone()
+    }
+    req_path == expected_path
+}
+
+priv fn drain_listeners(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    fds.drain_with { move fd =>
+        let _ = std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+priv fn close_listeners(mut listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    drain_listeners(std.mem.replace(mut listeners, Vec.new_linear<std.os.Fd>()))
+}
+
+priv fn bind_loopback(target: LoopbackTarget) -> Vec<std.os.Fd> needs { std.sys.Net } {
+    let listeners = Vec.new_linear<std.os.Fd>()
+    let v4 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: target.port }
+    if (try std.sys.Net.listen(v4, std.sys.ListenOptions { reuse_addr: true })) is .Ok(fd) {
+        let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+        listeners.push_linear(move fd)
+    }
+    if target.host == "localhost" {
+        let v6 = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0u64, lo: 1u64 }, port: target.port }
+        if (try std.sys.Net.listen(v6, std.sys.ListenOptions { reuse_addr: true, v6_only: .Some(true) })) is .Ok(fd) {
+            let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+            listeners.push_linear(move fd)
+        }
+    }
+    listeners
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let timer = std.time.Timer.start()
+    while buf.len() < LOOPBACK_MAX_REQ_BYTES && timer.elapsed_ns() < LOOPBACK_READ_TIMEOUT_NS {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
+            why => if why.kind is .WouldBlock {
+                std.time.sleep(std.time.millis(5))
+                continue
+            } else {
+                break
+            }
+        }
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if std.text.contains(text, "\r\n\r\n") || std.text.contains(text, "\n\n") || std.text.contains(text, "\n") {
+            return text
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn success_http_response() -> str {
+    let body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Signed in</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111214;color:#f3f4f6;font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif}.card{padding:28px 32px;border-radius:14px;background:#1a1c20;border:1px solid #2b2f36;text-align:center;max-width:360px}h1{margin:0 0 8px;font-size:18px;font-weight:600}p{margin:0;color:#9ca3af}</style></head><body><div class=\"card\"><h1>Signed in</h1><p>You can close this tab and return to Build with Friends.</p></div></body></html>"
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn not_found_http_response() -> str {
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv fn poll_listeners(
+    listeners: Vec<std.os.Fd>,
+    target: LoopbackTarget,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    for i in 0..listeners.len() {
+        let accepted = try std.sys.Net.accept_nonblocking(listeners[i])
+        let .Ok(client) = accepted else { continue }
+        defer { let _ = std.sys.Net.close(move client) ?? () }
+        let raw = read_http_request(client)
+        if oauth_loopback_request_target(raw) is .Some(req_target) && oauth_loopback_path_matches(req_target, target.path) {
+            let reply = success_http_response()
+            let _ = std.sys.Net.send(client, std.bytes.of_str(reply).view_of()) ?? ()
+            return .Some("http://${target.host}:${target.port}${req_target}")
+        }
+        let reply = not_found_http_response()
+        let _ = std.sys.Net.send(client, std.bytes.of_str(reply).view_of()) ?? ()
+    }
+    .None
+}
+
+/// Background worker that owns at most one temporary OAuth loopback listener at a time.
+pub fn oauth_loopback_worker(
+    orders: std.sync.Channel<LoopbackOrder>,
+    ready: std.sync.Channel<bool>,
+    asks: std.sync.Channel<Ask>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listeners = Vec.new_linear<std.os.Fd>()
+    let provider = ""
+    let attempt = ""
+    let current: Option<LoopbackTarget> = .None
+    let started = std.time.Timer.start()
+    defer { drain_listeners(move listeners) }
+
+    loop {
+        if current is .None {
+            let order = orders.recv() ?? return
+            match move order {
+                .Start { provider: p, attempt: a, target } => {
+                    close_listeners(mut listeners)
+                    let bound = bind_loopback(target)
+                    let ok = bound.len() > 0
+                    let _ = ready.send(ok)
+                    if ok {
+                        let old = std.mem.replace(mut listeners, move bound)
+                        drain_listeners(move old)
+                        provider = move p
+                        attempt = move a
+                        current = .Some(move target)
+                        started = std.time.Timer.start()
+                    } else {
+                        drain_listeners(move bound)
+                    }
+                }
+                .Stop => close_listeners(mut listeners)
+            }
+            continue
+        }
+
+        if started.elapsed_ns() >= LOOPBACK_TIMEOUT_NS {
+            close_listeners(mut listeners)
+            current = .None
+            continue
+        }
+
+        if current is .Some(target) {
+            if poll_listeners(listeners, target) is .Some(callback_url) {
+                let _ = asks.send(.Code { provider: provider.clone(), attempt: attempt.clone(), code: callback_url })
+                close_listeners(mut listeners)
+                current = .None
+                continue
+            }
+        }
+
+        match orders.recv_timeout(LOOPBACK_POLL_NS) {
+            .Ok(order) => match move order {
+                .Start { provider: p, attempt: a, target } => {
+                    close_listeners(mut listeners)
+                    let bound = bind_loopback(target)
+                    let ok = bound.len() > 0
+                    let _ = ready.send(ok)
+                    if ok {
+                        let old = std.mem.replace(mut listeners, move bound)
+                        drain_listeners(move old)
+                        provider = move p
+                        attempt = move a
+                        current = .Some(move target)
+                        started = std.time.Timer.start()
+                    } else {
+                        drain_listeners(move bound)
+                        current = .None
+                    }
+                }
+                .Stop => {
+                    close_listeners(mut listeners)
+                    current = .None
+                }
+            }
+            .Err(err) => if err is .Closed { return }
+        }
+    }
+}

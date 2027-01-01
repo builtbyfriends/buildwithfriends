@@ -1,0 +1,279 @@
+/// What is behind More, the name of the server and the person. The library draws them.
+namespace desktop
+
+/// How wide a menu is.
+priv const MENU: f32 = 248.0
+priv const PROFILES_MENU: f32 = 352.0
+priv const EMAIL_MENU: f32 = 280.0
+/// How high the menu of a channel is.
+priv const CHANNEL_MENU: f32 = 88.0
+
+/// One line of a menu.
+priv struct Line {
+    label: str
+    icon: Option<seven.Icon> = .None
+    code: Option<seven.CodeTheme> = .None
+    face: Option<seven.Face> = .None
+    logo: Option<seven.Logo> = .None
+    more: bool = false
+    open: bool = false
+    checked: bool = false
+    note: str = ""
+    /// It starts another panel.
+    apart: bool = false
+    destructive: bool = false
+    does: Msg
+}
+
+/// A corner of a menu: its top left, or its bottom left when it opens upward.
+@derive(Copy)
+priv struct Spot { x: f32, y: f32, up: bool = false }
+
+/// The menu that is open, over the page, with something behind it that closes it. Draw it after the page.
+pub fn menus(mut v: ui.View<Msg>, s: App) {
+    if s.menu is .None { return }
+    let size = s.free(v.vp())
+    let area = s.page_area(v.vp())
+    v.stack("menus", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true }), ..ui.Box.fill() }) { v =>
+        v.key(.Escape, ui.Mods {}, .Open(.None))
+        v.rect("away", ui.Box.fill())
+        v.on_click(.Open(.None))
+        // Where the button is. `ui` can't place something next to a control.
+        if s.menu is .More { return menu(mut v, s, "more", Spot { x: area.x + area.w - SIDES - MENU, y: area.y + 40.0 }, chat_lines(s), true) }
+        if s.menu is .Servers { return menu(mut v, s, "servers", Spot { x: seven.SIDEBAR_EDGE, y: seven.SWITCHER_BOTTOM + 4.0 }, server_lines(s), true) }
+        if s.menu is .Channel { id, name, kind, by } {
+            let spot = match by {
+                .Bar => Spot { x: area.x + area.w - SIDES - MENU, y: area.y + 40.0 }
+                .Row => below_row(s, size)
+            }
+            return menu(mut v, s, "channel", spot, channel_lines(s.locale, id, name, kind, by is .Bar && s.in_build() && (s.shows_column() || s.panes.is_open(.Side))), true)
+        }
+        if s.menu is .Project { id, name } { return menu(mut v, s, "project", below_row(s, size), project_lines(s.locale, id, name), true) }
+        if s.menu is .Thread(id) {
+            let lines = thread_lines(s, id)
+            let high = lines.len().to_f32() * 30.0 + 24.0
+            let row = s.menu_row
+            return menu(mut v, s, "thread", Spot { x: std.f32.max(row.x + row.w - MENU, SIDES), y: std.f32.max(std.f32.min(row.y + row.h + 2.0, size.h - high - SIDES), SIDES) }, lines, true)
+        }
+        if s.menu is .CodeThemes {
+            let lines = code_lines(s)
+            let high = lines.len().to_f32() * 30.0 + 16.0
+            let below = s.menu_row.y + s.menu_row.h + 4.0
+            // A low window has no room below it.
+            let y = std.f32.max(std.f32.min(below, size.h - high - SIDES), SIDES)
+            return menu(mut v, s, "code", Spot { x: s.menu_row.x + s.menu_row.w - MENU, y }, lines, true)
+        }
+        if s.menu is .Profiles | .ProfileEmail | .LinkedEmail(_) {
+            let lines = match s.menu { .Profiles => profile_lines(s), .ProfileEmail => profile_email_lines(s), .LinkedEmail(email) => linked_email_lines(s.locale, email), _ => [] }
+            let wide = if s.menu is .Profiles { PROFILES_MENU } else if s.menu is .ProfileEmail { EMAIL_MENU } else { MENU }
+            let high = lines.len().to_f32() * 30.0 + 24.0
+            let below = s.menu_row.y + s.menu_row.h + 4.0
+            return menu(mut v, s, if s.menu is .Profiles { "profiles" } else if s.menu is .ProfileEmail { "email" } else { "linked" }, Spot { x: s.menu_row.x + s.menu_row.w - wide, y: if below + high > size.h - SIDES { std.f32.max(s.menu_row.y - 4.0 - high, SIDES) } else { below } }, lines, true)
+        }
+        if s.menu is .Connectors {
+            let lines = [Line { label: if x == "github" { "GitHub" } else { "Linear" }, logo: s.look.logo(x), does: .Build(.Connect(x.clone())) } for x in s.missing_connectors()]
+            return menu(mut v, s, "connectors", Spot { x: s.menu_row.x + s.menu_row.w - MENU, y: s.menu_row.y + s.menu_row.h + 4.0 }, lines, true)
+        }
+        if s.menu is .Languages {
+            let lines = language_lines(s)
+            let high = lines.len().to_f32() * 30.0 + 16.0
+            let below = s.menu_row.y + s.menu_row.h + 4.0
+            let y = std.f32.max(std.f32.min(below, size.h - high - SIDES), SIDES)
+            return menu(mut v, s, "languages", Spot { x: s.menu_row.x + s.menu_row.w - MENU, y }, lines, true)
+        }
+        let spot = Spot { x: seven.SIDEBAR_EDGE, y: size.h - seven.PERSON_TOP, up: true }
+        let open = s.menu is .Themes
+        menu(mut v, s, "account", spot, account_lines(s, open), !open)
+        if open { menu(mut v, s, "themes", Spot { x: spot.x + seven.ACCOUNT_WIDTH + 4.0, y: spot.y, up: true }, theme_lines(s), true) }
+    }
+}
+
+/// Below the button at the end of a row in the sidebar.
+priv fn below_row(s: App, size: ui.Size) -> Spot {
+    Spot { x: std.f32.min(s.sidebar_width() - seven.SIDEBAR_EDGE - 28.0, size.w - MENU - SIDES), y: std.f32.min(s.menu_row.y + s.menu_row.h + 2.0, size.h - CHANNEL_MENU - SIDES) }
+}
+
+/// `keys` says that the arrows go through this one. That is the last one that opened.
+priv fn menu(mut v: ui.View<Msg>, s: App, key: str, spot: Spot, lines: Vec<Line>, keys: bool) {
+    let look = s.look.own
+    let wide = match key {
+        "account" => seven.ACCOUNT_WIDTH
+        "profiles" => PROFILES_MENU
+        "email" => EMAIL_MENU
+        "servers" => s.sidebar_width() - 2.0 * seven.SIDEBAR_EDGE
+        _ => MENU
+    }
+    let place = if spot.up { ui.Box { w: .Hug, h: .Fixed(spot.y), justify: .End, pad: insets(spot.x, 0.0, 0.0, 0.0) } } else { ui.Box { w: .Hug, pad: insets(spot.x, spot.y, 0.0, 0.0) } }
+    v.col(key, place) { v =>
+        let at = v.scope_id().child("menu")
+        let rows: Vec<ui.Id> = []
+        let panels: Vec<(u64, u64)> = []
+        for i in 0..lines.len() {
+            if i == 0 || lines[i].apart { panels.push((i, i + 1)) } else { panels[panels.len() - 1].1 = i + 1 }
+            rows.push(at.child("panel ${panels.len()}").child(lines[i].label).child("press"))
+        }
+        let picked = lines.find_index({ x => x.checked }) ?? 0
+        if keys { seven.menu_keys(mut v, look, rows, picked) { id => .Focus(id) } }
+        seven.base(mut v, look, "menu", wide) { v =>
+            if key == "account" { seven.menu_header(mut v, look, s.face(s.me()), s.me(), s.email()) }
+            for i in 0..panels.len() {
+                let (from, to) = panels[i]
+                seven.menu_panel(mut v, look, "panel ${i + 1}") { v => for at in from..to { menu_line(mut v, s, lines[at], key == "account") } }
+            }
+        }
+    }
+}
+
+priv fn menu_line(mut v: ui.View<Msg>, s: App, line: Line, roomy: bool) {
+    let shape = seven.MenuItem { icon: line.icon, face: line.face, logo: line.logo, code: line.code, checked: line.checked, note: line.note.clone(), more: line.more, open: line.open, destructive: line.destructive, roomy }
+    seven.menu_item(mut v, s.look.own, line.label, line.label, shape, .Some(line.does.clone()))
+}
+
+priv fn account_lines(s: App, themes: bool) -> Vec<Line> {
+    let loc = s.locale
+    let update_line = match s.updater {
+        .Ready { version, .. } => Line { label: i18n.fmt(loc, .MenuAccountUpdateRestart, [("version", version.clone())]), icon: .Some(.Download), does: .Update(.Install) }
+        .Downloading { version } => Line { label: i18n.fmt(loc, .MenuAccountUpdateDownloading, [("version", version.clone())]), icon: .Some(.Download), does: .Open(.None) }
+        _ => Line { label: i18n.t(loc, .MenuAccountUpdateCheck), icon: .Some(.Download), does: .Update(.Check) }
+    }
+    [
+        Line { label: i18n.t(loc, .MenuAccountProfile), icon: .Some(.Person), does: .Setting("Profiles") }
+        Line { label: i18n.t(loc, .MenuAccountSettings), icon: .Some(.Settings), does: .Go("Settings") }
+        Line { label: i18n.t(loc, .MenuAccountTheme), icon: .Some(.Moon), more: true, open: themes, does: .Open(.Themes) }
+        Line { label: i18n.t(loc, .SpotlightName), icon: .Some(.Gift), does: .Spotlight(.Open(.News)) }
+        update_line
+        Line { label: i18n.t(loc, .MenuAccountLogOut), icon: .Some(.SignOut), apart: true, does: .Gate(.LogOut) }
+    ]
+}
+
+/// The base profile, and the one of each space with what differs in it.
+priv fn profile_lines(s: App) -> Vec<Line> {
+    let .Some(info) = s.profiles.info else { return [] }
+    let who = s.profiles.who
+    let list = [Line { label: i18n.t(s.locale, .SettingsProfilesBase), face: .Some(s.face_in(info.base)), checked: who.len() == 0, does: .Profile(.Show("")) }]
+    for space in s.spaces {
+        if !info.spaces.any({ x => x.id == space.id }) { continue }
+        list.push(Line { label: space.name.clone(), face: .Some(s.face_in(info.seen(space.id))), note: s.profile_note(info.own(space.id)), checked: who == space.id, apart: list.len() == 1, does: .Profile(.Show(space.id.clone())) })
+    }
+    list
+}
+
+priv fn profile_email_lines(s: App) -> Vec<Line> {
+    let now = if s.profiles.info is .Some(info) { info.email_of(s.profiles.who) } else { "" }
+    let used = if now.len() > 0 { now } else { s.primary_email() }
+    let list = [Line { label: x.email.clone(), checked: x.email == used, does: .Profile(.UseEmail(x.email.clone())) } for x in s.account_link.emails]
+    list.push(Line { label: i18n.t(s.locale, .SettingsAccountAdd), icon: .Some(.Add), apart: true, does: .Profile(.NewEmail) })
+    list
+}
+
+priv fn linked_email_lines(loc: i18n.Locale, email: str) -> Vec<Line> {
+    [
+        Line { label: i18n.t(loc, .SettingsAccountMakePrimary), icon: .Some(.Check), does: .AccountLink(.MakePrimary(email.clone())) }
+        Line { label: i18n.t(loc, .SettingsAccountUnlink), icon: .Some(.Trash), apart: true, destructive: true, does: .AccountLink(.AskUnlink(email.clone())) }
+    ]
+}
+
+/// The servers of the person, an invite to the open one, and the way into another one.
+priv fn server_lines(s: App) -> Vec<Line> {
+    let loc = s.locale
+    let list: Vec<Line> = []
+    for sp in s.spaces {
+        list.push(Line { label: sp.name.clone(), face: .Some(s.server_face(sp.id)), checked: sp.id == s.active_space_id, does: .SelectSpace(sp.id.clone()) })
+    }
+    let invites = s.can_invite()
+    if invites { list.push(Line { label: i18n.t(loc, .MenuServersInvitePeople), icon: .Some(.PersonAdd), apart: true, does: .Invite(.Open) }) }
+    list.push(Line { label: i18n.t(loc, .MenuServersJoinAnother), icon: .Some(.Add), apart: !invites, does: .Gate(.AnotherSpace) })
+    list
+}
+
+priv fn theme_lines(s: App) -> Vec<Line> {
+    let loc = s.locale
+    [
+        Line { label: i18n.t(loc, .MenuThemeLight), checked: s.theme is .Light, does: .Theme(.Light) }
+        Line { label: i18n.t(loc, .MenuThemeDark), checked: s.theme is .Dark, does: .Theme(.Dark) }
+        Line { label: i18n.t(loc, .MenuThemeSystem), checked: s.theme is .System, does: .Theme(.System) }
+    ]
+}
+
+priv fn code_lines(s: App) -> Vec<Line> { [Line { label: x.name(), code: .Some(x), checked: x == s.code_theme, does: .CodeTheme(x) } for x in seven.CODE_THEMES] }
+
+priv fn language_lines(s: App) -> Vec<Line> {
+    let locales = if s.show_pseudo_locales { i18n.Locale.all() } else { i18n.Locale.user_locales() }
+    [Line { label: loc.label(), checked: loc == s.locale, does: .Locale(loc) } for loc in locales]
+}
+
+/// What is behind More of a chat.
+priv fn chat_lines(s: App) -> Vec<Line> {
+    let loc = s.locale
+    let list: Vec<Line> = []
+    let answer = s.last_answer()
+    if answer.len() > 0 { list.push(Line { label: i18n.t(loc, .MenuChatCopyLastAnswer), icon: .Some(.Copy), does: .Copy(move answer) }) }
+    if s.chat_at(s.place) is .Some(at) { list.push(Line { label: i18n.t(loc, .MenuChatRename), icon: .Some(.Edit), does: .Name(.Start(.Chat(s.chats[at].id))) }) }
+    list.push(Line { label: i18n.t(loc, .MenuChatDelete), icon: .Some(.Trash), apart: true, destructive: true, does: .AskDelete })
+    list
+}
+
+/// What is behind More of a text, voice, or build channel.
+priv fn channel_lines(loc: i18n.Locale, id: str, name: str, kind: ChannelKind, tour: bool) -> Vec<Line> {
+    if is_local_build_id(id) {
+        return [Line { label: "Close local build", icon: .Some(.Trash), destructive: true, does: .LocalBuild(.Close(id.clone())) }]
+    }
+    let list: Vec<Line> = []
+    if tour { list.push(Line { label: i18n.t(loc, .SpotlightTour), icon: .Some(.Help), does: .Spotlight(.Open(.Build)) }) }
+    list.push(Line { label: i18n.t(loc, .MenuChannelRename), icon: .Some(.Edit), does: .Name(.Start(.Channel(id.clone()))) })
+    list.push(Line { label: i18n.t(loc, .MenuChannelDelete), icon: .Some(.Trash), apart: true, destructive: true, does: .Channel(.StartDelete { id: id.clone(), name: name.clone(), kind }) })
+    list
+}
+
+priv fn project_lines(loc: i18n.Locale, id: str, name: str) -> Vec<Line> {
+    [
+        Line { label: i18n.t(loc, .MenuProjectRename), icon: .Some(.Edit), does: .Name(.Start(.Project(id.clone()))) }
+        Line { label: i18n.t(loc, .MenuProjectDelete), icon: .Some(.Trash), apart: true, destructive: true, does: .Project(.AskDelete { id: id.clone(), name: name.clone() }) }
+    ]
+}
+
+/// What a person can do with a thread. In the thread itself, what its message box already does is left out.
+priv fn thread_lines(s: App, id: str) -> Vec<Line> {
+    let loc = s.locale
+    let entries = s.workspace.entries()
+    let list: Vec<Line> = []
+    let at = entries.find_index({ x => x.id == id }) ?? return list
+    let entry = entries[at]
+    let resolved = entry.state is .Resolved
+    let can = s.main.view.writable
+    let thread = entry.thread
+    if can {
+        if !s.reads_thread() { list.push(Line { label: i18n.t(loc, .MenuThreadSendNote), icon: .Some(.Message), does: .Project(.OpenSteer(thread.session_id.clone())) }) }
+        list.push(Line { label: i18n.t(loc, .MenuThreadSideQuery), icon: .Some(.Help), does: .Project(.OpenSideQuery(thread.session_id.clone())) })
+        if thread.running && !resolved && !s.reads_thread() { list.push(Line { label: i18n.t(loc, .MenuThreadStop), icon: .Some(.Stop), does: .Project(.StopThread(thread.session_id.clone())) }) }
+    }
+    let (branch, pr) = (entry.branch(), entry.pull_request())
+    if pr.len() > 0 { list.push(Line { label: i18n.t(loc, .MenuThreadOpenPr), icon: .Some(.PullRequest), does: .OpenUrl(move pr) }) }
+    if branch.len() > 0 { list.push(Line { label: i18n.t(loc, .MenuThreadCopyBranch), icon: .Some(.Copy), does: .Copy(move branch) }) }
+    if can { list.push(Line { label: if resolved { i18n.t(loc, .MenuThreadReopen) } else { i18n.t(loc, .MenuThreadResolve) }, icon: .Some(if resolved { .Reload } else { .Check }), apart: list.len() > 0, does: .Project(.Resolve(entry.id.clone(), !resolved)) }) }
+    list
+}
+
+/// The emoji to react with, over the message that they are for.
+pub fn reaction_menu(mut v: ui.View<Msg>, s: App) {
+    if s.reaction_picker.len() == 0 { return }
+    let (id, near) = (s.reaction_picker.clone(), s.reaction_place)
+    let area = s.page_area(v.vp())
+    let above = near.y - seven.EMOJI_BAR_HEIGHT - 4.0
+    let y = if above < area.y + 44.0 { near.y + near.h + 4.0 } else { above }
+    seven.float_over(mut v, "reactions", std.f32.max(near.x + near.w - seven.EMOJI_BAR_WIDTH, area.x + SIDES), y, .Chat(.TogglePicker(id.clone()))) { v =>
+        seven.emoji_bar(mut v, s.look.own, "picker") { emoji => .Chat(.ToggleReaction { message_id: id.clone(), emoji: emoji.clone() }) }
+    }
+}
+
+/// One short line over the page, or over the chat of a project, for something that a press did. It ends above the composer, if there is one.
+pub fn notice(mut v: ui.View<Msg>, s: App) {
+    if s.notice.len() == 0 { return }
+    let area = s.page_area(v.vp())
+    let (width, height) = if s.has_panes() { s.panes.main_size(area.w, area.h) } else { (area.w, area.h) }
+    let width = width - s.column_width()
+    let width = if s.place == INBOX_PLACE { s.inbox_notice() } else { width }
+    let undo: Option<Msg> = if s.profiles.undo != (ProfileUndo.Nothing) { .Some(.Profile(.Undo)) } else if s.inbox.undo is .Some(_) { .Some(.Inbox(.Undo)) } else if s.board.offer is .None { .None } else { .Some(.Issues(.Offer)) }
+    let bottom = area.y + height - if s.has_composer() { dock_height(mut v, s, s.main, width) } else { 12.0 }
+    seven.notice(mut v, s.look.own, "notice", s.notice, area.x, width, bottom, undo, .None, if s.board.offer is .Again(_) { i18n.t(s.locale, .MenuNoticeDoAgain) } else { i18n.t(s.locale, .MenuNoticeUndo) })
+}

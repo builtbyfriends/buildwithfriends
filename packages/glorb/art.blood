@@ -1,0 +1,206 @@
+namespace glorb
+
+/// Every outline lives on a grid of `GRID` by `GRID` distances that covers `SPAN` units.
+pub const GRID: u64 = 36
+pub const CELLS: u64 = 1296
+pub const SPAN: f32 = 264.0
+const FAR: f32 = 14.0
+/// A recorded eye has a grid of its own, 40 units wide around its middle.
+pub const EYE_GRID: u64 = 20
+pub const EYE_CELLS: u64 = 400
+priv const EYE_FAR: f32 = 7.0
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Rose, Leaf, Drop, Sun, Flame, Ghost, Butterfly, Heart,
+    Planet, Clover, Moon, Bunny, Crown, Halo, Fish, Star,
+}
+
+pub const KINDS: [Kind; 16] = [
+    .Rose, .Leaf, .Drop, .Sun, .Flame, .Ghost, .Butterfly, .Heart,
+    .Planet, .Clover, .Moon, .Bunny, .Crown, .Halo, .Fish, .Star,
+]
+
+pub fn Kind.index(k: Kind) -> u64 {
+    match k {
+        .Rose => 0, .Leaf => 1, .Drop => 2, .Sun => 3, .Flame => 4, .Ghost => 5, .Butterfly => 6, .Heart => 7,
+        .Planet => 8, .Clover => 9, .Moon => 10, .Bunny => 11, .Crown => 12, .Halo => 13, .Fish => 14, .Star => 15,
+    }
+}
+
+/// The three layers from back to front, as 0xrrggbb.
+pub fn Kind.colors(k: Kind) -> [u32; 3] {
+    match k {
+        .Rose | .Halo => [0xba1f63, 0xff3a80, 0xff8990],
+        .Leaf | .Bunny => [0x1c759e, 0x15d0da, 0x55ffc6],
+        .Drop | .Crown => [0x352ab7, 0x306fff, 0x41e1ff],
+        .Sun | .Fish => [0xba5115, 0xffb30e, 0xffff65],
+        .Flame | .Star => [0xb72f37, 0xff7924, 0xffe053],
+        .Ghost | .Clover => [0x1c6a63, 0x18e58e, 0xdaff4f],
+        .Butterfly | .Planet => [0x512ac4, 0x9a56ff, 0xff89db],
+        .Heart | .Moon => [0xa91f42, 0xff3c48, 0xffae50],
+    }
+}
+
+/// How much of what is behind it each layer hides.
+pub const COVER: [f32; 3] = [0.72, 0.70, 0.455]
+pub const INK: u32 = 0x19191b
+
+/// One eye: a rounded bar, turned and bent. A positive `bend` smiles. `brow` cuts it at a slant from above, lower on
+/// the right when it is negative.
+@derive(Copy)
+pub struct Eye { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 1.0, h: f32 = 1.0, turn: f32 = 0.0, bend: f32 = 0.0, brow: f32 = 0.0 }
+
+/// An outline that moves: a middle shape and `basis` ways to leave it, with how much of each per frame.
+priv struct Flow { cells: u64, basis: u64, middle: Vec<f32>, shapes: Vec<f32>, amounts: Vec<f32> }
+
+priv struct Sheet {
+    frames: u64,
+    seconds: f64,
+    rest: Vec<f32>,
+    rest_eyes: [Eye; 2],
+    /// Where the eyes are, two per frame, and their outlines.
+    eyes: Vec<(f32, f32)>,
+    lids: Vec<Flow>,
+    flows: Vec<Flow>,
+}
+
+/// The outlines of all characters, from `data/characters.bin`.
+pub struct Art { priv sheets: Vec<Sheet> }
+
+@derive(Copy)
+pub struct BadArt { pub at: u64 }
+
+@derive(Copy)
+priv struct Reader { at: u64 = 0 }
+
+priv fn Reader.byte(mut r: Reader, b: [u8]) -> u32 fails { BadArt } {
+    if r.at >= b.len() { fail BadArt { at: r.at } }
+    let x = b[r.at].to_u32()
+    r.at += 1
+    x
+}
+
+priv fn Reader.short(mut r: Reader, b: [u8]) -> f32 fails { BadArt } {
+    let x = r.byte(b)? | (r.byte(b)? << 8)
+    let n = x.to_f32()
+    if x >= 32768 { n - 65536.0 } else { n }
+}
+
+priv fn Reader.float(mut r: Reader, b: [u8]) -> f32 fails { BadArt } {
+    std.f32.from_bits(r.byte(b)? | (r.byte(b)? << 8) | (r.byte(b)? << 16) | (r.byte(b)? << 24))
+}
+
+priv fn Reader.grid(mut r: Reader, b: [u8], cells: u64, most: f32, mut out: Vec<f32>) fails { BadArt } {
+    for _ in 0..cells {
+        let x = r.byte(b)?
+        let n = x.to_f32()
+        out.push((if x >= 128 { n - 256.0 } else { n }) * most / 127.0)
+    }
+}
+
+priv fn Reader.flow(mut r: Reader, b: [u8], cells: u64, most: f32, frames: u64, basis: u64) -> Flow fails { BadArt } {
+    let middle: Vec<f32> = Vec.with_capacity(cells)
+    r.grid(b, cells, most, mut middle)?
+    let shapes: Vec<f32> = Vec.with_capacity(cells * basis)
+    let amounts: Vec<f32> = Vec.with_capacity(frames * basis)
+    for _ in 0..basis {
+        let peak = r.float(b)?
+        r.grid(b, cells, 1.0, mut shapes)?
+        for _ in 0..frames { amounts.push(r.short(b)? * peak / 32767.0) }
+    }
+    Flow { cells, basis, middle, shapes, amounts }
+}
+
+pub fn Art.load(b: [u8]) -> Art fails { BadArt } {
+    if b.len() < 8 || b[0] != 'G' || b[1] != 'L' || b[2] != 'B' || b[3] != '2' || b[5].to_u64() != GRID { fail BadArt { at: 0 } }
+    let count = b[4].to_u64()
+    let basis = b[6].to_u64()
+    let lid_basis = b[7].to_u64()
+    if count != 16 { fail BadArt { at: 4 } }
+    let r = Reader { at: 8 }
+    let sheets: Vec<Sheet> = []
+    for _ in 0..count {
+        let frames = r.short(b)?.to_u64()
+        let seconds = r.float(b)?.to_f64()
+        if frames < 4 { fail BadArt { at: r.at } }
+        let rest: Vec<f32> = Vec.with_capacity(CELLS * 3)
+        for _ in 0..3 { r.grid(b, CELLS, FAR, mut rest)? }
+        let rest_eyes = [Eye {}, Eye {}]
+        for k in 0..2 {
+            rest_eyes[k] = Eye { x: r.short(b)? / 64.0, y: r.short(b)? / 64.0, w: r.short(b)? / 64.0, h: r.short(b)? / 64.0 }
+        }
+        let eyes: Vec<(f32, f32)> = Vec.with_capacity(frames * 2)
+        for _ in 0..frames * 2 { eyes.push((r.short(b)? / 64.0, r.short(b)? / 64.0)) }
+        let lids: Vec<Flow> = []
+        for _ in 0..2 { lids.push(r.flow(b, EYE_CELLS, EYE_FAR, frames, lid_basis)?) }
+        let flows: Vec<Flow> = []
+        for _ in 0..3 { flows.push(r.flow(b, CELLS, FAR, frames, basis)?) }
+        sheets.push(Sheet { frames, seconds, rest, rest_eyes, eyes, lids, flows })
+    }
+    Art { sheets }
+}
+
+/// How long the loop of a character takes in the recording, in seconds.
+pub fn Art.length(a: Art, k: Kind) -> f64 { a.sheets[k.index()].seconds }
+
+/// Where `t` falls between the frames of a loop: four frames and their weights.
+@derive(Copy)
+priv struct Moment { at: [u64; 4], share: [f32; 4], part: f32 }
+
+priv fn weights(f: f32) -> [f32; 4] {
+    let g = f * f
+    let h = g * f
+    [-0.5 * f + g - 0.5 * h, 1.0 - 2.5 * g + 1.5 * h, 0.5 * f + 2.0 * g - 1.5 * h, -0.5 * g + 0.5 * h]
+}
+
+priv fn Sheet.moment(s: Sheet, t: f64) -> Moment {
+    let n = s.frames.to_f64()
+    let x = t / s.seconds * n
+    let u = x - (x / n).floor() * n
+    let i = std.num.min(u.floor().to_u64(), s.frames - 1)
+    let m = s.frames
+    let part = (u - i.to_f64()).to_f32()
+    Moment { at: [(i + m - 1) % m, i, (i + 1) % m, (i + 2) % m], share: weights(part), part }
+}
+
+/// Writes the outline of one layer: `loose` runs from the resting shape to the recorded loop.
+fn Art.outline(a: Art, k: Kind, layer: u64, t: f64, loose: f32, mut out: [f32]) {
+    let .Some(s) = a.sheets.get_view(k.index()) else { return }
+    let rest = s.rest[layer * CELLS..(layer + 1) * CELLS]
+    if loose <= 0.0 {
+        for i in 0..CELLS { out[i] = rest[i] }
+        return
+    }
+    let .Some(f) = s.flows.get_view(layer) else { return }
+    f.write(s.moment(t), s.frames, mut out)
+    let keep = 1.0 - loose
+    for i in 0..CELLS { out[i] = rest[i] * keep + out[i] * loose }
+}
+
+/// The outline at one moment of the loop.
+priv fn Flow.write(f: Flow, m: Moment, frames: u64, mut out: [f32]) {
+    for i in 0..f.cells { out[i] = f.middle[i] }
+    for q in 0..f.basis {
+        let amount: f32 = 0.0
+        for j in 0..4 { amount += f.amounts[q * frames + m.at[j]] * m.share[j] }
+        let shape = f.shapes[q * f.cells..(q + 1) * f.cells]
+        for i in 0..f.cells { out[i] += shape[i] * amount }
+    }
+}
+
+/// An eye at rest, and where the recording has it at `t`.
+fn Art.eyes(a: Art, k: Kind, side: u64, t: f64) -> (Eye, (f32, f32)) {
+    let .Some(s) = a.sheets.get_view(k.index()) else { return (Eye {}, (0.0, 0.0)) }
+    let m = s.moment(t)
+    let (ax, ay) = s.eyes[m.at[1] * 2 + side]
+    let (bx, by) = s.eyes[m.at[2] * 2 + side]
+    (s.rest_eyes[side], (ax + (bx - ax) * m.part, ay + (by - ay) * m.part))
+}
+
+/// The outline of a recorded eye.
+fn Art.lid(a: Art, k: Kind, side: u64, t: f64, mut out: [f32]) {
+    let .Some(s) = a.sheets.get_view(k.index()) else { return }
+    let .Some(f) = s.lids.get_view(side) else { return }
+    f.write(s.moment(t), s.frames, mut out)
+}

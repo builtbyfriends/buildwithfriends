@@ -1,0 +1,251 @@
+/// The account, which only the person sees: the emails that they sign in with.
+namespace desktop
+
+pub enum LinkStep {
+    Closed
+    Writing
+    Sending
+    CodeSent { email: str }
+    Verifying { email: str }
+}
+
+pub struct AccountLinkState {
+    emails: Vec<LinkedEmailInfo> = []
+    step: LinkStep = .Closed
+    email_field: ui.TextField = ui.TextField {}
+    code_field: ui.TextField = ui.TextField {}
+    /// A second code went out.
+    resent: bool = false
+    /// The field for the code came without a press, and the window puts the caret in it.
+    wants_code: bool = false
+    /// About what is in the field.
+    error: str = ""
+    /// The primary email before the change that is on its way, for Undo.
+    was_primary: str = ""
+}
+
+pub enum AccountLinkAct {
+    Start
+    WriteEmail(ui.FieldChange)
+    WriteCode(ui.FieldChange)
+    SendCode
+    /// Sends another one to the same email.
+    NewCode
+    VerifyCode
+    Cancel
+    MakePrimary(str)
+    AskUnlink(str)
+    Unlink(str)
+}
+
+pub fn App.refresh_linked_emails(mut s: App) {
+    if s.tokens().access_token.len() == 0 { return }
+    s.gateway_turn += 1
+    s.gateway_asks.push(.ListLinkedEmails { turn: s.gateway_turn, tokens: s.tokens() })
+}
+
+priv fn link_part() -> ui.Id { OPEN_PAGE.child("main").child("both").child("page").child("list").child("linked").child("rows").child("add") }
+
+priv fn link_email_field() -> ui.Id { link_part().child("in").child("email").child("box").child("press") }
+
+fn link_code_field() -> ui.Id { link_part().child("in").child("code").child("box").child("press") }
+
+pub fn App.account_link_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: AccountLinkAct) {
+    s.menu = .None
+    match move act {
+        .Start => {
+            s.account_link.step = .Writing
+            cmds.focus(link_email_field())
+        }
+        .WriteEmail(change) => {
+            let _ = s.account_link.email_field.apply_change(change)
+            s.account_link.error = ""
+        }
+        .WriteCode(change) => {
+            let _ = s.account_link.code_field.apply_change(change)
+            s.account_link.error = ""
+        }
+        .SendCode => {
+            let email = std.text.lower(std.text.trim(s.account_link.email_field.value))
+            if s.account_link.emails.any({ x => x.email == email }) { s.account_link.error = i18n.t(s.locale, .SettingsAccountErrorLinked) } else if !looks_like_email(email) { s.account_link.error = i18n.t(s.locale, .SettingsAccountErrorEmail) } else {
+                s.account_link.resent = false
+                s.ask_link_code(email)
+            }
+        }
+        .NewCode => {
+            let .CodeSent { email } = s.account_link.step.clone() else { return }
+            s.account_link.resent = true
+            s.ask_link_code(email)
+        }
+        .VerifyCode => {
+            let .CodeSent { email } = s.account_link.step.clone() else { return }
+            let code = std.text.trim(s.account_link.code_field.value)
+            if code.len() != 6 {
+                s.account_link.error = i18n.t(s.locale, .SettingsAccountErrorCode)
+                return
+            }
+            s.account_link.error = ""
+            s.account_link.step = .Verifying { email: email.clone() }
+            s.gateway_turn += 1
+            s.gateway_asks.push(.VerifyLinkCode { turn: s.gateway_turn, tokens: s.tokens(), email, code, display_name: "" })
+        }
+        .Cancel => s.account_link = AccountLinkState { emails: s.account_link.emails.clone() }
+        .MakePrimary(email) => {
+            s.account_link.was_primary = s.primary_email()
+            s.gateway_turn += 1
+            s.gateway_asks.push(.UpdateLinkedEmail { turn: s.gateway_turn, tokens: s.tokens(), email, display_name: .None, make_primary: true })
+        }
+        .AskUnlink(email) => s.ask_about(mut cmds, .Email(move email))
+        .Unlink(email) => {
+            s.gateway_turn += 1
+            s.gateway_asks.push(.UnlinkEmail { turn: s.gateway_turn, tokens: s.tokens(), email })
+        }
+    }
+}
+
+priv fn App.ask_link_code(mut s: App, email: str) {
+    s.account_link.error = ""
+    s.account_link.step = .Sending
+    s.gateway_turn += 1
+    s.gateway_asks.push(.SendLinkCode { turn: s.gateway_turn, tokens: s.tokens(), email: email.clone() })
+}
+
+priv fn looks_like_email(text: str) -> bool {
+    let parts = text.split("@")
+    parts.len() == 2 && parts[0].len() > 0 && std.text.contains(parts[1], ".") && !parts[1].starts_with(".") && !parts[1].ends_with(".") && !std.text.contains(text, " ")
+}
+
+test "an email has a name and a place" {
+    assert looks_like_email("emily@opengames.example")
+    for x in ["", "emily", "emily@", "@opengames.example", "emily@opengames", "a@b@c.example", "emily @opengames.example"] { assert !looks_like_email(x) }
+}
+
+/// What the service said about the emails.
+pub fn App.hear_account(mut s: App, news: GatewayNews) {
+    let loc = s.locale
+    match news {
+        .LinkedEmails { emails } => {
+            s.account_link.emails = emails.clone()
+            if emails.find_index({ x => x.is_primary }) is .Some(at) { s.keep_primary(emails[at].email) }
+        }
+        .LinkCodeSent { email } => {
+            if !(s.account_link.step is .Sending) { return }
+            s.account_link.step = .CodeSent { email: email.clone() }
+            s.account_link.code_field.set("")
+            s.account_link.wants_code = true
+        }
+        .EmailLinked { email, merged } => {
+            s.account_link = AccountLinkState { emails: s.account_link.emails.clone() }
+            s.refresh_linked_emails()
+            s.read_profile()
+            if merged { s.command("refresh", "") }
+            s.say_later(i18n.fmt(loc, .SettingsAccountNoticeLinked, [("email", email.email.clone())]))
+        }
+        .LinkedEmailUpdated { email } => {
+            s.keep_primary(email.email)
+            s.refresh_linked_emails()
+            s.read_profile()
+            s.say_later(i18n.fmt(loc, .SettingsAccountNoticePrimary, [("email", email.email.clone())]))
+            let was = std.mem.replace(mut s.account_link.was_primary, "")
+            if was.len() > 0 && was != email.email { s.profiles.undo = .Primary(move was) }
+        }
+        .EmailUnlinked { email } => {
+            s.account_link.emails.retain({ x => x.email != email })
+            s.read_profile()
+            s.say_later(i18n.fmt(loc, .SettingsAccountNoticeUnlinked, [("email", email.clone())]))
+        }
+        .AccountLinkFailed { message } => {
+            match s.account_link.step.clone() {
+                .Sending => s.account_link.step = .Writing
+                .Verifying { email } => s.account_link.step = .CodeSent { email }
+                // Nothing on the page shows it, so a notice does.
+                _ => return s.say_later(message.clone())
+            }
+            s.account_link.error = message.clone()
+        }
+        _ => ()
+    }
+}
+
+priv fn App.keep_primary(mut s: App, email: str) { if s.account is .Some(a) && a.email != email { s.account = .Some(Profile { email: email.clone(), ..a.clone() }) } }
+
+/// The names of the spaces that use this email for the person.
+pub fn App.spaces_with(s: App, email: str) -> Vec<str> {
+    let .Some(info) = s.profiles.info else { return [] }
+    let primary = s.primary_email()
+    let names = [s.space_name_of(x.id) for x in info.spaces if if x.email.len() > 0 { x.email == email } else { email == primary }]
+    names.retain({ x => x.len() > 0 })
+    names
+}
+
+/// "Open Games, Winter Jam and Pine Street Studio".
+pub fn and_list(loc: i18n.Locale, names: Vec<str>) -> str {
+    if names.len() < 2 { return if names.len() == 0 { "" } else { names[0].clone() } }
+    i18n.fmt(loc, .CommonListAnd, [("first", std.text.join(names[..names.len() - 1].to_vec(), ", ")), ("last", names[names.len() - 1].clone())])
+}
+
+pub fn account_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let link = s.account_link
+    settings_frame_with(mut v, s, width, i18n.t(loc, .SettingsPageAccount), .None, { v =>
+        seven.icon(mut v, "lock", .Lock, look.page.third, 14.0)
+        seven.words(mut v, "private", i18n.t(loc, .SettingsAccountOnlyYou), .Meta, look.page.third)
+    }) { v => settings_scroll(mut v) { v =>
+        seven.settings_list(mut v, look, "linked", i18n.t(loc, .SettingsEntryLinkedEmails)) { v =>
+            for i in 0..link.emails.len() {
+                let item = link.emails[i]
+                let used = s.spaces_with(item.email)
+                let text = if used.len() > 0 { i18n.fmt(loc, .SettingsAccountUsed, [("spaces", and_list(loc, used))]) } else { i18n.t(loc, .SettingsAccountUnused) }
+                seven.setting(mut v, look, "email ${item.email}", seven.Setting { title: item.email.clone(), text, first: i == 0 }) { v =>
+                    if item.is_primary { seven.words(mut v, "primary", i18n.t(loc, .SettingsAccountPrimary), .Meta, on.third) } else {
+                        seven.icon_button(mut v, look, on, "more", i18n.fmt(loc, .UiActionMoreFor, [("name", item.email.clone())]), .More, .Some(.Open(.LinkedEmail(item.email.clone()))), .Ghost, .Regular, s.menu == (Menu.LinkedEmail(item.email.clone())))
+                    }
+                }
+            }
+            link_step(mut v, s)
+        }
+        seven.settings_list(mut v, look, "out", "") { v =>
+            seven.setting(mut v, look, "out", seven.Setting { title: i18n.t(loc, .SettingsAccountSignOutTitle), first: true }) { v =>
+                seven.button(mut v, look, on, "out", i18n.t(loc, .SettingsAccountLogOut), seven.Button { size: .Small }, .Some(.Gate(.LogOut)))
+            }
+        }
+    } }
+}
+
+/// Another email: a row that opens, then the email, then the code that went to it.
+priv fn link_step(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    let link = s.account_link
+    let first = link.emails.len() == 0
+    let add = i18n.t(loc, .SettingsAccountAdd)
+    if link.step is .Closed { return seven.setting_link(mut v, look, "add", seven.SettingLink { title: add, text: "", icon: .Some(.Add), first, last: true }, .AccountLink(.Start)) }
+    seven.setting_part(mut v, look, "add", first) { v => v.col("in", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0) }) { v =>
+        match link.step.clone() {
+            .CodeSent { email } | .Verifying { email } => {
+                let busy = link.step is .Verifying { .. }
+                let save: Option<Msg> = if busy { .None } else { .Some(.AccountLink(.VerifyCode)) }
+                let help = if link.resent { i18n.t(loc, .SettingsAccountCodeResent) } else { i18n.t(loc, .GateFieldCodeHelp) }
+                seven.text_field(mut v, look, on, "code", seven.Field { label: i18n.fmt(loc, .SettingsAccountCodeLabel, [("email", email)]), hint: "000000", help, error: link.error.clone() }, link.code_field, save.clone(), .Some(.AccountLink(.Cancel))) { move change => .AccountLink(.WriteCode(move change)) }
+                v.row("end", ui.Box { gap: 8.0, align: .Center }) { v =>
+                    seven.button(mut v, look, on, "again", i18n.t(loc, .SettingsAccountNewCode), seven.Button { kind: .Ghost, size: .Small }, if busy { .None } else { .Some(.AccountLink(.NewCode)) })
+                    v.spacer("rest", .Fill, .Fixed(1.0))
+                    seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small }, if busy { .None } else { .Some(.AccountLink(.Cancel)) })
+                    seven.button(mut v, look, on, "link", i18n.t(loc, .SettingsAccountLink), seven.Button { kind: .Solid, size: .Small, loading: busy }, save.clone())
+                }
+            }
+            _ => {
+                let busy = link.step is .Sending
+                let send: Option<Msg> = if busy { .None } else { .Some(.AccountLink(.SendCode)) }
+                seven.text_field(mut v, look, on, "email", seven.Field { label: add, hint: "you@example.com", help: i18n.t(loc, .SettingsAccountJoins), error: link.error.clone() }, link.email_field, send.clone(), .Some(.AccountLink(.Cancel))) { move change => .AccountLink(.WriteEmail(move change)) }
+                v.row("end", ui.Box { gap: 8.0, align: .Center, justify: .End }) { v =>
+                    seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small }, if busy { .None } else { .Some(.AccountLink(.Cancel)) })
+                    seven.button(mut v, look, on, "send", i18n.t(loc, .SettingsAccountSendCode), seven.Button { kind: .Solid, size: .Small, loading: busy }, send.clone())
+                }
+            }
+        }
+    } }
+}

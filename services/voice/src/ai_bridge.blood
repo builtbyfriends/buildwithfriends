@@ -1,0 +1,329 @@
+namespace voice_gateway.ai_bridge
+
+// ============================================================================
+// Configuration, Enums & Observability Metrics
+// ============================================================================
+
+pub const MAX_PACKET_BYTES: u64 = 2048u64
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = voice.proto.MAX_UDP_DATAGRAM_BYTES
+pub const RTP_EXT_ONE_BYTE_PROFILE: u16 = 0xBEDEu16
+pub const RTP_PAYLOAD_TYPE_OPUS: u8 = 111u8
+pub const OPUS_FRAME_SAMPLES_20MS: u32 = 960u32
+pub const MAX_SIGNAL_EVENTS_RETAINED: u64 = 256u64
+pub const MAX_TOOL_LEDGER_RETAINED: u64 = 128u64
+pub const MIN_SPECULATIVE_WINDOW_MS: u64 = 150u64
+pub const MAX_SPECULATIVE_WINDOW_MS: u64 = 400u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AiBackendMode {
+    SpeechToSpeech
+    ModularPipeline
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TurnState {
+    Idle
+    Listening
+    Thinking
+    Speaking
+    SpeculativeDuck
+    Interrupted
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ToolCallStatus {
+    Pending
+    Committed
+    Aborted
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolCallEntry {
+    pub call_id: u64
+    pub turn_epoch: u64
+    pub turn_id: u64
+    pub tool_name: str
+    pub status: ToolCallStatus
+    pub started_at_ms: u64
+    pub resolved_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct AiBridgeConfig {
+    pub node_id: str = "ai-bridge-1"
+    pub host: str = "127.0.0.1"
+    pub udp_port: u16 = 0u16
+    pub admin_port: u16 = 50180u16
+    pub sfu_addr: str = "127.0.0.1:50000"
+    pub gateway_addr: str = ""
+    pub tenant_id: str = "default"
+    pub room_id: str = "default-room"
+    pub ai_id: str = "bwf-ai-1"
+    pub ai_ssrc: u32 = 900001u32
+    pub model: str = "gemini-live-2.5-flash"
+    pub backend_url: str = "ws://127.0.0.1:50190/stream"
+    pub backend_mode: AiBackendMode = .SpeechToSpeech
+    pub vad_threshold: u8 = 25u8
+    pub vad_prob_threshold_permille: u16 = 500u16
+    pub smart_turn_threshold_permille: u16 = 500u16
+    pub speculative_window_ms: u64 = 220u64
+    pub pace_ms: u64 = 20u64
+    pub vad_hangover_frames: u64 = 3u64
+    pub dave_member_verified: bool = true
+    pub shm_path: str = ""
+    pub shm_mode: str = "file"
+    pub models_dir: str = "services/voice/.models"
+    pub social_url: str = ""
+    pub social_secret: str = ""
+    pub jwt_secret: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpeakerSnapshot {
+    pub ssrc: u32
+    pub frames_rx: u64
+    pub speech_frames_rx: u64
+    pub silence_frames_rx: u64
+    pub frames_forwarded: u64
+    pub last_seq: u16
+    pub last_audio_level: u8
+    pub speaking: bool
+    pub addressed: bool
+    pub push_to_address: bool
+    pub last_vad_prob_permille: u16
+    pub last_smart_turn_permille: u16
+    pub last_muvap_yield_permille: u16
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiBridgeMetrics {
+    pub node_id: str
+    pub room_id: str
+    pub ai_id: str
+    pub ai_ssrc: u32
+    pub model: str
+    pub backend_mode: AiBackendMode
+    pub turn_state: TurnState
+    pub turn_epoch: u64
+    pub floor_epoch: u64
+    pub ai_speaking: bool
+    pub ai_invited: bool
+    pub ai_raised_hand: bool
+    pub muted: bool
+    pub deafened: bool
+    pub channel_addressed: bool
+    pub stun_bound: bool
+    pub backend_connected: bool
+    pub gateway_connected: bool
+    pub shm_enabled: bool
+    pub shm_packets_popped: u64
+    pub shm_dropped_oldest: u64
+    pub vad_model_loaded: bool
+    pub smart_turn_model_loaded: bool
+    pub tracked_speakers: u64
+    pub total_human_frames_rx: u64
+    pub silence_frames_gated: u64
+    pub unaddressed_frames_gated: u64
+    pub cost_gated_frames: u64
+    pub ai_frames_forwarded: u64
+    pub ai_bytes_forwarded: u64
+    pub ai_chunks_received: u64
+    pub ai_rtp_packets_sent: u64
+    pub ai_rtp_bytes_sent: u64
+    pub outbound_queue_len: u64
+    pub outbound_queue_flushed_total: u64
+    pub last_barge_in_flushed_frames: u64
+    pub barge_in_count: u64
+    pub speculative_barge_in_count: u64
+    pub speculative_resume_count: u64
+    pub speculative_confirm_count: u64
+    pub last_pause_duck_ns: u64
+    pub last_barge_in_flush_ns: u64
+    pub max_barge_in_flush_ns: u64
+    pub stale_ai_chunks_dropped: u64
+    pub last_ttfa_ns: u64
+    pub tx_suppressed_muted: u64
+    pub rx_suppressed_deafened: u64
+    pub ai_join_emitted: u64
+    pub ai_interrupt_emitted: u64
+    pub speaking_events_emitted: u64
+    pub inner_thoughts_emitted: u64
+    pub raise_hand_emitted: u64
+    pub transcripts_received: u64
+    pub active_turn_id: u64
+    pub tool_calls_pending: u64
+    pub tool_calls_committed: u64
+    pub tool_calls_aborted: u64
+    pub stale_tool_commits_rejected: u64
+    pub pmtu_oversize_dropped: u64
+    pub last_vad_prob_permille: u16
+    pub last_smart_turn_permille: u16
+    pub last_muvap_yield_permille: u16
+}
+
+pub fn AiBridgeMetrics.empty(config: AiBridgeConfig) -> AiBridgeMetrics {
+    AiBridgeMetrics {
+        node_id: config.node_id.clone(),
+        room_id: config.room_id.clone(),
+        ai_id: config.ai_id.clone(),
+        ai_ssrc: config.ai_ssrc,
+        model: config.model.clone(),
+        backend_mode: config.backend_mode,
+        turn_state: .Idle,
+        turn_epoch: 1u64,
+        floor_epoch: 1u64,
+        ai_speaking: false,
+        ai_invited: false,
+        ai_raised_hand: false,
+        muted: false,
+        deafened: false,
+        channel_addressed: false,
+        stun_bound: false,
+        backend_connected: false,
+        gateway_connected: false,
+        shm_enabled: !config.shm_path.is_empty(),
+        shm_packets_popped: 0u64,
+        shm_dropped_oldest: 0u64,
+        vad_model_loaded: false,
+        smart_turn_model_loaded: false,
+        tracked_speakers: 0u64,
+        total_human_frames_rx: 0u64,
+        silence_frames_gated: 0u64,
+        unaddressed_frames_gated: 0u64,
+        cost_gated_frames: 0u64,
+        ai_frames_forwarded: 0u64,
+        ai_bytes_forwarded: 0u64,
+        ai_chunks_received: 0u64,
+        ai_rtp_packets_sent: 0u64,
+        ai_rtp_bytes_sent: 0u64,
+        outbound_queue_len: 0u64,
+        outbound_queue_flushed_total: 0u64,
+        last_barge_in_flushed_frames: 0u64,
+        barge_in_count: 0u64,
+        speculative_barge_in_count: 0u64,
+        speculative_resume_count: 0u64,
+        speculative_confirm_count: 0u64,
+        last_pause_duck_ns: 0u64,
+        last_barge_in_flush_ns: 0u64,
+        max_barge_in_flush_ns: 0u64,
+        stale_ai_chunks_dropped: 0u64,
+        last_ttfa_ns: 0u64,
+        tx_suppressed_muted: 0u64,
+        rx_suppressed_deafened: 0u64,
+        ai_join_emitted: 0u64,
+        ai_interrupt_emitted: 0u64,
+        speaking_events_emitted: 0u64,
+        inner_thoughts_emitted: 0u64,
+        raise_hand_emitted: 0u64,
+        transcripts_received: 0u64,
+        active_turn_id: 0u64,
+        tool_calls_pending: 0u64,
+        tool_calls_committed: 0u64,
+        tool_calls_aborted: 0u64,
+        stale_tool_commits_rejected: 0u64,
+        pmtu_oversize_dropped: 0u64,
+        last_vad_prob_permille: 0u16,
+        last_smart_turn_permille: 0u16,
+        last_muvap_yield_permille: 0u16,
+    }
+}
+
+// ============================================================================
+// Native 3-Rate Turn Controller FFI (`c/ai_bridge_ffi.c`)
+// ============================================================================
+
+pub extern service TurnControllerFfi {
+    fn ctx_create(
+        @ptr model_path_cstr: [u8],
+        vad_threshold: f32,
+    ) -> u64 = "bwf_turn_ctx_create";
+
+    fn ctx_destroy(handle: u64) = "bwf_turn_ctx_destroy";
+
+    fn opus_decode_16k(
+        handle: u64,
+        ssrc: u32,
+        @ptr opus_pkt: [u8],
+        opus_len: u32,
+        @ptr mut out_pcm_16k: [i16],
+        out_cap_samples: u32,
+    ) -> i32 = "bwf_turn_opus_decode_16k";
+
+    fn opus_encode_48k(
+        handle: u64,
+        @ptr pcm_48k: [i16],
+        frame_samples: u32,
+        @ptr mut out_opus: [u8],
+        out_cap_bytes: u32,
+    ) -> i32 = "bwf_turn_opus_encode_48k";
+
+    fn ten_vad_step(
+        handle: u64,
+        ssrc: u32,
+        @ptr pcm_16k: [i16],
+        samples: u32,
+        @ptr mut out_prob: [f32],
+        @ptr mut out_flag: [i32],
+    ) -> i32 = "bwf_ten_vad_step";
+
+    fn smart_turn_eval(
+        handle: u64,
+        ssrc: u32,
+        @ptr mut out_turn_prob: [f32],
+        @ptr mut out_f0_slope: [f32],
+    ) -> i32 = "bwf_smart_turn_eval";
+
+    fn muvap_score(
+        handle: u64,
+        ssrc: u32,
+        role_u8: u8,
+        overlap_ratio: f32,
+        f0_slope: f32,
+        pause_ms: u32,
+        smart_turn_prob: f32,
+        @ptr mut out_yield_prob: [f32],
+    ) -> i32 = "bwf_muvap_score";
+
+    fn get_f0_slope(
+        handle: u64,
+        ssrc: u32,
+        @ptr mut out_f0_hz: [f32],
+        @ptr mut out_f0_slope: [f32],
+    ) -> i32 = "bwf_turn_get_f0_slope";
+}
+
+priv fn to_cstr_bytes(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    out.push_bytes(raw)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clamp_speculative_window_ms(ms: u64) -> u64 {
+    if ms < MIN_SPECULATIVE_WINDOW_MS {
+        return MIN_SPECULATIVE_WINDOW_MS
+    }
+    if ms > MAX_SPECULATIVE_WINDOW_MS {
+        return MAX_SPECULATIVE_WINDOW_MS
+    }
+    ms
+}
+
+priv fn prob_to_permille(p: f32) -> u16 {
+    if p <= 0.0f32 {
+        return 0u16
+    }
+    if p >= 1.0f32 {
+        return 1000u16
+    }
+    let scaled = (p * 1000.0f32 + 0.5f32).to_u64()
+    if scaled > 1000u64 { 1000u16 } else { scaled.to_u16() }
+}
+
+priv fn permille_to_prob(pm: u16) -> f32 {
+    if pm >= 1000u16 {
+        return 1.0f32
+    }
+    pm.to_f32() / 1000.0f32
+}

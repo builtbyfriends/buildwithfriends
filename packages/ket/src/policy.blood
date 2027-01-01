@@ -1,0 +1,388 @@
+namespace ket
+
+@derive(Eq, Show)
+pub enum AdmissionDecision {
+    Admit,
+    NeedChecks { missing: Vec<CheckSpec> },
+    Reject { reason: str },
+}
+
+priv fn lp(s: str) -> str { "${s.len()}:${s}" }
+
+/// Canonical signing payload shared between edge signers (`bwf`) and the central Ket verifier.
+pub fn receipt_signing_payload(r: CheckReceipt) -> str {
+    let exit_str = "${r.exit_code}"
+    "${lp(r.bundle_id)}|${lp(r.check_name)}|${lp(r.tree_sha)}|${lp(r.test_suite_sha)}|${lp(r.env_fingerprint)}|${lp(exit_str)}|${lp(r.log_digest)}"
+}
+
+/// Checks whether `receipt` proves `check_name` passed for the exact tree & test suite of `bundle`.
+pub fn receipt_satisfies_check(bundle: ChangeBundle, check_name: str, receipt: CheckReceipt) -> bool {
+    if receipt.check_name != check_name { return false }
+    if receipt.exit_code != 0 { return false }
+    if receipt.tree_sha != bundle.tree_sha { return false }
+    if receipt.test_suite_sha != bundle.test_suite_sha { return false }
+    if receipt.signature.trim().is_empty() { return false }
+    true
+}
+
+/// Admission Gate: forces every change entering trunk to carry context (Layer 0)
+/// and valid signed receipts for all required Tier-1 checks run on the agent's compute.
+pub fn evaluate_admission(
+    bundle: ChangeBundle,
+    required_checks: Vec<CheckSpec>,
+    receipts: Vec<CheckReceipt>,
+) -> AdmissionDecision {
+    if bundle.commit_sha.trim().is_empty() || bundle.tree_sha.trim().is_empty() {
+        return AdmissionDecision.Reject { reason: "missing commit_sha or tree_sha" }
+    }
+    if bundle.test_suite_sha.trim().is_empty() {
+        return AdmissionDecision.Reject { reason: "missing test_suite_sha (test integrity cannot be verified)" }
+    }
+    if bundle.context.intent.trim().is_empty() {
+        return AdmissionDecision.Reject { reason: "missing Layer 0 context.intent" }
+    }
+
+    let missing: Vec<CheckSpec> = []
+    for i in 0..required_checks.len() {
+        let req = required_checks[i]
+        let found = false
+        for j in 0..receipts.len() {
+            if receipt_satisfies_check(bundle, req.name, receipts[j]) {
+                found = true
+            }
+        }
+        if !found {
+            missing.push(CheckSpec {
+                name: req.name.clone(),
+                command: req.command.clone(),
+            })
+        }
+    }
+
+    if !missing.is_empty() {
+        return AdmissionDecision.NeedChecks { missing }
+    }
+    AdmissionDecision.Admit
+}
+
+/// Detects optimistic-rollup divergence:
+/// 1) An edge self-reported PASS for `(tree_sha, check_name)` that failed on CentralTrusted compute, OR
+/// 2) Two same-provider structured receipts (`blood-k2` / `doomed`) disagree on `verdict_digest` for the same `(tree_sha, check_name)`.
+pub fn detect_receipt_divergence(edge_receipts: Vec<CheckReceipt>, central: CheckReceipt) -> bool {
+    if central.trust_tier != TrustTier.CentralTrusted { return false }
+    for i in 0..edge_receipts.len() {
+        let r = edge_receipts[i]
+        if r.tree_sha == central.tree_sha
+            && r.check_name == central.check_name
+        {
+            if central.exit_code != 0 && r.exit_code == 0 {
+                return true
+            }
+            if r.provider == central.provider
+                && !r.verdict_digest.is_empty()
+                && !central.verdict_digest.is_empty()
+                && r.verdict_digest != central.verdict_digest
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Decides whether culprit `bundle` can be cleanly extracted out of trunk into Quarantine,
+/// or must hold `lkgr` and fix forward because later commits depend on it or it mutates state.
+pub fn extraction_strategy(bundle: ChangeBundle) -> ExtractionStrategy {
+    if bundle.irreversible || bundle.entangled {
+        return ExtractionStrategy.FixForwardHoldLkgr
+    }
+    ExtractionStrategy.AutoRevertToQuarantine
+}
+
+/// Pure Quarantine / FixForward state transition function.
+/// Enforces bounded retries (`attempts < max_attempts`) before mandatory HIL escalation.
+pub fn apply_quarantine_action(
+    state: BundleState,
+    attempts: u64,
+    max_attempts: u64,
+    action: QuarantineAction,
+) -> Option<(BundleState, u64)> {
+    match action {
+        QuarantineAction.ClaimFix => {
+            if state == BundleState.Quarantined || state == BundleState.FixForward {
+                if attempts >= max_attempts {
+                    return .Some((BundleState.NeedsHil, attempts))
+                }
+                return .Some((BundleState.Fixing, attempts + 1))
+            }
+            .None
+        },
+        QuarantineAction.FixPassed => {
+            if state == BundleState.Fixing {
+                return .Some((BundleState.ReQueued, attempts))
+            }
+            .None
+        },
+        QuarantineAction.FixFailed => {
+            if state == BundleState.Fixing {
+                if attempts >= max_attempts {
+                    return .Some((BundleState.NeedsHil, attempts))
+                }
+                return .Some((BundleState.Quarantined, attempts))
+            }
+            .None
+        },
+        QuarantineAction.EscalateHil => {
+            if state == BundleState.Quarantined
+                || state == BundleState.Fixing
+                || state == BundleState.FixForward
+            {
+                return .Some((BundleState.NeedsHil, attempts))
+            }
+            .None
+        },
+        QuarantineAction.ParkWaiting => {
+            if state == BundleState.Quarantined || state == BundleState.NeedsHil {
+                return .Some((BundleState.Waiting, attempts))
+            }
+            .None
+        },
+        QuarantineAction.ResumeFromWait => {
+            if state == BundleState.Waiting {
+                return .Some((BundleState.Quarantined, attempts))
+            }
+            .None
+        },
+        QuarantineAction.Abandon => {
+            if state == BundleState.Quarantined
+                || state == BundleState.NeedsHil
+                || state == BundleState.Waiting
+                || state == BundleState.FixForward
+            {
+                return .Some((BundleState.Abandoned, attempts))
+            }
+            .None
+        },
+    }
+}
+
+/// Canonicalizes a repo-relative path into clean segments, rejecting null bytes and `..` traversal above root.
+priv fn canonicalize_path(raw: str) -> Option<Vec<str>> {
+    if raw.is_empty() { return .None }
+    let normalized = raw.replace("\\", "/")
+    for i in 0..normalized.len() {
+        if normalized.byte(i) == 0u8 { return .None }
+    }
+    let out: Vec<str> = []
+    for seg in normalized.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if out.is_empty() { return .None }
+            let _ = out.pop() ?? ""
+            continue
+        }
+        out.push(seg.clone())
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Matches a single path segment against a glob segment (`*` and `?`, no `/` crossing).
+priv fn match_segment_glob(text: str, pat: str) -> bool {
+    let t_len = text.len()
+    let p_len = pat.len()
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < t_len {
+        if pi < p_len && (pat.byte(pi) == 63u8 || pat.byte(pi) == text.byte(ti)) {
+            ti += 1
+            pi += 1
+        } else if pi < p_len && pat.byte(pi) == 42u8 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p_len && pat.byte(pi) == 42u8 { pi += 1 }
+    pi == p_len
+}
+
+/// Iterative DP segment-aware glob matcher (`**` matches 0+ segments, `*` matches within one segment).
+priv fn match_segments(path_segs: [str], pat_segs: [str]) -> bool {
+    let m = path_segs.len()
+    let n = pat_segs.len()
+    let cols = m + 1
+    let dp = Vec.filled((n + 1) * cols, false)
+    dp[0] = true
+    for pi in 0..n {
+        if pat_segs[pi] == "**" {
+            for ti in 0..=m {
+                if dp[pi * cols + ti] {
+                    dp[(pi + 1) * cols + ti] = true
+                }
+                if ti > 0 && dp[(pi + 1) * cols + (ti - 1)] {
+                    dp[(pi + 1) * cols + ti] = true
+                }
+            }
+        } else {
+            for ti in 0..m {
+                if dp[pi * cols + ti] && match_segment_glob(path_segs[ti], pat_segs[pi]) {
+                    dp[(pi + 1) * cols + (ti + 1)] = true
+                }
+            }
+        }
+    }
+    dp[n * cols + m]
+}
+
+/// Canonicalizing, segment-aware glob matcher for train.json path patterns
+/// (supports `*` single-segment, `**` multi-segment, and basename suffix globs like `*.sql`).
+pub fn path_matches_pattern(path: str, pattern: str) -> bool {
+    let .Some(path_segs) = canonicalize_path(path) else { return false }
+    let .Some(pat_segs) = canonicalize_path(pattern) else { return false }
+    if !pattern.contains("/") && !pattern.contains("\\") && pat_segs.len() == 1 {
+        return match_segment_glob(path_segs[path_segs.len() - 1], pat_segs[0])
+    }
+    match_segments(path_segs.view_of(), pat_segs.view_of())
+}
+
+pub fn is_irreversible_path(path: str, irreversible_paths: Vec<str>) -> bool {
+    for i in 0..irreversible_paths.len() {
+        if path_matches_pattern(path, irreversible_paths[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_last_json_object_line(text: str) -> str {
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") {
+            return trimmed
+        }
+    }
+    let trimmed_all = text.trim()
+    if trimmed_all.starts_with("{") && trimmed_all.ends_with("}") {
+        return trimmed_all
+    }
+    ""
+}
+
+/// Parses Blood's `blood --json check` or `blood --json test` structured `query-v2` k2 store verdict.
+pub fn parse_blood_k2_verdict(stdout: str) -> Option<ParsedVerdictMeta> {
+    let json_text = find_last_json_object_line(stdout)
+    if json_text.is_empty() { return .None }
+    let bytes = std.bytes.of_str(json_text)
+    let res = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let route = c.str_or("route", "")?
+        if route != "query-v2" { return .None }
+        let head = c.str_or("head", "")?
+        if head.is_empty() { return .None }
+        let ok = c.bool_or("ok", false)?
+        let stage = c.str_or("stage", "test")?
+        let answers = c.str_or("answers", "")?
+        let compiler_hash = c.str_or("compiler_hash", "")?
+        let roots = c.str_or("roots", "")?
+        let seal_hit = c.bool_or("seal_hit", false)?
+        let cached = c.u64_or("cached", 0u64)?
+        let passed = c.u64_or("passed", 0u64)?
+        let failed = c.u64_or("failed", 0u64)?
+        let defs = c.u64_or("defs", 0u64)?
+
+        let tail_hash = if !answers.is_empty() {
+            answers
+        } else if !compiler_hash.is_empty() {
+            compiler_hash
+        } else {
+            roots
+        }
+        let ok_str = if ok { "true" } else { "false" }
+        let digest = "k2:$stage:head=$head:verdict=$tail_hash:ok=$ok_str"
+        let summary = if stage == "check" {
+            "blood-k2 check ok=$ok_str head=$head defs=$defs seal_hit=$seal_hit"
+        } else {
+            "blood-k2 test ok=$ok_str head=$head passed=$passed failed=$failed cached=$cached"
+        }
+        let cached_count = if stage == "check" && seal_hit { defs } else { cached }
+        .Some(ParsedVerdictMeta {
+            provider: "blood-k2",
+            verdict_digest: digest,
+            ok,
+            cached_count,
+            summary,
+        })
+    } catch { std.json.Bad { .. } => .None }
+    res
+}
+
+/// Parses either `doomed check --sign-receipt --json` stdout or a saved `check-receipt.json` file.
+pub fn parse_doomed_receipt_json(text: str) -> Option<ParsedDoomedReceipt> {
+    let json_text = find_last_json_object_line(text)
+    if json_text.is_empty() { return .None }
+    let bytes = std.bytes.of_str(json_text)
+    let res = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let rec_cursor = match root.opt_field("receipt")? {
+            .Some(inner) => inner,
+            .None => root,
+        }
+        let schema_v = rec_cursor.u64_or("schemaVersion", 0u64)?
+        if schema_v != 1u64 { return .None }
+        let .Some(vr_cursor) = rec_cursor.opt_field("ketReceipt")? else { return .None }
+        let vr = vr_cursor.decode<CheckReceipt>()?
+        let saved_ok = rec_cursor.bool_or("savedShapeCompatible", false)?
+        let graph_hash = rec_cursor.str_or("featureGraphHash", "")?
+        let pub_ssh = rec_cursor.str_or("publicKeySsh", "")?
+        let explore_tok = match rec_cursor.opt_field("checks")? {
+            .Some(ch) => match ch.opt_field("explore")? {
+                .Some(ex) => ex.str_or("token", "")?,
+                .None => "",
+            },
+            .None => "",
+        }
+        let normalized_vr = CheckReceipt {
+            id: vr.id,
+            bundle_id: vr.bundle_id,
+            check_name: vr.check_name,
+            command: vr.command,
+            tree_sha: vr.tree_sha,
+            test_suite_sha: vr.test_suite_sha,
+            env_fingerprint: vr.env_fingerprint,
+            exit_code: vr.exit_code,
+            duration_ms: vr.duration_ms,
+            log_digest: vr.log_digest,
+            log_tail: vr.log_tail,
+            runner_id: vr.runner_id,
+            trust_tier: vr.trust_tier,
+            signature: vr.signature,
+            provider: if vr.provider.is_empty() || vr.provider == "shell" { "doomed" } else { vr.provider },
+            verdict_digest: if !vr.verdict_digest.is_empty() {
+                vr.verdict_digest
+            } else if !graph_hash.is_empty() {
+                "sha256:$graph_hash"
+            } else {
+                ""
+            },
+        }
+        .Some(ParsedDoomedReceipt {
+            receipt: normalized_vr,
+            saved_shape_compatible: saved_ok,
+            feature_graph_hash: graph_hash,
+            explore_token: explore_tok,
+            public_key_ssh: pub_ssh,
+        })
+    } catch { std.json.Bad { .. } => .None }
+    res
+}

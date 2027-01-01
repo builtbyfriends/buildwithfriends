@@ -1,0 +1,133 @@
+namespace seven
+
+test "an answer becomes blocks, with lists and quotes in each other" {
+    let blocks = read_markdown("# Plan\n\nSee [the plan](https://example.com).\n\n3. one\n4. two\n   - deep\n\n> said\n>\n> - [x] done\n> - [ ] not\n\n---\n\nend")
+    assert blocks.len() == 6
+    if blocks[0] is .Heading { level, .. } { assert level == 1 } else { assert false }
+    if blocks[1] is .Text { spans } { assert spans[1].text == "the plan" && spans[1].mark is .Link && spans[1].url == "https://example.com" } else { assert false }
+    if blocks[2] is .List { points, loose } {
+        assert !loose && points.len() == 2 && points[0].mark == "3." && points[1].mark == "4."
+        if points[1].blocks[1] is .List { points: inner, .. } { assert inner[0].mark == "" && inner[0].task == .None } else { assert false }
+    } else { assert false }
+    if blocks[3] is .Quote { blocks: inner } {
+        if inner[1] is .List { points, .. } { assert points[0].task == .Some(true) && points[1].task == .Some(false) } else { assert false }
+    } else { assert false }
+    assert blocks[4] is .Rule && blocks[5] is .Text { .. }
+}
+
+test "words keep what they are marked with" {
+    let blocks = read_markdown("a *b* ***c*** ~~d~~ [**e**](https://x.y) `f` `https://x.y` ![](https://x.y/pic.png) <br> www.x.y a@x.y [bad](javascript:alert)")
+    let .Text { spans } = blocks[0] else { assert false; return }
+    assert spans[1].slanted && !spans[1].heavy && spans[1].text == "b"
+    assert spans[3].slanted && spans[3].mark is .Strong
+    assert spans[5].struck
+    assert spans[7].mark is .Link && spans[7].heavy
+    assert spans[9].mark is .Code && spans[9].url == ""
+    assert spans[11].mark is .Code && spans[11].url == "https://x.y"
+    assert spans[13].text == "pic.png" && spans[13].url == "https://x.y/pic.png"
+    assert std.text.contains(spans[14].text, "\n")
+    assert spans[15].url == "https://www.x.y" && spans[17].url == "mailto:a@x.y"
+    // An address that isn't safe is only words.
+    assert spans[18].mark is .Plain && std.text.contains(spans[18].text, "bad")
+}
+
+test "a column of numbers ends on one line, but not while the table grows" {
+    let source = "| A | B | C |\n|---|---|:--|\n| x | 1,204 ms | 1 |\n| y | 82% | 2 |\n| z | none | 3 |\n"
+    if read_markdown(source)[0] is .Table { columns, rows } {
+        assert columns[0].side is .Start && columns[1].side is .End && columns[1].figures && columns[2].side is .Start
+        assert rows[0][1][0].text == "1,204\u{a0}ms"
+    } else { assert false }
+    if read_markdown(source, true)[0] is .Table { columns, .. } { assert columns[1].side is .Start } else { assert false }
+    if read_markdown("${source}\nmore", true)[0] is .Table { columns, .. } { assert columns[1].side is .End } else { assert false }
+}
+
+test "a figure is a number with a sign or a unit" {
+    for text in ["1", "-3.5%", "$1,200", "~40 ms", "12 GB"] { assert is_figure(text) }
+    for text in ["", "LP-12", "2026-12-26", "10:30", "3 of 4 done", "v2"] { assert !is_figure(text) }
+}
+
+test "an answer can end anywhere while it arrives, and lie as deep as it wants" {
+    let text = "- a **b\n\n```rust\nlet é = 1\n```\n> 1. x\n\n| A |\n|---|\n| [b](c) |"
+    for i in 0..text.len() { if text.floor_char_boundary(i) == i { let _ = read_markdown(text[..i], true) } }
+    let deep = ""
+    for _ in 0..200 { deep.push("> - ") }
+    assert read_markdown("${deep}end").len() == 1
+}
+
+test "words that don't fit in a table make the widest columns give way" {
+    assert share_width([200.0, 60.0, 100.0], [300.0, 60.0, 100.0], 260.0) == [100.0, 60.0, 100.0]
+}
+
+/// The sources of the formulas in `source`.
+priv fn formulas_of(source: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for held in hold_formulas(source).1 { all.push(held.formula.source.clone()) }
+    all
+}
+
+test "a formula is what stands between two dollars, and money isn't" {
+    assert formulas_of("so $$x_1$$ and \\(y\\), then\n\n$$$$\na * b * c\n$$$$") == ["x_1", "y", "a * b * c"]
+    for text in ["$$5 and $$10", "$$5 to \\$$10 and $$ x $$", "`$$x$$`", "```sh\necho $$a$$\n```", "$$x\n\ny$$", "$$\\nosuchthing$$", "$$$$", "a \\"] { assert formulas_of(text).len() == 0 }
+    // A list in a quote, with the mark of the quote in the formula.
+    assert formulas_of("> - $$$$a\n>   b$$$$") == ["a\nb"]
+}
+
+test "what looks like a formula in code or in an address stays as it was" {
+    let spans = if read_markdown("$$a$$ `$$b$$` [c](https://x.y/$$d$$)")[0] is .Text { spans } { spans.clone() } else { [] }
+    assert spans.len() == 5 && spans[0].formula is .Some(_)
+    assert spans[2].text == "$$b$$" && spans[2].formula is .None
+    assert spans[4].url == "https://x.y/$$d$$"
+}
+
+test "a formula on lines of its own is a block" {
+    assert read_markdown("$$$$x$$$$")[0] is .Formula { .. }
+    assert read_markdown("```math\nx\n```")[0] is .Formula { .. }
+    assert read_markdown("```math\n\\nosuchthing\n```")[0] is .Code { .. }
+}
+
+test "a diagram grows line by line, and what can't be drawn is code" {
+    let source = "```mermaid\nflowchart LR\n  A --> B\n  B -->|yes| C[Long name]\n```"
+    assert read_markdown(source)[0] is .Drawing { .. }
+    assert read_markdown("```mermaid\ngantt\n  title Plan\n```")[0] is .Code { .. }
+    for i in 0..source.len() { let _ = read_markdown(source[..i], true) }
+    let partly = read_markdown("```mermaid\nflowchart TD\n  A --> B\n  B -->|y", true)
+    assert partly[0] is .Drawing { .. }
+}
+
+test "a chart from side to side is drawn only when all of it is there, because it may turn" {
+    let source = "```mermaid\nflowchart LR\n  A[First] --> B{Second}\n  B -->|yes| C[Third]\n  C --> D & E\n"
+    for i in 11..source.len() + 1 { assert read_markdown(source[..i], true)[0] is .Coming { .. } }
+    assert read_markdown("${source}```", true)[0] is .Drawing { .. }
+}
+
+test "a diagram, a table and a formula that still arrive don't show their signs" {
+    let pie = "```mermaid\npie\n  title Time\n  \"A\" : 1\n  \"B\" : 2\n"
+    for i in 11..pie.len() { assert read_markdown(pie[..i], true)[0] is .Coming { .. } }
+    let .Coming { height } = read_markdown(pie, true)[0] else { assert false; return }
+    let .Drawing { diagram } = read_markdown("${pie}```", true)[0] else { assert false; return }
+    assert std.f32.abs(diagram.wide.height + 2.0 * DRAWING_PAD - height) < 1.0
+    assert read_markdown("```mermaid\nflowchart LR\n  A[Lo", true)[0] is .Coming { .. }
+    assert read_markdown("```mermaid\ngantt\n  title Plan\n", true)[0] is .Code { .. }
+    assert read_markdown("Text\n\n| A | B", true).len() == 1 && read_markdown("Text\n\n| A | B |\n| --- | --- |\n", true).len() == 2
+    assert read_markdown("Text\n\n$$$$x^2", true).len() == 1 && read_markdown("Text\n\n$$$$\nx^2\n$$$$", true).len() == 2
+    assert read_markdown("Text\n\n| A", false).len() == 2
+}
+
+test "an open diagram zooms at the pointer, stays in the window, and closes with a press next to it" {
+    let .Some(made) = DiagramView.new("flowchart LR\n  A --> B") else { assert false; return }
+    let view = made
+    let (w, h) = (1000.0f32, 800.0f32)
+    let card = view.card(w, h)
+    assert !view.follow(.Zoom { by: 2.0, x: card.x, y: card.y, w, h })
+    assert (view.card(w, h).x - card.x).abs() < 40.0 && view.zoom == 2.0
+    assert !view.follow(.Pan { x: 9000.0, y: 0.0, w, h })
+    assert view.card(w, h).x < w
+    assert !view.follow(.Fit) && view.card(w, h) == card
+    // A drag that ends next to it doesn't close it, and a press does.
+    assert !view.follow(.Press { x: 500.0, y: 400.0, twice: false, w, h })
+    assert !view.follow(.Move { x: 5.0, y: 5.0, w, h })
+    assert !view.follow(.Release { x: 5.0, y: 5.0, w, h })
+    let _ = view.follow(.Fit)
+    assert !view.follow(.Press { x: 5.0, y: 5.0, twice: false, w, h })
+    assert view.follow(.Release { x: 5.0, y: 5.0, w, h })
+}

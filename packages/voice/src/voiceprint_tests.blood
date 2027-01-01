@@ -1,0 +1,72 @@
+namespace voice.voiceprint
+
+/// Synthesizes a 20 ms 48 kHz voice-like harmonic signal with a given fundamental `f0` and two formants.
+priv fn synth_voice_frame(f0: f64, formant1: f64, formant2: f64, phase_offset: f64) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity<i16>(960u64)
+    let sr = 48000.0f64
+    for i in 0..960u64 {
+        let t = (i.to_f64() / sr) + phase_offset
+        let s = 0.35f64 * std.f64.sin(std.f64.TAU * f0 * t)
+            + 0.25f64 * std.f64.sin(std.f64.TAU * (f0 * 2.0f64) * t)
+            + 0.22f64 * std.f64.sin(std.f64.TAU * formant1 * t)
+            + 0.14f64 * std.f64.sin(std.f64.TAU * formant2 * t)
+        let scaled = std.f64.clamp(std.f64.round(s * 14000.0f64), -32768.0f64, 32767.0f64)
+        out.push(scaled.to_i64().to_i16())
+    }
+    out
+}
+
+test "voiceprint enrolls and separates distinct speakers" {
+    let enroller = Enroller.new(20u32)
+    enroller.start()
+    assert(enroller.is_active())
+
+    // Enroll Speaker A: deeper voice (115 Hz fundamental, 480 Hz / 1250 Hz formants).
+    for step in 0..20u32 {
+        let frame = synth_voice_frame(115.0f64, 480.0f64, 1250.0f64, step.to_f64() * 0.02f64)
+        let _ = enroller.push_frame(frame.view_of(), true)
+    }
+    assert(enroller.is_complete())
+    let .Some(vp) = enroller.finish() else {
+        assert(false)
+        return
+    }
+    assert(vp.is_valid())
+
+    let pvad = PersonalVad.new()
+    pvad.set_voiceprint(.Some(move vp))
+    pvad.set_enabled(true)
+
+    // Silence frame always returns Silence.
+    let silence: Vec<i16> = Vec.with_capacity<i16>(960u64)
+    for _ in 0..960u64 {
+        silence.push(0i16)
+    }
+    let (cls_sil, _) = pvad.classify(silence.view_of(), false)
+    assert(cls_sil == .Silence)
+
+    // Speaker A matches as TargetSpeaker (2 consecutive voiced frames confirm lock).
+    let target_frame = synth_voice_frame(118.0f64, 490.0f64, 1280.0f64, 0.5f64)
+    let _ = pvad.classify(target_frame.view_of(), true)
+    let (cls_a, sim_a) = pvad.classify(target_frame.view_of(), true)
+    assert(cls_a == .TargetSpeaker)
+    assert(sim_a >= 0.67f64)
+
+    // Pause long enough to clear utterance lock.
+    for _ in 0..12u32 {
+        let _ = pvad.classify(silence.view_of(), false)
+    }
+
+    // Speaker B: higher voice (275 Hz fundamental, 980 Hz / 3200 Hz formants) -> NonTargetSpeech.
+    let other_frame = synth_voice_frame(275.0f64, 980.0f64, 3200.0f64, 0.1f64)
+    let (cls_b, sim_b) = pvad.classify(other_frame.view_of(), true)
+    assert(cls_b == .NonTargetSpeech)
+    assert(sim_b < 0.64f64)
+}
+
+test "personal vad passes through when disabled" {
+    let pvad = PersonalVad.new()
+    let frame = synth_voice_frame(260.0f64, 950.0f64, 3100.0f64, 0.0f64)
+    let (cls, _) = pvad.classify(frame.view_of(), true)
+    assert(cls == .TargetSpeaker)
+}

@@ -1,0 +1,29 @@
+/// Binary discovery for local CLI tools (`agy`, `claude`, `git`).
+namespace local_agent
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    (try std.sys.Fs.stat(path)) is .Ok(_)
+}
+
+pub fn resolve_binary(home: str, binary: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if binary.len() == 0 { return "" }
+    let candidates: Vec<str> = []
+    if home.len() > 0 {
+        candidates.push("${home}/.gemini/bin/${binary}")
+        candidates.push("${home}/.local/bin/${binary}")
+        candidates.push("${home}/.bun/bin/${binary}")
+    }
+    candidates.push("/opt/homebrew/bin/${binary}")
+    candidates.push("/usr/local/bin/${binary}")
+    for candidate in candidates {
+        if path_exists(candidate) { return candidate.clone() }
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "command -v ${binary} 2>/dev/null")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let out = std.sys.Process.run(cmd) ?? return ""
+    if out.status != (.Code { code: 0u8 }) { return "" }
+    std.text.trim(out.stdout)
+}

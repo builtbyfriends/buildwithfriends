@@ -1,0 +1,598 @@
+namespace voice.proto
+
+// ============================================================================
+// RTP Header Codec (RFC 3550)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RtpHeader {
+    pub padding: bool = false
+    pub marker: bool = false
+    pub payload_type: u8
+    pub seq: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    pub csrcs: Vec<u32> = []
+    pub ext_profile: u16 = 0u16
+    pub ext_data: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct DecodedRtpHeader {
+    pub header: RtpHeader
+    pub header_len: u64
+}
+
+pub fn encode_rtp_header_into(h: RtpHeader, mut out: std.bytes.Bytes) fails { ProtoError } {
+    if h.payload_type > 127u8 {
+        fail ProtoError.InvalidPacketType { got: h.payload_type }
+    }
+    if h.csrcs.len() > 15u64 {
+        fail ProtoError.InvalidLength { detail: h.csrcs.len() }
+    }
+    let has_ext = h.ext_data.len() > 0u64
+    if has_ext && (h.ext_data.len() % 4u64) != 0u64 {
+        fail ProtoError.InvalidLength { detail: h.ext_data.len() }
+    }
+    let pad_bit = if h.padding { 0x20u8 } else { 0u8 }
+    let ext_bit = if has_ext { 0x10u8 } else { 0u8 }
+    let cc = (h.csrcs.len() & 0x0Fu64).to_u8()
+    let b0 = (RTP_VERSION << 6u8) | pad_bit | ext_bit | cc
+    let marker_bit = if h.marker { 0x80u8 } else { 0u8 }
+    let b1 = marker_bit | (h.payload_type & 0x7Fu8)
+
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_u16_be(h.seq)
+    out.push_u32_be(h.timestamp)
+    out.push_u32_be(h.ssrc)
+    for csrc in h.csrcs {
+        out.push_u32_be(csrc)
+    }
+    if has_ext {
+        out.push_u16_be(h.ext_profile)
+        out.push_u16_be((h.ext_data.len() / 4u64).to_u16())
+        out.push_bytes(h.ext_data)
+    }
+}
+
+pub fn encode_rtp_header(h: RtpHeader) -> Vec<u8> fails { ProtoError } {
+    let out = std.bytes.Bytes.with_capacity(24u64 + h.ext_data.len())
+    encode_rtp_header_into(h, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rtp_header(buf: [u8]) -> DecodedRtpHeader fails { ProtoError } {
+    if buf.len() < 12u64 {
+        fail ProtoError.Truncated { need: 12u64, have: buf.len() }
+    }
+    let r = std.bytes.Reader.new(buf)
+    let b0 = r.u8() ?? 0u8
+    let b1 = r.u8() ?? 0u8
+    let ver = (b0 >> 6u8) & 0x03u8
+    if ver != RTP_VERSION {
+        fail ProtoError.InvalidVersion { got: ver, expected: RTP_VERSION }
+    }
+    let padding = (b0 & 0x20u8) != 0u8
+    let has_ext = (b0 & 0x10u8) != 0u8
+    let cc = (b0 & 0x0Fu8).to_u64()
+    let marker = (b1 & 0x80u8) != 0u8
+    let payload_type = b1 & 0x7Fu8
+
+    let seq = r.u16_be() ?? 0u16
+    let timestamp = r.u32_be() ?? 0u32
+    let ssrc = r.u32_be() ?? 0u32
+
+    let need_csrc = 12u64 + cc * 4u64
+    if buf.len() < need_csrc {
+        fail ProtoError.Truncated { need: need_csrc, have: buf.len() }
+    }
+    let csrcs: Vec<u32> = Vec.with_capacity<u32>(cc)
+    for _ in 0..cc {
+        csrcs.push(r.u32_be() ?? 0u32)
+    }
+
+    let ext_profile: u16 = 0u16
+    let ext_data: Vec<u8> = []
+    if has_ext {
+        if r.remaining() < 4u64 {
+            fail ProtoError.Truncated { need: r.pos() + 4u64, have: buf.len() }
+        }
+        ext_profile = r.u16_be() ?? 0u16
+        let ext_words = (r.u16_be() ?? 0u16).to_u64()
+        let ext_bytes = ext_words * 4u64
+        if r.remaining() < ext_bytes {
+            fail ProtoError.Truncated { need: r.pos() + ext_bytes, have: buf.len() }
+        }
+        let .Some(ext_slice) = r.take(ext_bytes) else {
+            fail ProtoError.Truncated { need: r.pos() + ext_bytes, have: buf.len() }
+        }
+        let tmp = std.bytes.Bytes.with_capacity(ext_bytes)
+        tmp.push_bytes(ext_slice)
+        ext_data = std.bytes.Bytes.into_vec(move tmp)
+    }
+
+    DecodedRtpHeader {
+        header: RtpHeader {
+            padding,
+            marker,
+            payload_type,
+            seq,
+            timestamp,
+            ssrc,
+            csrcs,
+            ext_profile,
+            ext_data,
+        },
+        header_len: r.pos(),
+    }
+}
+
+// ============================================================================
+// RTP 1-Byte Header Extensions (RFC 5285 / RFC 6464) & DAVE Frame Context
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct DaveFrameContext {
+    pub ssrc: u32
+    pub turn_id: u32
+    pub vad: u8
+    pub addressee: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtpTurnMeta {
+    pub turn_id: u32
+    pub vad: u8
+    pub addressee: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DecodedRtpExtensions {
+    pub audio_level_db: Option<u8>
+    pub turn_meta: Option<RtpTurnMeta>
+}
+
+pub fn DaveFrameContext.to_turn_meta(ctx: DaveFrameContext) -> RtpTurnMeta {
+    RtpTurnMeta {
+        turn_id: ctx.turn_id,
+        vad: ctx.vad,
+        addressee: ctx.addressee,
+    }
+}
+
+/// Encodes RFC 5285 1-byte RTP header extension payload (`0xBEDE` profile) carrying
+/// optional RFC 6464 audio level (`id=1`) and turn metadata (`id=2`, 9 bytes) padded to 12 bytes.
+pub fn encode_rtp_turn_ext(meta: RtpTurnMeta, audio_level_db: Option<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    if audio_level_db is .Some(dbov) {
+        out.push_byte((RTP_EXT_ID_AUDIO_LEVEL << 4u8) | 0u8)
+        out.push_byte(dbov & 0x7Fu8)
+    }
+    // ID = 2, L = 8 (meaning 9 bytes follow: turn_id_u32_be + vad_u8 + addressee_u32_be)
+    out.push_byte((RTP_EXT_ID_TURN_META << 4u8) | 8u8)
+    out.push_u32_be(meta.turn_id)
+    out.push_byte(meta.vad)
+    out.push_u32_be(meta.addressee)
+    let pad = (4u64 - (out.len() % 4u64)) % 4u64
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rtp_turn_ext(ext_profile: u16, ext_data: [u8]) -> DecodedRtpExtensions fails { ProtoError } {
+    if ext_data.is_empty() {
+        return DecodedRtpExtensions {
+            audio_level_db: .None,
+            turn_meta: .None,
+        }
+    }
+    if ext_profile != RTP_EXT_ONE_BYTE_PROFILE {
+        fail ProtoError.InvalidFormat { got: (ext_profile & 0xFFu16).to_u8() }
+    }
+    let audio_level_db: Option<u8> = .None
+    let turn_meta: Option<RtpTurnMeta> = .None
+    let pos: u64 = 0u64
+    let end = ext_data.len()
+    while pos < end {
+        let id_len = ext_data[pos]
+        if id_len == 0u8 {
+            pos = pos + 1u64
+            continue
+        }
+        let ext_id = (id_len >> 4u8) & 0x0Fu8
+        if ext_id == 15u8 {
+            break
+        }
+        let elem_len = ((id_len & 0x0Fu8).to_u64()) + 1u64
+        if pos + 1u64 + elem_len > end {
+            fail ProtoError.Truncated { need: pos + 1u64 + elem_len, have: end }
+        }
+        if ext_id == RTP_EXT_ID_AUDIO_LEVEL {
+            if elem_len != 1u64 {
+                fail ProtoError.InvalidLength { detail: elem_len }
+            }
+            audio_level_db = .Some(ext_data[pos + 1u64] & 0x7Fu8)
+        } else if ext_id == RTP_EXT_ID_TURN_META {
+            if elem_len != 9u64 {
+                fail ProtoError.InvalidLength { detail: elem_len }
+            }
+            let r = std.bytes.Reader.new(ext_data[pos + 1u64..pos + 10u64])
+            let turn_id = r.u32_be() ?? 0u32
+            let vad = r.u8() ?? 0u8
+            let addressee = r.u32_be() ?? 0u32
+            turn_meta = .Some(RtpTurnMeta {
+                turn_id,
+                vad,
+                addressee,
+            })
+        }
+        pos = pos + 1u64 + elem_len
+    }
+    DecodedRtpExtensions {
+        audio_level_db,
+        turn_meta,
+    }
+}
+
+pub fn rtp_header_dave_context(h: RtpHeader) -> DaveFrameContext fails { ProtoError } {
+    if h.ext_data.is_empty() {
+        return DaveFrameContext {
+            ssrc: h.ssrc,
+            turn_id: 0u32,
+            vad: 0u8,
+            addressee: 0u32,
+        }
+    }
+    if h.ext_profile != RTP_EXT_ONE_BYTE_PROFILE {
+        return DaveFrameContext {
+            ssrc: h.ssrc,
+            turn_id: 0u32,
+            vad: 0u8,
+            addressee: 0u32,
+        }
+    }
+    let decoded = decode_rtp_turn_ext(h.ext_profile, h.ext_data)?
+    if decoded.turn_meta is .Some(meta) {
+        return DaveFrameContext {
+            ssrc: h.ssrc,
+            turn_id: meta.turn_id,
+            vad: meta.vad,
+            addressee: meta.addressee,
+        }
+    }
+    DaveFrameContext {
+        ssrc: h.ssrc,
+        turn_id: 0u32,
+        vad: 0u8,
+        addressee: 0u32,
+    }
+}
+
+// ============================================================================
+// RTCP NACK Codec (RFC 4585, PT=205, FMT=1)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct NackEntry {
+    pub pid: u16
+    pub blp: u16
+}
+
+@derive(Eq, Show)
+pub struct RtcpNack {
+    pub sender_ssrc: u32
+    pub media_ssrc: u32
+    pub entries: Vec<NackEntry>
+}
+
+pub fn encode_rtcp_nack(nack: RtcpNack) -> Vec<u8> fails { ProtoError } {
+    if nack.entries.len() > 256u64 {
+        fail ProtoError.BufferTooLarge { len: nack.entries.len(), max: 256u64 }
+    }
+    // RTCP length field is (32-bit words - 1): 2 (ssrcs) + entries.len()
+    let length_words = (2u64 + nack.entries.len()).to_u16()
+    let out = std.bytes.Bytes.with_capacity(12u64 + nack.entries.len() * 4u64)
+    out.push_byte((RTP_VERSION << 6u8) | RTCP_FMT_NACK)
+    out.push_byte(RTCP_PT_RTPFB)
+    out.push_u16_be(length_words)
+    out.push_u32_be(nack.sender_ssrc)
+    out.push_u32_be(nack.media_ssrc)
+    for e in nack.entries {
+        out.push_u16_be(e.pid)
+        out.push_u16_be(e.blp)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rtcp_nack(buf: [u8]) -> RtcpNack fails { ProtoError } {
+    if buf.len() < 12u64 {
+        fail ProtoError.Truncated { need: 12u64, have: buf.len() }
+    }
+    let r = std.bytes.Reader.new(buf)
+    let b0 = r.u8() ?? 0u8
+    let pt = r.u8() ?? 0u8
+    let length_words = (r.u16_be() ?? 0u16).to_u64()
+    let ver = (b0 >> 6u8) & 0x03u8
+    if ver != RTP_VERSION {
+        fail ProtoError.InvalidVersion { got: ver, expected: RTP_VERSION }
+    }
+    let fmt = b0 & 0x1Fu8
+    if pt != RTCP_PT_RTPFB {
+        fail ProtoError.InvalidPacketType { got: pt }
+    }
+    if fmt != RTCP_FMT_NACK {
+        fail ProtoError.InvalidFormat { got: fmt }
+    }
+    if length_words < 2u64 {
+        fail ProtoError.InvalidLength { detail: length_words }
+    }
+    let total_bytes = (length_words + 1u64) * 4u64
+    if buf.len() < total_bytes {
+        fail ProtoError.Truncated { need: total_bytes, have: buf.len() }
+    }
+    let sender_ssrc = r.u32_be() ?? 0u32
+    let media_ssrc = r.u32_be() ?? 0u32
+    let entry_count = length_words - 2u64
+    let entries: Vec<NackEntry> = Vec.with_capacity<NackEntry>(entry_count)
+    for _ in 0..entry_count {
+        let pid = r.u16_be() ?? 0u16
+        let blp = r.u16_be() ?? 0u16
+        entries.push(NackEntry { pid, blp })
+    }
+    RtcpNack { sender_ssrc, media_ssrc, entries }
+}
+
+/// Expands NACK FCI entries (pid + 16-bit bitmask) into concrete missing RTP sequence numbers.
+pub fn expand_nack_seqs(nack: RtcpNack) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for e in nack.entries {
+        out.push(e.pid)
+        for bit in 0..16u16 {
+            let mask = 1u16 << bit
+            if (e.blp & mask) != 0u16 {
+                out.push(wrapping_add_u16(e.pid, bit + 1u16))
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn wrapping_add_u16(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+// ============================================================================
+// RTCP TWCC Codec (draft-holmer-rmcat-transport-wide-cc, PT=205, FMT=15)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TwccStatus {
+    NotReceived
+    SmallDelta { delta_250us: u8 }
+    LargeDelta { delta_250us: i16 }
+}
+
+@derive(Eq, Show)
+pub struct RtcpTwcc {
+    pub sender_ssrc: u32
+    pub media_ssrc: u32
+    pub base_seq: u16
+    pub ref_time_24: u32
+    pub fb_pkt_count: u8
+    pub statuses: Vec<TwccStatus>
+}
+
+pub fn encode_rtcp_twcc(twcc: RtcpTwcc) -> Vec<u8> fails { ProtoError } {
+    if twcc.statuses.len() > 256u64 {
+        fail ProtoError.BufferTooLarge { len: twcc.statuses.len(), max: 256u64 }
+    }
+    // Encode 2-bit status vector chunks (7 packets per 16-bit chunk: T=1, S=1, 7x 2-bit symbols)
+    // followed by delta bytes, padded to 32-bit boundary.
+    let body = std.bytes.Bytes.with_capacity(32u64 + twcc.statuses.len() * 3u64)
+    body.push_u16_be(twcc.base_seq)
+    body.push_u16_be(twcc.statuses.len().to_u16())
+    let ref_clamped = twcc.ref_time_24 & 0x00FFFFFFu32
+    body.push_byte(((ref_clamped >> 16u32) & 0xFFu32).to_u8())
+    body.push_byte(((ref_clamped >> 8u32) & 0xFFu32).to_u8())
+    body.push_byte((ref_clamped & 0xFFu32).to_u8())
+    body.push_byte(twcc.fb_pkt_count)
+
+    let count = twcc.statuses.len()
+    let idx: u64 = 0u64
+    while idx < count {
+        // Status vector chunk: bit 15 = 1 (vector), bit 14 = 1 (2-bit symbols), 7 symbols in bits 13..0
+        let chunk: u16 = 0xC000u16
+        for slot in 0..7u64 {
+            let sym: u16 = if idx + slot < count {
+                match twcc.statuses[idx + slot] {
+                    .NotReceived => 0u16,
+                    .SmallDelta { .. } => 1u16,
+                    .LargeDelta { .. } => 2u16,
+                }
+            } else {
+                0u16
+            }
+            let shift = (12u64 - slot * 2u64).to_u16()
+            chunk = chunk | (sym << shift)
+        }
+        body.push_u16_be(chunk)
+        idx = idx + 7u64
+    }
+
+    for st in twcc.statuses {
+        match st {
+            .NotReceived => {},
+            .SmallDelta { delta_250us } => body.push_byte(delta_250us),
+            .LargeDelta { delta_250us } => body.push_u16_be(delta_250us.to_u16()),
+        }
+    }
+
+    let pad = (4u64 - (body.len() % 4u64)) % 4u64
+    for _ in 0..pad {
+        body.push_byte(0u8)
+    }
+
+    let total_words_minus_one = (2u64 + body.len() / 4u64).to_u16()
+    let out = std.bytes.Bytes.with_capacity(12u64 + body.len())
+    let pad_flag = if pad > 0u64 { 0x20u8 } else { 0u8 }
+    out.push_byte((RTP_VERSION << 6u8) | pad_flag | RTCP_FMT_TWCC)
+    out.push_byte(RTCP_PT_RTPFB)
+    out.push_u16_be(total_words_minus_one)
+    out.push_u32_be(twcc.sender_ssrc)
+    out.push_u32_be(twcc.media_ssrc)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rtcp_twcc(buf: [u8]) -> RtcpTwcc fails { ProtoError } {
+    if buf.len() < 20u64 {
+        fail ProtoError.Truncated { need: 20u64, have: buf.len() }
+    }
+    let r = std.bytes.Reader.new(buf)
+    let b0 = r.u8() ?? 0u8
+    let pt = r.u8() ?? 0u8
+    let length_words = (r.u16_be() ?? 0u16).to_u64()
+    let ver = (b0 >> 6u8) & 0x03u8
+    if ver != RTP_VERSION {
+        fail ProtoError.InvalidVersion { got: ver, expected: RTP_VERSION }
+    }
+    let fmt = b0 & 0x1Fu8
+    if pt != RTCP_PT_RTPFB {
+        fail ProtoError.InvalidPacketType { got: pt }
+    }
+    if fmt != RTCP_FMT_TWCC {
+        fail ProtoError.InvalidFormat { got: fmt }
+    }
+    let total_bytes = (length_words + 1u64) * 4u64
+    if total_bytes < 20u64 {
+        fail ProtoError.InvalidLength { detail: length_words }
+    }
+    if buf.len() < total_bytes {
+        fail ProtoError.Truncated { need: total_bytes, have: buf.len() }
+    }
+
+    let sender_ssrc = r.u32_be() ?? 0u32
+    let media_ssrc = r.u32_be() ?? 0u32
+    let base_seq = r.u16_be() ?? 0u16
+    let pkt_count = (r.u16_be() ?? 0u16).to_u64()
+    if pkt_count > 256u64 {
+        fail ProtoError.BufferTooLarge { len: pkt_count, max: 256u64 }
+    }
+    let r0 = (r.u8() ?? 0u8).to_u32()
+    let r1 = (r.u8() ?? 0u8).to_u32()
+    let r2 = (r.u8() ?? 0u8).to_u32()
+    let ref_time_24 = (r0 << 16u32) | (r1 << 8u32) | r2
+    let fb_pkt_count = r.u8() ?? 0u8
+
+    let chunk_count = (pkt_count + 6u64) / 7u64
+    let symbols: Vec<u8> = Vec.with_capacity<u8>(pkt_count)
+    for _ in 0..chunk_count {
+        if r.pos() + 2u64 > total_bytes {
+            fail ProtoError.Truncated { need: r.pos() + 2u64, have: total_bytes }
+        }
+        let chunk = r.u16_be() ?? 0u16
+        if (chunk & 0xC000u16) != 0xC000u16 {
+            fail ProtoError.InvalidFormat { got: ((chunk >> 14u16) & 0x03u16).to_u8() }
+        }
+        for slot in 0..7u64 {
+            if symbols.len() < pkt_count {
+                let shift = (12u64 - slot * 2u64).to_u16()
+                let sym = ((chunk >> shift) & 0x03u16).to_u8()
+                symbols.push(sym)
+            }
+        }
+    }
+
+    let statuses: Vec<TwccStatus> = Vec.with_capacity<TwccStatus>(pkt_count)
+    for sym in symbols {
+        if sym == 0u8 {
+            statuses.push(TwccStatus.NotReceived)
+        } else if sym == 1u8 {
+            if r.pos() + 1u64 > total_bytes {
+                fail ProtoError.Truncated { need: r.pos() + 1u64, have: total_bytes }
+            }
+            let d = r.u8() ?? 0u8
+            statuses.push(TwccStatus.SmallDelta { delta_250us: d })
+        } else if sym == 2u8 {
+            if r.pos() + 2u64 > total_bytes {
+                fail ProtoError.Truncated { need: r.pos() + 2u64, have: total_bytes }
+            }
+            let raw_d = r.u16_be() ?? 0u16
+            statuses.push(TwccStatus.LargeDelta { delta_250us: raw_d.to_i16() })
+        } else {
+            fail ProtoError.InvalidFormat { got: sym }
+        }
+    }
+
+    RtcpTwcc {
+        sender_ssrc,
+        media_ssrc,
+        base_seq,
+        ref_time_24,
+        fb_pkt_count,
+        statuses,
+    }
+}
+
+// ============================================================================
+// SRTP / AEAD Frame Envelope (RTP header + DAVE epoch tag + ciphertext + 16B auth tag)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SrtpEnvelope {
+    pub header: RtpHeader
+    pub dave_epoch: u32
+    pub ciphertext: Vec<u8>
+    pub auth_tag: [u8; 16]
+}
+
+pub fn encode_srtp_envelope(env: SrtpEnvelope) -> Vec<u8> fails { ProtoError } {
+    let out = std.bytes.Bytes.with_capacity(32u64 + env.ciphertext.len())
+    encode_rtp_header_into(env.header, mut out)?
+    out.push_u32_be(env.dave_epoch)
+    out.push_bytes(env.ciphertext)
+    out.push_bytes(env.auth_tag)
+    if out.len() > MAX_UDP_DATAGRAM_BYTES {
+        fail ProtoError.BufferTooLarge {
+            len: out.len(),
+            max: MAX_UDP_DATAGRAM_BYTES,
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_srtp_envelope(buf: [u8]) -> SrtpEnvelope fails { ProtoError } {
+    let decoded = decode_rtp_header(buf)?
+    let min_tail = 4u64 + SRTP_AUTH_TAG_LEN
+    if buf.len() < decoded.header_len + min_tail {
+        fail ProtoError.Truncated {
+            need: decoded.header_len + min_tail,
+            have: buf.len(),
+        }
+    }
+    let tail = buf[decoded.header_len..buf.len()]
+    let r = std.bytes.Reader.new(tail)
+    let dave_epoch = r.u32_be() ?? 0u32
+    let ct_len = tail.len() - 4u64 - SRTP_AUTH_TAG_LEN
+    let .Some(ct_slice) = r.take(ct_len) else {
+        fail ProtoError.Truncated { need: ct_len, have: r.remaining() }
+    }
+    let ct_buf = std.bytes.Bytes.with_capacity(ct_len)
+    ct_buf.push_bytes(ct_slice)
+    let ciphertext = std.bytes.Bytes.into_vec(move ct_buf)
+
+    let auth_tag: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        auth_tag[i] = r.u8() ?? 0u8
+    }
+
+    SrtpEnvelope {
+        header: decoded.header,
+        dave_epoch,
+        ciphertext,
+        auth_tag,
+    }
+}

@@ -1,0 +1,164 @@
+/// Stateful, composable resize-edge and split-pane primitives for Seven Years.
+namespace seven
+
+@derive(Copy, Eq, Show)
+pub enum EdgeAxis { Vertical, Horizontal }
+
+@derive(Copy)
+pub enum EdgeAct {
+    Grab(f32)
+    Pull(f32)
+    Release
+    Undo
+    Reset
+    Set(f32)
+}
+
+/// Stateful resizable edge with drag, double-click reset, Escape undo, and keyboard resize.
+@derive(Copy, Eq, Show)
+pub struct EdgeState {
+    size: Option<f32> = .None
+    min: f32 = 120.0
+    max: f32 = 800.0
+    default: f32 = 300.0
+    /// True when dragging toward negative coordinates (left/up) grows the controlled pane.
+    invert: bool = false
+    /// `(start_size, previous_saved_size)` while a drag is in progress.
+    dragging: Option<(f32, Option<f32>)> = .None
+}
+
+pub fn EdgeState.clamp(e: EdgeState, raw: f32, avail: f32) -> f32 {
+    let hi = if avail > 0.0 { std.f32.min(e.max, avail) } else { e.max }
+    let lo = std.f32.min(e.min, hi)
+    std.f32.max(lo, std.f32.min(raw, hi))
+}
+
+pub fn EdgeState.current(e: EdgeState, avail: f32) -> f32 {
+    std.f32.round(e.clamp(e.size ?? e.default, avail))
+}
+
+pub fn EdgeState.is_dragging(e: EdgeState) -> bool { e.dragging is .Some(_) }
+
+pub fn EdgeState.take(mut e: EdgeState, act: EdgeAct) {
+    match act {
+        .Grab(start) => { e.dragging = .Some((start, e.size)) }
+        .Pull(next) => { if e.dragging is .Some(_) { e.size = .Some(next) } }
+        .Release => { e.dragging = .None }
+        .Undo => {
+            if e.dragging is .Some((_, prev)) {
+                e.size = prev
+                e.dragging = .None
+            }
+        }
+        .Reset => {
+            e.size = .None
+            e.dragging = .None
+        }
+        .Set(next) => { e.size = .Some(next) }
+    }
+}
+
+pub fn EdgeState.cursor<Msg>(e: EdgeState, scene: ui.Scene<Msg>, id: ui.Id, axis: EdgeAxis) -> Option<ui.PointerCursor> {
+    let want: ui.PointerCursor = if axis is .Vertical { .ResizeEW } else { .ResizeNS }
+    if e.dragging is .Some(_) { return .Some(want) }
+    if scene.hovered() == id.child("in").child("press") { .Some(want) } else { .None }
+}
+
+/// Renders a draggable resize divider with a 17pt hit target, spring thickening, double-click reset, and arrow-key resize.
+pub fn resize_edge<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    look: Look,
+    key: str,
+    label: str,
+    axis: EdgeAxis,
+    state: EdgeState,
+    avail: f32,
+    send: |move EdgeAct| -> Msg,
+    visible_idle: bool = true,
+) {
+    let upright = axis is .Vertical
+    let now = state.current(avail)
+    let sign = if state.invert { -1.0f32 } else { 1.0f32 }
+    if state.dragging is .Some(_) { v.key(.Escape, ui.Mods {}, send(.Undo)) }
+    v.stack(key, ui.Box { w: if upright { .Fixed(EDGE) } else { .Fill }, h: if upright { .Fill } else { .Fixed(EDGE) } }) { v =>
+        let (over_x, over_y): (f32, f32) = if upright { (GRIP, 0.0) } else { (0.0, GRIP) }
+        v.stack("in", ui.Box {
+            w: if upright { .Fixed(EDGE + 2.0 * over_x) } else { .Fill }
+            h: if upright { .Fill } else { .Fixed(EDGE + 2.0 * over_y) }
+            pad: insets(-over_x, -over_y, 0.0, 0.0)
+        }) { v =>
+            let id = v.scope_id().child("press")
+            let held = state.dragging is .Some(_)
+            let keyed = look.live.focus == id
+            press_flat(mut v, look, label, Press { radius: 0.0, ring: ui.Color.clear() }, .Some(send(.Reset)))
+            v.on_drag { ev =>
+                match ev.kind {
+                    .Start => .Some(send(.Grab(now)))
+                    .Move => if state.dragging is .Some((from, _)) {
+                        let delta = (if upright { ev.dx } else { ev.dy }) * sign
+                        .Some(send(.Pull(state.clamp(from + delta, avail))))
+                    } else { .None }
+                    .End => .Some(send(.Release))
+                    .Cancel => .Some(send(.Undo))
+                }
+            }
+            v.on_input { move ev => if ev.kind is .Down { clicks: 2, .. } { .Send(send(.Reset)) } else { .Pass } }
+            let (less, more): (ui.KeyIn, ui.KeyIn) = if upright { (.Left, .Right) } else { (.Up, .Down) }
+            for (shift, by) in [(false, NUDGE), (true, PUSH)] {
+                v.on_key(less, ui.Mods { shift }, send(.Set(state.clamp(now - by * sign, avail))))
+                v.on_key(more, ui.Mods { shift }, send(.Set(state.clamp(now + by * sign, avail))))
+            }
+            let lit = v.spring("thick", if held || keyed || v.is_hovered(id) { 1.0 } else { 0.0 }, motion.INSTANT)
+            if visible_idle || lit > 0.01 {
+                let end_pad = if visible_idle { 0.0f32 } else { 10.0f32 }
+                v.row("line", ui.Box { h: .Fill, pad: if upright { insets(0.0, end_pad, 0.0, end_pad) } else { sides(end_pad, end_pad) }, ..middle() }) { v =>
+                    let thick = EDGE + 2.0 * lit
+                    let active = if held || keyed { look.page.third } else { look.page.fourth }
+                    let ink = if visible_idle { ui.Color.mix_srgb(look.page.line, active, lit) } else { ui.Color.mix_srgb(ui.Color.clear(), active, lit) }
+                    v.rect("ink", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(ink), radius: if visible_idle { 0.0 } else { 1.5 } })
+                        w: if upright { .Fixed(thick) } else { .Fill }
+                        h: if upright { .Fill } else { .Fixed(thick) }
+                    })
+                }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// Action for a stateful two-pane split.
+@derive(Copy)
+pub enum SplitAct {
+    Toggle
+    SetOpen(bool)
+    Edge(EdgeAct)
+}
+
+/// Stateful, reusable two-pane split component built on `EdgeState`.
+@derive(Copy, Eq, Show)
+pub struct SplitPane {
+    axis: EdgeAxis = .Vertical
+    edge: EdgeState = EdgeState {}
+    open: bool = true
+    /// When true, `edge` controls the secondary child's size (e.g. a right details panel or bottom panel).
+    secondary_sized: bool = false
+}
+
+pub fn SplitPane.take(mut sp: SplitPane, act: SplitAct) {
+    match act {
+        .Toggle => { sp.open = !sp.open }
+        .SetOpen(v) => { sp.open = v }
+        .Edge(e) => sp.edge.take(e)
+    }
+}
+
+pub fn SplitPane.size(sp: SplitPane, avail: f32) -> f32 {
+    if !sp.open { return 0.0 }
+    sp.edge.current(avail)
+}
+
+pub fn SplitPane.cursor<Msg>(sp: SplitPane, scene: ui.Scene<Msg>, root: ui.Id) -> Option<ui.PointerCursor> {
+    if !sp.open { return .None }
+    sp.edge.cursor(scene, root.child("edge"), sp.axis)
+}

@@ -1,0 +1,38 @@
+namespace seven
+
+@derive(Copy, Eq, Show)
+priv enum Read { Fold, View, Row(u64) }
+
+priv struct Review { look: Look, heard: Option<Read> = .None }
+
+priv fn draw_review(s: Review, mut v: ui.View<Read>) {
+    let rows: Vec<CodeRow> = [.Unchanged(11), .Line(CodeLine { old: 12, new: 12, text: "let a = 1" }), .Line(CodeLine { edit: .Added, new: 13, text: "let b = 2" })]
+    diff_card(mut v, s.look, "diff", DiffFile { path: "src/a.ts", added: 1, removed: 0 }, Code.changed(rows), 400.0, false, .Fold, .View, { move _ => .Fold }, { i => .Row(i) }) { _, _ => () }
+}
+
+priv fn review(mut s: Review, move msg: Read, move cmds: ui.Cmds<Read>) -> ui.Cmds<Read> {
+    s.heard = .Some(msg)
+    cmds
+}
+
+test "the head folds, Viewed is a button of its own, and unchanged lines say which row they are" {
+    let state = Review { look: Look.new(false, 300.0) }
+    let window = ui.Window.headless(.Light)
+    let scene = ui.Scene.new<Read>(400.0, 300.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(state, mut window, ui.OutlineText {}, draw_review)
+    let tray = ui.key("diff").child("tray")
+    let head = tray.child("head")
+    let lines = tray.child("lines")
+    for (id, wanted) in [
+        (head.child("in").child("chevron"), Read.Fold)
+        (head.child("in").child("viewed").child("press"), Read.View)
+        (lines.child("code").index(0).child("run").child("press"), Read.Row(0))
+    ] {
+        let .Some(at) = scene.rect_of(id) else { assert false; return }
+        let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+        scene.input_with(mut state, .Down { x, y }, draw_review, review)
+        scene.input_with(mut state, .Up { x, y }, draw_review, review)
+        assert state.heard == .Some(wanted)
+    }
+}

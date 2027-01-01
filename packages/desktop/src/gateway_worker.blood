@@ -1,0 +1,586 @@
+/// Edge Gateway RPC methods and background worker.
+namespace desktop
+
+/// Lists all spaces (tenants) the authenticated user belongs to (`GET /api/tenants`).
+pub fn Gateway.list_spaces(g: Gateway, mut tokens: Tokens) -> Vec<Space> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants" })?
+    decode_spaces(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid spaces response." }
+}
+
+/// Creates a new space (tenant) (`POST /api/tenants`).
+pub fn Gateway.create_space(g: Gateway, mut tokens: Tokens, input: CreateSpaceInput) -> Space needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call_raw(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants", body: encode_create_space(input) })?
+    if answer.status == 409 && input.spare_slug.len() > 0 {
+        let spare = CreateSpaceInput { name: input.name.clone(), slug: input.spare_slug.clone() }
+        answer = g.call_raw(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants", body: encode_create_space(spare) })?
+    }
+    if answer.status >= 400 { fail gateway_error_in(answer) }
+    decode_space_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid space response." }
+}
+
+/// Lists projects in a space (`GET /api/tenants/:tenantID/projects`).
+pub fn Gateway.list_projects(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<ProjectInfo> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/projects" })?
+    decode_projects(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid projects response." }
+}
+
+/// Creates a project in a space (`POST /api/tenants/:tenantID/projects`).
+pub fn Gateway.create_project(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateProjectInput) -> ProjectInfo needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/projects", body: encode_create_project(input) })?
+    decode_project_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid project response." }
+}
+
+/// Gives a space another name (`PATCH /api/tenants/:tenantID`).
+pub fn Gateway.rename_space(g: Gateway, mut tokens: Tokens, tenant_id: str, name: str) needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}", body: "{\"name\":${std.json.encode(name)}}" })?
+}
+
+/// Takes someone out of a space (`DELETE /api/tenants/:tenantID/members/:userID`).
+pub fn Gateway.leave_space(g: Gateway, mut tokens: Tokens, tenant_id: str, user_id: str) needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/members/${escaped(user_id)}" })?
+}
+
+/// Gives a project another name (`PATCH /api/tenants/:tenantID/projects/:projectID`).
+pub fn Gateway.rename_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, name: str) -> ProjectInfo needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}/projects/${escaped(project_id)}", body: "{\"name\":${std.json.encode(name)}}" })?
+    decode_project_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid project response." }
+}
+
+/// Deletes a project in a space (`DELETE /api/tenants/:tenantID/projects/:projectID`).
+pub fn Gateway.delete_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/projects/${escaped(project_id)}" })?
+}
+
+/// Base path for project social routes (`/t/:tenantID/social/projects/:projectID`).
+priv fn project_social_base(tenant_id: str, project_id: str) -> str {
+    "/t/${escaped(tenant_id)}/social/projects/${escaped(project_id)}"
+}
+
+/// Lists live project threads (`GET /t/:tenantID/social/projects/:projectID/threads`).
+pub fn Gateway.list_project_threads(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<ProjectThread> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/threads" })?
+    decode_project_threads(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid threads response." }
+}
+
+pub struct ProjectThreadRef {
+    tenant_id: str
+    project_id: str
+    session_id: str
+}
+
+pub struct ProjectDecisionRef {
+    tenant_id: str
+    project_id: str
+    decision_id: str
+}
+
+/// Sends a steering note to a running thread (`POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/steer`).
+pub fn Gateway.steer_project_thread(g: Gateway, mut tokens: Tokens, thread: ProjectThreadRef, note: str) needs { std.sys.Process } fails { GatewayError } {
+    let body = "{\"note\":${std.json.encode(note)}}"
+    let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(thread.tenant_id, thread.project_id)}/threads/${escaped(thread.session_id)}/steer", body })?
+}
+
+/// Stops a running thread (`POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/stop`).
+pub fn Gateway.stop_project_thread(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, session_id: str) needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(tenant_id, project_id)}/threads/${escaped(session_id)}/stop" })?
+}
+
+/// Sends a non-interrupting side-query to a thread (`POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/side-query`).
+pub fn Gateway.side_query_project_thread(g: Gateway, mut tokens: Tokens, thread: ProjectThreadRef, question: str) -> SideQueryAnswer needs { std.sys.Process } fails { GatewayError } {
+    let body = "{\"question\":${std.json.encode(question)}}"
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(thread.tenant_id, thread.project_id)}/threads/${escaped(thread.session_id)}/side-query", body })?
+    decode_side_query_json(answer.body, question) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid side-query response." }
+}
+
+/// Lists project decisions (`GET /t/:tenantID/social/projects/:projectID/decisions`).
+pub fn Gateway.list_project_decisions(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<ProjectDecision> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/decisions" })?
+    decode_project_decisions(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid decisions response." }
+}
+
+/// Answers an open decision (`POST /t/:tenantID/social/projects/:projectID/decisions/:decisionID/answer`).
+pub fn Gateway.answer_project_decision(g: Gateway, mut tokens: Tokens, decision: ProjectDecisionRef, option_id: str) -> ProjectDecision needs { std.sys.Process } fails { GatewayError } {
+    let body = "{\"optionID\":${std.json.encode(option_id)}}"
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(decision.tenant_id, decision.project_id)}/decisions/${escaped(decision.decision_id)}/answer", body })?
+    decode_project_decision_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid decision answer response." }
+}
+
+/// Lists project memory files (`GET /t/:tenantID/social/projects/:projectID/memory`).
+pub fn Gateway.list_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<MemoryFile> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/memory" })?
+    decode_memory_files(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid memory files response." }
+}
+
+/// The text of what someone wrote in Linear (`GET /t/:tenantID/social/projects/:projectID/documents/:id`).
+pub fn Gateway.read_document(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, id: str) -> str needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/documents/${escaped(id)}" })?
+    let root = parsed(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "" }
+    text_at(root, ["content"])
+}
+
+/// Updates a project memory file with CAS `expectedVersion` (`PUT /t/:tenantID/social/projects/:projectID/memory`).
+/// Returns `.Conflict` on HTTP 409 so the UI can display an inline conflict notice and offer refresh.
+pub fn Gateway.save_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, input: UpdateMemoryInput) -> MemorySaveOutcome needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call_raw(mut tokens, GatewayRequest { method: "PUT", path: "${project_social_base(tenant_id, project_id)}/memory", body: encode_update_memory(input) })?
+    if answer.status == 409 {
+        let current: Option<MemoryFile> = if parsed(answer.body) is .Some(root) && root.get_view("current") is .Some(cur) {
+            decode_memory_file_value(cur)
+        } else { .None }
+        return .Conflict { current }
+    }
+    if answer.status >= 400 { fail gateway_error_in(answer) }
+    let file = decode_memory_file_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid memory response." }
+    .Saved { file }
+}
+
+/// Background task that executes Edge Gateway requests in order and reports results
+/// (including any refreshed tokens) back through `out`.
+pub fn gateway_worker(gateway: Gateway, requests: std.sync.Channel<GatewayAsk>, out: std.sync.Channel<Heard>) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let ask = requests.recv() ?? return
+        match move ask {
+            .Inbox { turn, tokens, ask } => {
+                let current = tokens
+                let news = gateway.inbox(mut current, ask)
+                let _ = out.send(.Gateway { turn, tokens: current, news: .Inbox { news } })
+            }
+            .Spotlights { turn, tokens, seen } => {
+                let current = tokens
+                let kept = gateway.see_spotlights(mut current, seen)
+                let _ = out.send(.Gateway { turn, tokens: current, news: .Spotlights { seen: kept } })
+            }
+            .ListSpaces { turn, tokens } => {
+                let current = tokens
+                let news: GatewayNews = try { .Spaces { spaces: gateway.list_spaces(mut current)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ListProjects { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try { .Projects { tenant_id: tenant_id.clone(), projects: gateway.list_projects(mut current, tenant_id)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ListChannels { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try { .Channels { tenant_id: tenant_id.clone(), channels: gateway.list_channels(mut current, tenant_id)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .CreateChannel { turn, tokens, tenant_id, input } => {
+                let current = tokens
+                let news: GatewayNews = try { .ChannelCreated { tenant_id: tenant_id.clone(), channel: gateway.create_channel(mut current, tenant_id, input)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Channel, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .RenameChannel { turn, tokens, tenant_id, channel_id, name } => {
+                let current = tokens
+                let news: GatewayNews = try { .ChannelRenamed { tenant_id: tenant_id.clone(), channel: gateway.rename_channel(mut current, tenant_id, channel_id, name)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Channel, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .DeleteChannel { turn, tokens, tenant_id, channel_id } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.delete_channel(mut current, tenant_id, channel_id)?
+                    .ChannelDeleted { tenant_id: tenant_id.clone(), channel_id: channel_id.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Channel, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .MintVoiceToken { turn, tokens, tenant_id, channel_id, channel_name } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    .VoiceTokenMinted {
+                        tenant_id: tenant_id.clone()
+                        channel_id: channel_id.clone()
+                        channel_name: channel_name.clone()
+                        token: gateway.mint_voice_token(mut current, tenant_id, channel_id)?
+                    }
+                } catch {
+                    GatewayError { fault, status, message } => .VoiceTokenFailed {
+                        tenant_id: tenant_id.clone()
+                        channel_id: channel_id.clone()
+                        error: GatewayError { fault, status, message }
+                    }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .CreateProject { turn, tokens, tenant_id, input } => {
+                let current = tokens
+                let news: GatewayNews = try { .ProjectCreated { tenant_id: tenant_id.clone(), project: gateway.create_project(mut current, tenant_id, input)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Project, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .RenameSpace { turn, tokens, tenant_id, name } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.rename_space(mut current, tenant_id, name)?
+                    .SpaceRenamed { id: tenant_id.clone(), name: name.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .LeaveSpace { turn, tokens, tenant_id, user_id, name } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.leave_space(mut current, tenant_id, user_id)?
+                    .SpaceLeft { id: tenant_id.clone(), name: name.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .RenameProject { turn, tokens, tenant_id, project_id, name } => {
+                let current = tokens
+                let news: GatewayNews = try { .ProjectRenamed { tenant_id: tenant_id.clone(), project: gateway.rename_project(mut current, tenant_id, project_id, name)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Project, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .DeleteProject { turn, tokens, tenant_id, project_id } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.delete_project(mut current, tenant_id, project_id)?
+                    .ProjectDeleted { tenant_id: tenant_id.clone(), project_id: project_id.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Project, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .CreateSpace { turn, tokens, input } => {
+                let current = tokens
+                let news: GatewayNews = try { .SpaceCreated { space: gateway.create_space(mut current, input)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .LookAtInvite { turn, tokens, code } => {
+                let current = tokens
+                let news: GatewayNews = try { .InviteSeen { invite: gateway.look_at_invite(mut current, code)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .JoinSpace { turn, tokens, code } => {
+                let current = tokens
+                let news: GatewayNews = try { gateway.join_space(mut current, code)? } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .MakeInviteLink { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try { .InviteLinkMade { tenant_id: tenant_id.clone(), link: gateway.create_invite_link(mut current, tenant_id, CreateInviteLinkInput {})? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ChangeIssues { turn, tokens, tenant_id, op } => {
+                let current = tokens
+                let answer = gateway.issue_op(mut current, tenant_id, op)
+                let _ = out.send(.Gateway { turn, tokens: current, news: .IssuesAnswered { tenant_id: tenant_id.clone(), answer } })
+            }
+            .SteerThread { turn, tokens, tenant_id, project_id, session_id, note } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.steer_project_thread(mut current, ProjectThreadRef { tenant_id: tenant_id.clone(), project_id: project_id.clone(), session_id: session_id.clone() }, note)?
+                    .ThreadSteered { tenant_id: tenant_id.clone(), project_id: project_id.clone(), session_id: session_id.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .ThreadInput, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .StopThread { turn, tokens, tenant_id, project_id, session_id } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.stop_project_thread(mut current, tenant_id, project_id, session_id)?
+                    .ThreadStopped { tenant_id: tenant_id.clone(), project_id: project_id.clone(), session_id: session_id.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Stop, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .SideQueryThread { turn, tokens, tenant_id, project_id, session_id, question } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    .ThreadSideQueried { tenant_id: tenant_id.clone(), project_id: project_id.clone(), answer: gateway.side_query_project_thread(mut current, ProjectThreadRef { tenant_id: tenant_id.clone(), project_id: project_id.clone(), session_id }, question)? }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .ThreadInput, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .AnswerDecision { turn, tokens, tenant_id, project_id, decision_id, option_id } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    .DecisionAnswered { tenant_id: tenant_id.clone(), project_id: project_id.clone(), decision: gateway.answer_project_decision(mut current, ProjectDecisionRef { tenant_id: tenant_id.clone(), project_id: project_id.clone(), decision_id }, option_id)? }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Decision, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .SaveMemory { turn, tokens, tenant_id, project_id, input } => {
+                let current = tokens
+                let path = input.path.clone()
+                let news: GatewayNews = try {
+                    match gateway.save_project_memory(mut current, tenant_id, project_id, input)? {
+                        .Saved { file } => .MemorySaved { tenant_id: tenant_id.clone(), project_id: project_id.clone(), file }
+                        .Conflict { current: latest } => .MemoryConflict { tenant_id: tenant_id.clone(), project_id: project_id.clone(), path, current: latest }
+                    }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Memory, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ReadDocument { turn, tokens, tenant_id, project_id, id } => {
+                let current = tokens
+                let text = (try gateway.read_document(mut current, tenant_id, project_id, id)).ok()
+                let _ = out.send(.Gateway { turn, tokens: current, news: .DocumentRead { tenant_id: tenant_id.clone(), project_id: project_id.clone(), id: id.clone(), text } })
+            }
+            .Linear { turn, tokens, tenant_id, op } => {
+                let current = tokens
+                let answer = gateway.linear(mut current, tenant_id, op)
+                let _ = out.send(.Gateway { turn, tokens: current, news: .LinearAnswered { tenant_id: tenant_id.clone(), answer } })
+            }
+            .ConnectGitHub { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try { .GitHubPage { tenant_id: tenant_id.clone(), url: gateway.connect_github(mut current, tenant_id)?, error: "" } } catch {
+                    GatewayError { fault, status, message } => .GitHubPage { tenant_id: tenant_id.clone(), url: "", error: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .GetKetSource { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try { .KetSourceLoaded { tenant_id: tenant_id.clone(), source: gateway.get_ket_source(mut current, tenant_id)? } } catch {
+                    GatewayError { fault, status, message } => .KetSourceFailed { tenant_id: tenant_id.clone(), message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ConnectKet { turn, tokens, tenant_id, url, key, gate_url, gate_key, gate_repo } => {
+                let current = tokens
+                let news: GatewayNews = try { .KetSourceConnected { tenant_id: tenant_id.clone(), source: gateway.connect_ket(mut current, tenant_id, KetConnectInput { url, key, gate_url, gate_key, gate_repo })? } } catch {
+                    GatewayError { fault, status, message } => .KetSourceFailed { tenant_id: tenant_id.clone(), message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .DisconnectKet { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    let _ = gateway.disconnect_ket(mut current, tenant_id)?
+                    .KetSourceDisconnected { tenant_id: tenant_id.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .KetSourceFailed { tenant_id: tenant_id.clone(), message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ListLinkedEmails { turn, tokens } => {
+                let current = tokens
+                let news: GatewayNews = try { .LinkedEmails { emails: gateway.list_linked_emails(mut current)? } } catch {
+                    GatewayError { fault, status, message } => .AccountLinkFailed { message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .SendLinkCode { turn, tokens, email } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.send_link_code(mut current, email.clone())?
+                    .LinkCodeSent { email }
+                } catch {
+                    GatewayError { fault, status, message } => .AccountLinkFailed { message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .VerifyLinkCode { turn, tokens, email, code, display_name } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    let (linked, merged) = gateway.verify_link_code(mut current, email, code, display_name)?
+                    .EmailLinked { email: linked, merged }
+                } catch {
+                    GatewayError { fault, status, message } => .AccountLinkFailed { message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .UpdateLinkedEmail { turn, tokens, email, display_name, make_primary } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    .LinkedEmailUpdated { email: gateway.update_linked_email(mut current, email, display_name, make_primary)? }
+                } catch {
+                    GatewayError { fault, status, message } => .AccountLinkFailed { message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ReadProfile { turn, tokens } => {
+                let current = tokens
+                let news: GatewayNews = try { .ProfileRead { info: gateway.read_profile(mut current)? } } catch {
+                    GatewayError { fault, status, message } => .ProfileFailed { error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .EditProfile { turn, tokens, edit } => {
+                let current = tokens
+                let news: GatewayNews = try { .ProfileRead { info: gateway.edit_profile(mut current, edit)? } } catch {
+                    GatewayError { fault, status, message } => .ProfileFailed { error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .SendPhoto { turn, tokens, who, cut, folder } => {
+                let current = tokens
+                let news: GatewayNews = try { .ProfileRead { info: gateway.send_photo(mut current, who, cut, folder)? } } catch {
+                    GatewayError { fault, status, message } => .ProfileFailed { error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .UnlinkEmail { turn, tokens, email } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.unlink_email(mut current, email.clone())?
+                    .EmailUnlinked { email }
+                } catch {
+                    GatewayError { fault, status, message } => .AccountLinkFailed { message: gateway_words(GatewayError { fault, status, message }) }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+        }
+    }
+}
+
+pub fn Gateway.list_linked_emails(g: Gateway, mut tokens: Tokens) -> Vec<LinkedEmailInfo> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/account/emails" })?
+    decode_linked_emails(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid linked emails response." }
+}
+
+pub fn Gateway.send_link_code(g: Gateway, mut tokens: Tokens, email: str) needs { std.sys.Process } fails { GatewayError } {
+    let body = "{\"email\":${std.json.encode(email)}}"
+    let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/account/emails/code", body })?
+}
+
+pub fn Gateway.verify_link_code(g: Gateway, mut tokens: Tokens, email: str, code: str, display_name: str) -> (LinkedEmailInfo, bool) needs { std.sys.Process } fails { GatewayError } {
+    let fields: Vec<str> = [
+        "\"email\":${std.json.encode(email)}",
+        "\"code\":${std.json.encode(code)}",
+    ]
+    if std.text.trim(display_name).len() > 0 {
+        fields.push("\"displayName\":${std.json.encode(std.text.trim(display_name))}")
+    }
+    let body = "{${std.text.join(fields, ",")}}"
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/account/emails/verify", body })?
+    let root = parsed(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid verify response." }
+    let linked = decode_linked_email_value(root.get("linked") ?? root) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid linked email in response." }
+    let merged = text_at(root, ["mergedUserID"]).len() > 0
+    (linked, merged)
+}
+
+pub fn Gateway.update_linked_email(g: Gateway, mut tokens: Tokens, email: str, display_name: Option<str>, make_primary: bool) -> LinkedEmailInfo needs { std.sys.Process } fails { GatewayError } {
+    let fields: Vec<str> = []
+    if display_name is .Some(name) {
+        let trimmed = std.text.trim(name)
+        fields.push(if trimmed.len() == 0 { "\"displayName\":null" } else { "\"displayName\":${std.json.encode(trimmed)}" })
+    }
+    if make_primary { fields.push("\"isPrimary\":true") }
+    let body = "{${std.text.join(fields, ",")}}"
+    let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/account/emails/${escaped(email)}", body })?
+    let root = parsed(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid update response." }
+    decode_linked_email_value(root.get("email") ?? root) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid linked email in response." }
+}
+
+pub fn Gateway.unlink_email(g: Gateway, mut tokens: Tokens, email: str) needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/account/emails/${escaped(email)}" })?
+}
+
+pub fn decode_linked_emails(body: str) -> Option<Vec<LinkedEmailInfo>> {
+    let root = parsed(body)?
+    let out: Vec<LinkedEmailInfo> = []
+    for item in list_at(root, ["emails"]) { out.push(decode_linked_email_value(item)?) }
+    .Some(out)
+}
+
+pub fn decode_linked_email_value(v: std.json.Value) -> Option<LinkedEmailInfo> {
+    let email = text_at(v, ["email"])
+    if email.len() == 0 { return .None }
+    .Some(LinkedEmailInfo {
+        email
+        is_primary: v.get_view("isPrimary") is .Some(x) && (x.as_bool() ?? false)
+        display_name: text_at(v, ["displayName"])
+    })
+}
+
+/// Lists channels in a space (`GET /api/tenants/:tenantID/channels`).
+pub fn Gateway.list_channels(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<ChannelInfo> needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/channels" })?
+    decode_channels(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid channels response." }
+}
+
+/// Creates a channel in a space (`POST /api/tenants/:tenantID/channels`).
+pub fn Gateway.create_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateChannelInput) -> ChannelInfo needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/channels", body: encode_create_channel(input) })?
+    decode_channel_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid channel response." }
+}
+
+/// Renames a channel in a space (`PATCH /api/tenants/:tenantID/channels/:channelID`).
+pub fn Gateway.rename_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str, name: str) -> ChannelInfo needs { std.sys.Process } fails { GatewayError } {
+    let body = "{\"name\":${std.json.encode(name)}}"
+    let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}/channels/${escaped(channel_id)}", body })?
+    decode_channel_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid channel response." }
+}
+
+/// Deletes a channel in a space (`DELETE /api/tenants/:tenantID/channels/:channelID`).
+pub fn Gateway.delete_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str) needs { std.sys.Process } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/channels/${escaped(channel_id)}" })?
+}
+
+/// Mints a short-lived scoped voice room token (`POST /api/voice/token`).
+pub fn Gateway.mint_voice_token(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str) -> VoiceTokenInfo needs { std.sys.Process } fails { GatewayError } {
+    let body = "{\"tenantID\":${std.json.encode(tenant_id)},\"channelID\":${std.json.encode(channel_id)}}"
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/voice/token", body })?
+    decode_voice_token_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid voice token response." }
+}
+
+/// Creates a shareable invite link in a space (`POST /api/tenants/:tenantID/invite-links`).
+pub fn Gateway.create_invite_link(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateInviteLinkInput) -> InviteLinkInfo needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/invite-links", body: encode_create_invite_link(input) })?
+    decode_invite_link_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid invite link response." }
+}
+
+/// Shows what an invite link leads to (`GET /api/invite-links/:code`).
+pub fn Gateway.look_at_invite(g: Gateway, mut tokens: Tokens, code: str) -> InvitePreview needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { path: "/api/invite-links/${escaped(code)}" })?
+    decode_invite_preview_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid invite link response." }
+}
+
+/// Joins the space of an invite link (`POST /api/invite-links/:code/join`).
+pub fn Gateway.join_space(g: Gateway, mut tokens: Tokens, code: str) -> GatewayNews needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/invite-links/${escaped(code)}/join" })?
+    decode_joined_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid join response." }
+}
+
+/// Returns the channel's live sandbox preview URL (`channel.preview_url` when provided by the gateway,
+/// or `https://<channel>-<space>.bwf.software` for Build channels).
+pub fn channel_preview_url(channel: ChannelInfo, space: Option<Space>) -> str {
+    if channel.preview_url.len() > 0 { return channel.preview_url.clone() }
+    if !(channel.kind is .Build) { return "" }
+    let ch = if channel.id.starts_with("chn_") { std.text.lower(channel.id[4..]) } else { std.text.lower(channel.slug) }
+    let sp = if channel.tenant_id.starts_with("ten_") {
+        std.text.lower(channel.tenant_id[4..])
+    } else if space is .Some(s) {
+        std.text.lower(s.slug)
+    } else {
+        ""
+    }
+    if ch.len() == 0 || sp.len() == 0 { return "" }
+    "https://${ch}-${sp}.bwf.software"
+}
+
+/// Strips scheme and trailing slash from a preview URL for compact display in header pills.
+pub fn preview_host(url: str) -> str {
+    let s = if url.starts_with("https://") { url[8..].clone() } else if url.starts_with("http://") { url[7..].clone() } else { url.clone() }
+    while s.ends_with("/") && s.len() > 1 { s = s[..s.len() - 1].clone() }
+    s
+}

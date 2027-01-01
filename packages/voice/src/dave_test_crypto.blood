@@ -1,0 +1,231 @@
+namespace voice.dave
+
+// ============================================================================
+// Pure Deterministic Test-Only DaveCrypto Layer (caps: [] state-machine tests)
+// Native production code uses audited libsodium in `voice.client.dave_native`.
+// ============================================================================
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    let z2 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z3 = (z2 ^ (z2 >> 27u64)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn test_hash32(domain: u64, a: [u8], b: [u8]) -> [u8; 32] {
+    let h0: u64 = mix64(domain ^ 0x6A09E667F3BCC908u64 ^ a.len())
+    let h1: u64 = mix64(domain ^ 0xBB67AE8584CAA73Bu64 ^ b.len())
+    let h2: u64 = mix64(domain ^ 0x3C6EF372FE94F82Bu64)
+    let h3: u64 = mix64(domain ^ 0xA54FF53A5F1D36F1u64)
+
+    for i in 0..a.len() {
+        let v = a[i].to_u64()
+        h0 = mix64(h0 ^ (v + i * 0x100000001B3u64))
+        h1 = mix64(h1 + h0)
+    }
+    for i in 0..b.len() {
+        let v = b[i].to_u64()
+        h2 = mix64(h2 ^ (v + i * 0x100000001B3u64))
+        h3 = mix64(h3 + h2)
+    }
+    h0 = mix64(h0 ^ h2)
+    h1 = mix64(h1 ^ h3)
+    h2 = mix64(h2 ^ h0)
+    h3 = mix64(h3 ^ h1)
+
+    let out: [u8; 32] = [0u8; 32]
+    let words: [u64; 4] = [h0, h1, h2, h3]
+    for w in 0..4u64 {
+        let val = words[w]
+        for k in 0..8u64 {
+            let shift = ((7u64 - k) * 8u64)
+            out[w * 8u64 + k] = ((val >> shift) & 0xFFu64).to_u8()
+        }
+    }
+    out
+}
+
+priv fn test_stream_xor(key: [u8], nonce: [u8], input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let block_idx: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let blk = test_hash32(0xAEADu64 + block_idx, key, nonce)
+        for j in 0..32u64 {
+            if pos < input.len() {
+                out.push_byte(input[pos] ^ blk[j])
+                pos = pos + 1u64
+            }
+        }
+        block_idx = block_idx + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn test_aead_tag(key: [u8], nonce: [u8], aad: [u8], ct: [u8]) -> [u8; 16] {
+    let m1 = test_hash32(0x7A61u64, key, nonce)
+    let m2 = test_hash32(0x7A62u64, aad, ct)
+    let combined = test_hash32(0x7A63u64, m1, m2)
+    let tag: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        tag[i] = combined[i]
+    }
+    tag
+}
+
+priv fn lex_lt_32(a: [u8], b: [u8]) -> bool {
+    for i in 0..32u64 {
+        if a[i] < b[i] {
+            return true
+        }
+        if a[i] > b[i] {
+            return false
+        }
+    }
+    false
+}
+
+priv layer TestDaveCrypto(): Crypto {
+    fn sha256(data: [u8]) -> [u8; 32] {
+        let empty: [u8; 0] = []
+        test_hash32(0x54A256u64, data, empty)
+    }
+
+    fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] {
+        test_hash32(0x4BDF01u64, salt, ikm)
+    }
+
+    fn hkdf_expand(prk: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { DaveError } {
+        let out = std.bytes.Bytes.with_capacity(out_len)
+        let ctr: u64 = 1u64
+        while out.len() < out_len {
+            let blk = test_hash32(0x4BDF02u64 + ctr, prk, info)
+            for i in 0..32u64 {
+                if out.len() < out_len {
+                    out.push_byte(blk[i])
+                }
+            }
+            ctr = ctr + 1u64
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    fn x25519_base(secret: [u8]) -> [u8; 32] fails { DaveError } {
+        if secret.len() != 32u64 {
+            fail DaveError.InvalidKeyLen { got: secret.len(), expected: 32u64 }
+        }
+        let pk: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 {
+            pk[i] = secret[i] ^ 0x5Au8
+        }
+        pk
+    }
+
+    fn x25519_dh(secret: [u8], peer_public: [u8]) -> [u8; 32] fails { DaveError } {
+        if secret.len() != 32u64 {
+            fail DaveError.InvalidKeyLen { got: secret.len(), expected: 32u64 }
+        }
+        if peer_public.len() != 32u64 {
+            fail DaveError.InvalidKeyLen { got: peer_public.len(), expected: 32u64 }
+        }
+        let my_pub: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 {
+            my_pub[i] = secret[i] ^ 0x5Au8
+        }
+        if lex_lt_32(my_pub, peer_public) {
+            test_hash32(0xD4D4u64, my_pub, peer_public)
+        } else {
+            test_hash32(0xD4D4u64, peer_public, my_pub)
+        }
+    }
+
+    fn ed25519_keypair_from_seed(seed: [u8]) -> Ed25519Keypair fails { DaveError } {
+        if seed.len() != 32u64 {
+            fail DaveError.InvalidKeyLen { got: seed.len(), expected: 32u64 }
+        }
+        let empty: [u8; 0] = []
+        let pub_k = test_hash32(0xED25519u64, seed, empty)
+        let sec_k: [u8; 64] = [0u8; 64]
+        for i in 0..32u64 {
+            sec_k[i] = seed[i]
+            sec_k[32u64 + i] = pub_k[i]
+        }
+        Ed25519Keypair {
+            public_key: pub_k,
+            secret_key: sec_k,
+        }
+    }
+
+    fn ed25519_sign(secret_key: [u8], message: [u8]) -> [u8; 64] fails { DaveError } {
+        if secret_key.len() != 64u64 {
+            fail DaveError.InvalidKeyLen { got: secret_key.len(), expected: 64u64 }
+        }
+        let pub_slice = secret_key[32..64]
+        let s1 = test_hash32(0x51601u64, pub_slice, message)
+        let s2 = test_hash32(0x51602u64, pub_slice, message)
+        let sig: [u8; 64] = [0u8; 64]
+        for i in 0..32u64 {
+            sig[i] = s1[i]
+            sig[32u64 + i] = s2[i]
+        }
+        sig
+    }
+
+    fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) -> bool {
+        if public_key.len() != 32u64 || signature.len() != 64u64 {
+            return false
+        }
+        let s1 = test_hash32(0x51601u64, public_key, message)
+        let s2 = test_hash32(0x51602u64, public_key, message)
+        for i in 0..32u64 {
+            if signature[i] != s1[i] || signature[32u64 + i] != s2[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    fn aead_encrypt(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Sealed fails { DaveError } {
+        if key.len() != 32u64 {
+            fail DaveError.InvalidKeyLen { got: key.len(), expected: 32u64 }
+        }
+        if nonce.len() != 12u64 {
+            fail DaveError.InvalidNonceLen { got: nonce.len(), expected: 12u64 }
+        }
+        let ct = test_stream_xor(key, nonce, plaintext)
+        let tag = test_aead_tag(key, nonce, aad, ct)
+        Sealed {
+            ciphertext: move ct,
+            auth_tag: tag,
+        }
+    }
+
+    fn aead_decrypt(key: [u8], nonce: [u8], aad: [u8], ciphertext: [u8], auth_tag: [u8]) -> Vec<u8> fails { DaveError } {
+        if key.len() != 32u64 {
+            fail DaveError.InvalidKeyLen { got: key.len(), expected: 32u64 }
+        }
+        if nonce.len() != 12u64 {
+            fail DaveError.InvalidNonceLen { got: nonce.len(), expected: 12u64 }
+        }
+        if auth_tag.len() != 16u64 {
+            fail DaveError.DecryptFailed
+        }
+        let expected = test_aead_tag(key, nonce, aad, ciphertext)
+        for i in 0..16u64 {
+            if auth_tag[i] != expected[i] {
+                fail DaveError.DecryptFailed
+            }
+        }
+        test_stream_xor(key, nonce, ciphertext)
+    }
+}
+
+priv fn seed_from(tag: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = tag ^ ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+    }
+    s
+}

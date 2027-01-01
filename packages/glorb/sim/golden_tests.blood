@@ -1,0 +1,84 @@
+namespace glorb.sim
+
+fn cue_named(name: str) -> Cue {
+    match name {
+        "ready" => .Ready,
+        "listening" => .Listening,
+        "thinking" => .Thinking,
+        "working" => .Working,
+        "waiting" => .Waiting,
+        "joy" => .Joy,
+        "sad" => .Sad,
+        "frustrated" => .Frustrated,
+        "curious" => .Curious,
+        "startled" => .Startled,
+        "drowsy" => .Drowsy,
+        "love" => .Love,
+        "highFive" => .HighFive,
+        _ => .Pearl,
+    }
+}
+
+fn numbers(words: Vec<str>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 1..words.len() { out.push(std.num.parse_f64(words[i]) ?? 0.0) }
+    out
+}
+
+fn everything(q: Pose) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in q.rig { out.push(x) }
+    for x in q.shape { out.push(x) }
+    for part in [q.center, q.eyes, q.lids, q.mouth, q.stage, q.face, q.dye, q.light] {
+        for x in part { out.push(x) }
+    }
+    out
+}
+
+/// Glim's own characters wrote testdata/glim-motion.txt (see tools/record-glim.ts).
+/// Every line is something done to a character, or all 192 numbers it answered.
+test "moves exactly like Glim" {
+    provide { std.sys.Host } {
+        let b = Body.new()
+        let worst = 0.0f64
+        let seen: u64 = 0
+        let line: u64 = 0
+        for text in std.sys.Fs.read_text("packages/glorb/testdata/glim-motion.txt")?.lines() {
+            line += 1
+            let words = text.split(" ")
+            match words[0] {
+                "new" => b = Body.new(cue_named(words[1]), std.num.parse_f64(words[2])?),
+                "cue" => b.cue(cue_named(words[1])),
+                "away" => b.aim(0.0, 0.0, false),
+                "release" => b.release(),
+                "hush" => b.voice = .None,
+                "run" => for _ in 0..std.num.parse_f64(words[1])?.to_u64() { b.advance(STEP) },
+                "see" => {
+                    seen += 1
+                    let want = numbers(words)
+                    let got = everything(b.pose)
+                    assert want.len() == got.len()
+                    for i in 0..want.len() {
+                        let off = abs(want[i] - got[i]) / max(1.0, abs(want[i]))
+                        if off > 0.000001 { let _ = dbg((line, i, want[i], got[i])); assert off <= 0.000001 }
+                        worst = max(worst, off)
+                    }
+                }
+                "voice" => {
+                    let v = numbers(words)
+                    b.voice = .Some([v[0], v[1], v[2], v[3], v[4], v[5], v[6]])
+                }
+                act => {
+                    let v = numbers(words)
+                    match act {
+                        "aim" => b.aim(v[0], v[1]),
+                        "grab" => b.grab(v[0], v[1]),
+                        "drag" => b.drag(v[0], v[1]),
+                        _ => b.tap(v[0], v[1]),
+                    }
+                }
+            }
+        }
+        assert seen == 203
+    }
+}

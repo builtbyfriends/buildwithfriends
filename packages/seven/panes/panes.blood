@@ -1,0 +1,378 @@
+/// A page with a main pane, and tabs in panes around it that open, close, share their room and take each other's tabs.
+namespace seven
+
+/// The tab that asks what it should become. The app draws it like the others, under this key.
+pub const NEW_TAB: str = "new"
+
+/// How many closed tabs can come back.
+priv const CLOSED_MOST: u64 = 30
+
+@derive(std.Json, Eq, Show)
+pub struct PaneTab { key: str, pane: Pane }
+
+/// What an app writes down, so that its panes are as they were the next time.
+@derive(std.Json, Eq, Show)
+pub struct PanesKept {
+    /// In the order they have in their pane.
+    tabs: Vec<PaneTab> = []
+    side_open: bool = false
+    bottom_open: bool = false
+    /// The tab that shows in each pane.
+    side: str = ""
+    split: str = ""
+    bottom: str = ""
+    sizes: PaneSizes = PaneSizes {}
+    /// The last one at the end.
+    closed: Vec<PaneTab> = []
+}
+
+/// What the pointer holds. After Escape it holds nothing, though its button is still down.
+@derive(Eq, Show)
+pub enum Hand {
+    Empty
+    Edge { edge: Edge, from: f32, was: Option<f32> }
+    /// Where the pointer is, from the top left of the panes.
+    Tab { key: str, x: f32, y: f32 }
+    Dropped
+}
+
+/// Where a tab that is dragged goes: before another one, or to the end of a pane.
+@derive(Eq, Show)
+pub struct Drop { pane: Pane, before: Option<str> = .None }
+
+/// The row of tabs in one pane.
+@derive(Copy, Eq, Show)
+struct Strip {
+    /// How far it is scrolled, and that it goes to the tab that shows.
+    scroll: f32 = 0.0
+    follows: bool = true
+    /// The room that a closed tab leaves empty, so that the next one has its button under the pointer.
+    held: f32 = 0.0
+}
+
+pub struct Panes {
+    kept: PanesKept
+    /// Tabs that are always the first at the side, in this order. They can't be closed or moved.
+    fixed: Vec<str> = []
+    /// A person can open more tabs. Without it, a row of tabs has no button for that.
+    adds: bool = true
+    /// Where the person was last. A shortcut for tabs is for this one.
+    last: Pane = .Side
+    hand: Hand = .Empty
+    strips: [Strip; 3] = [Strip {}, Strip {}, Strip {}]
+}
+
+/// What a person does with the panes. Give it to `Panes.take`.
+pub enum PanesAct {
+    /// Takes hold of an edge, moves it, and lets go.
+    Grab { edge: Edge, size: f32 }
+    Pull { edge: Edge, size: f32 }
+    Release
+    /// Puts back what the pointer holds.
+    Undo
+    /// Gives an edge a size, or the one it had at first.
+    Size { edge: Edge, size: f32 }
+    Even(Edge)
+    /// Shows a tab. With an `id`, the keyboard goes there.
+    Pick { key: str, id: Option<ui.Id> = .None }
+    /// `held` is the room that stays empty after it.
+    Close { key: str, held: f32 = 0.0 }
+    /// Opens an empty tab in a pane.
+    Add(Pane)
+    /// The next tab in the pane where the person was last, or an earlier one.
+    Turn(i64)
+    CloseShown
+    Reopen
+    Carry { key: str, x: f32, y: f32 }
+    Let(Option<Drop>)
+    Scroll { pane: Pane, to: f32 }
+    /// The pointer left a row of tabs.
+    Rest(Pane)
+    /// Opens or closes the side or the bottom.
+    ToggleSide
+    ToggleBottom
+}
+
+/// Panes with these tabs at the side, which is open. The `fixed` ones come first.
+pub fn Panes.new(keys: [str], fixed: [str], adds: bool = true) -> Panes {
+    let tabs = [PaneTab { key: key.clone(), pane: .Side } for key in keys]
+    let p = Panes { kept: PanesKept { tabs, side_open: keys.len() + fixed.len() > 0 }, fixed: [key.clone() for key in fixed], adds }
+    p.settle()
+    p
+}
+
+/// The panes as they were written down. A tab that the app doesn't know any more is gone.
+pub fn Panes.restore(move kept: PanesKept, knows: |str| -> bool, fixed: [str], adds: bool = true) -> Panes {
+    let tabs: Vec<PaneTab> = []
+    for tab in kept.tabs {
+        if (adds && tab.key == NEW_TAB || knows(tab.key)) && !tabs.any({ x => x.key == tab.key }) { tabs.push(tab.clone()) }
+    }
+    kept.tabs = move tabs
+    kept.closed.retain({ x => knows(x.key) })
+    let p = Panes { kept: move kept, fixed: [key.clone() for key in fixed], adds }
+    p.settle()
+    p
+}
+
+pub fn Panes.is_fixed(p: Panes, key: str) -> bool { p.fixed.any({ x => x == key }) }
+
+pub fn Panes.keys(p: Panes, pane: Pane) -> Vec<str> { [tab.key.clone() for tab in p.kept.tabs if tab.pane == pane] }
+
+priv fn Panes.pane_of(p: Panes, key: str) -> Option<Pane> {
+    let at = p.kept.tabs.find_index({ x => x.key == key })?
+    .Some(p.kept.tabs[at].pane)
+}
+
+/// The tab that shows in a pane, or nothing when the pane has none.
+pub fn Panes.shown(p: Panes, pane: Pane) -> str { match pane { .Side => p.kept.side.clone(), .Split => p.kept.split.clone(), .Bottom => p.kept.bottom.clone() } }
+
+pub fn Panes.is_open(p: Panes, pane: Pane) -> bool {
+    match pane {
+        .Side => p.kept.side_open
+        .Split => p.kept.side_open && p.kept.split.len() > 0
+        .Bottom => p.kept.bottom_open
+    }
+}
+
+/// A tab is open, and a person can see it.
+pub fn Panes.shows(p: Panes, key: str) -> bool { if p.pane_of(key) is .Some(pane) { p.is_open(pane) && p.shown(pane) == key } else { false } }
+
+priv fn Panes.show(mut p: Panes, pane: Pane, move key: str) {
+    match pane {
+        .Side => p.kept.side = move key
+        .Split => p.kept.split = move key
+        .Bottom => p.kept.bottom = move key
+    }
+}
+
+/// Every pane shows one of its own tabs, the fixed tabs are where they belong, and the side has no empty upper half.
+priv fn Panes.settle(mut p: Panes) {
+    if p.fixed.len() > 0 {
+        let tabs = [PaneTab { key: key.clone(), pane: .Side } for key in p.fixed]
+        for tab in p.kept.tabs { if !p.is_fixed(tab.key) { tabs.push(tab.clone()) } }
+        p.kept.tabs = move tabs
+    }
+    if p.keys(.Side).len() == 0 {
+        for i in 0..p.kept.tabs.len() { if p.kept.tabs[i].pane is .Split { p.kept.tabs[i].pane = .Side } }
+        let lower = p.shown(.Split)
+        p.show(.Side, move lower)
+        if p.last is .Split { p.last = .Side }
+    }
+    for pane in [Pane.Side, Pane.Split, Pane.Bottom] {
+        let keys = p.keys(pane)
+        let shown = p.shown(pane)
+        if !keys.any({ x => x == shown }) { p.show(pane, if keys.len() > 0 { keys[0].clone() } else { "" }) }
+    }
+    if p.kept.side.len() == 0 { p.kept.side_open = false }
+    if p.kept.bottom.len() == 0 { p.kept.bottom_open = false }
+}
+
+/// Shows this tab, and opens its pane. One that isn't open yet takes the place of an empty tab that shows, or comes last
+/// at the side.
+pub fn Panes.open(mut p: Panes, key: str) {
+    if p.pane_of(key) is .None {
+        let empty = p.kept.tabs.find_index({ x => x.key == NEW_TAB })
+        if empty is .Some(at) && p.shows(NEW_TAB) {
+            p.kept.tabs[at].key = key.clone()
+        } else {
+            p.kept.tabs.push(PaneTab { key: key.clone(), pane: .Side })
+        }
+        p.kept.closed.retain({ x => x.key != key })
+    } else if p.shows(NEW_TAB) {
+        p.kept.tabs.retain({ x => x.key != NEW_TAB })
+    }
+    p.pick(key)
+    p.settle()
+}
+
+priv fn Panes.pick(mut p: Panes, key: str) {
+    let Some(pane) = p.pane_of(key) else { return }
+    p.show(pane, key.clone())
+    if pane is .Bottom { p.kept.bottom_open = true } else { p.kept.side_open = true }
+    p.last = pane
+    p.strips[pane.at()].follows = true
+}
+
+/// After the tab that shows, the next one shows, and before the end of the row the one before it.
+priv fn Panes.close(mut p: Panes, key: str) {
+    if p.is_fixed(key) { return }
+    let Some(pane) = p.pane_of(key) else { return }
+    let keys = p.keys(pane)
+    let at = keys.find_index({ x => x == key }) ?? 0
+    if p.shown(pane) == key {
+        let next = if at + 1 < keys.len() { keys[at + 1].clone() } else if at > 0 { keys[at - 1].clone() } else { "" }
+        p.show(pane, move next)
+    }
+    p.kept.tabs.retain({ x => x.key != key })
+    if key != NEW_TAB {
+        if p.kept.closed.len() == CLOSED_MOST { let _ = p.kept.closed.remove(0) ?? PaneTab { key: "", pane } }
+        p.kept.closed.push(PaneTab { key: key.clone(), pane })
+    }
+    p.settle()
+}
+
+/// Moves a tab, and shows it where it is then.
+fn Panes.move_to(mut p: Panes, key: str, to: Drop) {
+    if p.is_fixed(key) || p.pane_of(key) is .None || (if to.before is .Some(other) { other == key } else { false }) { return }
+    p.kept.tabs.retain({ x => x.key != key })
+    let at = if to.before is .Some(other) { p.kept.tabs.find_index({ x => x.key == other }) ?? p.kept.tabs.len() } else { p.kept.tabs.len() }
+    let _ = p.kept.tabs.insert(at, PaneTab { key: key.clone(), pane: to.pane }) ?? ()
+    p.pick(key)
+    p.settle()
+    if p.pane_of(key) is .Some(pane) { p.last = pane }
+}
+
+/// An empty tab at the end of a pane. There is one at most, so an open one goes there.
+priv fn Panes.add(mut p: Panes, pane: Pane) {
+    if !p.adds { return }
+    p.kept.tabs.retain({ x => x.key != NEW_TAB })
+    p.kept.tabs.push(PaneTab { key: NEW_TAB.clone(), pane })
+    p.pick(NEW_TAB)
+    p.settle()
+}
+
+priv fn Panes.toggle(mut p: Panes, pane: Pane) {
+    if p.is_open(pane) {
+        if pane is .Bottom { p.kept.bottom_open = false } else { p.kept.side_open = false }
+    } else if p.keys(pane).len() == 0 {
+        p.add(pane)
+    } else {
+        let key = p.shown(pane)
+        p.pick(key)
+    }
+}
+
+/// The pane that a shortcut is for: where the person was last, if that is open.
+priv fn Panes.current(p: Panes) -> Option<Pane> {
+    if p.is_open(p.last) { return .Some(p.last) }
+    if p.is_open(.Side) { .Some(.Side) } else if p.is_open(.Bottom) { .Some(.Bottom) } else { .None }
+}
+
+/// Does what a person did. With an id, the keyboard goes there: give it to `ui.Cmds.focus`.
+pub fn Panes.take(mut p: Panes, move act: PanesAct) -> Option<ui.Id> {
+    match move act {
+        .Grab { edge, size } => p.hand = .Edge { edge, from: size, was: p.kept.sizes.of(edge) }
+        .Pull { edge, size } => if p.hand is .Edge { .. } { p.kept.sizes = p.kept.sizes.with(edge, .Some(size)) }
+        .Release => p.hand = .Empty
+        .Undo => {
+            if p.hand is .Edge { edge, was, .. } { p.kept.sizes = p.kept.sizes.with(edge, was) }
+            p.hand = .Dropped
+        }
+        .Size { edge, size } => p.kept.sizes = p.kept.sizes.with(edge, .Some(size))
+        .Even(edge) => {
+            p.kept.sizes = p.kept.sizes.with(edge, .None)
+            p.hand = .Dropped
+        }
+        .Pick { key, id } => {
+            p.hand = .Empty
+            p.pick(key)
+            return id
+        }
+        .Close { key, held } => {
+            if p.pane_of(key) is .Some(pane) { p.strips[pane.at()].held = held }
+            p.close(key)
+        }
+        .Add(pane) => p.add(pane)
+        .Turn(by) => if p.current() is .Some(pane) {
+            let keys = p.keys(pane)
+            let shown = p.shown(pane)
+            let (at, n) = ((keys.find_index({ x => x == shown }) ?? 0).to_i64(), keys.len().to_i64())
+            p.pick(keys[((at + by + n) % n).to_u64()])
+        }
+        .CloseShown => if p.current() is .Some(pane) {
+            let key = p.shown(pane)
+            p.strips[pane.at()].held = 0.0
+            p.close(key)
+        }
+        .Reopen => if p.kept.closed.len() > 0 {
+            let tab = p.kept.closed[p.kept.closed.len() - 1].clone()
+            p.kept.closed.retain({ x => x.key != tab.key })
+            p.kept.tabs.push(tab.clone())
+            p.pick(tab.key)
+            p.settle()
+        }
+        .Carry { key, x, y } => if !(p.hand is .Dropped) { p.hand = .Tab { key, x, y } }
+        .Let(to) => {
+            if p.hand is .Tab { key, .. } && to is .Some(place) {
+                let moved = key.clone()
+                p.move_to(moved, place)
+            }
+            p.hand = .Empty
+        }
+        .Scroll { pane, to } => {
+            p.strips[pane.at()].scroll = to
+            p.strips[pane.at()].follows = false
+        }
+        .Rest(pane) => p.strips[pane.at()].held = 0.0
+        .ToggleSide => p.toggle(.Side)
+        .ToggleBottom => p.toggle(.Bottom)
+    }
+    .None
+}
+
+/// The id of what a tab holds, for a field in it. `root` is the id of the panes.
+pub fn Panes.body(p: Panes, root: ui.Id, key: str) -> ui.Id { root.child((p.pane_of(key) ?? .Side).key()).child("in").child("body").child(key) }
+
+/// The id of a tab in its row, to point at it.
+pub fn Panes.tab(p: Panes, root: ui.Id, key: str) -> ui.Id { root.child((p.pane_of(key) ?? .Side).key()).child("in").child("tabs").child("strip").child("cut").child("all").child(tab_key(key)) }
+
+/// The width and the height of the main pane, when the panes have this much room.
+pub fn Panes.main_size(p: Panes, width: f32, height: f32) -> (f32, f32) {
+    let main = pane_plan(p.kept.sizes, width, height, if p.is_open(.Side) { 1.0 } else { 0.0 }, false, if p.is_open(.Bottom) { 1.0 } else { 0.0 }).main
+    (main.w, main.h)
+}
+
+/// The id of the main pane.
+pub fn main_pane(root: ui.Id) -> ui.Id { root.child("main") }
+
+/// The pointer that belongs over an edge. Give it to `Window.set_cursor` after each step. `root` is the id of the panes.
+pub fn Panes.cursor<Msg>(p: Panes, scene: ui.Scene<Msg>, root: ui.Id) -> ui.PointerCursor {
+    if p.hand is .Edge { edge, .. } { return if edge is .Main { .ResizeEW } else { .ResizeNS } }
+    let over = scene.hovered()
+    if over == root.child("edge main").child("in").child("press") { return .ResizeEW }
+    if over == root.child("edge split").child("in").child("press") || over == root.child("edge bottom").child("in").child("press") { .ResizeNS } else { .Default }
+}
+
+/// Draws the main pane and the panes around it. The tabs at the side end with the button that closes it, so while it is
+/// closed the main pane has a `side_button` in the same corner. `area` is where they are in the window. `face` says how a tab looks, `main` draws
+/// the main pane in the size it gets, and `body` what a tab holds.
+pub fn panes<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, p: Panes, area: ui.Rect, face: |str| -> Tab, send: |move PanesAct| -> Msg, main: |mut ui.View<Msg>, f32, f32| -> (), body: |mut ui.View<Msg>, move str, f32, f32| -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(area.w), h: .Fixed(area.h), style: v.style(ui.Style { clip_children: true }) }) { v =>
+        let side = v.spring("side open", if p.is_open(.Side) { 1.0 } else { 0.0 }, motion.LEAD)
+        let bottom = v.spring("bottom open", if p.is_open(.Bottom) { 1.0 } else { 0.0 }, motion.LEAD)
+        let split = p.shown(.Split).len() > 0
+        let at = pane_plan(p.kept.sizes, area.w, area.h, side, split, bottom)
+        if !(p.hand is .Empty | .Dropped) { v.key(.Escape, ui.Mods {}, send(.Undo)) }
+        v.col("main", ui.Box { w: .Fixed(at.main.w), h: .Fixed(at.main.h) }) { v => main(mut v, at.main.w, at.main.h) }
+        let rows: Vec<TabRow> = []
+        for pane in [Pane.Side, Pane.Split, Pane.Bottom] {
+            if at.of(pane).w > 0.0 { rows.push(row_of_tabs(mut v, look, p, pane, at.of(pane), { key => face(key) })) }
+        }
+        for row in rows {
+            let place = at.of(row.pane)
+            v.col(row.pane.key(), ui.Box { w: .Hug, h: .Hug, pad: insets(place.x, place.y, 0.0, 0.0) }) { v =>
+                v.col("in", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), style: v.style(ui.Style { bg: .Some(look.page.fill), clip_children: true }) }) { v =>
+                    tab_row(mut v, look, p, row, rows, at, area, { move act => send(move act) })
+                    v.rect("tabs-line", ui.Box { h: .Fixed(HAIRLINE), style: v.style(ui.Style { bg: .Some(look.page.strong_line) }) })
+                    v.stack("body", ui.Box { h: .Fill }) { v =>
+                        for tab in p.kept.tabs {
+                            if tab.pane == row.pane && p.shown(row.pane) == tab.key { v.stack(tab.key, ui.Box.fill()) { v => body(mut v, tab.key.clone(), place.w, std.f32.max(place.h - TAB_ROW, 0.0)) } }
+                        }
+                    }
+                }
+            }
+        }
+        for edge in [Edge.Main, Edge.Split, Edge.Bottom] {
+            let whole = std.f32.max(at.main.h - EDGE, 1.0)
+            let (there, line, span, unit) = match edge {
+                .Main => (side > 0.0, ui.Rect { x: at.main.w, y: 0.0, w: EDGE, h: at.main.h }, main_span(area.w, p.kept.sizes.main), 1.0f32)
+                .Split => (side > 0.0 && split, ui.Rect { x: at.side.x, y: at.side.h, w: at.side.w, h: EDGE }, split_span(whole, p.kept.sizes.split), whole)
+                .Bottom => (bottom > 0.0, ui.Rect { x: 0.0, y: at.main.h, w: area.w, h: EDGE }, bottom_span(area.h, p.kept.sizes.bottom), -1.0f32)
+            }
+            if there { edge_of(mut v, look, edge, line, span, unit, p.hand, { move act => send(move act) }) }
+        }
+        if p.hand is .Tab { key: moved, x, y } {
+            carried(mut v, look, rows, landing(p, rows, at, moved, x, y), moved, x + CARRIED, y + CARRIED)
+        }
+    }
+}

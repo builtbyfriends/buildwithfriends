@@ -1,0 +1,129 @@
+name: release-cli
+
+on:
+  push:
+    tags:
+      - "cli-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. cli-v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            blood_arch: x86_64
+            blood_os: linux
+            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            blood_arch: arm64
+            blood_os: linux
+            blood_sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - target: darwin-arm64
+            os: macos-15
+            blood_arch: arm64
+            blood_os: macos
+            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Validate release tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$INPUT_TAG" =~ ^cli-v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+            echo "::error::Invalid release tag: $INPUT_TAG" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        env:
+          BLOOD_OS: ${{ matrix.blood_os }}
+          BLOOD_ARCH: ${{ matrix.blood_arch }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          mkdir -p "$HOME/.blood"
+          tarball="$(mktemp)"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${BLOOD_OS}-${BLOOD_ARCH}.tar.gz" -o "$tarball"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_SHA256}  ${tarball}" | sha256sum -c -
+          else
+            echo "${BLOOD_SHA256}  ${tarball}" | shasum -a 256 -c -
+          fi
+          tar -xzf "$tarball" -C "$HOME/.blood"
+          rm -f "$tarball"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build bwf CLI
+        shell: bash
+        run: |
+          blood check cli
+          blood test cli
+          mkdir -p dist
+          blood build cli.main -o dist/bwf
+          ./dist/bwf --version
+          tar -czf "dist/bwf-${{ matrix.target }}.tar.gz" -C dist bwf
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bwf-${{ matrix.target }}
+          path: dist/bwf-${{ matrix.target }}.tar.gz
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd release-artifacts
+          sha256sum bwf-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^cli-v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+            echo "::error::Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          gh release create \
+            --title "bwf CLI $TAG" \
+            --generate-notes \
+            --latest \
+            -- "$TAG" release-artifacts/bwf-*.tar.gz release-artifacts/SHA256SUMS.txt

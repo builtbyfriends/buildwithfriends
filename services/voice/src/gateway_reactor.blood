@@ -1,0 +1,219 @@
+namespace voice_gateway.gateway
+
+// ============================================================================
+// High-Density Sharded Poll Reactor (2,000+ Concurrent Sessions)
+// ============================================================================
+
+priv fn now_wall_ms_and_secs() -> (u64, i64) needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let secs = ns / 1000000000i64
+    let ms = if ns > 0i64 { (ns / 1000000i64).to_u64() } else { 0u64 }
+    (ms, secs)
+}
+
+priv fn parse_query_param(path: str, key: str) -> str {
+    let q_idx = try {
+        path.find("?")?
+    } catch {
+        std.NotFound { .. } => return ""
+    }
+    let query = path[(q_idx + 1u64)..path.len()].clone()
+    let prefix = "$key="
+    for part in query.split("&") {
+        if part.starts_with(prefix) {
+            return part[prefix.len()..part.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn wake_shard(
+    waker_reg: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.Waker>>>>,
+    shard_idx: u64,
+) {
+    std.sync.Shared.with_mutex<Vec<Option<std.sys.Waker>>, ()>(waker_reg, |mut list: Vec<Option<std.sys.Waker>>| {
+        if shard_idx < list.len() {
+            if list[shard_idx] is .Some(w) {
+                w.wake()
+            }
+        }
+    })
+}
+
+priv fn wake_all_shards(
+    waker_reg: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.Waker>>>>,
+) {
+    std.sync.Shared.with_mutex<Vec<Option<std.sys.Waker>>, ()>(waker_reg, |mut list: Vec<Option<std.sys.Waker>>| {
+        for opt in list {
+            if opt is .Some(w) {
+                w.wake()
+            }
+        }
+    })
+}
+
+priv fn handle_http_admin(
+    head: voice_gateway.transport.HttpHead,
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    shutdown: std.tasks.CancelSource,
+    waker_reg: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.Waker>>>>,
+    now_ms: u64,
+) -> Vec<u8>
+needs { std.sys.Net } {
+    if head.path == "/health" {
+        let node_id = std.sync.Shared.with_mutex<Core, str>(state, |mut core: Core| {
+            core.config.node_id.clone()
+        })
+        return voice_gateway.transport.encode_http_json_response(
+            200u16,
+            "OK",
+            "{\"ok\":true,\"node_id\":\"$node_id\"}",
+        )
+    }
+    let admin = std.sync.Shared.with_mutex<Core, bool>(state, |mut core: Core| { core.config.admin })
+    if !admin {
+        return voice_gateway.transport.encode_http_json_response(404u16, "Not Found", "{\"error\":\"not_found\"}")
+    }
+    if head.path == "/metrics" {
+        let m = std.sync.Shared.with_mutex<Core, Metrics>(state, |mut core: Core| {
+            core.metrics()
+        })
+        return voice_gateway.transport.encode_http_json_response(
+            200u16,
+            "OK",
+            std.json.encode<Metrics>(m),
+        )
+    }
+    if head.path.starts_with("/admin/sfu-fail") {
+        let sfu_id = parse_query_param(head.path, "sfu")
+        let target = if sfu_id.is_empty() { "sfu-primary-1" } else { sfu_id }
+        let res: Result<(FailoverReport, Vec<u64>), GatewayError> = try {
+            Result.Ok(gateway_sync_sfu_failover(state, target, now_ms)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match move res {
+            .Ok(pair) => {
+                for sh in pair.1 {
+                    wake_shard(waker_reg, sh)
+                }
+                return voice_gateway.transport.encode_http_json_response(
+                    200u16,
+                    "OK",
+                    std.json.encode<FailoverReport>(pair.0),
+                )
+            },
+            .Err(_) => {
+                return voice_gateway.transport.encode_http_json_response(
+                    503u16,
+                    "Service Unavailable",
+                    "{\"error\":\"no_healthy_sfu\"}",
+                )
+            },
+        }
+    }
+    if head.path.starts_with("/admin/shutdown") {
+        shutdown.cancel()
+        wake_all_shards(waker_reg)
+        return voice_gateway.transport.encode_http_json_response(200u16, "OK", "{\"shutting_down\":true}")
+    }
+    voice_gateway.transport.encode_http_json_response(404u16, "Not Found", "{\"error\":\"not_found\"}")
+}
+
+priv fn process_signal_text(
+    mut conn: ShardConn,
+    shard_idx: u64,
+    text: str,
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    waker_reg: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.Waker>>>>,
+    now_ms: u64,
+    now_secs: i64,
+)
+needs { std.sys.Net } {
+    if text == "__LEAVE__" {
+        conn.explicit_leave = true
+        conn.close_after_write = true
+        return
+    }
+    let frame_res: Result<voice.proto.SignalFrame, voice.proto.ProtoError> = try {
+        Result.Ok(voice.proto.decode_signal_frame(text)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let .Ok(frame) = move frame_res else {
+        let err_json = std.json.encode<ErrorFrame>(ErrorFrame {
+            error: "malformed_signal_frame",
+            code: "PROTO_ERROR",
+        })
+        let wire = voice_gateway.transport.encode_outbound_wire(conn.proto, err_json)
+        conn.tx_buf.push_bytes(wire)
+        return
+    }
+
+    if !conn.identified {
+        match frame.payload {
+            .Identify(idp) => {
+                let res: Result<str, str> = try {
+                    let ready = gateway_sync_identify(state, conn.session_id, shard_idx, idp, now_ms, now_secs)?
+                    Result.Ok(voice.proto.encode_signal_frame(ready))
+                } catch {
+                    GatewayError.AuthFailed { reason } => Result.Err(reason),
+                    GatewayError.InvalidResumeToken => Result.Err("invalid_resume_token"),
+                    GatewayError.NoHealthySfu => Result.Err("no_healthy_sfu"),
+                    GatewayError.ProtocolError { detail } => Result.Err(detail),
+                }
+                match move res {
+                    .Ok(ready_json) => {
+                        conn.identified = true
+                        let wire = voice_gateway.transport.encode_outbound_wire(conn.proto, ready_json)
+                        conn.tx_buf.push_bytes(wire)
+                    },
+                    .Err(reason) => {
+                        let err_json = std.json.encode<ErrorFrame>(ErrorFrame {
+                            error: reason,
+                            code: "UNAUTHORIZED",
+                        })
+                        let wire = voice_gateway.transport.encode_outbound_wire(conn.proto, err_json)
+                        conn.tx_buf.push_bytes(wire)
+                        conn.explicit_leave = true
+                        conn.close_after_write = true
+                    },
+                }
+            },
+            _ => {
+                let err_json = std.json.encode<ErrorFrame>(ErrorFrame {
+                    error: "expected_identify_first",
+                    code: "UNIDENTIFIED",
+                })
+                let wire = voice_gateway.transport.encode_outbound_wire(conn.proto, err_json)
+                conn.tx_buf.push_bytes(wire)
+                conn.explicit_leave = true
+                conn.close_after_write = true
+            },
+        }
+        return
+    }
+
+    gateway_sync_signal(state, conn.session_id, shard_idx, move frame, waker_reg, now_ms)
+}
+
+priv fn flush_conn_tx(mut conn: ShardConn) -> bool needs { std.sys.Net } {
+    if conn.tx_buf.is_empty() {
+        return true
+    }
+    let total = conn.tx_buf.len()
+    let written = try {
+        std.sys.Net.send_from(conn.fd, conn.tx_buf, 0u64)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock {
+                return true
+            }
+            return false
+        }
+    }
+    if written > 0u64 {
+        voice_gateway.transport.consume_prefix(mut conn.tx_buf, written)
+    }
+    written <= total
+}

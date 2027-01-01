@@ -1,0 +1,460 @@
+/// Loopback JSON handler and AF_UNIX HTTP/1.1 server for the memory-pressure gate.
+namespace daemon
+
+/// Validates and handles a `POST /cli-proxy/gate` JSON body for both loopback HTTP and AF_UNIX.
+pub fn handle_gate_json(
+    gate: MemoryGate,
+    body: str,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = json_parse(body) ?? {
+        return (400, std.json.encode(GateValidationError { message: "Invalid JSON body" }))
+    }
+    let profile = std.text.trim(json_str_at(root, ["profile"]))
+    let command = std.text.trim(json_str_at(root, ["command"]))
+    let urgency_opt = json_f64_at(root, ["urgency"])
+    if profile.len() == 0 || command.len() == 0 || urgency_opt is .None {
+        return (
+            400,
+            std.json.encode(GateValidationError {
+                message: "Missing or invalid required fields: profile, command, numeric urgency"
+            }),
+        )
+    }
+    let urgency = match json_i64_at(root, ["urgency"]) {
+        .Some(n) => n
+        .None => match urgency_opt {
+            .Some(f) => f.to_i64()
+            .None => 5
+        }
+    }
+
+    let sim_unreachable = json_bool_at(root, ["simulate_socket_unreachable"]) ?? false
+    if sim_unreachable {
+        let dec = gate.record_fail_open("unknown")
+        return (
+            200,
+            std.json.encode(MemoryGateResponse {
+                admit: dec.admit
+                queued_ms: dec.queued_ms
+                pressure: dec.pressure
+                fail_open: dec.fail_open
+            }),
+        )
+    }
+
+    let dec = gate.request_admission(profile, command, urgency, false)
+    (
+        200,
+        std.json.encode(MemoryGateResponse {
+            admit: dec.admit
+            queued_ms: dec.queued_ms
+            pressure: dec.pressure
+            fail_open: dec.fail_open
+        }),
+    )
+}
+
+pub struct UnixGateServerArgs {
+    gate: MemoryGate
+    stop: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv struct UnixGateConnArgs {
+    fd: std.os.Fd
+    gate: MemoryGate
+    stop: std.sync.Shared<std.sync.Mutex<bool>>
+    done: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv struct UnixGateWorker {
+    handle: std.sys.Thread<()>
+    done: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv fn http_status_reason(code: u16) -> str {
+    match code {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        413 => "Payload Too Large"
+        _ => "Internal Server Error"
+    }
+}
+
+priv fn find_http_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn write_http_unix_response(fd: std.os.Fd, status: u16, json_body: str) needs { std.sys.Net } {
+    let reason = http_status_reason(status)
+    let raw = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${json_body.len()}\r\nConnection: close\r\n\r\n${json_body}"
+    let bytes = std.bytes.of_str(raw)
+    let _ = try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn reap_finished_workers(mut workers: Vec<UnixGateWorker>) {
+    let prev = std.mem.replace(mut workers, [])
+    std.Vec.drain_with(move prev, |move worker| {
+        if worker.done.with_mutex(|d| d) {
+            std.sys.Thread.join(move worker.handle)
+            std.sync.Shared.release_mutex(move worker.done)
+        } else {
+            workers.push(move worker)
+        }
+    })
+}
+
+priv fn handle_unix_gate_connection(move args: UnixGateConnArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let UnixGateConnArgs { fd, gate, stop, done } = move args
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let poller = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        move p
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            done.with_mutex(|mut d| { d = true })
+            std.sync.Shared.release_mutex(move done)
+            std.sync.Shared.release_mutex(move stop)
+            (move gate).release()
+            return
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    let content_length: u64 = 0
+    let has_content_length = false
+    let bad_request = false
+    let payload_too_large = false
+    let max_bytes: u64 = 1024 * 1024
+    let read_timeout_ms: i64 = 2000
+    let deadline_ms: i64 = now_ms() + read_timeout_ms
+    let timed_out = false
+    let stopped = false
+    let events: Vec<std.sys.PollEvent> = []
+
+    while buf.len() < max_bytes {
+        if stop.with_mutex(|s| s) {
+            stopped = true
+            break
+        }
+        let remaining_ms = deadline_ms - now_ms()
+        if remaining_ms <= 0 {
+            timed_out = true
+            break
+        }
+        let step_ms: i64 = if remaining_ms < 100 { remaining_ms } else { 100 }
+        let wait_ns: u64 = (step_ms * 1_000_000).to_u64()
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if events.len() == 0 { continue }
+
+        let got_eof = false
+        let got_err = false
+        loop {
+            if buf.len() >= max_bytes { break }
+            let remaining_cap = max_bytes - buf.len()
+            let chunk = if remaining_cap < 4096 { remaining_cap } else { 4096 }
+            let n_opt: Option<u64> = try {
+                .Some(std.sys.Net.recv_upto(fd, mut buf, chunk)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .WouldBlock { got_err = true }
+                    .None
+                }
+            }
+            match n_opt {
+                .Some(0) => {
+                    got_eof = true
+                    break
+                }
+                .Some(_) => {
+                    if header_end is .None {
+                        if find_http_header_end(buf.view_of()) is .Some(he) {
+                            header_end = .Some(he)
+                            let head_preview = std.text.from_utf8_lossy(buf.view_of()[0..he - 4])
+                            for line in head_preview.split("\r\n") {
+                                if split_once_opt(line, ":") is .Some((hname, hval)) {
+                                    if std.text.lower(std.text.trim(hname)) == "content-length" {
+                                        if parse_u64_opt(std.text.trim(hval)) is .Some(cl) {
+                                            if has_content_length && cl != content_length {
+                                                bad_request = true
+                                                break
+                                            }
+                                            has_content_length = true
+                                            content_length = cl
+                                        } else {
+                                            bad_request = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if !bad_request && (he > max_bytes || content_length > max_bytes - he) {
+                                payload_too_large = true
+                            }
+                        }
+                    }
+                    if bad_request || payload_too_large { break }
+                    if header_end is .Some(he) {
+                        if buf.len() >= he && (buf.len() - he) >= content_length { break }
+                    }
+                }
+                .None => break
+            }
+        }
+        if got_eof || got_err || bad_request || payload_too_large { break }
+        if header_end is .Some(he) {
+            if buf.len() >= he && (buf.len() - he) >= content_length { break }
+        }
+    }
+
+    if !stopped && !timed_out && !bad_request && !payload_too_large && header_end is .None && buf.len() >= max_bytes {
+        payload_too_large = true
+    }
+
+    let _ = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    if stopped {
+        // Shutting down; close quietly without blocking on response write.
+    } else if bad_request {
+        write_http_unix_response(
+            fd,
+            400,
+            std.json.encode(GateValidationError { error: "bad_request", message: "Invalid Content-Length header" }),
+        )
+    } else if payload_too_large {
+        write_http_unix_response(
+            fd,
+            413,
+            std.json.encode(GateValidationError { error: "payload_too_large", message: "Request exceeds maximum allowed size" }),
+        )
+    } else if timed_out {
+        write_http_unix_response(
+            fd,
+            408,
+            std.json.encode(GateValidationError { error: "request_timeout", message: "Connection read timed out" }),
+        )
+    } else if header_end is .Some(he) {
+        let raw_bytes = buf.view_of()
+        let avail_body = if raw_bytes.len() >= he { raw_bytes.len() - he } else { 0 }
+        if has_content_length && avail_body < content_length {
+            write_http_unix_response(
+                fd,
+                400,
+                std.json.encode(GateValidationError { error: "bad_request", message: "Truncated request body" }),
+            )
+        } else {
+            let head_str = std.text.from_utf8_lossy(raw_bytes[0..he - 4])
+            let body_len = if has_content_length { content_length } else { avail_body }
+            let body = std.text.from_utf8_lossy(raw_bytes[he..he + body_len])
+            let req_lines = head_str.split("\r\n")
+            if req_lines.len() > 0 {
+                let first = req_lines[0].split(" ")
+                let method = if first.len() > 0 { first[0] } else { "" }
+                let raw_target = if first.len() > 1 { first[1] } else { "" }
+                if method.len() == 0 || raw_target.len() == 0 {
+                    write_http_unix_response(
+                        fd,
+                        400,
+                        std.json.encode(GateValidationError { error: "bad_request", message: "Malformed HTTP request line" }),
+                    )
+                } else {
+                    let path = match split_once_opt(raw_target, "?") {
+                        .Some((p, _)) => p
+                        .None => raw_target.clone()
+                    }
+                    if method == "POST" && (path == "/cli-proxy/gate" || path == "/gate") {
+                        let (code, resp_body) = handle_gate_json(gate, body)
+                        write_http_unix_response(fd, code, resp_body)
+                    } else if method == "GET" && (path == "/cli-proxy/status" || path == "/status") {
+                        write_http_unix_response(fd, 200, std.json.encode(gate.snapshot()))
+                    } else {
+                        write_http_unix_response(fd, 404, std.json.encode(GateValidationError { error: "not_found", message: "Not found" }))
+                    }
+                }
+            } else {
+                write_http_unix_response(fd, 400, std.json.encode(GateValidationError { error: "bad_request", message: "Malformed HTTP request" }))
+            }
+        }
+    } else {
+        write_http_unix_response(fd, 400, std.json.encode(GateValidationError { error: "bad_request", message: "Malformed HTTP request" }))
+    }
+
+    std.sys.Net.close_quiet(move fd)
+    done.with_mutex(|mut d| { d = true })
+    std.sync.Shared.release_mutex(move done)
+    std.sync.Shared.release_mutex(move stop)
+    (move gate).release()
+}
+
+priv fn remove_sock_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_unix_gate_server(
+    move args: UnixGateServerArgs,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let UnixGateServerArgs { gate, stop } = move args
+    let sock_path = gate.config.sock_path.clone()
+    if sock_path.len() == 0 {
+        std.sync.Shared.release_mutex(move stop)
+        (move gate).release()
+        return
+    }
+
+    remove_sock_quiet(sock_path)
+    let listener = try {
+        std.sys.Unix.listen_with_mode(sock_path, 64, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bwf-daemon memory gate failed to bind unix socket ${sock_path}")
+            std.sync.Shared.release_mutex(move stop)
+            (move gate).release()
+            return
+        }
+    }
+    let _ = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            remove_sock_quiet(sock_path)
+            std.sync.Shared.release_mutex(move stop)
+            (move gate).release()
+            return
+        }
+    }
+    let _ = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    let workers: Vec<UnixGateWorker> = []
+
+    while !stop.with_mutex(|s| s) {
+        reap_finished_workers(mut workers)
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))?
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if stop.with_mutex(|s| s) { break }
+
+        loop {
+            let client_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Unix.accept(listener)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move client_opt {
+                .Some(client_fd) => {
+                    reap_finished_workers(mut workers)
+                    let worker_done = std.sync.Shared.new(std.sync.Mutex.new(false))
+                    let conn_args = UnixGateConnArgs {
+                        fd: move client_fd
+                        gate: gate.share()
+                        stop: stop.share()
+                        done: worker_done.share()
+                    }
+                    match std.sys.Thread.spawn(
+                        move conn_args,
+                        std.sys.Thread.Options { name: .Some("bwf-gate-conn") },
+                        |move cargs| {
+                            handle_unix_gate_connection(move cargs)
+                        },
+                    ) {
+                        .Ok(handle) => workers.push(UnixGateWorker { handle: move handle, done: move worker_done })
+                        .Err(err) => {
+                            let UnixGateConnArgs { fd: failed_fd, gate: failed_gate, stop: failed_stop, done: failed_done, .. } = move err.arg
+                            std.sys.Net.close_quiet(move failed_fd)
+                            std.sync.Shared.release_mutex(move failed_done)
+                            std.sync.Shared.release_mutex(move failed_stop)
+                            std.sync.Shared.release_mutex(move worker_done)
+                            (move failed_gate).release()
+                        }
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+
+    std.Vec.drain_with(move workers, |move worker| {
+        std.sys.Thread.join(move worker.handle)
+        std.sync.Shared.release_mutex(move worker.done)
+    })
+    let _ = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Net.close_quiet(move listener)
+    remove_sock_quiet(sock_path)
+    std.sync.Shared.release_mutex(move stop)
+    (move gate).release()
+}
+
+pub fn run_unix_gate_server_entry(
+    move args: UnixGateServerArgs,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    provide { std.sys.Unix.Live } {
+        run_unix_gate_server(move args)
+    }
+}

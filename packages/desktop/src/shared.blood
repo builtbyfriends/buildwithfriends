@@ -1,0 +1,546 @@
+namespace desktop
+
+pub struct Multiplayer {
+    tokens: Tokens = Tokens {}
+    gateway_start: u64 = 0
+    project_start: u64 = 0
+    voice_turn: u64 = 0
+    turn: u64 = 0
+    view: SharedView = SharedView {}
+    hydrate_local: bool = false
+    sequence: u64 = 0
+    outbox: Vec<Submission> = []
+    changes: Vec<MessageChange> = []
+    channel_change: ChannelModal = .None
+    joining: str = ""
+    leaving: str = ""
+    voice_preview: Option<Roster> = .None
+    queue: Vec<SyncRequest> = []
+}
+
+/// How the app asks for the messages before the first one.
+pub const EARLIER: str = "earlier"
+/// The same in the open thread.
+pub const EARLIER_ASIDE: str = "earlier aside"
+
+/// How long after a message the next one of the same person still belongs to it, in milliseconds.
+priv const TOGETHER: u64 = 300_000
+
+@derive(Eq)
+pub struct PendingFile {
+    path: str
+    name: str
+    mime_type: str
+    kind: str
+    size: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+}
+
+/// `waiting` is until the page that it was written on can send it, for a network that is off on purpose.
+pub struct Submission { id: str, place: str, session: str, text: str, delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], failed: bool = false, waiting: bool = false }
+pub struct SyncRequest { turn: u64, selection: u64 = 0, place: str = "", action: str, value: str = "", id: str = "", delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], ticket: Option<Ticket> = .None }
+@derive(Eq)
+pub struct Destination { place: str, name: str, kind: str, session: str = "", role: str = "", slug: str = "", plan: str = "" }
+@derive(Eq)
+pub struct ChannelUnread { channel: str, count: u64 = 0, mention: bool = false }
+
+pub struct EditingMessage { message_id: str, draft: ui.TextField = ui.TextField {} }
+pub enum MessageAction { Edit(str), Delete, React { emoji: str, added: bool } }
+pub struct MessageChange { id: str, action: MessageAction, expires: i64 }
+
+pub enum ChatAct {
+    StartEdit { message_id: str, body: str }
+    TypeEdit(seven.LinesEdit)
+    SaveEdit
+    CancelEdit
+    DeleteMessage(str)
+    TogglePicker(str)
+    ToggleReaction { message_id: str, emoji: str }
+}
+
+@derive(Eq)
+pub struct SharedRow {
+    id: str = ""
+    author_id: str = ""
+    receipt: str = ""
+    name: str = ""
+    text: str = ""
+    created_at: u64 = 0
+    edited_at: u64 = 0
+    attachments: Vec<desktop.replica.Attachment> = []
+    reactions: Vec<desktop.replica.ReactionGroup> = []
+    /// Who it names, as they were called then.
+    mentions: Vec<desktop.replica.Author> = []
+    /// A bot wrote the text, in Markdown.
+    answer: bool = false
+    model_id: str = ""
+    provider_id: str = ""
+    /// The sessions of the threads that the bot started with it.
+    started: Vec<str> = []
+    /// What the bot did after it said this, in a build channel.
+    steps: Vec<StepRow> = []
+    queued: bool = false
+    /// "steer" or "queue" while waiting in the session inbox.
+    delivery: str = ""
+    /// It says what happened to the talk, and nobody wrote it.
+    event: bool = false
+    editable: bool = false
+}
+
+/// A message, read. That happens again only when its text changes.
+pub struct ReadMessage { text: str = "", answer: bool = false, blocks: Vec<seven.Block> = [] }
+
+fn ReadMessage.is_of(read: ReadMessage, row: SharedRow) -> bool { read.answer == row.answer && read.text == row.text }
+
+@derive(Eq)
+pub struct SharedView {
+    prefix: str = ""
+    delivered: Vec<str> = []
+    rejected: Vec<str> = []
+    rejected_change: bool = false
+    handled: str = ""
+    user_id: str = ""
+    origin: str = ""
+    db_path: str = ""
+    tokens: Tokens = Tokens {}
+    channels: Vec<ChannelInfo> = []
+    projects: Vec<ProjectInfo> = []
+    present: Vec<str> = []
+    voice: Vec<Roster> = []
+    typing: Vec<str> = []
+    cursors: Vec<RemoteCursor> = []
+    unreads: Vec<ChannelUnread> = []
+    roster_updates: Vec<str> = []
+    voice_hands: Vec<VoiceAiHand> = []
+    voice_thoughts: Vec<VoiceAiThought> = []
+    project: Option<ProjectSnapshot> = .None
+    changes: Option<ChangeList> = .None
+    change_detail: Option<ChangeDetail> = .None
+    change_trouble: str = ""
+    change_detail_trouble: str = ""
+    runs: Option<RunList> = .None
+    runs_trouble: str = ""
+    run: Option<RunDetail> = .None
+    run_trouble: str = ""
+    /// Only what is new, so each of these comes once.
+    run_log: Option<RunLogNews> = .None
+    /// Only what is new, so each of these comes once.
+    issues: Option<IssuesNews> = .None
+    issue_detail: Option<IssueDetail> = .None
+    issue_stats: Vec<ProjectStats> = []
+    issues_trouble: str = ""
+    /// How often bwf.chat said that the connection to Linear changed.
+    linear_changes: u64 = 0
+    providers: Vec<Provider> = []
+    models: Vec<ModelItem> = []
+    default_model: Option<ModelItem> = .None
+    /// What waits for the person, from every space. None until it was read, and with `no_inbox` when bwf.chat has none.
+    attention: Option<Vec<AttentionItem>> = .None
+    no_inbox: bool = false
+    turn: u64 = 0
+    selection: u64 = 0
+    removed: bool = false
+    /// No sign-in was kept for this account.
+    locked: bool = false
+    /// The account is in no space, and nobody invited it.
+    homeless: bool = false
+    expired: bool = false
+    place: str = ""
+    /// The talk that the page shows, and the thread that is open next to it.
+    talk: SharedTalk = SharedTalk {}
+    thread: SharedTalk = SharedTalk {}
+    status: str = ""
+    spaces: Vec<Destination> = []
+    rooms: Vec<Destination> = []
+    /// Everyone in the space.
+    people: Vec<desktop.replica.Author> = []
+    position: str = ""
+    link: Link = .Connecting
+    notice: str = ""
+    mention: str = ""
+    sent: str = ""
+    failed: bool = false
+    /// What was looked for last, and the messages that have it.
+    wanted: str = ""
+    found: Vec<FoundMessage> = []
+    found_remote: Vec<RemoteHit> = []
+    /// Live sync engine diagnostics for the development-build Sync Explorer.
+    debug: SyncEngineSnapshot = SyncEngineSnapshot {}
+}
+
+/// What the bot of the open talk does while it writes nothing. `Failed` is why its last answer didn’t come.
+@derive(Eq)
+pub enum BotState { Quiet, Stopped, Thinking, AskedAgain, Failed { trouble: Trouble, why: str } }
+
+/// How the app stands with bwf.chat.
+@derive(Copy, Eq)
+pub enum Link { Connecting, Live, Lost }
+
+@derive(Eq)
+pub struct ProjectSnapshot {
+    id: str
+    issues: Vec<Issue> = []
+    decisions: Vec<ProjectDecision> = []
+    threads: Vec<ProjectThread> = []
+    memory: Vec<MemoryFile> = []
+    /// What comes from Linear.
+    documents: Vec<LinearDocument> = []
+    /// What the coordinator says about how the project goes.
+    summary: str = ""
+}
+
+pub fn shared_place(place: str) -> bool {
+    place.starts_with("shared/") || is_channel_place(place) || is_project_place(place)
+}
+
+pub fn App.shared_room(s: App) -> bool { shared_place(s.place) }
+
+pub fn App.subscription(s: App) -> str {
+    if s.in_local_build() { return if s.active_space_id.len() > 0 { "shared/${s.active_space_id}" } else { "" } }
+    if s.place.starts_with("shared/") { return s.place.clone() }
+    if s.active_space_id.len() == 0 { return "" }
+    let space = "shared/${s.active_space_id}"
+    if s.shared_room() { return "${space}/${s.place.split("/")[1]}" }
+    space
+}
+
+fn App.clear_space(mut s: App) {
+    s.multiplayer.joining = ""
+    s.multiplayer.leaving = ""
+    s.multiplayer.voice_preview = .None
+    s.channels = []
+    s.server_projects = []
+    s.workspace = ProjectWorkspace {}
+    s.changes = Changes {}
+    s.leave_issues()
+    s.linear = LinearPage {}
+    s.guides.going = []
+    s.voice = .Idle
+    s.providers = []
+    s.source_uses = []
+    s.source_names = []
+    s.worker = .Unknown
+    s.worker_wanted = false
+    s.connect = .None
+    s.online = false
+    s.engine = .Disconnected
+    s.stop_naming()
+    s.channel_modal = .None
+    s.multiplayer.channel_change = .None
+    s.editing_message = .None
+    s.reaction_picker = ""
+    s.typing_sent_at = 0
+    s.typing_stop_at = 0
+    // The inbox holds every space, so what it asked for goes on.
+    s.gateway_asks.retain({ ask => ask is .Inbox { .. } | .Spotlights { .. } })
+    s.gateway_turn += 1
+    s.multiplayer.gateway_start = s.gateway_turn
+    s.remote_dirty = true
+}
+
+pub fn App.connect(mut s: App, email: str, move ticket: Option<Ticket>) {
+    s.multiplayer = Multiplayer { turn: s.multiplayer.turn + 1, gateway_start: s.gateway_turn + 1, queue: std.mem.replace(mut s.multiplayer.queue, []) }
+    s.daemon_asks = []
+    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "login", value: email.clone(), ticket: move ticket })
+    s.watch_sync()
+}
+
+pub fn App.disconnect(mut s: App) {
+    s.side = Talk {}
+    s.multiplayer = Multiplayer { turn: s.multiplayer.turn + 1 }
+    s.daemon_asks = []
+    s.returning = .None
+    s.space_name = .None
+    s.space_turn = 0
+    s.found_messages = []
+    s.found_remote = []
+    s.spaces = []
+    s.active_space_id = ""
+    s.drafts.retain({ x => !shared_place(x.place) })
+    if s.shared_room() { s.main.draft.set("") }
+    s.inbox = Inbox { zone: s.inbox.zone, zone_due: s.inbox.zone_due }
+    s.spotlights = Spotlights {}
+    s.clear_space()
+    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "logout", value: s.email() })
+    s.hush()
+}
+
+pub fn App.command(mut s: App, action: str, value: str, id: str = "") {
+    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, selection: s.multiplayer.view.selection, place: s.place_of(s.main), action: action.clone(), value: value.clone(), id: id.clone() })
+}
+
+pub fn Multiplayer.sending(m: Multiplayer) -> bool {
+    m.outbox.any({ item => item.place == m.view.place && !item.failed })
+}
+
+pub fn Multiplayer.unsent(m: Multiplayer) -> bool {
+    m.outbox.any({ item => item.place == m.view.place && item.failed })
+}
+
+/// The person may write here, also while the page loads or the connection is gone.
+pub fn App.can_write(s: App, t: Talk) -> bool {
+    let role = if s.active_space() is .Some(space) { space.role.clone() } else { "" }
+    if role != "owner" && role != "member" && role != "admin" { return false }
+    if t.is_thread() { return true }
+    if s.active_project() is .Some(p) { return p.coordinator_session_id.len() > 0 }
+    // The page of the space itself has nobody to write to.
+    !s.place.starts_with("shared/") || s.place.split("/").len() > 2
+}
+
+/// What is written can go out now.
+pub fn App.can_send(s: App, t: Talk) -> bool {
+    if !t.is_thread() && s.in_local_build() { return true }
+    s.multiplayer.view.prefix.len() > 0 && t.view.writable
+}
+
+/// What is written is taken now, also when it has to wait for a network that is off on purpose.
+pub fn App.can_submit(s: App, t: Talk) -> bool {
+    if !t.is_thread() && s.in_local_build() { return true }
+    s.can_send(t) || s.network_is_off() && s.multiplayer.view.prefix.len() > 0 && s.can_write(t)
+}
+
+/// A message that is written while the bot works waits until that is done, instead of going into it. In a build channel that is the usual way.
+pub fn App.queues(s: App, t: Talk) -> bool { s.builds(t) != t.other_delivery }
+
+pub fn App.submit_shared(mut s: App, text: str) {
+    if s.in_local_build() {
+        s.submit_local_build(text)
+        return
+    }
+    let files: Vec<PendingFile> = [PendingFile {
+        path: a.path.clone()
+        name: a.name.clone()
+        mime_type: a.mime_type.clone()
+        kind: a.kind.clone()
+        size: a.size
+        width: a.width
+        height: a.height
+    } for a in s.main.attachments]
+    let refs: Vec<MentionRef> = [m.to_ref() for m in s.main.mentions]
+    if (text.len() == 0 && files.len() == 0) || !s.can_submit(s.main) { return }
+    s.multiplayer.sequence += 1
+    let id = "msg_${s.multiplayer.view.prefix}${s.multiplayer.sequence}"
+    let delivery = if s.main.bot_works() { if s.queues(s.main) { "queue" } else { "steer" } } else { "" }
+    s.multiplayer.outbox.push(Submission { id: id.clone(), place: s.place_of(s.main), session: s.main.view.session.clone(), text: text.clone(), delivery: delivery.clone(), files: files.clone(), references: refs.clone(), waiting: !s.can_send(s.main) })
+    if s.can_send(s.main) { s.deliver(text, id, delivery, files, refs) }
+    s.main.draft.set("")
+    s.main.mentions = []
+    s.main.attachments = []
+    s.main.other_delivery = false
+    s.main.to_end = true
+    s.main.reel.grew = true
+}
+
+/// Sends what waited for the network, from the page that it was written on.
+pub fn App.send_held(mut s: App) {
+    if !s.multiplayer.outbox.any({ item => item.waiting }) { return }
+    s.send_held_here()
+    if s.side.is_thread() { s.in_thread({ s => s.send_held_here() }) }
+}
+
+priv fn App.send_held_here(mut s: App) {
+    if !s.can_send(s.main) { return }
+    let here = s.place_of(s.main)
+    for i in 0..s.multiplayer.outbox.len() {
+        let item = s.multiplayer.outbox[i].clone()
+        if !item.waiting || item.place != here || item.session != s.main.view.session { continue }
+        s.multiplayer.outbox[i].waiting = false
+        s.deliver(item.text, item.id, item.delivery, item.files, item.references)
+    }
+}
+
+/// Sends it, or runs the command that it starts with.
+priv fn App.deliver(mut s: App, text: str, id: str, delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = []) {
+    let action = if s.is_text_channel() && !s.main.is_thread() { "send" } else { match s.bot_run(text) { .Some((x, _)) => if x.skill { "skill" } else { "run" }, .None => "send" } }
+    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, selection: s.multiplayer.view.selection, place: s.place_of(s.main), action: action.clone(), value: text.clone(), id: id.clone(), delivery: delivery.clone(), files: files.clone(), references: references.clone() })
+}
+
+pub struct MediaRef {
+    id: str
+    name: str
+    url: str
+    kind: str
+}
+
+pub fn App.request_media(mut s: App, media: MediaRef, open: bool) {
+    if media.id.len() == 0 || media.url.len() == 0 { return }
+    if !open && (s.media.image_of(media.id) is .Some(_) || has(s.media.pending, media.id) || has(s.media.failed, media.id)) { return }
+    if has(s.media.pending, media.id) { return }
+    let token = s.tokens().access_token
+    if token.len() == 0 { return }
+    s.media.pending.push(media.id.clone())
+    s.media.asks.push(MediaFetchAsk { id: media.id.clone(), name: media.name.clone(), url: media.url.clone(), kind: media.kind.clone(), open, token, origin: "" })
+}
+
+pub fn App.shared_action(mut s: App, action: str) {
+    let parts = action.split("/")
+    if parts[0] == "retry" || parts[0] == "dismiss" {
+        let here = s.place_of(s.main)
+        let .Some(i) = s.multiplayer.outbox.find_index({ item => item.failed && item.place == here && (parts.len() == 1 || parts[1] == item.id) }) else { return }
+        let item = s.multiplayer.outbox[i].clone()
+        if parts[0] == "dismiss" {
+            s.multiplayer.outbox.retain({ x => x.id != item.id })
+            s.command("dismiss", "", item.id)
+        } else if s.main.view.writable && item.session == s.main.view.session {
+            s.multiplayer.outbox[i].failed = false
+            s.deliver(item.text, item.id, item.delivery, item.files, item.references)
+        }
+        return
+    }
+    if action == "toggle_queue" {
+        s.main.other_delivery = !s.main.other_delivery
+        return
+    }
+    if parts[0] == "delivery" && parts.len() >= 3 {
+        s.command("bot/delivery", parts[1].clone(), parts[2].clone())
+        return
+    }
+    if parts[0] == "cancel_inbox" && parts.len() >= 2 {
+        s.command("bot/cancel_inbox", "", parts[1].clone())
+        return
+    }
+    if action.starts_with("accept/") {
+        if s.multiplayer.joining.len() > 0 { return }
+        s.multiplayer.joining = action.clone()
+        s.command(action, "", action)
+        return
+    }
+    s.command(action, "")
+}
+
+/// Synchronously hydrates the active channel, project, thread, or change directly from
+/// the WAL-mode SQLite database on Frame 0 using a short-lived read-only connection.
+pub fn App.hydrate_from_sqlite(mut s: App) needs { std.sys.Fs } {
+    s.multiplayer.hydrate_local = false
+    let db_path = s.multiplayer.view.db_path.clone()
+    let origin = s.multiplayer.view.origin.clone()
+    let user = s.multiplayer.view.user_id.clone()
+    let tenant = s.active_space_id.clone()
+    if db_path.len() == 0 || origin.len() == 0 || user.len() == 0 || tenant.len() == 0 { return }
+    let db = bsqlite.Database.open(db_path) ?? return
+    db.set_busy_timeout(std.time.millis(500))
+    defer bsqlite.Database.close(move db)
+    let live = s.multiplayer.view.link is .Live
+    let writable = live && s.active_space() is .Some(sp) && (sp.role == "owner" || sp.role == "member" || sp.role == "admin")
+    if s.channels.len() == 0 && s.server_projects.len() == 0 {
+        let inv_scope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "inventory", query: "1/social/inventory" }
+        if (try desktop.replica.load(mut db, inv_scope)).ok() is .Some(win) && win.data.len() > 0 {
+            if parsed(win.data) is .Some(inv) && array_at(inv, "channels") && array_at(inv, "projects") {
+                let channels: Vec<ChannelInfo> = []
+                let projects: Vec<ProjectInfo> = []
+                for item in list_at(inv, ["channels"]) {
+                    if decode_channel_value(item) is .Some(c) { channels.push(c) }
+                }
+                for item in list_at(inv, ["projects"]) {
+                    if decode_project_value(item) is .Some(p) { projects.push(p) }
+                }
+                if channels.len() > 0 || projects.len() > 0 {
+                    s.channels = move channels
+                    s.server_projects = move projects
+                }
+            }
+        }
+    }
+    if s.active_channel() is .Some(ch) {
+        if ch.kind is .Text {
+            let scope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: ch.id.clone(), query: "1/chat" }
+            if (try desktop.replica.load_chat_tail(mut db, scope, PAGE)).ok() is .Some((msgs, pos, first_id, has_older)) && pos.len() > 0 {
+                let rows: Vec<SharedRow> = []
+                for m in msgs {
+                    rows.push(SharedRow {
+                        receipt: if m.author.userID == user { m.clientMessageID.clone() } else { "" }
+                        id: m.id.clone()
+                        author_id: m.author.userID.clone()
+                        name: m.author.name.clone()
+                        text: m.body.clone()
+                        created_at: m.createdAt
+                        edited_at: m.editedAt
+                        attachments: m.attachments.clone()
+                        reactions: m.reactions.clone()
+                        mentions: m.mentions.clone()
+                        editable: true
+                    })
+                }
+                let more = has_older || rows.len() > 0 && first_id.len() > 0 && rows[0].id != first_id
+                s.main.view = SharedTalk { title: ch.name.clone(), rows, more, writable }
+                s.main.to_end = true
+                s.read_messages()
+            }
+        } else if ch.kind is .Build && ch.open_code_session_id.len() > 0 && !is_local_build_id(ch.id) {
+            let q = "1/api/session/${escaped(ch.open_code_session_id)}/message?limit=${PAGE}&order=desc"
+            let scope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: ch.id.clone(), query: q }
+            if (try desktop.replica.load(mut db, scope)).ok() is .Some(win) && win.data.len() > 0 {
+                if parsed(win.data) is .Some(page) {
+                    let rows: Vec<SharedRow> = []
+                    let _ = session_rows(mut rows, page, s.locale, true)
+                    s.main.view = SharedTalk { session: ch.open_code_session_id.clone(), title: ch.name.clone(), rows, with_steps: true, writable }
+                    s.main.to_end = true
+                    s.read_messages()
+                }
+            }
+        }
+    } else if s.active_project() is .Some(p) {
+        let pscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: p.id.clone(), query: "1/social/projects/${p.id}/sync" }
+        if (try desktop.replica.load(mut db, pscope)).ok() is .Some(win) && win.data.len() > 0 {
+            if parsed(win.data) is .Some(proj) && text_at(proj, ["projectID"]) == p.id {
+                let issues: Vec<Issue> = []
+                let memory: Vec<MemoryFile> = []
+                let threads: Vec<ProjectThread> = []
+                let decisions: Vec<ProjectDecision> = []
+                for issue in list_at(proj, ["issues"]) { if decode_issue(issue) is .Some(x) { issues.push(x) } }
+                for file in list_at(proj, ["memory"]) { if decode_memory_file_value(file) is .Some(m) { memory.push(m) } }
+                for thread in list_at(proj, ["threads"]) { if decode_project_thread_value(thread) is .Some(t) { threads.push(t) } }
+                for decision in list_at(proj, ["decisions"]) { if decode_project_decision_value(decision) is .Some(d) { decisions.push(d) } }
+                s.workspace.loading = false
+                if !s.issues.loaded { s.workspace.issues = move issues }
+                s.workspace.memory = move memory
+                s.workspace.threads = move threads
+                s.workspace.decisions = move decisions
+                s.workspace.summary = text_at(proj, ["status", "summary"])
+                s.workspace.read_memory_again()
+                s.hear_documents(decode_documents(proj))
+            }
+        }
+        if p.coordinator_session_id.len() > 0 {
+            let q = "1/api/session/${escaped(p.coordinator_session_id)}/message?limit=${PAGE}&order=desc"
+            let sscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: p.id.clone(), query: q }
+            if (try desktop.replica.load(mut db, sscope)).ok() is .Some(win) && win.data.len() > 0 {
+                if parsed(win.data) is .Some(page) {
+                    let rows: Vec<SharedRow> = []
+                    let _ = session_rows(mut rows, page, s.locale)
+                    s.main.view = SharedTalk { session: p.coordinator_session_id.clone(), title: p.name.clone(), rows, writable }
+                    s.main.to_end = true
+                    s.read_messages()
+                }
+            }
+        }
+        if s.side.is_thread() && s.thread_open.len() > 0 {
+            let q = "1/api/session/${escaped(s.thread_open)}/message?limit=${PAGE}&order=desc"
+            let tscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: p.id.clone(), query: q }
+            if (try desktop.replica.load(mut db, tscope)).ok() is .Some(win) && win.data.len() > 0 {
+                if parsed(win.data) is .Some(page) {
+                    let rows: Vec<SharedRow> = []
+                    let _ = session_rows(mut rows, page, s.locale)
+                    s.side.view = SharedTalk { place: s.side.place.clone(), session: s.thread_open.clone(), title: s.side.view.title.clone(), rows, writable }
+                    s.side.to_end = true
+                    s.in_thread({ s => s.read_messages() })
+                }
+            }
+        }
+    }
+    if s.place == CHANGES {
+        if s.changes.list is .None {
+            let cscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "changes", query: "1/changes" }
+            if (try desktop.replica.load(mut db, cscope)).ok() is .Some(win) && win.data.len() > 0 {
+                if decode_change_list(win.data) is .Some(list) { s.hear_changes(list) }
+            }
+        }
+        if s.changes.open.len() > 0 && s.changes.detail is .None {
+            let dscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "changes", query: "1/changes/${s.changes.open}" }
+            if (try desktop.replica.load(mut db, dscope)).ok() is .Some(win) && win.data.len() > 0 {
+                if decode_change(win.data) is .Some(detail) { s.hear_change(detail) }
+            }
+        }
+    }
+}

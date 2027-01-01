@@ -1,0 +1,150 @@
+/// Says so when the app itself gets slow. Only while it runs from its source, because nobody else can do something about it.
+namespace desktop
+
+/// How often it looks at the newest frames.
+priv const LOOK: u64 = 250_000_000
+/// Pictures and fonts load at first, so what happens then says nothing.
+priv const WARM: u64 = 3_000_000_000
+/// Frames are slow when so many of the newest ones are, and all of these are new.
+priv const NEWEST: u64 = 30
+priv const MANY: u64 = 10
+priv const NEW: u64 = 3_000_000_000
+/// Drawing waits for the screen, which is fine up to here. Below 20 pictures a second everybody sees it. It counts only on
+/// a Mac, because a Linux machine without a graphics chip always draws that slowly.
+priv const LONG_FRAME: u64 = 50_000_000
+/// One frame that takes this long feels as if the app is stuck.
+priv const STUCK: u64 = 250_000_000
+/// After the person closed it, the same thing isn't said again for this long.
+priv const AGAIN: u64 = 300_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Slowness { Frames, Stuck, Memory }
+
+/// What went wrong, as it was when it happened.
+pub struct Slow { kind: Slowness, title: str, text: str, report: str }
+
+pub struct Alarm {
+    /// The app runs from its source.
+    developing: bool = false
+    /// The person doesn't want to know.
+    quiet: bool = false
+    began: u64 = 0
+    looked: u64 = 0
+    /// Until when each kind isn't said again.
+    rests: Vec<(Slowness, u64)> = []
+    open: Option<Slow> = .None
+}
+
+pub fn Alarm.is_on(a: Alarm) -> bool { a.developing && !a.quiet }
+
+priv fn Alarm.may(a: Alarm, kind: Slowness, now: u64) -> bool { !a.rests.any({ x => x.0 == kind && now < x.1 }) }
+
+priv fn is_slow(stages: Stages) -> bool { stages.work() > FRAME_BUDGET || std.os.target() is .MacOs && stages.work() + stages.submit > LONG_FRAME }
+
+/// Looks at what the window's loop measured, and gives back whether there is something new to show.
+pub fn App.watch(mut s: App, now: u64, size: ui.Size, built: str) -> bool {
+    if s.perf.run is .Held || now - s.alarm.looked < LOOK { return false }
+    let since = s.alarm.looked
+    s.alarm.looked = now
+    if s.alarm.began == 0 { s.alarm.began = now }
+    s.perf.sample(now)
+    if s.alarm.open is .Some(_) || now - s.alarm.began < WARM { return false }
+    let .Some(kind) = s.slowness(std.num.max(since, s.alarm.began + WARM), now) else { return false }
+    s.perf.read(now)
+    let r = s.perf.reading
+    let loc = s.locale
+    let (title, text): (str, str) = match kind {
+        .Stuck => (i18n.fmt(loc, .AlarmStuckTitle, [("ms", "${r.slowest / 1_000_000}")]), i18n.fmt(loc, .AlarmStuckBody, [("stage", longest(loc, r.worst))]))
+        .Frames => {
+            let late = Stages {}
+            let n = 0u64
+            for frame in newest(s.perf.frames) { if is_slow(frame.stages) {
+                late = late.plus(frame.stages)
+                n += 1
+            } }
+            let each = (late.work() + late.submit) / n
+            (i18n.fmt(loc, .AlarmFramesTitle, [("fps", "${std.num.max(1_000_000_000 / each, 1)}")]), i18n.fmt(loc, .AlarmFramesBody, [("count", "${n}"), ("total", "${NEWEST}"), ("ms", "${each / 1_000_000}"), ("stage", longest(loc, late))]))
+        }
+        .Memory => (i18n.t(loc, .AlarmMemoryTitle), i18n.fmt(loc, .AlarmMemoryBody, [("resident", megabytes(r.resident)), ("climb", climb_text(climb_over(s.perf.memory, SAMPLES_KEPT)))]))
+    }
+    let report = std.text.join([
+        "${title}. ${text}"
+        "Where: ${s.whereabouts()}, window ${size.w.to_u64()} × ${size.h.to_u64()}, ${os_name()}, built ${built}"
+        perf_text(r)
+    ], "\n")
+    s.alarm.open = .Some(Slow { kind, title, text, report })
+    true
+}
+
+priv fn newest(frames: [PerfFrame]) -> [PerfFrame] { frames[frames.len() - std.num.min(frames.len(), NEWEST)..] }
+
+priv fn App.slowness(s: App, since: u64, now: u64) -> Option<Slowness> {
+    let frames = newest(s.perf.frames)
+    if s.alarm.may(.Stuck, now) && frames.any({ x => x.at > since && x.stages.work() >= STUCK }) { return .Some(.Stuck) }
+    let late = 0u64
+    for frame in frames { if frame.at > s.alarm.began + WARM && now - frame.at < NEW && is_slow(frame.stages) { late += 1 } }
+    if late >= MANY && s.alarm.may(.Frames, now) { return .Some(.Frames) }
+    if s.alarm.may(.Memory, now) && s.perf.grows() { .Some(.Memory) } else { .None }
+}
+
+/// What took the most of it.
+priv fn longest(loc: i18n.Locale, stages: Stages) -> str {
+    let most = 0u64
+    for i in 0..STAGES.len() { if stages.at(i) > stages.at(most) { most = i } }
+    if most == SUBMIT { i18n.t(loc, .AlarmStageDrawing) } else { std.text.lower(stage_name(loc, most)) }
+}
+
+/// What is open, without any name.
+priv fn App.whereabouts(s: App) -> str {
+    if s.stories.open { return "Components" }
+    if s.place == "Settings" { return "Settings" }
+    let room = s.room()
+    let n = 0u64
+    for x in s.sent { if x.place == room { n += 1 } }
+    let what = if s.in_chat() { "a chat" } else if s.active_channel() is .Some(_) { "a channel" } else { "a project" }
+    if n > 0 { "${what} with ${n} messages" } else { what.clone() }
+}
+
+@derive(Copy, Eq)
+pub enum AlarmAct { Switch, Close, Copy, Ask }
+
+pub fn App.alarm_act(mut s: App, mut cmds: ui.Cmds<Msg>, act: AlarmAct) {
+    match act {
+        .Switch => {
+            s.alarm.quiet = !s.alarm.quiet
+            s.alarm.open = .None
+        }
+        .Close => s.rest_alarm()
+        .Copy => if s.alarm.open is .Some(slow) {
+            s.copied = slow.report.clone()
+            s.say(mut cmds, i18n.t(s.locale, .AlarmNoticeCopied))
+        }
+        .Ask => if s.alarm.open is .Some(slow) {
+            let text = "Why is the app slow here? It is buildwithfriends, a desktop app written in Blood, and it measured this about itself. Say what most likely causes it, where in `packages/desktop` to look, and what to change first.\n\n${slow.report}"
+            s.rest_alarm()
+            s.open_new_chat(mut cmds)
+            s.post(mut cmds, move text)
+        }
+    }
+}
+
+priv fn App.rest_alarm(mut s: App) {
+    let .Some(slow) = s.alarm.open else { return }
+    let kind = slow.kind
+    s.alarm.rests.retain({ x => x.0 != kind })
+    s.alarm.rests.push((kind, s.alarm.looked + AGAIN))
+    s.alarm.open = .None
+}
+
+/// Over the page at its right, above the composer.
+pub fn alarm_card(mut v: ui.View<Msg>, s: App) {
+    let .Some(slow) = s.alarm.open else { return }
+    let look = s.look.own
+    let size = s.free(v.vp())
+    let area = if s.stories.open { ui.Rect.new(0.0, 0.0, size.w, size.h) } else { s.page_area(v.vp()) }
+    let bottom = area.y + area.h - if !s.stories.open && s.has_composer() { dock_height(mut v, s, s.main, area.w) } else { 12.0 }
+    seven.problem(mut v, look, "alarm", slow.title, slow.text, area.x + area.w, bottom, .Alarm(.Close)) { v =>
+        seven.button(mut v, look, look.card, "copy", i18n.t(s.locale, .CommonCopy), seven.Button { size: .Small, icon: .Some(.Copy) }, .Some(.Alarm(.Copy)))
+        seven.button(mut v, look, look.card, "ask", i18n.t(s.locale, .AlarmActionAskAi), seven.Button { size: .Small, icon: .Some(.Bot) }, .Some(.Alarm(.Ask)))
+    }
+}

@@ -1,0 +1,177 @@
+/// Host OS/arch auto-detection, GitHub Actions runner label aliases, and smart worker matching.
+namespace disci
+
+pub struct HostIdentity {
+    pub os: str
+    pub arch: str
+    pub hostname: str
+    pub labels: Vec<str>
+}
+
+pub fn normalize_label(raw: str) -> str {
+    std.text.ascii_lower_str(std.text.trim(raw))
+}
+
+/// Canonicalize common GitHub Actions `runs-on` labels so e.g. `windows-latest` or `windows-2022`
+/// matches any Windows worker, `macos-latest` / `macos-15` matches any macOS worker, and
+/// `ubuntu-latest` / `ubuntu-24.04` matches any Linux worker.
+pub fn expand_worker_labels(os: str, arch: str, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    add_unique(mut out, "self-hosted")
+    add_unique(mut out, "disci")
+    let o = normalize_label(os)
+    let a = normalize_label(arch)
+    if !o.is_empty() { add_unique(mut out, o) }
+    if !a.is_empty() { add_unique(mut out, a) }
+    if o == "windows" {
+        for tag in ["win", "win32", "windows-latest", "windows-2022", "windows-2025", "windows-11"] {
+            add_unique(mut out, tag)
+        }
+        if a == "x64" { add_unique(mut out, "windows-x64") }
+        if a == "arm64" { add_unique(mut out, "windows-arm64") }
+    } else if o == "macos" {
+        for tag in ["mac", "darwin", "osx", "macos-latest", "macos-14", "macos-15"] {
+            add_unique(mut out, tag)
+        }
+        if a == "arm64" {
+            add_unique(mut out, "macos-arm64")
+            add_unique(mut out, "apple-silicon")
+        }
+        if a == "x64" {
+            add_unique(mut out, "macos-x64")
+            add_unique(mut out, "macos-13")
+        }
+    } else if o == "linux" {
+        for tag in ["ubuntu", "ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "linux-latest"] {
+            add_unique(mut out, tag)
+        }
+        if a == "x64" { add_unique(mut out, "linux-x64") }
+        if a == "arm64" { add_unique(mut out, "linux-arm64") }
+    }
+    for raw in extra {
+        for part in std.text.split(raw, ",") {
+            let clean = normalize_label(part)
+            if !clean.is_empty() { add_unique(mut out, clean) }
+        }
+    }
+    out
+}
+
+priv fn add_unique(mut list: Vec<str>, item: str) {
+    for existing in list {
+        if existing == item { return }
+    }
+    list.push(item.clone())
+}
+
+/// Returns true if a worker with `worker_labels` satisfies every required label in `runs_on`.
+pub fn labels_match(runs_on: Vec<str>, worker_labels: Vec<str>) -> bool {
+    if runs_on.is_empty() { return true }
+    let norm_worker: Vec<str> = []
+    for l in worker_labels {
+        add_unique(mut norm_worker, normalize_label(l))
+    }
+    for req in runs_on {
+        let target = normalize_label(req)
+        if target.is_empty() { continue }
+        let matched = for have in norm_worker {
+            if have == target { break true }
+        } else {
+            false
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+/// Score a matching worker for a job: higher is better.
+/// Prefers cache-warm workers (already have the repo cloned) and non-ephemeral or idle workers.
+pub fn score_worker(worker: WorkerInfo, repo: str) -> u64 {
+    let score: u64 = 10
+    if !repo.is_empty() {
+        for cached in worker.cached_repos {
+            if cached == repo {
+                score += 50
+                break
+            }
+        }
+    }
+    if worker.status == "idle" {
+        score += 20
+    }
+    score
+}
+
+pub fn runner_os_title(os: str) -> str {
+    let o = normalize_label(os)
+    if o == "windows" { "Windows" }
+    else if o == "macos" { "macOS" }
+    else { "Linux" }
+}
+
+pub fn runner_arch_title(arch: str) -> str {
+    let a = normalize_label(arch)
+    if a == "arm64" { "ARM64" }
+    else { "X64" }
+}
+
+pub fn detect_host(extra_labels: Vec<str>) -> HostIdentity needs { std.sys.Env, std.sys.Process } {
+    let os = detect_os()
+    let arch = detect_arch(os)
+    let hostname = detect_hostname()
+    let labels = expand_worker_labels(os, arch, extra_labels)
+    if !hostname.is_empty() {
+        add_unique(mut labels, normalize_label(hostname))
+    }
+    HostIdentity { os, arch, hostname, labels }
+}
+
+priv fn detect_os() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("OS") is .Some(v) {
+        if std.text.contains(std.text.ascii_lower_str(v), "windows") {
+            return "windows"
+        }
+    }
+    if std.sys.Env.var("WINDIR") is .Some(_) {
+        return "windows"
+    }
+    let out = run_probe("uname", ["-s"])
+    let low = std.text.ascii_lower_str(std.text.trim(out))
+    if std.text.contains(low, "darwin") { "macos" }
+    else if std.text.contains(low, "mingw") || std.text.contains(low, "msys") || std.text.contains(low, "cygwin") { "windows" }
+    else { "linux" }
+}
+
+priv fn detect_arch(os: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if os == "windows" {
+        let pa = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? ""
+        let low = std.text.ascii_lower_str(pa)
+        if std.text.contains(low, "arm64") { return "arm64" }
+        return "x64"
+    }
+    let out = run_probe("uname", ["-m"])
+    let low = std.text.ascii_lower_str(std.text.trim(out))
+    if low == "arm64" || low == "aarch64" { "arm64" }
+    else { "x64" }
+}
+
+priv fn detect_hostname() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("DISCI_WORKER_NAME") is .Some(v) {
+        let clean = std.text.trim(v)
+        if !clean.is_empty() { return clean }
+    }
+    if std.sys.Env.var("COMPUTERNAME") is .Some(v) {
+        let clean = std.text.trim(v)
+        if !clean.is_empty() { return clean }
+    }
+    let out = std.text.trim(run_probe("hostname", []))
+    if !out.is_empty() { return out }
+    "worker"
+}
+
+priv fn run_probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let res = std.sys.Process.run(cmd) ?? return ""
+    std.text.from_utf8_lossy(res.stdout)
+}

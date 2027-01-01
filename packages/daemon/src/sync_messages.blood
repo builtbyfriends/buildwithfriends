@@ -1,0 +1,591 @@
+/// Access verification, catchup, message sending, and Hub event sync for SyncEngine.
+namespace daemon
+
+/// Verifies access against the authoritative server (`/u/state`), wipes any space the member lost
+/// access to, and catches up channels + all missed messages in order with zero duplicates.
+pub fn SyncEngine.verify_and_catchup(
+    mut engine: SyncEngine,
+    only_tenant_id: str = "",
+) -> CatchupReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let state_url = "${engine.config.server_url}/u/state"
+    let ans = http_request("GET", state_url, auth_headers(engine.config.access_token, false), "") ?? {
+        return CatchupReport {
+            ok: false
+            status: 503
+            error: "Authoritative server unreachable during access verification."
+        }
+    }
+
+    if ans.status == 401 || ans.status == 403 {
+        let _ = engine.revoke("", true)?
+        return CatchupReport {
+            ok: false
+            status: ans.status
+            account_revoked: true
+            error: "Account access denied (${ans.status}); local private cache wiped."
+        }
+    }
+    if ans.status < 200 || ans.status >= 300 {
+        return CatchupReport {
+            ok: false
+            status: ans.status
+            error: "Unexpected /u/state status ${ans.status}"
+        }
+    }
+
+    let root = json_parse(ans.body) ?? {
+        return CatchupReport {
+            ok: false
+            status: 502
+            error: "Invalid JSON from /u/state."
+        }
+    }
+
+    let hub_epoch = json_str_at(root, ["epoch"])
+    let hub_seq = json_i64_at(root, ["seq"]) ?? 0
+
+    let spaces: Vec<SpaceRecord> = []
+    for item in json_array_at(root, ["tenants"]) {
+        if decode_space_value(item) is .Some(sp) {
+            spaces.push(sp)
+        }
+    }
+    let invites: Vec<InviteRecord> = []
+    for item in json_array_at(root, ["invites"]) {
+        if decode_invite_value(item) is .Some(inv) {
+            invites.push(inv)
+        }
+    }
+    let attention: Vec<AttentionRecord> = []
+    for item in json_array_at(root, ["attention"]) {
+        if decode_attention_value(item) is .Some(att) {
+            attention.push(att)
+        }
+    }
+
+    let now = now_ms()
+    let revoked_spaces = engine.store.commit_hub_snapshot(
+        engine.config.server_url,
+        engine.config.account_id,
+        hub_epoch,
+        hub_seq,
+        spaces[..],
+        invites[..],
+        attention[..],
+        now,
+    )?
+    for rtid in revoked_spaces {
+        clear_ephemeral_for_space(mut engine.ephemeral, rtid)
+    }
+    engine.ephemeral.signed_out = false
+
+    let verified_spaces: Vec<str> = []
+    let inserted_total: i64 = 0
+    let dedup_total: i64 = 0
+    let stale_total: i64 = 0
+
+    for sp in spaces {
+        if only_tenant_id.len() > 0 && sp.id != only_tenant_id {
+            mark_verified(mut engine.ephemeral, sp.id)
+            verified_spaces.push(sp.id.clone())
+            continue
+        }
+
+        // Capture monotonic access_epoch BEFORE network calls for this space.
+        let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, sp.id)?
+        let captured_epoch = acc.epoch
+
+        let ch_url = "${engine.config.server_url}/api/tenants/${sp.id}/channels"
+        let ch_ans = http_request("GET", ch_url, auth_headers(engine.config.access_token, false), "") ?? continue
+
+        if ch_ans.status == 401 || ch_ans.status == 403 || ch_ans.status == 404 {
+            let _ = engine.revoke(sp.id, false)?
+            revoked_spaces.push(sp.id.clone())
+            continue
+        }
+        if ch_ans.status < 200 || ch_ans.status >= 300 {
+            continue
+        }
+
+        let ch_root = json_parse(ch_ans.body) ?? continue
+        let channels: Vec<ChannelRecord> = []
+        for item in json_array_at(ch_root, []) {
+            if decode_channel_value(item, sp.id) is .Some(ch) {
+                channels.push(ch)
+            }
+        }
+        let accepted_ch = engine.store.commit_channels_with_epoch(
+            engine.config.server_url,
+            engine.config.account_id,
+            sp.id,
+            captured_epoch,
+            channels[..],
+        )?
+        if !accepted_ch {
+            stale_total += 1
+            continue
+        }
+
+        // Prune channels removed on the server so we don't keep polling deleted channels.
+        let prev_channels = engine.store.list_channels(engine.config.server_url, engine.config.account_id, sp.id)?
+        for existing in prev_channels {
+            let still_exists = for ch in channels { if ch.id == existing.id { break true } } else { false }
+            if !still_exists {
+                let _ = engine.store.delete_channel_with_epoch(
+                    engine.config.server_url,
+                    engine.config.account_id,
+                    sp.id,
+                    captured_epoch,
+                    existing.id,
+                )?
+            }
+        }
+
+        mark_verified(mut engine.ephemeral, sp.id)
+        verified_spaces.push(sp.id.clone())
+
+        // Catch up every channel in this space from its persisted (last_created_at, last_message_id).
+        let stored_channels = engine.store.list_channels(engine.config.server_url, engine.config.account_id, sp.id)?
+        for ch in stored_channels {
+            let cursor_created = ch.last_created_at
+            let cursor_id = ch.last_message_id.clone()
+            loop {
+                let prev_created = cursor_created
+                let prev_id = cursor_id.clone()
+                let msg_url = "${engine.config.server_url}/t/${sp.id}/social/messages/${ch.id}?limit=50"
+                let msg_ans = http_request("GET", msg_url, auth_headers(engine.config.access_token, false), "") ?? break
+                if msg_ans.status == 401 || msg_ans.status == 403 {
+                    let _ = engine.revoke(sp.id, false)?
+                    revoked_spaces.push(sp.id.clone())
+                    break
+                }
+                if msg_ans.status == 404 {
+                    let _ = engine.store.delete_channel_with_epoch(
+                        engine.config.server_url,
+                        engine.config.account_id,
+                        sp.id,
+                        captured_epoch,
+                        ch.id,
+                    )?
+                    break
+                }
+                if msg_ans.status < 200 || msg_ans.status >= 300 {
+                    break
+                }
+                let msg_root = json_parse(msg_ans.body) ?? break
+                let batch: Vec<MessageRecord> = []
+                let items = {
+                    let direct = json_array_at(msg_root, [])
+                    if direct.len() > 0 { direct } else { json_array_at(msg_root, ["messages"]) }
+                }
+                for item in items {
+                    if decode_message_value(item, sp.id, ch.id) is .Some(m) {
+                        batch.push(m)
+                    }
+                }
+                if batch.len() == 0 {
+                    break
+                }
+                let scope = ChannelScope {
+                    server_url: engine.config.server_url.clone()
+                    account_id: engine.config.account_id.clone()
+                    tenant_id: sp.id.clone()
+                    channel_id: ch.id.clone()
+                }
+                let commit = engine.store.commit_messages_with_epoch(
+                    scope,
+                    captured_epoch,
+                    batch[..],
+                )?
+                if commit.stale_rejected {
+                    stale_total += 1
+                    break
+                }
+                inserted_total += commit.inserted
+                dedup_total += commit.deduplicated
+                for m in batch {
+                    remove_pending_send(mut engine.ephemeral, m.client_message_id)
+                    if m.created_at > cursor_created || (m.created_at == cursor_created && m.id > cursor_id) {
+                        cursor_created = m.created_at
+                        cursor_id = m.id.clone()
+                    }
+                }
+                if batch.len() < 50 {
+                    break
+                }
+                if cursor_created == prev_created && cursor_id == prev_id {
+                    break
+                }
+            }
+        }
+    }
+
+    CatchupReport {
+        ok: true
+        status: 200
+        account_revoked: false
+        hub_epoch
+        hub_seq
+        verified_spaces
+        revoked_spaces
+        inserted_messages: inserted_total
+        deduplicated_messages: dedup_total
+        stale_rejected: stale_total
+    }
+}
+
+/// Sends a message to the authoritative server. Queues it strictly in-memory as a pending send
+/// while in flight, and only commits the server-confirmed message to SQLite if `access_epoch`
+/// has not advanced or been revoked.
+pub fn SyncEngine.send_message(
+    mut engine: SyncEngine,
+    input: SendMessageInput,
+) -> SendReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let tenant_id = input.tenant_id
+    let channel_id = input.channel_id
+    let body = input.body
+    let client_message_id = input.client_message_id
+    if !is_space_verified(engine.ephemeral, tenant_id) {
+        let check = engine.verify_and_catchup(tenant_id)?
+        if !check.ok || !is_space_verified(engine.ephemeral, tenant_id) {
+            return SendReport {
+                ok: false
+                status: 403
+                revoked: true
+                client_message_id: client_message_id.clone()
+                error: "Access denied for space ${tenant_id}; send rejected."
+            }
+        }
+    }
+
+    let acc = engine.store.access_state(engine.config.server_url, engine.config.account_id, tenant_id)?
+    if acc.revoked {
+        return SendReport {
+            ok: false
+            status: 403
+            revoked: true
+            client_message_id: client_message_id.clone()
+            access_epoch: acc.epoch
+            error: "Space ${tenant_id} is revoked; send rejected."
+        }
+    }
+
+    let captured_epoch = acc.epoch
+    let queued_at = now_ms()
+    engine.ephemeral.pending_sends.push(PendingSend {
+        client_message_id: client_message_id.clone()
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+        body: body.clone()
+        access_epoch: captured_epoch
+        queued_at
+    })
+    let during_count = engine.ephemeral.pending_sends.len()
+
+    let payload = "{\"body\":${std.json.encode(body)},\"clientMessageID\":${std.json.encode(client_message_id)}}"
+    let url = "${engine.config.server_url}/api/tenants/${tenant_id}/channels/${channel_id}/messages"
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), payload) ?? {
+        remove_pending_send(mut engine.ephemeral, client_message_id)
+        return SendReport {
+            ok: false
+            status: 503
+            pending_count_during_flight: during_count
+            pending_count_after: engine.ephemeral.pending_sends.len()
+            client_message_id: client_message_id.clone()
+            access_epoch: captured_epoch
+            error: "Server unreachable; pending send was not persisted to SQLite."
+        }
+    }
+
+    remove_pending_send(mut engine.ephemeral, client_message_id)
+
+    if ans.status == 401 || ans.status == 403 {
+        let rev = engine.revoke(tenant_id, false)?
+        return SendReport {
+            ok: false
+            status: ans.status
+            revoked: true
+            pending_count_during_flight: during_count
+            pending_count_after: engine.ephemeral.pending_sends.len()
+            client_message_id: client_message_id.clone()
+            access_epoch: rev.new_access_epoch
+            error: "Access revoked during send (${ans.status}); local private rows wiped."
+        }
+    }
+
+    if ans.status < 200 || ans.status >= 300 {
+        return SendReport {
+            ok: false
+            status: ans.status
+            pending_count_during_flight: during_count
+            pending_count_after: engine.ephemeral.pending_sends.len()
+            client_message_id: client_message_id.clone()
+            access_epoch: captured_epoch
+            error: "Server rejected send with HTTP ${ans.status}"
+        }
+    }
+
+    let root = json_parse(ans.body) ?? {
+        return SendReport {
+            ok: false
+            status: 502
+            pending_count_during_flight: during_count
+            pending_count_after: engine.ephemeral.pending_sends.len()
+            client_message_id: client_message_id.clone()
+            access_epoch: captured_epoch
+            error: "Invalid JSON response from message send."
+        }
+    }
+    let msg_opt = match root.get_view("message") {
+        .Some(inner) => decode_message_value(inner, tenant_id, channel_id)
+        .None => decode_message_value(root, tenant_id, channel_id)
+    }
+    let msg = msg_opt ?? {
+        return SendReport {
+            ok: false
+            status: 502
+            pending_count_during_flight: during_count
+            pending_count_after: engine.ephemeral.pending_sends.len()
+            client_message_id: client_message_id.clone()
+            access_epoch: captured_epoch
+            error: "Missing message fields in server confirmation."
+        }
+    }
+
+    let msg_id = msg.id.clone()
+    let batch: Vec<MessageRecord> = [msg]
+    let scope = ChannelScope {
+        server_url: engine.config.server_url.clone()
+        account_id: engine.config.account_id.clone()
+        tenant_id: tenant_id.clone()
+        channel_id: channel_id.clone()
+    }
+    let commit = engine.store.commit_messages_with_epoch(
+        scope,
+        captured_epoch,
+        batch[..],
+    )?
+
+    SendReport {
+        ok: commit.accepted
+        status: if commit.accepted { 200 } else { 409 }
+        revoked: false
+        stale_rejected: commit.stale_rejected
+        pending_count_during_flight: during_count
+        pending_count_after: engine.ephemeral.pending_sends.len()
+        message_id: msg_id
+        client_message_id: client_message_id.clone()
+        access_epoch: commit.access_epoch
+        error: if commit.stale_rejected { "Stale access epoch rejected." } else { "" }
+    }
+}
+
+/// Fetches `GET /u/state` and commits the authoritative Hub snapshot atomically to SQLite.
+pub fn SyncEngine.sync_hub_snapshot(
+    mut engine: SyncEngine,
+) -> HubSnapshotSync needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return HubSnapshotSync { ok: false, account_revoked: true }
+    }
+    let state_url = "${engine.config.server_url}/u/state"
+    let ans = http_request("GET", state_url, auth_headers(engine.config.access_token, false), "") ?? {
+        return HubSnapshotSync { ok: false }
+    }
+    if ans.status == 401 || ans.status == 403 {
+        let _ = engine.revoke("", true)?
+        return HubSnapshotSync { ok: false, account_revoked: true }
+    }
+    if ans.status < 200 || ans.status >= 300 {
+        return HubSnapshotSync { ok: false }
+    }
+    let root = json_parse(ans.body) ?? return HubSnapshotSync { ok: false }
+    let hub_epoch = json_str_at(root, ["epoch"])
+    let hub_seq = json_i64_at(root, ["seq"]) ?? 0
+
+    let spaces: Vec<SpaceRecord> = []
+    for item in json_array_at(root, ["tenants"]) {
+        if decode_space_value(item) is .Some(sp) {
+            spaces.push(sp)
+        }
+    }
+    let invites: Vec<InviteRecord> = []
+    for item in json_array_at(root, ["invites"]) {
+        if decode_invite_value(item) is .Some(inv) {
+            invites.push(inv)
+        }
+    }
+    let attention: Vec<AttentionRecord> = []
+    for item in json_array_at(root, ["attention"]) {
+        if decode_attention_value(item) is .Some(att) {
+            attention.push(att)
+        }
+    }
+
+    let now = now_ms()
+    let revoked_tenants = engine.store.commit_hub_snapshot(
+        engine.config.server_url,
+        engine.config.account_id,
+        hub_epoch,
+        hub_seq,
+        spaces[..],
+        invites[..],
+        attention[..],
+        now,
+    )?
+    for rtid in revoked_tenants {
+        clear_ephemeral_for_space(mut engine.ephemeral, rtid)
+    }
+    for sp in spaces {
+        mark_verified(mut engine.ephemeral, sp.id)
+    }
+    HubSnapshotSync {
+        ok: true
+        account_revoked: false
+        cursor: HubCursor { epoch: hub_epoch, seq: hub_seq, updated_at: now }
+        revoked_tenants
+    }
+}
+
+/// Applies one User Hub `Event` (`{ seq, id, at, payload }`) idempotently to SQLite.
+/// Returns `.Some(tenant_id)` if the event was `tenant.left` so the caller can close its social socket.
+pub fn SyncEngine.apply_hub_event(
+    mut engine: SyncEngine,
+    ev: std.json.Value,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return .None
+    }
+    let seq = json_i64_at(ev, ["seq"]) ?? 0
+    let payload = ev.get_view("payload") ?? return .None
+    let kind = json_str_at(payload, ["type"])
+    let now = now_ms()
+    if kind == "tenant.joined" {
+        let tenant_val = payload.get_view("tenant") ?? return .None
+        if decode_space_value(tenant_val) is .Some(sp) {
+            let tid = sp.id.clone()
+            let applied = engine.store.commit_hub_tenant_joined(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                sp,
+                now,
+            )?
+            if applied {
+                mark_verified(mut engine.ephemeral, tid)
+            }
+        }
+        return .None
+    }
+    if kind == "tenant.left" {
+        let tenant_id = json_str_at(payload, ["tenantID"])
+        if tenant_id.len() == 0 { return .None }
+        let res = engine.store.commit_hub_tenant_left(
+            engine.config.server_url,
+            engine.config.account_id,
+            seq,
+            tenant_id,
+            now,
+        )?
+        if res is .Some(_) {
+            clear_ephemeral_for_space(mut engine.ephemeral, tenant_id)
+            return .Some(tenant_id)
+        }
+        return .None
+    }
+    if kind == "tenant.updated" {
+        let tenant_val = payload.get_view("tenant") ?? return .None
+        if decode_space_value(tenant_val) is .Some(sp) {
+            let _ = engine.store.commit_hub_tenant_updated(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                sp,
+                now,
+            )?
+        }
+        return .None
+    }
+    if kind == "tenant.role_changed" {
+        let tenant_id = json_str_at(payload, ["tenantID"])
+        let role = json_str_at(payload, ["role"])
+        if tenant_id.len() > 0 && role.len() > 0 {
+            let _ = engine.store.commit_hub_tenant_role_changed(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                tenant_id,
+                role,
+                now,
+            )?
+        }
+        return .None
+    }
+    if kind == "invite.received" {
+        let inv_val = payload.get_view("invite") ?? return .None
+        if decode_invite_value(inv_val) is .Some(inv) {
+            let _ = engine.store.commit_hub_invite_received(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                inv,
+                now,
+            )?
+        }
+        return .None
+    }
+    if kind == "invite.accepted" || kind == "invite.cancelled" {
+        let invite_id = json_str_at(payload, ["inviteID"])
+        let tenant_id = json_str_at(payload, ["tenantID"])
+        if invite_id.len() > 0 && tenant_id.len() > 0 {
+            let _ = engine.store.commit_hub_invite_removed(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                invite_id,
+                tenant_id,
+                now,
+            )?
+        }
+        return .None
+    }
+    if kind == "attention.upserted" {
+        let item_val = payload.get_view("item") ?? return .None
+        if decode_attention_value(item_val) is .Some(item) {
+            let _ = engine.store.commit_hub_attention_upserted(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                item,
+                now,
+            )?
+        }
+        return .None
+    }
+    if kind == "attention.removed" {
+        let id = json_str_at(payload, ["id"])
+        if id.len() > 0 {
+            let _ = engine.store.commit_hub_attention_removed(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                id,
+                now,
+            )?
+        }
+        return .None
+    }
+    if kind == "attention.space_wiped" {
+        let space_id = json_str_at(payload, ["space_id"])
+        if space_id.len() > 0 {
+            let _ = engine.store.commit_hub_attention_space_wiped(
+                engine.config.server_url,
+                engine.config.account_id,
+                seq,
+                space_id,
+                now,
+            )?
+        }
+        return .None
+    }
+    .None
+}

@@ -1,0 +1,70 @@
+namespace desktop
+
+priv fn http_get_local(port: u16, target: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer { let _ = std.sys.Net.close(move fd) ?? () }
+    let req = "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "oauth_loopback parses loopback redirect_uri and ignores remote redirects" {
+    let google = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2Foauth2callback&response_type=code&state=xyz"
+    assert oauth_loopback_target(google) == .Some(LoopbackTarget { host: "127.0.0.1", port: 49152u16, path: "/oauth2callback" })
+
+    let local = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+    assert oauth_loopback_target(local) == .Some(LoopbackTarget { host: "localhost", port: 1455u16, path: "/auth/callback" })
+
+    let remote = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fauth.bwf.chat%2Fcallback"
+    assert oauth_loopback_target(remote) == .None
+}
+
+test "oauth_loopback_worker captures callback on 127.0.0.1 and forwards Ask.Code" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let orders = std.sync.Channel.unbounded<LoopbackOrder>()
+        let ready = std.sync.Channel.new<bool>(1)
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let port = 49152u16
+        let callback_target = "/oauth2callback?state=ctuGYT7JnahZaERungFb9WvnxHVh1jOWU8P3A13C7TY&iss=https://accounts.google.com&code=4/0Abco6UnTest"
+
+        scope {
+            let worker = fork { oauth_loopback_worker(orders, ready, asks) }
+            let _ = orders.send(.Start {
+                provider: "google-ai-plan"
+                attempt: "att_test_1"
+                target: LoopbackTarget { host: "127.0.0.1", port, path: "/oauth2callback" }
+            })
+            assert (ready.recv() ?? false)
+
+            // Stray browser requests like /favicon.ico return 404 without closing the listener.
+            let fav = http_get_local(port, "/favicon.ico") ?? ""
+            assert std.text.contains(fav, "404 Not Found")
+
+            // The real OAuth redirect receives a 200 OK HTML confirmation and forwards Ask.Code.
+            let res = http_get_local(port, callback_target) ?? ""
+            assert std.text.contains(res, "200 OK")
+            assert std.text.contains(res, "Signed in")
+
+            let forwarded = asks.recv() ?? {
+                worker.cancel()
+                assert false
+                return
+            }
+            assert forwarded is .Code {
+                provider: "google-ai-plan"
+                attempt: "att_test_1"
+                code: "http://127.0.0.1:49152/oauth2callback?state=ctuGYT7JnahZaERungFb9WvnxHVh1jOWU8P3A13C7TY&iss=https://accounts.google.com&code=4/0Abco6UnTest"
+            }
+            worker.cancel()
+        }
+        (move orders).release()
+        (move ready).release()
+        (move asks).release()
+    }
+}

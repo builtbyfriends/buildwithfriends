@@ -1,0 +1,302 @@
+/// Issues as bwf.chat gives and takes them (`docs/plans/issues-wire-contract.md`), and the requests that change them.
+namespace desktop
+
+@derive(std.Json, Copy, Eq)
+pub enum IssueStatus { Queued, Working, NeedsYou, Blocked, Done, Canceled }
+
+pub fn IssueStatus.wire(status: IssueStatus) -> str {
+    match status { .Queued => "queued", .Working => "working", .NeedsYou => "needs_you", .Blocked => "blocked", .Done => "done", .Canceled => "canceled" }
+}
+
+pub fn IssueStatus.name(status: IssueStatus) -> str {
+    match status { .Queued => "Queued", .Working => "Working", .NeedsYou => "Needs you", .Blocked => "Blocked", .Done => "Done", .Canceled => "Canceled" }
+}
+
+/// Nothing goes on in it any more.
+pub fn IssueStatus.is_over(status: IssueStatus) -> bool { status is .Done | .Canceled }
+
+pub fn issue_status(text: str) -> Option<IssueStatus> {
+    match text {
+        "queued" => .Some(.Queued)
+        "working" => .Some(.Working)
+        "needs_you" => .Some(.NeedsYou)
+        "blocked" => .Some(.Blocked)
+        "done" => .Some(.Done)
+        "canceled" => .Some(.Canceled)
+        _ => .None
+    }
+}
+
+/// `Issue.Info`. What the server leaves out is empty here.
+@derive(std.Json, Eq)
+pub struct Issue {
+    id: str
+    project_id: str = ""
+    key: str = ""
+    title: str
+    description: str = ""
+    status: IssueStatus = .Queued
+    /// 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+    priority: u64 = 0
+    assignee_id: str = ""
+    label_ids: Vec<str> = []
+    parent_id: str = ""
+    linked_thread_id: str = ""
+    branch: str = ""
+    pr_url: str = ""
+    linear_url: str = ""
+    touched_scopes: Vec<str> = []
+    sort_order: str = ""
+    version: u64 = 0
+    sync_seq: u64 = 0
+    /// 0 while it isn't in the archive.
+    archived_at: u64 = 0
+    created_at: u64 = 0
+    updated_at: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct IssueLabel { id: str, name: str, color: str, group_id: str = "" }
+
+/// An issue has at most one label of a group that is `exclusive`.
+@derive(std.Json, Eq)
+pub struct LabelGroup { id: str, name: str, exclusive: bool = true }
+
+@derive(std.Json, Eq)
+pub struct IssueComment { id: str, issue_id: str, author_id: str, by_agent: bool = false, body: str, created_at: u64 = 0, updated_at: u64 = 0, author_name: str = "" }
+
+/// How far a project is, without what was canceled.
+@derive(std.Json, Copy, Eq)
+pub struct Tally { total: u64 = 0, done: u64 = 0 }
+
+@derive(std.Json, Eq)
+pub struct ProjectStats { project_id: str, tally: Tally }
+
+/// What `GET /issues` answers. With `full` it is everything, and else only what changed since the last one.
+@derive(Eq)
+pub struct IssuesNews {
+    tenant: str
+    full: bool
+    head: u64 = 0
+    issues: Vec<Issue> = []
+    deleted: Vec<str> = []
+    labels: Vec<IssueLabel> = []
+    groups: Vec<LabelGroup> = []
+}
+
+/// Both together, where `later` holds what changed after these.
+pub fn IssuesNews.with(news: IssuesNews, later: IssuesNews) -> IssuesNews {
+    let issues = [x.clone() for x in news.issues if !has(later.deleted, x.id) && !later.issues.any({ y => y.id == x.id })]
+    for x in later.issues { issues.push(x.clone()) }
+    let deleted = [x.clone() for x in news.deleted if !later.issues.any({ y => y.id == x })]
+    for x in later.deleted { deleted.push(x.clone()) }
+    IssuesNews { full: news.full, issues, deleted, ..later.clone() }
+}
+
+/// What `GET /issues/:id` answers.
+@derive(Eq)
+pub struct IssueDetail { tenant: str, issue: Issue, children: Vec<Issue> = [], comments: Vec<IssueComment> = [] }
+
+/// What changes in one issue. An empty name of a person, project or parent takes it away.
+@derive(Eq)
+pub struct IssueChange {
+    id: str
+    /// The version that the person saw.
+    expected: u64 = 0
+    title: Option<str> = .None
+    description: Option<str> = .None
+    status: Option<IssueStatus> = .None
+    priority: Option<u64> = .None
+    assignee_id: Option<str> = .None
+    label_ids: Option<Vec<str>> = .None
+    project_id: Option<str> = .None
+    parent_id: Option<str> = .None
+    sort_order: Option<str> = .None
+    archived_at: Option<u64> = .None
+}
+
+/// Something to send. An id that starts with `UNSENT` belongs to something that the server hasn't made yet.
+@derive(Eq)
+pub enum IssueOp {
+    /// `prefix` is what the key of an issue in a project starts with.
+    Make { issue: Issue, prefix: str }
+    Change { items: Vec<IssueChange> }
+    Delete { id: str, expected: u64 }
+    Say { comment: IssueComment }
+    EditComment { issue_id: str, id: str, body: str }
+    DeleteComment { issue_id: str, id: str }
+    MakeLabel { label: IssueLabel }
+    EditLabel { id: str, name: str, color: str }
+    DeleteLabel { id: str }
+    MakeGroup { group: LabelGroup }
+}
+
+pub const UNSENT: str = "new:"
+
+/// What came of it.
+@derive(Eq)
+pub enum IssueAnswer {
+    Made(Issue)
+    Changed(Vec<Issue>)
+    Deleted
+    Said(IssueComment)
+    Labeled(IssueLabel)
+    Grouped(LabelGroup)
+    /// Someone was first. This is how the issue is now, if the server says so.
+    Conflict(Option<Issue>)
+    Refused(GatewayError)
+}
+
+pub fn decode_issue(v: std.json.Value) -> Option<Issue> {
+    let id = text_at(v, ["id"])
+    if id.len() == 0 { return .None }
+    .Some(Issue {
+        id
+        project_id: text_at(v, ["projectID"])
+        key: text_at(v, ["key"])
+        title: text_at(v, ["title"])
+        description: text_at(v, ["description"])
+        status: issue_status(text_at(v, ["status"])) ?? .Queued
+        priority: number_at(v, "priority")
+        assignee_id: text_at(v, ["assigneeID"])
+        label_ids: texts_at(v, "labelIDs")
+        parent_id: text_at(v, ["parentIssueID"])
+        linked_thread_id: text_at(v, ["linkedThreadID"])
+        branch: text_at(v, ["branch"])
+        pr_url: text_at(v, ["prURL"])
+        linear_url: text_at(v, ["linearURL"])
+        touched_scopes: texts_at(v, "touchedScopes")
+        sort_order: text_at(v, ["sortOrder"])
+        version: number_at(v, "version")
+        sync_seq: number_at(v, "syncSeq")
+        archived_at: number_at(v, "archivedAt")
+        created_at: number_at(v, "createdAt")
+        updated_at: number_at(v, "updatedAt")
+    })
+}
+
+priv fn texts_at(v: std.json.Value, name: str) -> Vec<str> { [(x.as_str() ?? "").clone() for x in list_at(v, [name.clone()]) if (x.as_str() ?? "").len() > 0] }
+
+priv fn issues_at(v: std.json.Value, name: str) -> Vec<Issue> {
+    let all: Vec<Issue> = []
+    for x in list_at(v, [name.clone()]) { if decode_issue(x) is .Some(one) { all.push(one) } }
+    all
+}
+
+priv fn decode_label(v: std.json.Value) -> IssueLabel { IssueLabel { id: text_at(v, ["id"]), name: text_at(v, ["name"]), color: text_at(v, ["color"]), group_id: text_at(v, ["groupID"]) } }
+
+priv fn decode_group(v: std.json.Value) -> LabelGroup { LabelGroup { id: text_at(v, ["id"]), name: text_at(v, ["name"]), exclusive: if v.get_view("exclusive") is .Some(x) { x.as_bool() ?? true } else { true } } }
+
+priv fn decode_comment(v: std.json.Value) -> IssueComment {
+    IssueComment {
+        id: text_at(v, ["id"])
+        issue_id: text_at(v, ["issueID"])
+        author_id: text_at(v, ["authorID"])
+        by_agent: text_at(v, ["authorRole"]) == "agent"
+        author_name: text_at(v, ["authorName"])
+        body: text_at(v, ["body"])
+        created_at: number_at(v, "createdAt")
+        updated_at: number_at(v, "updatedAt")
+    }
+}
+
+pub fn decode_issues(tenant: str, full: bool, body: str) -> Option<IssuesNews> {
+    let v = parsed(body)?
+    if !array_at(v, "issues") { return .None }
+    .Some(IssuesNews {
+        tenant: tenant.clone()
+        full
+        head: number_at(v, "headSeq")
+        issues: issues_at(v, "issues")
+        deleted: texts_at(v, "deletedIDs")
+        labels: [decode_label(x) for x in list_at(v, ["labels"])]
+        groups: [decode_group(x) for x in list_at(v, ["labelGroups"])]
+    })
+}
+
+pub fn decode_issue_detail(tenant: str, body: str) -> Option<IssueDetail> {
+    let v = parsed(body)?
+    let issue = decode_issue(v.get_view("issue")?)?
+    .Some(IssueDetail { tenant: tenant.clone(), issue, children: issues_at(v, "subIssues"), comments: [decode_comment(x) for x in list_at(v, ["comments"])] })
+}
+
+pub fn decode_project_stats(body: str) -> Option<Vec<ProjectStats>> {
+    let v = parsed(body)?
+    if !array_at(v, "stats") { return .None }
+    .Some([ProjectStats { project_id: text_at(x, ["projectID"]), tally: Tally { total: number_at(x, "total"), done: number_at(x, "done") } } for x in list_at(v, ["stats"])])
+}
+
+priv fn or_null(text: str) -> str { if text.len() == 0 { "null" } else { std.json.encode(text) } }
+
+/// The body for one issue. A batch also names the issue.
+priv fn IssueChange.body(change: IssueChange, named: bool) -> str {
+    let parts: Vec<str> = []
+    if named { parts.push("\"id\":${std.json.encode(change.id)}") }
+    if change.expected > 0 { parts.push("\"expectedVersion\":${change.expected}") }
+    if change.title is .Some(x) { parts.push("\"title\":${std.json.encode(x)}") }
+    if change.description is .Some(x) { parts.push("\"description\":${std.json.encode(x)}") }
+    if change.status is .Some(x) { parts.push("\"status\":\"${x.wire()}\"") }
+    if change.priority is .Some(x) { parts.push("\"priority\":${x}") }
+    if change.assignee_id is .Some(x) { parts.push("\"assigneeID\":${or_null(x)}") }
+    if change.label_ids is .Some(x) { parts.push("\"labelIDs\":${std.json.encode(x)}") }
+    if change.project_id is .Some(x) { parts.push("\"projectID\":${or_null(x)}") }
+    if change.parent_id is .Some(x) { parts.push("\"parentIssueID\":${or_null(x)}") }
+    if change.sort_order is .Some(x) { parts.push("\"sortOrder\":${std.json.encode(x)}") }
+    if change.archived_at is .Some(x) { parts.push(if x == 0 { "\"archivedAt\":null" } else { "\"archivedAt\":${x}" }) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn encode_new_issue(issue: Issue, prefix: str) -> str {
+    let parts: Vec<str> = ["\"title\":${std.json.encode(issue.title)}", "\"description\":${std.json.encode(issue.description)}", "\"status\":\"${issue.status.wire()}\"", "\"priority\":${issue.priority}", "\"labelIDs\":${std.json.encode(issue.label_ids)}"]
+    if prefix.len() > 0 { parts.push("\"keyPrefix\":${std.json.encode(prefix)}") }
+    if issue.sort_order.len() > 0 { parts.push("\"sortOrder\":${std.json.encode(issue.sort_order)}") }
+    for (name, value) in [("projectID", issue.project_id.clone()), ("assigneeID", issue.assignee_id.clone()), ("parentIssueID", issue.parent_id.clone()), ("linkedThreadID", issue.linked_thread_id.clone())] {
+        if value.len() > 0 { parts.push("\"${name}\":${std.json.encode(value)}") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Where it goes, and what it says.
+priv fn IssueOp.request(op: IssueOp, tenant_id: str) -> GatewayRequest {
+    let base = "/t/${escaped(tenant_id)}/social"
+    match op {
+        .Make { issue, prefix } => GatewayRequest { method: "POST", path: "${base}/issues", body: encode_new_issue(issue, prefix) }
+        .Change { items } => if items.len() == 1 {
+            GatewayRequest { method: "PATCH", path: "${base}/issues/${escaped(items[0].id)}", body: items[0].body(false) }
+        } else {
+            GatewayRequest { method: "POST", path: "${base}/issues/batch", body: "{\"items\":[${std.text.join([x.body(true) for x in items], ",")}]}" }
+        }
+        .Delete { id, expected } => GatewayRequest { method: "DELETE", path: "${base}/issues/${escaped(id)}?mode=delete&expectedVersion=${expected}" }
+        .Say { comment } => GatewayRequest { method: "POST", path: "${base}/issues/${escaped(comment.issue_id)}/comments", body: "{\"body\":${std.json.encode(comment.body)}}" }
+        .EditComment { issue_id, id, body } => GatewayRequest { method: "PATCH", path: "${base}/issues/${escaped(issue_id)}/comments/${escaped(id)}", body: "{\"body\":${std.json.encode(body)}}" }
+        .DeleteComment { issue_id, id } => GatewayRequest { method: "DELETE", path: "${base}/issues/${escaped(issue_id)}/comments/${escaped(id)}" }
+        .MakeLabel { label } => {
+            let group = if label.group_id.len() > 0 { ",\"groupID\":${std.json.encode(label.group_id)}" } else { "" }
+            GatewayRequest { method: "POST", path: "${base}/labels", body: "{\"name\":${std.json.encode(label.name)},\"color\":${std.json.encode(label.color)}${group}}" }
+        }
+        .EditLabel { id, name, color } => GatewayRequest { method: "PATCH", path: "${base}/labels/${escaped(id)}", body: "{\"name\":${std.json.encode(name)},\"color\":${std.json.encode(color)}}" }
+        .DeleteLabel { id } => GatewayRequest { method: "DELETE", path: "${base}/labels/${escaped(id)}" }
+        .MakeGroup { group } => GatewayRequest { method: "POST", path: "${base}/label-groups", body: "{\"name\":${std.json.encode(group.name)},\"exclusive\":${group.exclusive}}" }
+    }
+}
+
+/// Sends it, and reads what came of it. It never fails, because the store has to hear of every one.
+pub fn Gateway.issue_op(g: Gateway, mut tokens: Tokens, tenant_id: str, op: IssueOp) -> IssueAnswer needs { std.sys.Process } {
+    let answer = try { g.call_raw(mut tokens, op.request(tenant_id))? } catch { GatewayError { fault, status, message } => return .Refused(GatewayError { fault, status, message }) }
+    if answer.status == 409 {
+        let latest: Option<Issue> = if parsed(answer.body) is .Some(v) && v.get_view("latest") is .Some(x) { decode_issue(x) } else { .None }
+        return .Conflict(latest)
+    }
+    if answer.status >= 400 { return .Refused(gateway_error_in(answer)) }
+    if op is .Delete { .. } | .DeleteComment { .. } | .DeleteLabel { .. } { return .Deleted }
+    let bad: IssueAnswer = .Refused(GatewayError { fault: .BadResponse, status: answer.status, message: "bwf.chat gave an answer that this app can’t read." })
+    let .Some(v) = parsed(answer.body) else { return bad }
+    match op {
+        .Make { .. } => if decode_issue(v) is .Some(issue) { .Made(issue) } else { bad }
+        .Change { items } => if items.len() > 1 { .Changed(issues_at(v, "issues")) } else if decode_issue(v) is .Some(issue) { .Changed([issue]) } else { bad }
+        .Say { .. } | .EditComment { .. } => .Said(decode_comment(v))
+        .MakeLabel { .. } | .EditLabel { .. } => .Labeled(decode_label(v))
+        .MakeGroup { .. } => .Grouped(decode_group(v))
+        .Delete { .. } | .DeleteComment { .. } | .DeleteLabel { .. } => .Deleted
+    }
+}

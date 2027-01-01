@@ -1,0 +1,59 @@
+/// What someone new sees first: a few things to do, and a bot that says hello.
+namespace desktop
+
+@derive(Copy, Eq)
+pub enum Step { Ask, Model, Invite }
+
+priv const STEPS: [Step; 3] = [.Ask, .Model, .Invite]
+
+/// The empty state of a space while loading or before any project exists.
+pub fn first_chat(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    if s.active_space_id.len() == 0 || s.main.view.title.len() == 0 {
+        return empty_page(mut v, s, width, i18n.t(loc, .WelcomeOpeningSpace), s.multiplayer.view.status.clone()) { _ => () }
+    }
+    empty_page(mut v, s, width, i18n.t(loc, .WelcomeNoProjectsTitle), i18n.t(loc, .WelcomeNoProjectsDescription)) { v =>
+        if s.active_space_id.len() == 0 || s.tokens().access_token.len() == 0 { return }
+        gap(mut v, "room", 8.0)
+        seven.button(mut v, look, look.page, "new", i18n.t(loc, .WelcomeNoProjectsAction), seven.Button { icon: .Some(.Add) }, .Some(.Name(.Start(.NewProject))))
+    }
+}
+
+/// The first things to do, until all of them are done.
+pub fn first_steps(mut v: ui.View<Msg>, s: App, width: f32) {
+    let tasks: Vec<seven.Task> = []
+    for step in STEPS { tasks.push(s.task_of(step)) }
+    if tasks.any({ x => !x.done }) { choices(mut v, "begin", width) { v => seven.checklist(mut v, s.look.own, "first", i18n.t(s.locale, .WelcomeChecklistTitle), tasks) { at => .FirstStep(STEPS[at]) } } }
+}
+
+priv fn App.task_of(s: App, step: Step) -> seven.Task {
+    let loc = s.locale
+    match step {
+        .Ask => seven.Task { icon: .Message, title: i18n.t(loc, .WelcomeStepAskTitle), text: i18n.fmt(loc, .WelcomeStepAskDescription, [("coordinator", s.coordinator())]), action: i18n.t(loc, .WelcomeStepAskAction), done: s.has_asked() }
+        .Model => {
+            // Some have a model that they set up in opencode, without a sign-in here.
+            let answered = s.sent.any({ x => if x.reply is .Some(r) { r.stage is .Done } else { false } })
+            let signed = if s.account is .Some(a) { a.model } else { false }
+            seven.Task { icon: .Bot, title: i18n.t(loc, .WelcomeStepModelTitle), text: i18n.t(loc, .WelcomeStepModelDescription), action: i18n.t(loc, .WelcomeStepModelAction), done: signed || answered }
+        }
+        .Invite => seven.Task { icon: .PersonAdd, title: i18n.t(loc, .WelcomeStepInviteTitle), text: i18n.t(loc, .WelcomeStepInviteDescription), action: i18n.t(loc, .WelcomeStepInviteAction), done: s.multiplayer.view.people.len() > 1 }
+    }
+}
+
+priv fn App.has_asked(s: App) -> bool {
+    let me = s.me()
+    is_project_place(s.place) && (s.sent.any({ x => x.place == s.place }) || s.main.view.rows.any({ row => row.name == me || row.name.starts_with("${me} · ") }))
+}
+
+pub fn App.first_step(mut s: App, mut cmds: ui.Cmds<Msg>, step: Step) {
+    match step {
+        .Ask => cmds.focus(s.chat_field())
+        .Model => {
+            s.ensure_remote()
+            s.go("Settings")
+            s.open_setting("Models")
+        }
+        .Invite => s.invite(.Open)
+    }
+}

@@ -1,0 +1,594 @@
+namespace voice_gateway.gateway
+
+// ============================================================================
+// Configuration, Error Types & Observability Metrics
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct Config {
+    pub node_id: str = "gw-local-1"
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 7880u16
+    pub jwt_secret: str = ""
+    pub heartbeat_interval_ms: u32 = 5000u32
+    pub heartbeat_timeout_ms: u64 = 15000u64
+    pub resume_ttl_ms: u64 = 300000u64
+    pub social_url: str = ""
+    pub social_secret: str = ""
+    pub turn_url: str = ""
+    pub max_peers: u64 = 6u64
+    pub queue_shed_threshold: u64 = 32u64
+    pub queue_max_capacity: u64 = 64u64
+    pub shard_count: u64 = 4u64
+    /// Real SFU nodes. Empty keeps the built-in placeholder nodes, which only tests can use.
+    pub sfus: Vec<SfuNode> = []
+    /// Serves `/metrics` and `/admin/*`, which have no sign-in, on the signaling port.
+    pub admin: bool = true
+}
+
+/// Parses `<id>=<host>:<port>[,...]`, in order of preference.
+pub fn parse_sfu_list(text: str) -> Option<Vec<SfuNode>> {
+    let out: Vec<SfuNode> = []
+    for item in text.split(",") {
+        let pair = item.split("=")
+        if pair.len() != 2u64 || pair[0].is_empty() {
+            return .None
+        }
+        let address = pair[1].split(":")
+        if address.len() != 2u64 || address[0].is_empty() {
+            return .None
+        }
+        let port = try {
+            std.num.parse_u64(address[1])?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if port == 0u64 || port > 65535u64 {
+            return .None
+        }
+        out.push(SfuNode {
+            sfu_id: pair[0].clone(),
+            endpoint: pair[1].clone(),
+            zone: "",
+            healthy: true,
+            last_heartbeat_ms: 0u64,
+            drop_rate_permille: 0u32,
+        })
+    }
+    .Some(move out)
+}
+
+/// How far the SSRC counter jumps over joins that a crash may have kept out of the saved state.
+priv const RESTART_SSRC_GAP: u32 = 65_536u32
+
+@derive(Eq, Show)
+pub enum GatewayError {
+    AuthFailed { reason: str }
+    InvalidResumeToken
+    NoHealthySfu
+    ProtocolError { detail: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisconnectKind {
+    ExplicitLeave
+    TransientDrop
+    HeartbeatTimeout
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SfuNode {
+    pub sfu_id: str
+    pub endpoint: str
+    pub zone: str
+    pub healthy: bool = true
+    pub last_heartbeat_ms: u64 = 0u64
+    pub drop_rate_permille: u32 = 0u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DurableMember {
+    pub participant_id: str
+    pub tenant_id: str
+    pub channel_id: str
+    pub role: str
+    pub ssrc: u32
+    pub resume_token: str
+    pub home_node_id: str
+    pub dave_epoch: u32
+    pub connected: bool
+    pub active_session_id: u64
+    pub last_seen_ms: u64
+    pub push_to_address: bool = false
+    pub is_ai: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FailoverReport {
+    pub failed_sfu_id: str
+    pub backup_sfu_id: str
+    pub backup_endpoint: str
+    pub rooms_migrated: u64
+    pub sessions_notified: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Metrics {
+    pub node_id: str
+    pub total_connections: u64
+    pub active_connections: u64
+    pub active_rooms: u64
+    pub durable_members: u64
+    pub tokens_verified: u64
+    pub tokens_rejected: u64
+    pub resumes_succeeded: u64
+    pub resumes_rejected: u64
+    pub heartbeats_acked: u64
+    pub heartbeat_timeouts: u64
+    pub sfu_migrations_triggered: u64
+    pub sfu_migrate_frames_sent: u64
+    pub batches_dispatched: u64
+    pub serializations_saved: u64
+    pub frames_shed_low: u64
+    pub frames_shed_normal: u64
+    pub critical_frames_preserved: u64
+    pub rooms_cleaned_up: u64
+    pub sessions_cleaned_up: u64
+    pub healthy_sfus: u64
+    pub healthy_peers: u64
+    pub social_sync_requests: u64
+    pub social_conflicts_reconciled: u64
+    pub lazy_hydrations: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorFrame {
+    pub error: str
+    pub code: str
+}
+
+// ============================================================================
+// Durable Room State, SFU Registry & Session Routing Core
+// ============================================================================
+
+priv struct DurableRoom {
+    room_key: str
+    tenant_id: str
+    channel_id: str
+    sfu_id: str
+    sfu_endpoint: str
+    migration_id: u64
+    dave_epoch: u32
+    roster_epoch: u64
+    floor_state: voice.proto.FloorState
+    floor_holder_ssrc: u32
+    floor_holder_id: str
+    ai_raised_hand: bool
+    media_key: str
+    members: Map<str, DurableMember>
+}
+
+priv struct ResumeEntry {
+    room_key: str
+    participant_id: str
+}
+
+priv struct SessionBinding {
+    session_id: u64
+    shard_idx: u64
+    room_key: str
+    participant_id: str
+    ssrc: u32
+}
+
+priv struct SessionQueue {
+    shard_idx: u64
+    queue: voice_gateway.fanout.PriorityQueue
+}
+
+pub struct Core {
+    pub config: Config
+    next_session_id: u64
+    next_ssrc: u32
+    next_seq: u64
+    next_migration_id: u64
+    sfus: Vec<SfuNode>
+    mesh: voice_gateway.fanout.PartialMesh
+    rooms: Map<str, DurableRoom>
+    resume_index: Map<str, ResumeEntry>
+    sessions: Map<u64, SessionBinding>
+    queues: Map<u64, SessionQueue>
+    total_connections: u64
+    active_connections: u64
+    tokens_verified: u64
+    tokens_rejected: u64
+    resumes_succeeded: u64
+    resumes_rejected: u64
+    heartbeats_acked: u64
+    heartbeat_timeouts: u64
+    sfu_migrations_triggered: u64
+    sfu_migrate_frames_sent: u64
+    batches_dispatched: u64
+    serializations_saved: u64
+    frames_shed_low: u64
+    frames_shed_normal: u64
+    critical_frames_preserved: u64
+    rooms_cleaned_up: u64
+    sessions_cleaned_up: u64
+    social_sync_requests: u64
+    social_conflicts_reconciled: u64
+    lazy_hydrations: u64
+}
+
+pub fn Core.new(move config: Config) -> Core {
+    let mesh = voice_gateway.fanout.PartialMesh.new(config.node_id, config.max_peers)
+    // Seed default peer topology in partial mesh for multi-node batch fan-out awareness.
+    let _ = mesh.upsert_peer(voice_gateway.fanout.PeerNode {
+        node_id: "gw-us-west-1",
+        endpoint: "10.10.1.2:7880",
+        zone: "us-west",
+        healthy: true,
+        last_heartbeat_ms: 0u64,
+    })
+    let _ = mesh.upsert_peer(voice_gateway.fanout.PeerNode {
+        node_id: "gw-eu-central-1",
+        endpoint: "10.10.2.2:7880",
+        zone: "eu-central",
+        healthy: true,
+        last_heartbeat_ms: 0u64,
+    })
+
+    let sfus: Vec<SfuNode> = if !config.sfus.is_empty() { config.sfus.clone() } else { [
+        SfuNode {
+            sfu_id: "sfu-primary-1",
+            endpoint: "10.0.1.10:50000",
+            zone: "us-east",
+            healthy: true,
+            last_heartbeat_ms: 0u64,
+            drop_rate_permille: 0u32,
+        },
+        SfuNode {
+            sfu_id: "sfu-backup-1",
+            endpoint: "10.0.2.20:50001",
+            zone: "us-east",
+            healthy: true,
+            last_heartbeat_ms: 0u64,
+            drop_rate_permille: 0u32,
+        },
+        SfuNode {
+            sfu_id: "sfu-backup-2",
+            endpoint: "10.0.3.30:50002",
+            zone: "us-west",
+            healthy: true,
+            last_heartbeat_ms: 0u64,
+            drop_rate_permille: 0u32,
+        },
+    ] }
+
+    Core {
+        config,
+        next_session_id: 1u64,
+        next_ssrc: 10000u32,
+        next_seq: 1u64,
+        next_migration_id: 1u64,
+        sfus,
+        mesh,
+        rooms: Map.new<str, DurableRoom>(),
+        resume_index: Map.new<str, ResumeEntry>(),
+        sessions: Map.new<u64, SessionBinding>(),
+        queues: Map.new<u64, SessionQueue>(),
+        total_connections: 0u64,
+        active_connections: 0u64,
+        tokens_verified: 0u64,
+        tokens_rejected: 0u64,
+        resumes_succeeded: 0u64,
+        resumes_rejected: 0u64,
+        heartbeats_acked: 0u64,
+        heartbeat_timeouts: 0u64,
+        sfu_migrations_triggered: 0u64,
+        sfu_migrate_frames_sent: 0u64,
+        batches_dispatched: 0u64,
+        serializations_saved: 0u64,
+        frames_shed_low: 0u64,
+        frames_shed_normal: 0u64,
+        critical_frames_preserved: 0u64,
+        rooms_cleaned_up: 0u64,
+        sessions_cleaned_up: 0u64,
+        social_sync_requests: 0u64,
+        social_conflicts_reconciled: 0u64,
+        lazy_hydrations: 0u64,
+    }
+}
+
+priv fn floor_state_from_str(s: str) -> voice.proto.FloorState {
+    if s == "human_speaking" {
+        return .HumanSpeaking
+    }
+    if s == "ai_listening" {
+        return .AiListening
+    }
+    if s == "ai_thinking" {
+        return .AiThinking
+    }
+    if s == "ai_speaking" {
+        return .AiSpeaking
+    }
+    if s == "speculative_duck" {
+        return .SpeculativeDuck
+    }
+    .Idle
+}
+
+priv fn floor_state_to_str(s: voice.proto.FloorState) -> str {
+    match s {
+        .Idle => "idle",
+        .HumanSpeaking => "human_speaking",
+        .AiListening => "ai_listening",
+        .AiThinking => "ai_thinking",
+        .AiSpeaking => "ai_speaking",
+        .SpeculativeDuck => "speculative_duck",
+    }
+}
+
+priv fn barge_phase_to_str(p: voice.proto.BargeInPhase) -> str {
+    match p {
+        .PauseDuck => "pause_duck",
+        .Confirm => "confirm",
+        .Resume => "resume",
+    }
+}
+
+priv fn gateway_social_client_cfg(core: Core) -> Option<voice_gateway.social_client.SocialClientConfig> {
+    if core.config.social_url.is_empty() {
+        return .None
+    }
+    .Some(voice_gateway.social_client.SocialClientConfig {
+        base_url: core.config.social_url.clone(),
+        secret: core.config.social_secret.clone(),
+    })
+}
+
+pub fn Core.has_room(core: Core, room_key: str) -> bool {
+    core.rooms.contains(room_key)
+}
+
+pub fn Core.room_epoch(core: Core, room_key: str) -> Option<u64> {
+    match core.rooms.get_view(room_key) {
+        .Some(r) => .Some(r.roster_epoch),
+        .None => .None,
+    }
+}
+
+pub fn Core.hydrate_from_social_room(
+    mut core: Core,
+    tenant_id: str,
+    snap: voice_gateway.social_client.SocialRoomSnapshot,
+    now_ms: u64,
+) {
+    let room_key = "$tenant_id:${snap.channelID}"
+    if core.rooms.get_view(room_key) is .Some(existing_view) {
+        if snap.epoch < existing_view.roster_epoch {
+            return
+        }
+    }
+    let prev_room = core.rooms.remove(room_key)
+    let fallback_sfu = pick_healthy_sfu(core.sfus)
+
+    let sfu_id = if !snap.sfuID.is_empty() {
+        snap.sfuID.clone()
+    } else if prev_room is .Some(pr) {
+        pr.sfu_id.clone()
+    } else if fallback_sfu is .Some(fs) {
+        fs.sfu_id.clone()
+    } else {
+        "sfu-primary-1"
+    }
+
+    let sfu_endpoint = if !snap.sfuEndpoint.is_empty() {
+        snap.sfuEndpoint.clone()
+    } else if prev_room is .Some(pr) {
+        pr.sfu_endpoint.clone()
+    } else if fallback_sfu is .Some(fs) {
+        fs.endpoint.clone()
+    } else {
+        "10.0.1.10:50000"
+    }
+
+    if snap.migrationID >= core.next_migration_id {
+        core.next_migration_id = snap.migrationID + 1u64
+    }
+
+    let new_members = Map.new<str, DurableMember>()
+    for m in snap.members {
+        if m.ssrc >= core.next_ssrc {
+            core.next_ssrc = m.ssrc + 1u32
+        }
+        let local_sid: u64 = 0u64
+        let local_connected = m.connected
+        if prev_room is .Some(pr) {
+            if pr.members.get_view(m.userID) is .Some(pm) {
+                if pm.active_session_id > 0u64 && pm.connected {
+                    local_sid = pm.active_session_id
+                    local_connected = true
+                }
+                if !pm.resume_token.is_empty() && pm.resume_token != m.resumeToken {
+                    let _ = core.resume_index.remove(pm.resume_token)
+                }
+            }
+        }
+        if !m.resumeToken.is_empty() {
+            core.resume_index.insert(
+                m.resumeToken.clone(),
+                ResumeEntry {
+                    room_key: room_key.clone(),
+                    participant_id: m.userID.clone(),
+                },
+            )
+        }
+        let home_node = if m.homeNodeID.is_empty() { core.config.node_id.clone() } else { m.homeNodeID.clone() }
+        new_members.insert(
+            m.userID.clone(),
+            DurableMember {
+                participant_id: m.userID.clone(),
+                tenant_id: tenant_id.clone(),
+                channel_id: snap.channelID.clone(),
+                role: m.role.clone(),
+                ssrc: m.ssrc,
+                resume_token: m.resumeToken.clone(),
+                home_node_id: home_node,
+                dave_epoch: snap.daveEpoch,
+                connected: local_connected,
+                active_session_id: local_sid,
+                last_seen_ms: if m.lastSeenAt > 0u64 { m.lastSeenAt } else { now_ms },
+                push_to_address: m.pushToAddress,
+                is_ai: m.isAI,
+            },
+        )
+    }
+
+    let preserved_media_key = match move prev_room {
+        .Some(pr) => pr.media_key,
+        .None => gateway_new_room_key(core, room_key, now_ms),
+    }
+
+    core.rooms.insert(
+        room_key.clone(),
+        DurableRoom {
+            room_key,
+            tenant_id: tenant_id.clone(),
+            channel_id: snap.channelID.clone(),
+            sfu_id,
+            sfu_endpoint,
+            migration_id: snap.migrationID,
+            dave_epoch: snap.daveEpoch,
+            roster_epoch: snap.epoch,
+            floor_state: floor_state_from_str(snap.floorState),
+            floor_holder_ssrc: snap.floorHolderSSRC,
+            floor_holder_id: snap.floorHolderUserID.clone(),
+            ai_raised_hand: snap.aiRaisedHand,
+            media_key: preserved_media_key,
+            members: move new_members,
+        },
+    )
+}
+
+pub fn Core.alloc_session_id(mut core: Core, shard_idx: u64) -> u64 {
+    let sid = core.next_session_id
+    core.next_session_id = core.next_session_id + 1u64
+    core.total_connections = core.total_connections + 1u64
+    core.active_connections = core.active_connections + 1u64
+    core.queues.insert(
+        sid,
+        SessionQueue {
+            shard_idx,
+            queue: voice_gateway.fanout.PriorityQueue.new(
+                core.config.queue_shed_threshold,
+                core.config.queue_max_capacity,
+            ),
+        },
+    )
+    sid
+}
+
+priv fn gateway_media_credential(core: Core, room_key: str, ssrc: u32, now_secs: i64) -> str {
+    voice_gateway.token.sign_media_credential(
+        voice_gateway.token.MediaClaims {
+            room_key: room_key.clone(),
+            ssrc,
+            kind: .Peer,
+            exp: now_secs + voice_gateway.token.MEDIA_CREDENTIAL_TTL_SECS,
+        },
+        core.config.jwt_secret,
+    )
+}
+
+/// A key nobody can derive without the signing secret, and that no earlier room with this name had.
+priv fn gateway_new_room_key(core: Core, room_key: str, now_ms: u64) -> str {
+    let mac = std.crypto.hmac_sha256(
+        std.bytes.of_str(core.config.jwt_secret),
+        std.bytes.of_str("room-key|${room_key}|${now_ms}|${core.next_seq}|${core.next_ssrc}"),
+    )
+    std.enc.base64_str(mac, std.enc.Base64.UrlNoPad)
+}
+
+priv fn pick_healthy_sfu(sfus: [SfuNode]) -> Option<SfuNode> {
+    let best: Option<SfuNode> = .None
+    for s in sfus {
+        if s.healthy {
+            match best {
+                .None => {
+                    best = .Some(SfuNode {
+                        sfu_id: s.sfu_id.clone(),
+                        endpoint: s.endpoint.clone(),
+                        zone: s.zone.clone(),
+                        healthy: s.healthy,
+                        last_heartbeat_ms: s.last_heartbeat_ms,
+                        drop_rate_permille: s.drop_rate_permille,
+                    })
+                },
+                .Some(cur) => {
+                    if s.drop_rate_permille < cur.drop_rate_permille {
+                        best = .Some(SfuNode {
+                            sfu_id: s.sfu_id.clone(),
+                            endpoint: s.endpoint.clone(),
+                            zone: s.zone.clone(),
+                            healthy: s.healthy,
+                            last_heartbeat_ms: s.last_heartbeat_ms,
+                            drop_rate_permille: s.drop_rate_permille,
+                        })
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
+priv fn enqueue_for_session(
+    mut core: Core,
+    session_id: u64,
+    priority: voice_gateway.fanout.SignalPriority,
+    wire_json: str,
+) -> Option<u64> {
+    let .Some(sq) = core.queues.remove(session_id) else {
+        return .None
+    }
+    let shard_idx = sq.shard_idx
+    let outcome = sq.queue.enqueue(voice_gateway.fanout.OutboundFrame {
+        priority,
+        wire_json: wire_json.clone(),
+    })
+    match outcome {
+        .Enqueued => {
+            if priority == .Critical {
+                core.critical_frames_preserved = core.critical_frames_preserved + 1u64
+            }
+        },
+        .ShedLow => {
+            core.frames_shed_low = core.frames_shed_low + 1u64
+        },
+        .ShedNormal => {
+            core.frames_shed_normal = core.frames_shed_normal + 1u64
+        },
+        .EvictedLowForCritical => {
+            core.frames_shed_low = core.frames_shed_low + 1u64
+            core.critical_frames_preserved = core.critical_frames_preserved + 1u64
+        },
+    }
+    core.queues.insert(session_id, move sq)
+    .Some(shard_idx)
+}
+
+/// Drains all pending outbound frames for a session in strict priority order (Critical -> Normal -> Low).
+pub fn Core.drain_session_outbound(
+    mut core: Core,
+    session_id: u64,
+) -> Vec<voice_gateway.fanout.OutboundFrame> {
+    let .Some(sq) = core.queues.remove(session_id) else {
+        return []
+    }
+    let out = sq.queue.drain_all()
+    core.queues.insert(session_id, move sq)
+    out
+}

@@ -1,0 +1,138 @@
+/// The socket of the inspector, and the command that asks one question over it.
+namespace desktop
+
+priv const MOST_CLIENTS: u64 = 8
+priv const MOST_LINE: u64 = 1_048_576
+priv const TURN: i64 = 8
+
+priv struct Client { number: u64, fd: std.os.Fd, heard: std.bytes.Bytes, tells: std.bytes.Bytes, told: u64 = 0 }
+
+/// Listens at `path` until the app closes. The file can be read and written only by the person who runs the app.
+pub fn inspect_worker(path: str, asks: std.sync.Channel<InspectAsk>, replies: std.sync.Channel<InspectReply>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, std.Log } {
+    // One that an app left behind when it didn’t close by itself answers nobody.
+    let taken = try {
+        std.sys.Net.close(std.sys.Unix.connect(path)?)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if taken {
+        std.Log.warn("inspector socket is taken")
+        return
+    }
+    if (try std.sys.Fs.stat(path)) is .Ok(old) && old.kind is .Other { let _ = std.sys.Fs.remove(path) ?? () }
+    let listener = std.sys.Unix.listen_with_mode(path, 8, 0o600u32) catch { _ => {
+        std.Log.warn("inspector socket failed")
+        return
+    } }
+    defer {
+        let _ = std.sys.Net.close(move listener) ?? ()
+        let _ = std.sys.Fs.remove(path) ?? ()
+    }
+    let _ = std.sys.Net.set_nonblocking(listener, true) ?? ()
+    std.Log.info("inspector open")
+    let clients: Vec<Client> = []
+    let count = 0u64
+    loop {
+        if (try std.sys.Unix.accept(listener)) is .Ok(fd) {
+            let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
+            if clients.len() >= MOST_CLIENTS { let _ = std.sys.Net.close(move fd) ?? () } else {
+                count += 1
+                clients.push(Client { number: count, fd: move fd, heard: std.bytes.Bytes.with_capacity(4096), tells: std.bytes.Bytes.with_capacity(4096) })
+            }
+        }
+        while replies.try_recv() is .Ok(reply) {
+            let line = finish(reply)
+            if clients.find_index({ c => c.number == reply.client }) is .Some(at) { clients[at].tells.push_str("${line}\n") }
+        }
+        let at = 0u64
+        while at < clients.len() {
+            if clients[at].turn(asks) {
+                at += 1
+                continue
+            }
+            let gone = clients.remove(at) ?? break
+            let _ = std.sys.Net.close(move gone.fd) ?? ()
+        }
+        if (try std.tasks.sleep(std.time.millis(TURN))) is .Err(_) { break }
+    }
+    for client in move clients { let _ = std.sys.Net.close(move client.fd) ?? () }
+}
+
+/// Reads and writes as much as there is. False when the other side has gone.
+priv fn Client.turn(mut c: Client, asks: std.sync.Channel<InspectAsk>) -> bool needs { std.sys.Net } {
+    while c.told < c.tells.len() {
+        c.told += std.sys.Net.send_from(c.fd, c.tells, c.told) catch { why => if why.kind == .WouldBlock { break } else { return false } }
+    }
+    if c.told == c.tells.len() && c.told > 0 {
+        c.tells.clear()
+        c.told = 0
+    }
+    let n = std.sys.Net.recv_upto(c.fd, mut c.heard, 65_536) catch { why => return why.kind == .WouldBlock }
+    if n == 0 { return false }
+    loop {
+        let bytes = c.heard.view_of()
+        let .Some(end) = std.bytes.find_byte_opt(bytes, 10u8) else { return c.heard.len() <= MOST_LINE }
+        let line = std.text.trim(std.text.from_utf8_lossy(bytes[..end])).clone()
+        c.heard.consume(end + 1)
+        if line.len() == 0 { continue }
+        match read_ask(c.number, line) {
+            .Ok(ask) => { let _ = asks.send(move ask) }
+            .Err(answer) => c.tells.push_str("${answer}\n")
+        }
+    }
+}
+
+/// The request in a line, or what is wrong with it.
+priv fn read_ask(client: u64, line: str) -> Result<InspectAsk, str> {
+    let all = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let id = "null"
+    try {
+        if all.opt_field("id")? is .Some(found) { id = std.text.from_utf8_lossy(found.raw()?) }
+        let method = all.str_or("method", "")?
+        if all.str_or("jsonrpc", "")? != "2.0" || method.len() == 0 { return .Err(inspect_error(id, BAD_REQUEST, "A request has jsonrpc 2.0, an id and a method")) }
+        let params = if all.opt_field("params")? is .Some(given) { given.decode<InspectParams>() catch { _ => return .Err(inspect_error(id, BAD_PARAMS, "These params can’t be read")) } } else { InspectParams {} }
+        .Ok(InspectAsk { client, id, method, params })
+    } catch { _ => .Err(inspect_error(id, BAD_REQUEST, "This line isn’t JSON")) }
+}
+
+/// Does what takes long, and gives back the line to send.
+priv fn finish(reply: InspectReply) -> str needs { std.sys.Fs } {
+    match reply.job {
+        .None => reply.line.clone()
+        .Capture { path, taken } => {
+            let (bytes, _) = taken.file()
+            std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return inspect_error(reply.id, -32003, "The capture couldn’t be written") }
+            reply.line.clone()
+        }
+        .Crop { path, x, y, w, h } => {
+            let cut = try {
+                let whole = image.decode(std.sys.Fs.read_regular_bounded(path, 268_435_456)?.view_of(), image.Caps {})?
+                if x >= whole.w || y >= whole.h || w == 0 || h == 0 { return inspect_error(reply.id, BAD_PARAMS, "The rect is outside of the window") }
+                let (wide, high) = (std.num.min(w, whole.w - x), std.num.min(h, whole.h - y))
+                let pixels: Vec<u8> = Vec.with_capacity(wide.to_u64() * high.to_u64() * 4)
+                for row in y..y + high {
+                    let from = (row.to_u64() * whole.w.to_u64() + x.to_u64()) * 4
+                    for b in whole.pixels[from..from + wide.to_u64() * 4] { pixels.push(b) }
+                }
+                std.sys.Fs.write_atomic(path, image.png_encode(image.Image { w: wide, h: high, pixels: move pixels })?)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false
+            }
+            if cut { reply.line.clone() } else { inspect_error(reply.id, -32003, "The picture couldn’t be cut") }
+        }
+    }
+}
+
+/// Asks a running app one thing, and gives back its answer.
+pub fn inspect_ask(path: str, method: str, params: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        defer { let _ = std.sys.Net.close(move fd) ?? () }
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method.clone())},\"params\":${params}}\n"
+        std.sys.Net.send(fd, std.bytes.of_str(line).view_of())?
+        let heard = std.bytes.Bytes.with_capacity(65_536)
+        while std.bytes.find_byte_opt(heard.view_of(), 10u8) is .None { if std.sys.Net.recv(fd, mut heard)? == 0 { break } }
+        if heard.len() == 0 { .None } else { .Some(std.text.trim(std.text.from_utf8_lossy(heard.view_of())).clone()) }
+    } catch { std.sys.IoError { .. } => .None }
+}

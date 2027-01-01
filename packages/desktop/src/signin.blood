@@ -1,0 +1,461 @@
+/// Signing in to a model. opencode does it and keeps what comes out of it: the app only shows the steps.
+namespace desktop
+
+/// One required form field on a provider auth method that has no default or option list.
+@derive(Eq)
+pub struct FormField {
+    key: str
+    label: str
+    placeholder: str = ""
+    required: bool = true
+}
+
+/// One way into a provider. `answers` are pre-filled defaults as JSON; `fields` are required inputs the person fills in.
+@derive(Eq)
+pub struct Way { id: str, label: str, key: bool, answers: str = "", fields: Vec<FormField> = [] }
+@derive(Eq)
+pub struct Account {
+    id: str
+    label: str
+    /// Why it needs a new sign-in, as the server says it.
+    trouble: Option<str> = .None
+}
+@derive(Eq)
+pub struct Provider { id: str, name: str, ways: Vec<Way>, accounts: Vec<Account>, builder: str = "", category: str = "" }
+
+/// The page in the browser where the person says yes. With `paste` the app can take what that page shows.
+@derive(Eq)
+pub struct Visit { attempt: str, url: str, text: str, paste: bool }
+
+/// Where the person is with one provider.
+pub enum SignStep {
+    /// Required form fields for a way that needs user-supplied values (e.g. endpoint URL, account ID).
+    Form { way: u64, inputs: Vec<ui.TextField>, key_input: ui.TextField, error: str }
+    /// opencode works on it.
+    Busy
+    Visiting { visit: Visit }
+    Refused { why: str }
+}
+
+/// `replaces` is the account that stopped working. It goes when the new sign-in is there.
+pub struct Signing { provider: str, name: str, step: SignStep, replaces: str = "" }
+
+/// What someone may already pay for every month. These come first.
+pub const PLANS: [str; 13] = ["bwf-cli-claude", "bwf-cli-codex", "bwf-cli-agy", "bwf-cli-claude-local", "bwf-cli-codex-local", "bwf-cli-agy-local", "openai", "google-ai-plan", "github-copilot", "xai", "opencode-go", "kimi-code-plan-global", "minimax-coding-plan"]
+/// Paid for by use.
+pub const BY_USE: [str; 12] = ["anthropic", "google", "openrouter", "opencode", "deepseek", "mistral", "groq", "togetherai", "fireworks-ai", "perplexity", "cerebras", "cohere"]
+/// How often the app asks if the browser is done.
+priv const VISIT_LOOK: i64 = 1500
+priv const LIST_LOOK: i64 = 4000
+
+/// What opencode can sign in to, from its list. All server-advertised providers are unlocked.
+pub fn providers_in(answer: std.json.Value) -> Vec<Provider> {
+    let all: Vec<Provider> = []
+    for one in list_at(answer, ["data"]) {
+        let ways: Vec<Way> = []
+        for method in list_at(one, ["methods"]) { if way_of(method) is .Some(way) { ways.push(move way) } }
+        let accounts: Vec<Account> = []
+        for account in list_at(one, ["connections"]) { if text_at(account, ["id"]).len() > 0 { accounts.push(Account { id: text_at(account, ["id"]), label: text_at(account, ["label"]), trouble: if text_at(account, ["status", "status"]) == "needs_auth" { .Some(text_at(account, ["status", "message"])) } else { .None } }) } }
+        if ways.len() > 0 || accounts.len() > 0 {
+            let id = text_at(one, ["id"])
+            let builder = text_at(one, ["metadata", "builder"])
+            if builder.len() == 0 { builder = text_at(one, ["metadata", "vendor"]) }
+            let category = text_at(one, ["metadata", "category"])
+            all.push(Provider { id, name: name_in(one), ways, accounts, builder, category })
+        }
+    }
+    all
+}
+
+/// Some are called after what opencode asks for.
+priv fn name_in(one: std.json.Value) -> str {
+    let name = text_at(one, ["name"])
+    let end = " API key"
+    if name.len() > end.len() && std.text.contains(name, end) { name[..name.len() - end.len()].clone() } else { name }
+}
+
+priv fn way_of(method: std.json.Value) -> Option<Way> {
+    let kind = text_at(method, ["type"])
+    if kind != "key" && kind != "oauth" { return .None }
+    let id = text_at(method, ["id"])
+    let label = text_at(method, ["label"])
+    if std.text.contains(label, "legacy") && id != "chatgpt-headless" { return .None }
+    let (answers, fields) = answers_for(list_at(method, ["form"]))
+    .Some(Way { id, label, key: kind == "key", answers, fields })
+}
+
+/// Fills a form with its suggested defaults/options and collects any remaining required fields for the UI.
+priv fn answers_for(form: [std.json.Value]) -> (str, Vec<FormField>) {
+    let given: Vec<(str, str)> = []
+    let fields: Vec<FormField> = []
+    for field in form {
+        let fits = true
+        for rule in list_at(field, ["when"]) {
+            let key = text_at(rule, ["key"])
+            let same = given.any({ x => x.0 == key && x.1 == text_at(rule, ["value"]) })
+            if same != (text_at(rule, ["op"]) == "eq") { fits = false }
+        }
+        if !fits { continue }
+        let key = text_at(field, ["key"])
+        let options = list_at(field, ["options"])
+        let value = text_at(field, ["default"])
+        if value.len() == 0 && options.len() > 0 { value = text_at(options[0], ["value"]) }
+        if value.len() > 0 {
+            given.push((key, move value))
+        } else if key.len() > 0 && field.get_view("required") is .Some(x) && (x.as_bool() ?? false) {
+            let label = text_at(field, ["label"])
+            fields.push(FormField {
+                key: key.clone()
+                label: if label.len() > 0 { label } else { key }
+                placeholder: text_at(field, ["placeholder"])
+                required: true
+            })
+        }
+    }
+    if given.len() == 0 { return ("", fields) }
+    let parts: Vec<str> = []
+    for (key, value) in given { parts.push("${std.json.encode(key)}:${std.json.encode(value)}") }
+    ("{${std.text.join(parts, ",")}}", fields)
+}
+
+priv fn blank_fields(count: u64) -> Vec<ui.TextField> {
+    let inputs: Vec<ui.TextField> = []
+    for _ in 0..count { inputs.push(ui.TextField {}) }
+    inputs
+}
+
+priv fn merge_answers(base: str, fields: [FormField], inputs: [ui.TextField]) -> str {
+    let parts: Vec<str> = []
+    let trimmed = std.text.trim(base)
+    if trimmed.len() >= 2 && trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let inner = std.text.trim(trimmed[1..trimmed.len() - 1])
+        if inner.len() > 0 { parts.push(inner) }
+    }
+    for i in 0..fields.len() {
+        if i >= inputs.len() { break }
+        let val = std.text.trim(inputs[i].value)
+        if val.len() > 0 {
+            parts.push("${std.json.encode(fields[i].key)}:${std.json.encode(val)}")
+        }
+    }
+    if parts.len() == 0 { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// Only a web page opens in the browser, and never a program or a file.
+pub fn is_web_page(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:") }
+
+/// What fits the search, by its name or what the server says about it.
+pub fn App.found_providers(s: App) -> Vec<Provider> {
+    let wanted = std.text.lower(std.text.trim(s.provider_search.value))
+    let list: Vec<Provider> = []
+    for one in s.providers {
+        if std.text.contains(std.text.lower(one.name), wanted)
+            || std.text.contains(std.text.lower(one.id), wanted)
+            || std.text.contains(std.text.lower(one.builder), wanted)
+            || std.text.contains(std.text.lower(one.category), wanted)
+            || s.has_own_model(one.id, wanted) {
+            list.push(one.clone())
+        }
+    }
+    list
+}
+
+pub fn App.provider_at(s: App, id: str) -> Option<u64> { s.providers.find_index({ x => x.id == id }) }
+
+priv fn App.sign_step(mut s: App, move step: SignStep) { if s.signing is .Some(now) { s.signing = .Some(Signing { provider: now.provider.clone(), name: now.name.clone(), step, replaces: now.replaces.clone() }) } }
+
+/// What a press on the page of the models does.
+pub enum SignAct {
+    Start(str)
+    /// The way with this number into this provider.
+    With(str, u64)
+    /// The way with this number.
+    Take(u64)
+    /// Edits one required form field at index `u64`.
+    EditField(u64, ui.FieldChange)
+    /// Edits the API key field inside a provider form.
+    EditKey(ui.FieldChange)
+    /// Submits a provider way that has required form fields.
+    SubmitForm
+    /// The page in the browser once more.
+    Again
+    /// What the page showed is on the clipboard.
+    PasteCode
+    Cancel
+    /// Forgets this account.
+    Out(str)
+    Search(ui.FieldChange)
+}
+
+pub fn App.sign(mut s: App, move act: SignAct) {
+    match move act {
+        .Start(id) => if s.provider_at(id) is .Some(at) {
+            let ways = s.providers[at].ways.clone()
+            // The browser first, because the plan that someone pays for is there.
+            let quick = ways.find_index({ x => !x.key && x.fields.len() == 0 })
+            if ways.len() > 0 { s.sign_with(id, quick ?? ways.find_index({ x => !x.key }) ?? 0) }
+        }
+        .With(id, way) => s.sign_with(id, way)
+        .Take(n) => {
+            let .Some(now) = s.signing else { return }
+            let .Some(at) = s.provider_at(now.provider) else { return }
+            if n >= s.providers[at].ways.len() { return }
+            let way = s.providers[at].ways[n].clone()
+            if now.step is .Form { way: fway, .. } && fway == n && way.key {
+                s.wants_secret = true
+            } else if way.fields.len() > 0 || way.key {
+                s.sign_step(.Form { way: n, inputs: blank_fields(way.fields.len()), key_input: ui.TextField {}, error: "" })
+            } else {
+                s.asks.push(.Visit { provider: now.provider.clone(), way })
+                s.sign_step(.Busy)
+            }
+        }
+        .EditField(idx, change) => {
+            let .Some(now) = s.signing else { return }
+            if now.step is .Form { way, inputs, key_input, .. } {
+                let next = inputs.clone()
+                if idx < next.len() { let _ = next[idx].apply_change(change) }
+                s.sign_step(.Form { way, inputs: next, key_input: key_input.clone(), error: "" })
+            }
+        }
+        .EditKey(change) => {
+            let .Some(now) = s.signing else { return }
+            if now.step is .Form { way, inputs, key_input, .. } {
+                let next_key = key_input.clone()
+                let _ = next_key.apply_change(change)
+                s.sign_step(.Form { way, inputs: inputs.clone(), key_input: next_key, error: "" })
+            }
+        }
+        .SubmitForm => {
+            let .Some(now) = s.signing else { return }
+            let .Some(at) = s.provider_at(now.provider) else { return }
+            if now.step is .Form { way: widx, inputs, key_input, .. } && widx < s.providers[at].ways.len() {
+                let w = s.providers[at].ways[widx].clone()
+                for i in 0..w.fields.len() {
+                    if w.fields[i].required && (i >= inputs.len() || std.text.trim(inputs[i].value).len() == 0) {
+                        s.sign_step(.Form { way: widx, inputs: inputs.clone(), key_input: key_input.clone(), error: i18n.fmt(s.locale, .SigninErrorEnterField, [("field", w.fields[i].label.clone())]) })
+                        return
+                    }
+                }
+                let answers = merge_answers(w.answers, w.fields, inputs)
+                if w.key {
+                    let key = std.text.trim(key_input.value)
+                    if key.len() == 0 {
+                        s.sign_step(.Form { way: widx, inputs: inputs.clone(), key_input: key_input.clone(), error: i18n.t(s.locale, .SigninErrorEnterApiKey) })
+                        return
+                    }
+                    s.asks.push(.Key { provider: now.provider.clone(), answers, key })
+                    s.sign_step(.Busy)
+                } else {
+                    let submitted = Way { answers, ..w }
+                    s.asks.push(.Visit { provider: now.provider.clone(), way: submitted })
+                    s.sign_step(.Busy)
+                }
+            }
+        }
+        .Again => if s.signing is .Some(now) && now.step is .Visiting { visit } { s.opens = visit.url.clone() }
+        .PasteCode => { s.wants_secret = true }
+        .Cancel => s.give_up()
+        .Out(account) => {
+            s.asks.push(.SignOut { account })
+            s.worker = .Unknown
+            s.models_of = ""
+        }
+        .Search(change) => { let _ = s.provider_search.apply_change(change) }
+    }
+}
+
+/// One press is enough, unless the provider needs more than an account or a key.
+priv fn App.sign_with(mut s: App, id: str, way: u64) {
+    let .Some(at) = s.provider_at(id) else { return }
+    s.give_up()
+    s.signing = .Some(Signing { provider: id.clone(), name: s.provider_name(id), step: .Busy, replaces: if s.source_state(id) is .Expired { .. } && s.providers[at].accounts.len() > 0 { s.providers[at].accounts[0].id.clone() } else { "" } })
+    s.sign(.Take(way))
+}
+
+priv fn App.give_up(mut s: App) {
+    if s.signing is .Some(now) && now.step is .Visiting { visit } { s.asks.push(.Leave { provider: now.provider.clone(), attempt: visit.attempt.clone() }) }
+    s.signing = .None
+    s.wants_secret = false
+}
+
+/// What was on the clipboard when the person pressed the button for it.
+pub fn App.take_secret(mut s: App, text: str) {
+    if !s.wants_secret { return }
+    s.wants_secret = false
+    let .Some(now) = s.signing else { return }
+    let secret = std.text.trim(text)
+    let fits = secret.len() > 7 && secret.len() < 4096 && !std.bytes.of_str(secret).any({ b => b <= 32u8 })
+    match now.step {
+        .Visiting { visit } => if fits { s.asks.push(.Code { provider: now.provider.clone(), attempt: visit.attempt.clone(), code: secret }) } else { s.say_later(i18n.t(s.locale, .SigninNoticeCopyInBrowser)) }
+        .Form { way: fway, inputs, key_input, .. } => if fits {
+            let next_key = key_input.clone()
+            next_key.set(secret)
+            s.sign_step(.Form { way: fway, inputs: inputs.clone(), key_input: next_key, error: "" })
+            // Sent at once, so that the key doesn't stay on the screen.
+            s.sign(.SubmitForm)
+        } else { s.say_later(i18n.t(s.locale, .SigninNoticeCopyKeyFirst)) }
+        _ => ()
+    }
+}
+
+/// Asks how the visit in the browser is going, now and then, and what there is to sign in to while that page is open.
+/// opencode gets its list from the internet after the start, so the first answer can be too short, or have no models at all.
+pub fn App.look_at_models(mut s: App) {
+    s.look_at_worker()
+    if s.online && (s.place == "Settings" && s.setting == "Models" || s.connect is .Some(_) || s.models.len() == 0) && s.now - s.listed >= LIST_LOOK {
+        s.listed = s.now
+        s.asks.push(.Providers)
+        s.asks.push(.Models)
+    }
+    if s.signing is .Some(now) && now.step is .Visiting { visit } && s.now - s.visit_looked >= VISIT_LOOK {
+        s.visit_looked = s.now
+        s.asks.push(.Look { provider: now.provider.clone(), attempt: visit.attempt.clone() })
+    }
+}
+
+/// What opencode says about a sign-in.
+pub fn App.hear_sign(mut s: App, provider: str, news: SignNews) {
+    let .Some(now) = s.signing else { return }
+    if now.provider != provider { return }
+    match news {
+        .Page { visit } => {
+            // The person gave up while opencode was asking for it.
+            if !(now.step is .Busy) { return }
+            s.visit_looked = s.now
+            if is_web_page(visit.url) {
+                s.opens = visit.url.clone()
+                s.sign_step(.Visiting { visit: visit.clone() })
+            } else { s.sign_step(.Refused { why: "" }) }
+        }
+        .In => {
+            s.say_later(i18n.fmt(s.locale, .SigninNoticeSignedIn, [("name", now.name.clone())]))
+            s.source_signed_in(now.provider)
+            if now.replaces.len() > 0 { s.asks.push(.SignOut { account: now.replaces.clone() }) }
+            if is_in_cloud(now.provider) { s.worker = .Unknown }
+            if place_of_tool(now.provider) == .Some(.Computer) { s.refresh_cli_tunnel() }
+            s.signing = .None
+            s.close_connect()
+            // The messages that waited for this go out now. Who signed in from a chat stays there.
+            let waited = s.retry_unsigned()
+            if waited is .Some(place) && s.place == "Settings" { s.go(place) }
+        }
+        .No { why } => s.sign_step(.Refused { why: why.clone() })
+    }
+}
+
+/// What the button says. Some of opencode's own names say little without its other ones next to them.
+pub fn way_label(loc: i18n.Locale, id: str, way: Way) -> str {
+    if way.key { return i18n.t(loc, .SigninActionPasteKey) }
+    match id {
+        "github-copilot" => i18n.t(loc, .SigninActionSignInGithub)
+        "xai" => i18n.t(loc, .SigninActionSignInGrok)
+        _ => if way.label.len() > 0 { way.label.clone() } else { i18n.t(loc, .SigninActionSignIn) }
+    }
+}
+
+pub fn signing_part(mut v: ui.View<Msg>, s: App, one: Provider, step: SignStep, first: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let on = look.card
+    if step is .Form { way, inputs, key_input, error } && way < one.ways.len() {
+        let w = one.ways[way]
+        seven.setting_part(mut v, look, one.id, first) { v =>
+            v.col("in", ui.Box { gap: 12.0, pad: insets(12.0, 12.0, 12.0, 12.0) }) { v =>
+                v.col("fields", ui.Box { gap: 8.0 }) { v =>
+                    for i in 0..w.fields.len() {
+                        if i >= inputs.len() { break }
+                        let field = w.fields[i]
+                        let field_err = if error.len() > 0 && std.text.trim(inputs[i].value).len() == 0 { error.clone() } else { "" }
+                        seven.text_field(
+                            mut v,
+                            look,
+                            on,
+                            "field ${i}",
+                            seven.Field {
+                                label: field.label.clone()
+                                hint: if field.placeholder.len() > 0 { field.placeholder.clone() } else { field.label.clone() }
+                                error: field_err
+                            },
+                            inputs[i],
+                            .Some(.Sign(.SubmitForm)),
+                        ) { move change => .Sign(.EditField(i, move change)) }
+                    }
+                    if w.key {
+                        let key_err = if error == i18n.t(loc, .SigninErrorEnterApiKey) && std.text.trim(key_input.value).len() == 0 { error.clone() } else { "" }
+                        seven.text_field(
+                            mut v,
+                            look,
+                            on,
+                            "api_key",
+                            seven.Field {
+                                label: i18n.t(loc, .SigninFormApiKeyLabel)
+                                error: key_err
+                            },
+                            key_input,
+                            .Some(.Sign(.SubmitForm)),
+                        ) { move change => .Sign(.EditKey(move change)) }
+                    }
+                }
+                v.row("control", ui.Box { gap: 12.0, align: .Center, justify: .End }) { v =>
+                    seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost }, .Some(.Sign(.Cancel)))
+                    if w.key {
+                        seven.button(mut v, look, on, "paste", i18n.t(loc, .SigninActionPasteKey), seven.Button { kind: .Raised }, .Some(.Sign(.Take(way))))
+                        seven.button(mut v, look, on, "connect", i18n.t(loc, .SigninActionConnect), seven.Button { kind: .Solid }, .Some(.Sign(.SubmitForm)))
+                    } else {
+                        seven.button(mut v, look, on, "submit", way_label(loc, one.id, w), seven.Button { kind: .Solid }, .Some(.Sign(.SubmitForm)))
+                    }
+                }
+            }
+        }
+        return
+    }
+    let text = match step {
+        .Form { .. } => ""
+        .Busy => i18n.fmt(loc, .SigninStepAsking, [("name", s.provider_name(one.id))])
+        // The other sentences of opencode are about a window of its own.
+        .Visiting { visit } => if code_in(visit.text) is .Some(code) { i18n.fmt(loc, .SigninStepEnterCode, [("code", code)]) } else { i18n.t(loc, .SigninStepFinishInBrowser) }
+        .Refused { why } => if why.len() > 0 { i18n.fmt(loc, .SigninStepRefusedWhy, [("why", why.clone())]) } else { i18n.t(loc, .SigninStepRefused) }
+    }
+    seven.setting(mut v, look, one.id, seven.Setting { title: text, first }) { v =>
+        match step {
+            .Refused { .. } => {
+                for i in 0..one.ways.len() {
+                    let way = one.ways[i]
+                    seven.button(mut v, look, on, "way ${i}", way_label(loc, one.id, way), seven.Button { kind: if way.key && one.ways.len() > 1 { .Raised } else { .Solid }, size: .Small }, .Some(.Sign(.Take(i))))
+                }
+            }
+            .Form { .. } => ()
+            .Busy => seven.spinner(mut v, look, "busy", on.second)
+            .Visiting { visit } => {
+                if visit.paste { seven.button(mut v, look, on, "code", i18n.t(loc, .SigninActionPasteCode), seven.Button { size: .Small }, .Some(.Sign(.PasteCode))) }
+                if code_in(visit.text) is .Some(code) { seven.button(mut v, look, on, "copy", i18n.t(loc, .SigninActionCopyCode), seven.Button { size: .Small }, .Some(.Copy(code))) }
+                seven.button(mut v, look, on, "again", i18n.t(loc, .SigninActionOpenAgain), seven.Button { kind: .Solid, size: .Small }, .Some(.Sign(.Again)))
+            }
+        }
+    }
+}
+
+/// The code in "Enter code: 750A-4F9E".
+pub fn code_in(text: str) -> Option<str> {
+    let parts = text.split("code: ")
+    if parts.len() == 2 { .Some(std.text.trim(parts[1])) } else { .None }
+}
+
+/// Remote `TenantOpenCodeDO` connection status in settings.
+pub fn engine_setting(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let detail = if s.engine is .Connected && s.active_space() is .Some(sp) {
+        i18n.fmt(loc, .SigninEngineConnectedSpace, [("space", sp.name.clone())])
+    } else {
+        engine_words(s.engine)
+    }
+    seven.setting(mut v, look, "opencode", seven.Setting { title: i18n.t(loc, .SigninEngineTitle), text: detail, first: true }) { v =>
+        match s.engine {
+            .Disconnected | .Failed { .. } => seven.button(mut v, look, look.card, "reconnect", i18n.t(loc, .SigninEngineReconnect), seven.Button { size: .Small }, .Some(.Reconnect))
+            .Connected => seven.pill(mut v, look, "state", i18n.t(loc, .SigninEngineConnected), .Some(.Green))
+            .Connecting => seven.spinner(mut v, look, "busy", look.card.second)
+        }
+    }
+}

@@ -1,0 +1,365 @@
+/// Formulas in TeX, set with the letters and the large signs of STIX Two Math.
+namespace seven
+
+/// A formula that is ready to draw at any size.
+pub struct Formula {
+    /// The TeX of it, for screen readers.
+    source: str
+    /// It stands on a line of its own, so its sums and fractions are large.
+    large: bool
+    set: math.tex.MathBox
+}
+
+/// It is set at this size, which leaves enough room for a long one, and drawn at the size of the text around it.
+priv const SET_AT: f32 = 10.0
+/// The letters of STIX are smaller than those of Inter at the same size.
+priv const LARGER: f32 = 1.12
+/// How high the capitals of this font are, which `ui` puts in the middle of a box.
+priv const CAPITAL: f32 = 0.657
+/// How wide its space is.
+priv const SPACE_WIDE: f32 = 0.235
+/// The height of a box around the letters that has room for the largest sign.
+priv const TALLEST: f32 = 5.0
+
+/// None for what isn't TeX, or has a command in it that isn't known.
+pub fn Formula.new(source: str, large: bool) -> Option<Formula> {
+    let text = std.text.trim(source).clone()
+    if text.len() == 0 { return .None }
+    let options = if large { math.tex.LayoutOptions.display(SET_AT) } else { math.tex.LayoutOptions.inline(SET_AT) }
+    let set = math.tex.typeset_with(text, options, Signs {}) catch { math.tex.Error.Parse { .. } | math.tex.Error.Layout { .. } => return .None }
+    .Some(Formula { source: text, large, set })
+}
+
+/// How large one of its points is in text of this size.
+priv fn grown(size: f32) -> f32 { size * LARGER / SET_AT }
+
+fn Formula.wide(f: Formula, size: f32) -> f32 { f.set.width * grown(size) }
+
+/// How far it goes up from the line that the letters stand on, and down from it.
+fn Formula.up(f: Formula, size: f32) -> f32 { f.set.height * grown(size) }
+
+fn Formula.down(f: Formula, size: f32) -> f32 { f.set.depth * grown(size) }
+
+/// The size at which it fits in `width`, `size` at most.
+fn Formula.fit(f: Formula, size: f32, width: f32) -> f32 {
+    let wide = f.wide(size)
+    if wide > width { size * width / wide } else { size }
+}
+
+/// The box of it, as large as what is in it.
+fn draw_formula<Msg>(mut v: ui.View<Msg>, key: str, f: Formula, size: f32, ink: ui.Color) {
+    let k = grown(size)
+    let (w, h, stand) = (f.set.width * k, (f.set.height + f.set.depth) * k, f.set.height * k)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { v =>
+        for i in 0..f.set.items.len() {
+            let color = if f.set.item_color(i) is .Some(c) { ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0) } else { ink }
+            match f.set.items[i] {
+                .Glyph { x, y, size: of, codepoint, glyph_id } => {
+                    let sign = if glyph_id == 0 { codepoint } else { SIGNS[(glyph_id.to_u64() - 1) * SIGN_SIZE].to_u32() }
+                    put_letters(mut v, std.text.from_scalar(sign), x * k, stand - y * k, of * k, color)
+                }
+                .Text { x, y, size: of, byte_off, byte_len } => if f.set.text_at(byte_off, byte_len) is .Some(text) { put_letters(mut v, text, x * k, stand - y * k, of * k, color) }
+                .Rule { x, y, width, height } => {
+                    // Less than a point gets so pale that a fraction loses its line.
+                    let thick = std.f32.max(height * k, 0.75)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x * k, y: stand - (y + height / 2.0) * k - thick / 2.0, w: width * k, h: thick }, fill: color })
+                }
+                .Line { .. } => ()
+            }
+        }
+        if f.set.items.any({ x => x is .Line { .. } }) {
+            v.canvas_static("lines", ui.Size { w, h }) { c =>
+                for item in f.set.items {
+                    if item is .Line { x0, y0, x1, y1, thickness } { c.line(ui.canvas.Pt.new(x0 * k, stand - y0 * k), ui.canvas.Pt.new(x1 * k, stand - y1 * k), ui.canvas.StrokeStyle { width: thickness * k, ink, caps: ui.CAP_ROUND }) }
+                }
+            }
+        }
+    }
+    v.describe(ui.DISABLED, f.source)
+}
+
+/// Letters that stand at `x` and `y`. `ui` cuts off what is outside of the box, so it leaves room for the largest signs, and for the marks that begin left of `x`.
+priv fn put_letters<Msg>(mut v: ui.View<Msg>, text: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    let at = ui.Rect { x: x - 2.0 * SPACE_WIDE * size, y: y - (TALLEST + CAPITAL) / 2.0 * size, w: size * (4.0 + text.len().to_f32()), h: size * TALLEST }
+    let _ = v.paint_text("\u{A0}\u{A0}${text}", ui.PaintText { at, color: ink, font: ui.Font.sized(size, MATH), trim_cap: true })
+}
+
+/// How many numbers `SIGNS`, `GROWING`, `SIZES` and `PARTS` have for each thing.
+priv const SIGN_SIZE: u64 = 6
+priv const GROWTH: u64 = 7
+priv const LARGER_SIGN: u64 = 2
+priv const PART: u64 = 5
+
+/// What the setter asks about the font. The number of a sign is its place in `SIGNS`, from 1.
+@derive(Copy)
+priv struct Signs {}
+
+priv fn em(value: i32) -> f32 { value.to_f32() / 1000.0 }
+
+/// A mark that goes on another letter has a place of its own in the font.
+priv fn alone(letter: u32) -> u32 {
+    if letter >= 0x300 && letter < 0x370 { letter - 0x300 + 0xF700 } else if letter >= 0x20D0 && letter < 0x2100 { letter - 0x20D0 + 0xF800 } else { letter }
+}
+
+/// The number of a sign, or 0.
+priv fn number_of(letter: u32) -> u16 {
+    let wanted = alone(letter).to_i32()
+    let (low, high) = (0u64, SIGNS.len() / SIGN_SIZE)
+    while low < high {
+        let middle = (low + high) / 2
+        let found = SIGNS[middle * SIGN_SIZE]
+        if found == wanted { return (middle + 1).to_u16() }
+        if found < wanted { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+/// Where a sign that grows is in `GROWING`.
+priv fn growth_of(axis: math.tex.MathMetrics.Axis, number: u16) -> Option<u64> {
+    if number == 0 { return .None }
+    let letter = SIGNS[(number.to_u64() - 1) * SIGN_SIZE]
+    let way = match axis { .Vertical => 0, .Horizontal => 1 }
+    for i in 0..GROWING.len() / GROWTH { if GROWING[i * GROWTH] == letter && GROWING[i * GROWTH + 1] == way { return .Some(i * GROWTH) } }
+    .None
+}
+
+impl math.tex.MathMetrics for Signs {
+    fn constants(_m: Signs) -> math.tex.MathConstants { math.tex.MathConstants.default() }
+
+    fn glyph_metrics(m: Signs, codepoint: u32) -> math.tex.GlyphMetrics { math.tex.MathMetrics.glyph_metrics_by_id(m, number_of(codepoint), codepoint) }
+
+    fn glyph_metrics_by_id(_m: Signs, glyph_id: u16, fallback_cp: u32) -> math.tex.GlyphMetrics {
+        if glyph_id == 0 { return math.tex.fallback_glyph_metrics(fallback_cp) }
+        let at = (glyph_id.to_u64() - 1) * SIGN_SIZE
+        math.tex.GlyphMetrics { glyph_id, advance: em(SIGNS[at + 1]), ascent: em(SIGNS[at + 2]), descent: em(SIGNS[at + 3]), italic_correction: em(SIGNS[at + 4]), accent_attachment: em(SIGNS[at + 5]), has_exact_extents: true }
+    }
+
+    fn text_metrics(m: Signs, text: str) -> math.tex.TextMetrics {
+        let (width, ascent, descent): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        for c in text.chars() {
+            let sign = math.tex.MathMetrics.glyph_metrics(m, c)
+            width += sign.advance
+            ascent = std.f32.max(ascent, sign.ascent)
+            descent = std.f32.max(descent, sign.descent)
+        }
+        math.tex.TextMetrics { width, ascent, descent }
+    }
+
+    fn min_connector_overlap(_m: Signs) -> f32 { 0.1 }
+
+    fn variant_count(_m: Signs, axis: math.tex.MathMetrics.Axis, glyph_id: u16) -> u64 { if growth_of(axis, glyph_id) is .Some(at) { GROWING[at + 3].to_u64() } else { 0 } }
+
+    fn variant(_m: Signs, axis: math.tex.MathMetrics.Axis, glyph_id: u16, index: u64) -> Option<math.tex.GlyphVariantRecord> {
+        let .Some(at) = growth_of(axis, glyph_id) else { return .None }
+        if index >= GROWING[at + 3].to_u64() { return .None }
+        let size = (GROWING[at + 2].to_u64() + index) * LARGER_SIGN
+        .Some(math.tex.GlyphVariantRecord { variant_glyph: number_of(SIZES[size].to_u32()), advance_measurement: em(SIZES[size + 1]) })
+    }
+
+    fn assembly_info(_m: Signs, axis: math.tex.MathMetrics.Axis, glyph_id: u16) -> Option<math.tex.AssemblyInfo> {
+        let .Some(at) = growth_of(axis, glyph_id) else { return .None }
+        if GROWING[at + 5] == 0 { return .None }
+        .Some(math.tex.AssemblyInfo { italic_correction: em(GROWING[at + 6]), part_count: GROWING[at + 5].to_u64() })
+    }
+
+    fn assembly_part(_m: Signs, axis: math.tex.MathMetrics.Axis, glyph_id: u16, index: u64) -> Option<math.tex.GlyphPartRecord> {
+        let .Some(at) = growth_of(axis, glyph_id) else { return .None }
+        if index >= GROWING[at + 5].to_u64() { return .None }
+        let part = (GROWING[at + 4].to_u64() + index) * PART
+        .Some(math.tex.GlyphPartRecord { glyph: number_of(PARTS[part].to_u32()), start_connector_len: em(PARTS[part + 1]), end_connector_len: em(PARTS[part + 2]), full_advance: em(PARTS[part + 3]), is_extender: PARTS[part + 4] == 1 })
+    }
+}
+
+// Finding formulas in Markdown. They come out before it is read, because `_` and `*` mean something else in them.
+
+/// A formula, and how it was written.
+struct Held { source: str, formula: Formula }
+
+/// Letters that nobody types stand for the formulas while the rest is read.
+priv const FIRST_HELD: u32 = 0xF0000
+priv const MOST_HELD: u64 = 0xFFF0
+
+/// `source` with such a letter for each formula outside of code: `$…$`, `$$…$$`, `\(…\)` and `\[…\]`. What isn't a formula stays as it is.
+fn hold_formulas(source: str) -> (str, Vec<Held>) {
+    let held: Vec<Held> = []
+    if !std.text.contains(source, "$$") && !std.text.contains(source, "\\(") && !std.text.contains(source, "\\[") { return (source.clone(), held) }
+    let text = ""
+    let (at, kept) = (0u64, 0u64)
+    // The sign that a block of code began with, while it is open.
+    let fence = ""
+    while at < source.len() {
+        if at == 0 || source.byte(at - 1) == '\n' {
+            let end = line_end_at(source, at)
+            let line = after_marks(source[at..end])
+            let sign = run_of(line)
+            if fence.len() > 0 {
+                if sign.len() >= fence.len() && std.text.starts_with(sign, fence) && std.text.trim(line[sign.len()..]).len() == 0 { fence = "" }
+                at = end + 1
+                continue
+            }
+            if sign.len() >= 3 {
+                fence = move sign
+                at = end + 1
+                continue
+            }
+        }
+        let c = source.byte(at)
+        if c == '`' {
+            at = after_code(source, at)
+            continue
+        }
+        if c == '$' || c == '\\' {
+            if held.len() < MOST_HELD && formula_at(source, at) is .Some((end, formula)) {
+                text.push(source[kept..at])
+                text.push(std.text.from_scalar(FIRST_HELD + held.len().to_u32()))
+                held.push(Held { source: source[at..end].clone(), formula })
+                at = end
+                kept = end
+                continue
+            }
+            // A sign with a backslash before it, or two dollars that no formula follows.
+            at += if at + 1 < source.len() && (c == '\\' || source.byte(at + 1) == '$') { 2 } else { 1 }
+            while at < source.len() && source.floor_char_boundary(at) != at { at += 1 }
+            continue
+        }
+        at += 1
+    }
+    if kept < source.len() { text.push(source[kept..]) }
+    (text, held)
+}
+
+priv fn line_end_at(source: str, at: u64) -> u64 {
+    let end = at
+    while end < source.len() && source.byte(end) != '\n' { end += 1 }
+    end
+}
+
+/// A line without the marks of the quotes and lists that it is in.
+priv fn after_marks(line: str) -> str {
+    let at = 0u64
+    while at < line.len() {
+        let c = line.byte(at)
+        let is_point = (c == '-' || c == '*' || c == '+') && at + 1 < line.len() && line.byte(at + 1) == ' '
+        if c != ' ' && c != '\t' && c != '>' && !is_point { break }
+        at += 1
+    }
+    line[at..].clone()
+}
+
+/// The backticks or tildes that it starts with.
+priv fn run_of(line: str) -> str {
+    if line.len() == 0 || (line.byte(0) != '`' && line.byte(0) != '~') { return "" }
+    let n = 1u64
+    while n < line.len() && line.byte(n) == line.byte(0) { n += 1 }
+    line[..n].clone()
+}
+
+/// The end of the code that starts here, or of its backticks when nothing closes it.
+priv fn after_code(source: str, at: u64) -> u64 {
+    let start = at
+    while start < source.len() && source.byte(start) == '`' { start += 1 }
+    let n = start
+    while n < source.len() && !is_paragraph_end(source, n) {
+        if source.byte(n) != '`' {
+            n += 1
+            continue
+        }
+        let from = n
+        while n < source.len() && source.byte(n) == '`' { n += 1 }
+        if n - from == start - at { return n }
+    }
+    start
+}
+
+/// A line with nothing in it follows.
+priv fn is_paragraph_end(source: str, at: u64) -> bool {
+    if source.byte(at) != '\n' { return false }
+    let n = at + 1
+    while n < source.len() && (source.byte(n) == ' ' || source.byte(n) == '\t' || source.byte(n) == '>') { n += 1 }
+    n >= source.len() || source.byte(n) == '\n'
+}
+
+priv fn is_blank_at(source: str, at: u64) -> bool { source.byte(at) == ' ' || source.byte(at) == '\n' || source.byte(at) == '\t' }
+
+priv fn formula_at(source: str, at: u64) -> Option<(u64, Formula)> {
+    let rest = source[at..]
+    let (sign, large) = if std.text.starts_with(rest, "$$$$") { ("$$$$", true) } else if std.text.starts_with(rest, "\\[") { ("\\]", true) } else if std.text.starts_with(rest, "\\(") { ("\\)", false) } else if source.byte(at) == '$' { ("$$", false) } else { return .None }
+    let from = at + if sign == "$$" { 1 } else { 2 }
+    // Money is no formula: "$5 and $10".
+    if from >= source.len() || (sign == "$$" && is_blank_at(source, from)) { return .None }
+    let end = from
+    while end < source.len() {
+        let c = source.byte(end)
+        if c == '`' || is_paragraph_end(source, end) { return .None }
+        if end + sign.len() <= source.len() && source.floor_char_boundary(end) == end && std.text.starts_with(source[end..], sign) {
+            let after = end + sign.len()
+            if sign == "$$" && (is_blank_at(source, end - 1) || (after < source.len() && is_word(source.byte(after)))) { return .None }
+            let .Some(formula) = Formula.new(without_quotes(source[from..end]), large) else { return .None }
+            return .Some((after, formula))
+        }
+        end += if c == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' }
+
+/// The lines of a formula in a quote start with the mark of the quote.
+priv fn without_quotes(text: str) -> str {
+    let all = ""
+    for line in text.lines() {
+        let at = 0u64
+        while all.len() > 0 && at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '>') { at += 1 }
+        if all.len() > 0 { all.push("\n") }
+        all.push(line[at..])
+    }
+    all
+}
+
+/// Which formula a letter stands for.
+priv fn held_at(letter: u32, held: [Held]) -> Option<u64> {
+    if letter < FIRST_HELD { return .None }
+    let at = (letter - FIRST_HELD).to_u64()
+    if at < held.len() { .Some(at) } else { .None }
+}
+
+/// The text as it was written, for code and addresses.
+fn let_go(text: str, held: [Held]) -> str {
+    if held.len() == 0 { return text.clone() }
+    let all = ""
+    for c in text.chars() { if held_at(c, held) is .Some(at) { all.push(held[at].source) } else { all.push_char(c) } }
+    all
+}
+
+/// The same words, with the formulas between them.
+fn with_formulas(move spans: Vec<Span>, held: [Held]) -> Vec<Span> {
+    if held.len() == 0 { return spans }
+    let all: Vec<Span> = []
+    for span in spans {
+        let url = let_go(span.url, held)
+        if span.mark is .Code {
+            all.push(Span { text: let_go(span.text, held), url, ..span.clone() })
+            continue
+        }
+        let text = ""
+        for c in span.text.chars() {
+            let .Some(at) = held_at(c, held) else {
+                text.push_char(c)
+                continue
+            }
+            if text.len() > 0 { all.push(Span { text: std.mem.replace(mut text, ""), url: url.clone(), ..span.clone() }) }
+            all.push(Span { text: held[at].formula.source.clone(), mark: .Formula, formula: .Some(held[at].formula.clone()), url: url.clone(), ..span.clone() })
+        }
+        if text.len() > 0 { all.push(Span { text, url, ..span.clone() }) }
+    }
+    all
+}
+
+/// The formulas of a paragraph that has nothing else in it, and all of them stand on their own.
+fn only_formulas(spans: [Span]) -> Vec<Formula> {
+    let all: Vec<Formula> = []
+    for span in spans {
+        if span.formula is .Some(formula) && formula.large { all.push(formula.clone()) } else if std.text.trim(span.text).len() > 0 { return [] }
+    }
+    all
+}

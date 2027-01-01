@@ -1,0 +1,77 @@
+/// Reads what Git prints for a change.
+namespace ket_hub.app
+
+@derive(Copy, Eq)
+pub enum Mark { Same, Added, Removed, Gap }
+
+@derive(Eq)
+pub struct PatchLine {
+    pub mark: Mark
+    /// The numbers before and after the change, or 0.
+    pub before: u64
+    pub after: u64
+    pub text: str
+}
+
+@derive(Eq)
+pub struct PatchFile {
+    pub path: str
+    /// Such as "New file".
+    pub note: str
+    pub added: u64
+    pub removed: u64
+    pub lines: Vec<PatchLine>
+}
+
+/// The first number after `sign` in "@@ -1,4 +1,6 @@".
+priv fn number_after(line: str, sign: str) -> u64 {
+    let at = std.text.find(line, sign) ?? return 0
+    let end = at + 1
+    while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+    std.text.parse_u64(line[at + 1..end]) ?? 0
+}
+
+pub fn read_patch(text: str) -> Vec<PatchFile> {
+    let files: Vec<PatchFile> = []
+    let before: u64 = 0
+    let after: u64 = 0
+    let in_code = false
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("diff --git ") {
+            in_code = false
+            let half = std.text.split(line, " b/")
+            files.push(PatchFile { path: half[half.len() - 1].clone(), note: "", added: 0, removed: 0, lines: [] })
+            continue
+        }
+        if files.is_empty() { continue }
+        let at = files.len() - 1
+        if line.starts_with("@@ ") {
+            in_code = true
+            before = number_after(line, "-")
+            after = number_after(line, "+")
+            files[at].lines.push(PatchLine { mark: .Gap, before: 0, after, text: "" })
+            continue
+        }
+        if !in_code {
+            if line.starts_with("new file") { files[at].note = "New file" }
+            if line.starts_with("deleted file") { files[at].note = "Deleted" }
+            if line.starts_with("rename from ") { files[at].note = "Was ${line[12..]}" }
+            if line.starts_with("Binary files") { files[at].note = "Not text" }
+            continue
+        }
+        if line.starts_with("+") {
+            files[at].lines.push(PatchLine { mark: .Added, before: 0, after, text: line[1..].clone() })
+            files[at].added += 1
+            after += 1
+        } else if line.starts_with("-") {
+            files[at].lines.push(PatchLine { mark: .Removed, before, after: 0, text: line[1..].clone() })
+            files[at].removed += 1
+            before += 1
+        } else if line.starts_with(" ") {
+            files[at].lines.push(PatchLine { mark: .Same, before, after, text: line[1..].clone() })
+            before += 1
+            after += 1
+        } else if line.starts_with("…") { files[at].note = "The rest is too long to show here" }
+    }
+    files
+}

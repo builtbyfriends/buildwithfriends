@@ -1,0 +1,227 @@
+/// Background bsqlite-spooled telemetry flusher and HTTP batch sender.
+namespace desktop
+
+pub struct TelemetryWorkerConfig {
+    folder: str
+    built: str
+    session_id: str
+    platform: str
+}
+
+/// Background flusher: spools incoming records to `bsqlite` (`telemetry.sqlite`) and ships batches
+/// to `POST /api/telemetry` with exponential backoff on offline/error.
+pub fn telemetry_worker(config: TelemetryWorkerConfig, asks: std.sync.Channel<TelemetryAsk>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if config.folder.len() > 0 && private_folder(config.folder) {
+        let db_path = "${config.folder}/telemetry.sqlite"
+        if (try bsqlite.Database.open_rw(db_path)) is .Ok(db) {
+            db.set_busy_timeout(std.time.millis(5000))
+            let ok = (try setup_telemetry_spool(mut db)) is .Ok(_)
+            if ok {
+                let _ = private_mode(db_path, 0o600u32)
+                defer { bsqlite.Database.close(move db) }
+                let has_pending_crash = ingest_pending_crash(config.folder, mut db)
+                run_spooled_worker(mut db, config.built, config.session_id, config.platform, asks, has_pending_crash)
+                return
+            }
+            bsqlite.Database.close(move db)
+        }
+    }
+    run_memory_worker(config.built, config.session_id, config.platform, asks)
+}
+
+/// Checks for a `pending-crash.json` written on a prior abnormal exit, spools it as a fatal
+/// `ui.crash` telemetry event for Axiom ingest, and removes the file so it ships exactly once.
+priv fn ingest_pending_crash(folder: str, mut db: bsqlite.Database) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let crash_path = "${folder}/pending-crash.json"
+    let raw = std.sys.Fs.read_text(crash_path) ?? return false
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() < 2 || !std.text.starts_with(trimmed, "{") {
+        let _ = std.sys.Fs.remove(crash_path) ?? ()
+        return false
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let payload = "{\"name\":\"ui.crash\",\"ts_ms\":${now_ms},\"severity\":\"fatal\",\"outcome\":\"error\",\"error_code\":\"native_crash\",\"attrs\":${trimmed}}"
+    if (try spool_insert(mut db, "fatal", payload, now_ms)) is .Ok(_) {
+        let _ = std.sys.Fs.remove(crash_path) ?? ()
+        return true
+    }
+    false
+}
+
+priv fn run_spooled_worker(mut db: bsqlite.Database, built: str, session_id: str, platform: str, asks: std.sync.Channel<TelemetryAsk>, initial_urgent: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let target = TelemetryTarget {}
+    let last_flush_ns = std.perf.now_ns()
+    let backoff_ns = 0u64
+    let has_urgent = initial_urgent
+
+    loop {
+        let force_flush = false
+        while asks.try_recv() is .Ok(ask) {
+            match ask {
+                .Bind(next) => target = next
+                .Record { severity, payload } => {
+                    if severity == "error" || severity == "fatal" { has_urgent = true }
+                    let _ = spool_insert(mut db, severity, payload, std.time.wall_ns() / 1_000_000) ?? ()
+                }
+                .Flush => force_flush = true
+            }
+        }
+
+        let now_ns = std.perf.now_ns()
+        let interval = if has_urgent { TELEMETRY_ERROR_FLUSH_NS } else { TELEMETRY_FLUSH_INTERVAL_NS }
+        let wait = if backoff_ns > interval { backoff_ns } else { interval }
+        let due = force_flush || (now_ns >= last_flush_ns + wait)
+
+        if due && target.gateway_url.len() > 0 && target.access_token.len() > 0 {
+            last_flush_ns = now_ns
+            if flush_spool(mut db, target, built, session_id, platform) {
+                has_urgent = false
+                backoff_ns = 0u64
+            } else {
+                backoff_ns = next_backoff(backoff_ns)
+            }
+        }
+
+        if (try std.tasks.sleep(std.time.millis(TELEMETRY_POLL_MS))) is .Err(_) {
+            while asks.try_recv() is .Ok(ask) {
+                if ask is .Record { severity, payload } {
+                    let _ = spool_insert(mut db, severity, payload, std.time.wall_ns() / 1_000_000) ?? ()
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn run_memory_worker(built: str, session_id: str, platform: str, asks: std.sync.Channel<TelemetryAsk>) needs { std.sys.Process, std.tasks.Tasks } {
+    let target = TelemetryTarget {}
+    let last_flush_ns = std.perf.now_ns()
+    let backoff_ns = 0u64
+    let has_urgent = false
+    let mem_queue: Vec<str> = []
+
+    loop {
+        let force_flush = false
+        while asks.try_recv() is .Ok(ask) {
+            match ask {
+                .Bind(next) => target = next
+                .Record { severity, payload } => {
+                    if severity == "error" || severity == "fatal" { has_urgent = true }
+                    if mem_queue.len() < TELEMETRY_MAX_BATCH_EVENTS {
+                        mem_queue.push(payload)
+                    }
+                }
+                .Flush => force_flush = true
+            }
+        }
+
+        let now_ns = std.perf.now_ns()
+        let interval = if has_urgent { TELEMETRY_ERROR_FLUSH_NS } else { TELEMETRY_FLUSH_INTERVAL_NS }
+        let wait = if backoff_ns > interval { backoff_ns } else { interval }
+        let due = force_flush || (now_ns >= last_flush_ns + wait)
+
+        if due && target.gateway_url.len() > 0 && target.access_token.len() > 0 && mem_queue.len() > 0 {
+            last_flush_ns = now_ns
+            if send_telemetry_batch(target, built, session_id, platform, mem_queue) {
+                mem_queue = []
+                has_urgent = false
+                backoff_ns = 0u64
+            } else {
+                backoff_ns = next_backoff(backoff_ns)
+            }
+        }
+
+        if (try std.tasks.sleep(std.time.millis(TELEMETRY_POLL_MS))) is .Err(_) { break }
+    }
+}
+
+priv fn next_backoff(current: u64) -> u64 {
+    if current == 0 { return 1_000_000_000u64 }
+    if current < 30_000_000_000u64 { return current * 2 }
+    60_000_000_000u64
+}
+
+priv fn setup_telemetry_spool(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS telemetry_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, severity TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL, claimed_at INTEGER)")?
+    let cols = db.query("PRAGMA table_info(telemetry_queue)")?
+    let has_claimed_at = false
+    for i in 0..cols.len() {
+        if cols.cell(i, 1) is .Some(v) && (v.as_str() ?? "") == "claimed_at" {
+            has_claimed_at = true
+        }
+    }
+    if !has_claimed_at {
+        let _ = db.exec("ALTER TABLE telemetry_queue ADD COLUMN claimed_at INTEGER")?
+    }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS telemetry_queue_sev_id_idx ON telemetry_queue (severity, id)")?
+}
+
+priv fn spool_insert(mut db: bsqlite.Database, severity: str, payload: str, created_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let _ = db.exec_params(
+        "INSERT INTO telemetry_queue(severity, payload, created_ms) VALUES(?, ?, ?)",
+        [bsqlite.OwnedVal.text(severity), .text(payload), .Int(created_ms)],
+    )?
+    // Tiered eviction: drop oldest debug/info rows first if spool exceeds cap.
+    let _ = db.exec("DELETE FROM telemetry_queue WHERE id IN (SELECT id FROM telemetry_queue WHERE severity IN ('debug', 'info') ORDER BY id DESC LIMIT -1 OFFSET 3750)")?
+    let _ = db.exec("DELETE FROM telemetry_queue WHERE id IN (SELECT id FROM telemetry_queue ORDER BY id DESC LIMIT -1 OFFSET 5000)")?
+    let _ = db.exec("COMMIT")?
+    committed = true
+}
+
+priv fn claim_spool_batch(mut db: bsqlite.Database, claim_id: i64, stale_before: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer { if !committed { let _ = try db.exec("ROLLBACK") } }
+    let _ = db.exec_params(
+        "UPDATE telemetry_queue SET claimed_at = ? WHERE id IN (SELECT id FROM telemetry_queue WHERE claimed_at IS NULL OR claimed_at < ? ORDER BY id ASC LIMIT 250)",
+        [bsqlite.OwnedVal.Int(claim_id), .Int(stale_before)],
+    )?
+    let rows = db.query_params(
+        "SELECT id, payload FROM telemetry_queue WHERE claimed_at = ? ORDER BY id ASC",
+        [bsqlite.OwnedVal.Int(claim_id)],
+    )?
+    let _ = db.exec("COMMIT")?
+    committed = true
+    rows
+}
+
+priv fn flush_spool(mut db: bsqlite.Database, target: TelemetryTarget, built: str, session_id: str, platform: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let claim_id = std.time.wall_ns()
+    let stale_before = claim_id - 60_000_000_000i64
+    let rows = claim_spool_batch(mut db, claim_id, stale_before) ?? return false
+    let count = rows.len()
+    if count == 0 { return true }
+    let events: Vec<str> = []
+    for i in 0..count {
+        if rows.cell(i, 1) is .Some(payload_val) && payload_val.as_str() is .Some(p) {
+            events.push(p)
+        }
+    }
+    if events.len() == 0 {
+        return (try db.exec_params("DELETE FROM telemetry_queue WHERE claimed_at = ?", [bsqlite.OwnedVal.Int(claim_id)])) is .Ok(_)
+    }
+    if !send_telemetry_batch(target, built, session_id, platform, events) {
+        let _ = db.exec_params("UPDATE telemetry_queue SET claimed_at = NULL WHERE claimed_at = ?", [bsqlite.OwnedVal.Int(claim_id)]) ?? 0i64
+        return false
+    }
+    (try db.exec_params("DELETE FROM telemetry_queue WHERE claimed_at = ?", [bsqlite.OwnedVal.Int(claim_id)])) is .Ok(_)
+}
+
+priv fn send_telemetry_batch(target: TelemetryTarget, built: str, session_id: str, platform: str, events: Vec<str>) -> bool needs { std.sys.Process } {
+    let version = if built.len() > 0 { built } else { "dev" }
+    let body = "{\"schema_version\":${TELEMETRY_SCHEMA_VERSION},\"session_id\":${json_str(session_id)},\"build_version\":${json_str(version)},\"platform\":${json_str(platform)},\"events\":[${std.text.join(events, ",")}]}"
+    let config = gateway_curl_config(target.gateway_url, target.access_token, GatewayRequest {
+        method: "POST"
+        path: "/api/telemetry"
+        body
+    })
+    match run_curl(config) {
+        .Some(answer) => answer.status >= 200 && answer.status < 300
+        .None => false
+    }
+}

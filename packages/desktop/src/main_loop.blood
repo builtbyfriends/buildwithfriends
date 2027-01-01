@@ -1,0 +1,726 @@
+/// Main window event loop.
+namespace desktop
+
+/// The window's loop, until it closes. What the bots need goes out through `asks`, and `news` has what the remote runtime says.
+priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, mut cast: Cast, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, cli_tunnel_asks: std.sync.Channel<CliTunnelAsk>, worker_asks: std.sync.Channel<RemoteTarget>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
+    let mac = std.os.target() is .MacOs && gw_url == GATEWAY && bwf == BWF
+    let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    state.glass = glass
+    state.recolor()
+    let staged_show = show_words.len() > 0
+    let path = if headless || staged_show { "" } else { saved_path() ?? "" }
+    state.home = std.sys.Env.var("HOME") ?? ""
+    let kept = if path.len() > 0 { load_saved(path) } else { Saved {} }
+    let written = std.json.encode(kept)
+    state.restore(move kept)
+    state.developing = state.developing || is_from_source()
+    state.alarm.developing = state.developing
+    state.fit_tools()
+    if std.mem.replace(mut state.flags.open, false) { state.tools.docks.show(DevTab.Flags.key()) }
+    let seed_path = if headless { saved_path() ?? "" } else { path.clone() }
+    apply_seed_state_overrides(mut state, seed_path, headless)
+    for word in show_words {
+        if !state.try_out(word) {
+            apply_show_word(mut state, word, headless)
+        }
+    }
+    state.daemon.url = daemon_url.clone()
+    state.gateway_url = gw_url.clone()
+    state.refresh_daemon()
+    for d_ask in std.mem.replace(mut state.daemon_asks, []) { let _ = daemon_asks.send(d_ask.clone()) }
+    if (!headless || !staged_show) && state.account is .Some(a) {
+        let saved = if mac { mac_credential(account_key(GATEWAY, BWF, a.email), "lookup", "") ?? "" } else { "" }
+        state.connect(a.email.clone(), (try std.json.decode<Ticket>(saved)).ok())
+    }
+    state.to_first = state.gate is .Some(_) && !state.newcomer.picks_person() && !state.stories.open
+    let diary = Diary {}
+    let daemon_session = DaemonSession { server_url: gw_url.clone() }
+    let quits = 0u64
+    let inspector = Inspector { on: inspected, build: built.clone(), log: log_file(std.sys.state_dir() ?? ""), run: run_id, motion: MotionWatch { on: watches } }
+    let dark = true
+    let was_wide = std.f32.INFINITY
+    let was_active = false
+    let was_covered = false
+    let looked = 0u64
+    let clock = std.time.Timer.start()
+    let moved = 0u64
+    let wait = BUSY
+    let watched_at = std.perf.now_ns()
+    let heard_at = 0u64
+    let frame = 0u64
+    let step_at = 0u64
+    // The time that the window shows and the one on the clock, while the tuning panel makes them differ.
+    let warped: Option<(u64, u64)> = .None
+    // The time of the short films and of the line between before and now. It stands still and steps with the inspector's clock.
+    let (reel, reeled) = (0u64, 0u64)
+    let before_runs = ui.WindowHost.now_ns()
+    let before_cast = ui.WindowHost.now_ns()
+    let capture = if !glass && steps.len() > 0 { std.sys.Env.var("BWF_CAPTURE_DIR") ?? "" } else { "" }
+    let captured = 0u64
+    let (looked_for_morning, looked_for_dusk) = (false, false)
+    let alerts: Vec<Posted> = []
+    let app_view: Option<AppView> = .None
+    let telemetry = TelemetryClient.new(telemetry_asks, tel_session, std.time.wall_ns() / 1_000_000, std.perf.now_ns(), tel_enabled)
+    // Without a window there is no clipboard either. This one is only the app's own.
+    let clip = ""
+    loop {
+        // How long the parts of this frame took, for the performance monitor. `tools` is what the monitor itself took.
+        let (updating, viewing, tools) = (0u64, 0u64, 0u64)
+        let (allocs, bytes) = (std.perf.heap_allocs(), std.perf.heap_bytes())
+        events[0].t_ns = 0
+        let acted = false
+        // This is `run_with`, and the clock, the clipboard and the theme, which `on` can't reach.
+        let inbox = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        let alive = if headless {
+            poll_headless_events(mut window, wait, mut inbox, mut scene, mut state)
+        } else if state.voice_ptt.is_recording() {
+            let n = window.poll_window(wait, mut inbox, mut scene, ui.OutlineText {})
+            let ok = !scene.quit
+            for i in 0..n {
+                let ev = inbox[i]
+                if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_BLUR {
+                    if state.hear_voice_event(ev) { scene.invalidate() }
+                    inbox[i].kind = 0u32
+                } else if ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT {
+                    inbox[i].kind = 0u32
+                } else if !window.route_event_with(ev, mut scene, mut state, draw, on) {
+                    ok = false
+                    break
+                }
+            }
+            ok
+        } else if state.tools.picker.is_picking() {
+            let n = window.poll_window(wait, mut inbox, mut scene, ui.OutlineText {})
+            let ok = !scene.quit
+            for i in 0..n {
+                let ev = inbox[i]
+                if state.handle_picker_host_event(ev, scene) {
+                    acted = true
+                    scene.invalidate()
+                    inbox[i].kind = 0u32
+                } else if !window.route_event_with(ev, mut scene, mut state, draw, on) {
+                    ok = false
+                    break
+                }
+            }
+            ok
+        } else {
+            window.poll_inputs_with(wait, mut inbox, mut scene, mut state, ui.OutlineText {}, { s, v =>
+                let from = std.perf.now_ns()
+                draw_with(s, mut v) { v => timed_tools(mut v, s, mut tools) }
+                viewing += std.perf.now_ns() - from
+            }, { s, move msg, move cmds =>
+                acted = true
+                let from = std.perf.now_ns()
+                record_crash_msg_tag(msg_tag(msg))
+                let next = on(mut s, move msg, move cmds)
+                updating += std.perf.now_ns() - from
+                next
+            })
+        }
+        if !alive { break }
+        if !headless && !state.voice_ptt.is_recording() && state.hear_voice_events(inbox) { scene.invalidate() }
+        if !headless { state.hear_cursor_events(scene, inbox, was_covered) }
+        state.look.own.live.hear_all(mut inbox)
+        let polled = std.perf.now_ns()
+        frame += 1
+        let pace = if inspector.stopped { 0.0 } else { state.pace() }
+        let real = ui.WindowHost.now_ns()
+        let leap = std.mem.replace(mut inspector.step, 0)
+        if pace != 1.0 {
+            let (shown, then) = warped ?? (real, real)
+            let shown = shown + ((real - then).to_f64() * pace).to_u64() + leap
+            scene.input_with(mut state, .Tick { now_ns: shown }, draw, on)
+            warped = .Some((shown, real))
+        } else if warped is .Some(_) {
+            scene.input_with(mut state, .Tick { now_ns: real }, draw, on)
+            warped = .None
+        } else if window.mode is .Headless { .. } && scene.wants_frame() {
+            // No display says when it is time for the next frame.
+            scene.input_with(mut state, .Tick { now_ns: real }, draw, on)
+        }
+        if !glass && steps.len() > 0 { std.tasks.sleep(std.time.millis(8)) ?? break }
+        state.now = std.time.wall_ns() / 1_000_000
+        while news.try_recv() is .Ok(heard) {
+            heard_at = polled
+            diary.heard(heard)
+            let check_providers = heard is .Worker { .. } | .Providers { .. } | .CliTunnel { .. } | .Signs { .. }
+            telemetry.note_heard(telemetry_asks, heard, state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)
+            state.hear(heard)
+            if check_providers {
+                telemetry.note_expired_providers(telemetry_asks, state.expired_sources(), state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)
+            }
+            state.main.reel.grew = true
+            tell_time(mut scene, mut state, warped)
+            scene.invalidate()
+        }
+        if step_at < steps.len() {
+            let due_count = step_due_count(headless, total_frames, frame, steps.len(), step_at)
+            while step_at < due_count {
+                apply_step(mut window, mut scene, mut state, steps[step_at])
+                step_at += 1
+                scene.invalidate()
+                if step_at < due_count { let _ = scene.step_host_with(state, mut window, draw) }
+            }
+        }
+        if state.copied.len() > 0 {
+            let copied = std.mem.replace(mut state.copied, "")
+            if glass { let _ = window.clipboard_write(copied) } else { clip = move copied }
+        }
+        if state.remote_dirty {
+            state.remote_dirty = false
+            state.cli_tunnel_dirty = true
+            let _ = remote_targets.send(RemoteTarget {
+                gateway_url: gw_url.clone()
+                auth_url: bwf.clone()
+                tenant_id: state.active_space_id.clone()
+                tokens: state.tokens()
+            })
+        }
+        if state.worker_wanted {
+            state.worker_wanted = false
+            let _ = worker_asks.send(RemoteTarget { gateway_url: gw_url.clone(), auth_url: bwf.clone(), tenant_id: state.active_space_id.clone(), tokens: state.tokens() })
+        }
+        let next_daemon = DaemonSession {
+            server_url: gw_url.clone()
+            account_id: state.multiplayer.view.user_id.clone()
+            access_token: state.tokens().access_token.clone()
+        }
+        if next_daemon != daemon_session {
+            daemon_session = next_daemon.clone()
+            telemetry.bind(telemetry_asks, gw_url, next_daemon.access_token)
+            let _ = daemon_sessions.send(move next_daemon)
+        }
+        if state.cli_tunnel_dirty {
+            state.cli_tunnel_dirty = false
+            let _ = cli_tunnel_asks.send(.Bind(CliTunnelTarget {
+                gateway_url: gw_url.clone()
+                tenant_id: state.active_space_id.clone()
+                access_token: state.tokens().access_token
+                enabled: state.cli_tunnel.enabled
+            }))
+        }
+        while updates.try_recv() is .Ok(update) {
+            if update.turn == state.multiplayer.turn && update.mention.len() > 0 && state.account is .Some(_) && !state.mentions_quiet && should_deliver(state.notifications, is_active(), state.is_viewing(update.mention)) {
+                if std.os.target() is .Linux {
+                    let _ = mentions.try_send(Posted { id: "", turn: update.turn, place: update.mention.clone() })
+                } else { post(mut alerts, update, state.notifications.sound, state.locale) }
+            }
+            state.publish(move update)
+            state.ingest_cursors(state.multiplayer.view.cursors.clone(), state.now)
+            diary.linked(state.multiplayer.view.link)
+            telemetry.note_link(telemetry_asks, state.multiplayer.view.link, state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)
+            if state.shared_room() { state.main.reel.grew = true }
+            tell_time(mut scene, mut state, warped)
+            scene.invalidate()
+        }
+        if state.bot_alerts.len() > 0 {
+            let active = is_active()
+            for alert in std.mem.replace(mut state.bot_alerts, []) {
+                if alert.preview || should_deliver(state.notifications, active, state.is_viewing(alert.place)) { send_bot_notification(alert) }
+            }
+        }
+        if alerts.len() > 0 && follow_alert(mut state, mut alerts) { scene.invalidate() }
+        while clicks.try_recv() is .Ok(item) {
+            if item.allowed(state) {
+                state.open_mention(item)
+                scene.invalidate()
+            }
+        }
+        while keys.try_recv() is .Ok(change) {
+            if mac && change.turn == state.multiplayer.turn && mac_credential(change.key, if change.value.len() > 0 { "store" } else { "clear" }, change.value) is .None {
+                state.say_later(i18n.t(state.locale, .PaneNoticeKeychainUnavailable))
+                scene.invalidate()
+            }
+        }
+        if state.multiplayer.hydrate_local {
+            state.hydrate_from_sqlite()
+            scene.invalidate()
+        }
+        if state.tend_sync() { scene.invalidate() }
+        if state.multiplayer.queue.len() > 0 {
+            let blocked = false
+            for item in std.mem.replace(mut state.multiplayer.queue, []) {
+                if blocked || state.account is .None && item.action == "login" || requests.try_send(item.clone()) is .Err(_) {
+                    blocked = true
+                    state.multiplayer.queue.push(item.clone())
+                    continue
+                }
+                if mac && item.action == "login" && item.ticket is .Some(t) {
+                    if mac_credential(account_key(GATEWAY, BWF, item.value), "store", std.json.encode(t)) is .None {
+                        state.say_later("Keychain unavailable. Sign in again next time.")
+                        scene.invalidate()
+                    }
+                }
+                if mac && item.action == "logout" {
+                    let _ = mac_credential(account_key(GATEWAY, BWF, item.value), "clear", "")
+                }
+            }
+        }
+        if state.wants_secret {
+            state.take_secret(if glass { window.clipboard_read() ?? "" } else { clip.clone() })
+            scene.invalidate()
+        }
+        for ask in move std.mem.replace(mut state.update_asks, []) { let _ = update_asks.send(move ask) }
+        while update_news.try_recv() is .Ok(u) {
+            match move u {
+                .Telemetry(m) => telemetry.note_update(telemetry_asks, m, state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)
+                other => {
+                    state.hear_update(move other)
+                    scene.invalidate()
+                }
+            }
+        }
+        state.write_flags()
+        if state.wants_restart { break }
+        for export in std.mem.replace(mut state.exports, []) { state.say_later(save_export(state.home, export, state.locale)) }
+        if state.opens.len() > 0 { open_page(std.mem.replace(mut state.opens, "")) }
+        if state.hush_at > 0 && state.now >= state.hush_at {
+            state.hush()
+            scene.invalidate()
+        }
+        if state.multiplayer.changes.any({ change => state.now >= change.expires }) {
+            state.rollback_changes()
+            telemetry.note_rollback(telemetry_asks, state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)
+            state.command("refresh", "")
+            state.say_later(i18n.t(state.locale, .PaneNoticeChangeUnconfirmed))
+            scene.invalidate()
+        }
+        if state.typing_stop_at > 0 && state.now >= state.typing_stop_at {
+            state.stop_typing()
+        }
+        if state.inbox_tick() { scene.invalidate() }
+        if state.now >= state.inbox.zone_due {
+            state.inbox.zone_due = state.now + ONE_HOUR
+            state.inbox.zone = computer_zone() ?? state.inbox.zone
+        }
+        state.look_at_models()
+        state.look_at_linear()
+        state.follow_changes()
+        if state.follow_runs(((real - before_runs).to_f64() * pace + leap.to_f64()).to_f32() / SECOND.to_f32()) { scene.invalidate() }
+        before_runs = real
+        if state.follow_issues() { scene.invalidate() }
+        if state.follow_profile() { scene.invalidate() }
+        state.follow_build(if scene.rect_of(state.app_view_id()) is .Some(at) { ui.Size { w: at.w, h: at.h } } else { ui.Size { w: 0.0, h: 0.0 } }, state.page_area(scene.vp()).w)
+        for ask in move std.mem.replace(mut state.build.asks, []) { let _ = build_asks.send(move ask) }
+        for ctrl in move std.mem.replace(mut state.local_agent_asks, []) { let _ = local_agent_asks.send(move ctrl) }
+        while local_agent_events.try_recv() is .Ok(ev) {
+            state.hear_local_agent(move ev)
+            scene.invalidate()
+        }
+        for deed in move std.mem.replace(mut state.build.deeds, []) { let _ = app_deeds.send(move deed) }
+        if state.build.watched != app_view {
+            app_view = state.build.watched.clone()
+            let _ = app_views.send(app_view.clone())
+        }
+        while build_news.try_recv() is .Ok(heard) {
+            state.hear_build(move heard)
+            scene.invalidate()
+        }
+        if std.mem.replace(mut state.build.picture, .None) is .Some(picture) {
+            heard_at = polled
+            let shown = window.upload_image(picture.pixels.view_of(), picture.width, picture.height)
+            state.show_app(shown, picture)
+            scene.invalidate()
+        }
+        for x in std.mem.replace(mut state.build.gone, []) { window.release_image(x) }
+        for ask in std.mem.replace(mut state.asks, []) {
+            let _ = asks.send(ask.clone())
+        }
+        for knock in std.mem.replace(mut state.knocks, []) { let _ = knocks.send(knock.clone()) }
+        for gw_ask in std.mem.replace(mut state.gateway_asks, []) { let _ = gw_asks.send(gw_ask.clone()) }
+        state.follow_call()
+        for order in move std.mem.replace(mut state.call.orders, []) { let _ = call_orders.send(move order) }
+        state.follow_voice_preview()
+        for order in move std.mem.replace(mut state.voice_preview.orders, []) { let _ = voice_preview_orders.send(move order) }
+        while voice_preview_news.try_recv() is .Ok(pv) {
+            state.hear_voice_preview(pv)
+            scene.invalidate()
+        }
+        state.follow_dictation()
+        for order in move std.mem.replace(mut state.dictation.orders, []) { let _ = dictation_orders.send(move order) }
+        if state.dictation.phase is .Grace { .. } || state.dictation.phase is .Armed { .. } { scene.invalidate() }
+        for d_ask in std.mem.replace(mut state.daemon_asks, []) { let _ = daemon_asks.send(d_ask.clone()) }
+        for t_ask in move std.mem.replace(mut state.cli_tunnel_asks, []) { let _ = cli_tunnel_asks.send(move t_ask) }
+        for ask in move std.mem.replace(mut state.capture.asks, []) { let _ = capture_asks.send(move ask) }
+        while capture_news.try_recv() is .Ok(heard) {
+            state.hear_capture(move heard)
+            scene.invalidate()
+        }
+        while logs_news.try_recv() is .Ok(text) {
+            state.packing = false
+            state.say_later(move text)
+            scene.invalidate()
+        }
+        for ax_ask in std.mem.replace(mut state.sync_explorer.logs_asks, []) { let _ = axiom_asks.send(ax_ask.clone()) }
+        while axiom_news.try_recv() is .Ok(heard) {
+            state.hear_axiom_logs(move heard)
+            scene.invalidate()
+        }
+        // Auto-prefetch inline image attachments for visible messages.
+        for row in state.main.view.rows {
+            for att in row.attachments {
+                if att.kind == "image" { state.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
+            }
+            for url in extract_urls(row.text) { state.request_favicon(url) }
+        }
+        for row in state.inbox.talk.view.rows {
+            for att in row.attachments {
+                if att.kind == "image" { state.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
+            }
+        }
+        for row in state.side.view.rows {
+            for att in row.attachments {
+                if att.kind == "image" { state.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
+            }
+            for url in extract_urls(row.text) { state.request_favicon(url) }
+        }
+        for ask in move std.mem.replace(mut state.favicons.asks, []) {
+            if ask.gateway.len() == 0 { ask.gateway = gw_url.clone() }
+            let _ = favicon_asks.send(move ask)
+        }
+        while favicon_results.try_recv() is .Ok(res) {
+            state.favicons.pending_urls.retain({ u => u != res.url })
+            state.favicons.pending_hosts.retain({ h => h != res.host })
+            if res.title.len() > 0 {
+                state.favicons.titles.retain({ x => x.url != res.url })
+                state.favicons.titles.push(UnfurledUrl { url: res.url.clone(), host: res.host.clone(), title: res.title.clone() })
+            }
+            if res.ok && res.local_path.len() > 0 {
+                if decode_favicon_to_window(res.local_path, mut window) is .Some((img_id, dark_ink)) {
+                    let low = std.text.lower(res.host)
+                    state.favicons.icons.retain({ x => x.host != low })
+                    state.favicons.icons.push(LoadedFavicon { host: low, image: img_id, dark_ink, local_path: res.local_path.clone() })
+                } else if !has(state.favicons.failed_hosts, res.host) {
+                    state.favicons.failed_hosts.push(res.host.clone())
+                }
+            } else if !res.ok && res.host.len() > 0 && !has(state.favicons.failed_hosts, res.host) {
+                state.favicons.failed_hosts.push(res.host.clone())
+            }
+            scene.invalidate()
+        }
+        for x in std.mem.replace(mut state.media.gone, []) { window.release_image(x) }
+        while film_pictures.try_recv() is .Ok(picture) {
+            if state.spotlights.film.wants(picture) { state.spotlights.film.take(picture, window.upload_image(picture.pixels.view_of(), picture.width, picture.height)) }
+            scene.invalidate()
+        }
+        for ask in move std.mem.replace(mut state.spotlights.film.asks, []) { let _ = film_asks.send(move ask) }
+        for x in std.mem.replace(mut state.spotlights.film.gone, []) { window.release_image(x) }
+        for ask in move std.mem.replace(mut state.media.asks, []) {
+            if ask.origin.len() == 0 { ask.origin = gw_url.clone() }
+            let _ = media_asks.send(move ask)
+        }
+        while media_results.try_recv() is .Ok(res) {
+            state.media.pending.retain({ id => id != res.id })
+            if !state.keeps_picture(res.id) { continue }
+            if res.kind == "photo" && !res.ok { state.miss_photo() }
+            if res.ok && res.local_path.len() > 0 {
+                if res.pixels.len() > 0 {
+                    let picture = window.upload_image(res.pixels.view_of(), res.width, res.height)
+                    let glow: Option<ui.ImageId> = if res.glow.len() > 0 { .Some(window.upload_image(res.glow.view_of(), GLOW_W, GLOW_H)) } else { .None }
+                    state.media.images.retain({ x => x.id != res.id })
+                    state.media.images.push(LoadedImage { id: res.id.clone(), image: picture, width: res.width, height: res.height, local_path: res.local_path.clone(), glow })
+                } else {
+                    state.media.local_files.retain({ x => x.0 != res.id })
+                    state.media.local_files.push((res.id.clone(), res.local_path.clone()))
+                }
+                if res.open { state.media.open_local = res.local_path.clone() }
+            } else {
+                state.media.failed.push(res.id.clone())
+                if res.open { state.say_later(i18n.fmt(state.locale, .PaneNoticeDownloadFailed, [("name", res.name.clone())])) }
+            }
+            scene.invalidate()
+            // A large picture takes long to hand over, so each gets its own frame.
+            if res.pixels.len() > 0 { break }
+        }
+        let modal_ns = 0u64
+        if state.media.want_pick {
+            state.media.want_pick = false
+            let pick_start = std.perf.now_ns()
+            if (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(i18n.t(state.locale, .PaneFilesAddTitle)), allows_multiple: true })) is .Ok(.Some(picked)) {
+                for p in move picked { state.media.want_paths.push(move p) }
+            }
+            let pick_end = std.perf.now_ns()
+            if pick_end > pick_start { modal_ns += pick_end - pick_start }
+        }
+        if state.media.want_photo {
+            state.media.want_photo = false
+            let pick_start = std.perf.now_ns()
+            if (try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(i18n.t(state.locale, .SettingsProfilesChoosePhoto)), allows_multiple: false })) is .Ok(.Some(picked)) && picked.len() > 0 { state.fit_photo(picked[0]) }
+            modal_ns += std.perf.now_ns() - pick_start
+            scene.invalidate()
+        }
+        if state.media.want_paths.len() > 0 {
+            let paths = std.mem.replace(mut state.media.want_paths, [])
+            let for_thread = state.media.for_thread
+            for p in move paths {
+                let count = if for_thread { state.side.attachments.len() } else { state.main.attachments.len() }
+                if count >= MAX_DRAFT_ATTACHMENTS {
+                    state.say_later(i18n.fmt(state.locale, .PaneNoticeMaxAttachments, [("max", std.text.show(MAX_DRAFT_ATTACHMENTS))]))
+                    break
+                }
+                match stage_local_file(p, mut window) {
+                    .Ok(staged) => {
+                        if for_thread { state.side.attachments.push(move staged) } else { state.main.attachments.push(move staged) }
+                    }
+                    .Err(why) => state.say_later(move why)
+                }
+            }
+            scene.invalidate()
+        }
+        if state.media.open_local.len() > 0 {
+            let local_path = std.mem.replace(mut state.media.open_local, "")
+            if (try ui.desktop.reveal_file(local_path)) is .Err(_) {
+                open_page("file://${local_path}")
+            }
+        }
+        let done = inspector.done
+        if inspector.on {
+            let came: Vec<InspectAsk> = []
+            while inspect_asks.try_recv() is .Ok(ask) { came.push(move ask) }
+            if came.len() > 0 || inspector.is_busy() { watched_at = polled }
+            inspector.before(move came, mut scene, mut state, polled)
+        }
+        if state.follow_focus(scene) { scene.invalidate() }
+        // After the caret was read, because this moves it, and before the step, which tells the window.
+        if state.pasting {
+            state.pasting = false
+            let field = state.look.own.writing.field
+            let in_thread = state.writes_in_thread()
+            let in_composer = in_thread || field == state.chat_field()
+            let pasted_media = false
+            if in_composer {
+                if (try ui.desktop.clipboard_read_files()) is .Ok(clip_files) && clip_files.len() > 0 {
+                    state.media.for_thread = in_thread
+                    for p in move clip_files { state.media.want_paths.push(move p) }
+                    pasted_media = true
+                    scene.invalidate()
+                } else if (try ui.desktop.clipboard_read_png()) is .Ok(.Some(png_bytes)) && png_bytes.len() > 0 {
+                    let count = if in_thread { state.side.attachments.len() } else { state.main.attachments.len() }
+                    if count >= MAX_DRAFT_ATTACHMENTS {
+                        state.say_later(i18n.fmt(state.locale, .PaneNoticeMaxAttachments, [("max", std.text.show(MAX_DRAFT_ATTACHMENTS))]))
+                    } else {
+                        match stage_clipboard_png(state.home, state.now, png_bytes, mut window) {
+                            .Ok(staged) => {
+                                if in_thread { state.side.attachments.push(move staged) } else { state.main.attachments.push(move staged) }
+                            }
+                            .Err(why) => state.say_later(move why)
+                        }
+                    }
+                    pasted_media = true
+                    scene.invalidate()
+                }
+            }
+            let pasted: Option<str> = if pasted_media { .None } else if glass { window.clipboard_read() } else { .Some(clip.clone()) }
+            if pasted is .Some(text) {
+                if state.in_build() && field == state.told_field() {
+                    let _ = on(mut state, .Build(.Tell(.Put(text))), ui.Cmds.new<Msg>())
+                } else if state.issue_writing() is .Some(which) {
+                    let _ = on(mut state, .Issues(.Write(which, .Put(text))), ui.Cmds.new<Msg>())
+                } else if state.editing_message is .Some(ed) && field == state.edit_message_field(ed.message_id) {
+                    let _ = on(mut state, .Chat(.TypeEdit(.Put(text))), ui.Cmds.new<Msg>())
+                } else if field == state.inbox_field() {
+                    let _ = on(mut state, .Inbox(.Write(.Put(text))), ui.Cmds.new<Msg>())
+                } else if field == state.sql_field() {
+                    let _ = on(mut state, .Sync(.EditSql(.Put(text))), ui.Cmds.new<Msg>())
+                } else if field == about_field_id() {
+                    let _ = on(mut state, .Profile(.WriteAbout(.Put(text))), ui.Cmds.new<Msg>())
+                } else if field == state.memory_field() {
+                    let _ = on(mut state, .Project(.EditMemory(.Put(text))), ui.Cmds.new<Msg>())
+                } else if in_thread {
+                    let _ = on(mut state, .InThread(.Type(.Put(text))), ui.Cmds.new<Msg>())
+                } else {
+                    let _ = on(mut state, .Type(.Put(text)), ui.Cmds.new<Msg>())
+                }
+                scene.invalidate()
+            }
+        }
+        while dark_news.try_recv() is .Ok(is) {
+            if is != state.computer_dark {
+                state.computer_dark = is
+                if state.theme is .System {
+                    state.recolor()
+                    scene.invalidate()
+                }
+            }
+        }
+        let now = clock.elapsed_ns()
+        if looked == 0 || now - looked >= 3 * SECOND {
+            looked = now
+            written = keep(state, path, move written)
+        }
+        if state.is_dark() != dark {
+            dark = state.is_dark()
+            let _ = window.set_theme(if dark { .Dark } else { .Light })
+        }
+        // A copy that was left open without a window kept a processor core busy.
+        let covered = if glass { is_covered() } else { inspector.on && !headless && polled - watched_at > UNWATCHED }
+        if was_covered && !covered { scene.invalidate() }
+        was_covered = covered
+        let spins = !covered && seven.is_spinning(scene)
+        if spins && ((pace > 0.0 && now - moved >= FRAME) || leap > 0) {
+            state.look.own.live.seconds += std.f32.min((now - moved).to_f32() / SECOND.to_f32(), 0.1) * pace.to_f32() + leap.to_f32() / SECOND.to_f32()
+            while state.look.own.live.seconds > seven.SPINNER_LOOP { state.look.own.live.seconds -= seven.SPINNER_LOOP }
+            moved = now
+            scene.invalidate()
+        }
+        seven.window_glass(mut window, state.look.own, !state.sidebar_hidden && !(state.gate is .Some(_)))
+        // A frame that only the tools ask for doesn't count.
+        let asked = scene.wants_frame_now()
+        let read = !covered && state.perf.refresh(polled)
+        let told = !covered && state.glance(polled)
+        let own = !asked && (read || told)
+        if own { scene.invalidate() }
+        let stepping = std.perf.now_ns()
+        let raw_update = if stepping > polled { stepping - polled } else { 0u64 }
+        updating += if raw_update > modal_ns { raw_update - modal_ns } else { 0u64 }
+        let viewed = viewing
+        // Encoding waits for its own turn, so that it has a time of its own.
+        let _ = window.swap_defer_encode(true)
+        let kind: ui.engine.FrameKind = .Idle
+        let wide = scene.vp().w
+        // What the pages show side by side depends on how wide the window is.
+        if state.fit_sidebar(was_wide, wide) || wide != was_wide { scene.invalidate() }
+        was_wide = wide
+        if state.aim(scene) { scene.invalidate() }
+        reel += if inspector.stopped { leap } else { now - reeled }
+        reeled = now
+        if !covered && state.follow_log(scene, reel) { scene.invalidate() }
+        if !covered && state.follow_spotlight(scene, reel) { scene.invalidate() }
+        state.sync_cursor_page(covered)
+        if !covered && state.step_cursors(scene, now, state.now) { scene.invalidate() }
+        if state.sees_thread() && state.in_thread({ s => s.aim(scene) }) { scene.invalidate() }
+        // Where the messages are is known only after they are laid out, so that can take another turn.
+        for _ in 0..TURNS {
+            kind = kind.join(scene.step_host_with(state, mut window) { s, v =>
+                let from = std.perf.now_ns()
+                draw_with(s, mut v) { v => timed_tools(mut v, s, mut tools) }
+                viewing += std.perf.now_ns() - from
+            })
+            let sought = if state.place == INBOX_PLACE { state.seek_mention(mut scene) } else { state.seek_change(mut scene) }
+            let moved = state.settle(mut scene)
+            if state.settle_issues(mut scene) { moved = true }
+            if state.settle_sync(mut scene) { moved = true }
+            if state.sees_thread() && state.in_thread({ s => s.settle(mut scene) }) { moved = true }
+            if !moved && !sought { break }
+        }
+        let stepped = std.perf.now_ns()
+        window.set_cursor(if state.tools.picker.is_picking() { ui.PointerCursor.Pointer } else { state.look.own.hands.cursor() ?? (state.shell_cursor(scene) ?? state.panes.cursor(scene, PANES)) })
+        // After the step, which says who is in view, and before a new face is shown for the first time.
+        let played = !covered && cast.play(mut window, state, seven.pictures_in_view(scene), window.pixel_size().w.to_f32() / scene.vp().w, ((real - before_cast).to_f64() * pace + leap.to_f64()) / SECOND.to_f64())
+        before_cast = real
+        let _ = window.swap_defer_encode(false)
+        // A bot moves inside its own picture, so the rest of the window is shown again as it was laid out.
+        let kind = if played { kind.join(.Paint) } else { kind }
+        if !covered && !(kind is .Idle) { window.encode(scene, kind) }
+        let encoded = std.perf.now_ns()
+        // While it is active, the screen wakes the loop each time it is ready for a frame.
+        let active = !covered && scene.wants_frame()
+        if !covered && (window.has_pending_submit() || active != was_active) { let _ = window.present(mut scene, kind, active) }
+        was_active = active
+        let pressing = inspector.done > done
+        if inspector.motion.on && !covered { inspector.motion.frame(scene, MotionFrame { drew: !(kind is .Idle), input: events[0].t_ns > 0 || pressing }, encoded) }
+        if inspector.on {
+            inspector.after(mut window, scene, state, !(kind is .Idle), encoded)
+            for reply in move std.mem.replace(mut inspector.out, []) { let _ = inspect_replies.send(move reply) }
+            if inspector.quitting { quits += 1 }
+            // The answer has to get out before the socket closes.
+            if quits > 10 { break }
+        }
+        // A message without an event came by the clock.
+        if acted && events[0].t_ns > 0 || pressing { state.rewind.tape.pressed = true }
+        if state.rewind.stage is .Recording && !(kind is .Idle) && !covered { state.rewind.tape.record(scene, encoded) }
+        if state.capture.wants {
+            state.capture.wants = false
+            state.capture.asks.push(.Make { taken: state.capture_of(scene, if window.window_display() is .Some(screen) { screen.scale } else { 0.0 }), folder: "${state.home}/Downloads" })
+        }
+        if state.play_tape(encoded) || state.study(encoded) { scene.invalidate() }
+        if state.wants_logs {
+            state.wants_logs = false
+            let screen = window.window_display() ?? ui.DisplayMetrics.zero()
+            let facts = WindowFacts { built: built.clone(), scale: screen.scale, size: scene.vp(), usual_servers: gw_url == GATEWAY && bwf == BWF }
+            let _ = logs_asks.send(LogsAsk { now: std.time.wall_ns(), home: state.home.clone(), log: log_file(std.sys.state_dir() ?? ""), run: run_id, private: state.private_words(), docs: state.logs_docs(facts) })
+        }
+        let at = std.perf.now_ns()
+        if state.telemetry_steps.len() > 0 {
+            let space = state.active_space_id.clone()
+            for step in std.mem.replace(mut state.telemetry_steps, []) {
+                telemetry.note_step(telemetry_asks, step, space, state.now, at)
+            }
+        }
+        let stages = Stages { update: updating, view: viewing - tools, layout: stepped - stepping - (viewing - viewed), encode: encoded - stepped, submit: at - encoded }
+        diary.frame(stages, at)
+        if state.rewind.tape.taken.len() > 0 && state.rewind.tape.taken[state.rewind.tape.taken.len() - 1].at == encoded { state.rewind.tape.taken[state.rewind.tape.taken.len() - 1].took = (stages.work() / 1000).to_f32() / 1000.0 }
+        if !own && !(kind is .Idle) {
+            telemetry.note_frame(telemetry_asks, stages, since_input(events[0].t_ns, at), scene.node_count(), std.perf.heap_allocs() - allocs, state.active_space_id.clone(), telemetry_view_name(state), state.now, at)
+        }
+        if state.measures() && !own && !(kind is .Idle) {
+            state.perf.note(PerfFrame {
+                at
+                stages
+                input: since_input(events[0].t_ns, at)
+                allocs: std.perf.heap_allocs() - allocs
+                bytes: std.perf.heap_bytes() - bytes
+                nodes: scene.node_count()
+            })
+        }
+        if state.alarm.is_on() && !covered && state.watch(at, scene.vp(), built) { scene.invalidate() }
+        if capture.len() > 0 && state.gate is .None && captured < step_at {
+            if window.screenshot("${capture}/${step_at}.png") { captured = step_at }
+        }
+        wait = if covered { COVERED } else if spins || cast.moves && pace > 0.0 || active || polled - heard_at < NEWS_AGE || scene.wants_frame() || state.plays_tape() || state.spotlights.film.plays() || state.log_sweeps() || inspector.is_busy() { BUSY } else { CALM }
+        if state.gate is .Some(_) && state.is_dark() && !looked_for_dusk {
+            looked_for_dusk = true
+            state.look.pictures.dusk = city_in(mut window, "assets/city-dusk.jpg")
+            scene.invalidate()
+        }
+        if state.gate is .Some(_) && !state.is_dark() && !looked_for_morning {
+            looked_for_morning = true
+            state.look.pictures.morning = city_in(mut window, "assets/city-morning.jpg")
+            scene.invalidate()
+        }
+        if state.to_first {
+            state.to_first = false
+            // `ui` has no other way to a field outside of a press. The field that had the caret is gone.
+            scene.input_with(mut state, .Key { key: .Tab }, draw, on)
+            scene.invalidate()
+        }
+        if state.account_link.wants_code && scene.rect_of(link_code_field()) is .Some(_) {
+            state.account_link.wants_code = false
+            scene.input_with(mut state, .Focus { id: link_code_field() }, draw, on)
+            scene.invalidate()
+        }
+        if state.side.to_field && scene.rect_of(state.field_of(state.side)) is .Some(_) {
+            state.side.to_field = false
+            scene.input_with(mut state, .Focus { id: state.field_of(state.side) }, draw, on)
+            scene.invalidate()
+        }
+        if state.workspace.to_words && state.opened is .Nothing && scene.rect_of(state.thread_words_field()) is .Some(_) {
+            state.workspace.to_words = false
+            scene.input_with(mut state, .Focus { id: state.thread_words_field() }, draw, on)
+            scene.invalidate()
+        }
+        if state.main.to_field && scene.rect_of(state.chat_field()) is .Some(_) {
+            state.main.to_field = false
+            scene.input_with(mut state, .Focus { id: state.chat_field() }, draw, on)
+            scene.invalidate()
+        }
+        if state.main.slash.moved || state.side.slash.moved {
+            scroll_commands(mut scene, mut state)
+            scene.invalidate()
+        }
+        if state.to_found {
+            state.to_found = false
+            scroll_found(mut scene, mut state)
+            scene.invalidate()
+        }
+    }
+    while keys.try_recv() is .Ok(change) {
+        if mac && change.turn == state.multiplayer.turn {
+            let _ = mac_credential(change.key, if change.value.len() > 0 { "store" } else { "clear" }, change.value)
+        }
+    }
+    telemetry.session_end(telemetry_asks, std.time.wall_ns() / 1_000_000, std.perf.now_ns())
+    let _ = keep(state, path, move written)
+    for item in alerts { dismiss_alert(item.id) }
+}

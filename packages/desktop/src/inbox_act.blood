@@ -1,0 +1,549 @@
+/// Inbox state updates, user actions, undo, and background sync handling.
+namespace desktop
+
+/// What bwf.chat has now takes the place of what the app had.
+pub fn App.hear_inbox(mut s: App, items: Vec<AttentionItem>) {
+    // The list holds still while the pointer carries something. The app reads it again after that.
+    if s.inbox.carried.len() > 0 { return }
+    s.inbox.items = items.clone()
+    s.inbox.heard = true
+    s.inbox.moved.retain({ x => items.any({ item => item.id == x.id && item.part() != x.bucket }) })
+    s.inbox.seen.retain({ x => items.any({ item => item.sight() == x }) })
+    s.inbox.started.retain({ x => items.any({ item => item.id == x.0 }) })
+    s.inbox_settle()
+}
+
+/// While the page is open, something is open on it: what was, as long as it is in this part, and then the first.
+pub fn App.inbox_settle(mut s: App) {
+    if s.place != INBOX_PLACE { return }
+    if !(s.inbox.view is .List) {
+        // Nothing opens by itself here.
+        if s.inbox_item(s.inbox.open) is .None { s.inbox_open("") } else if s.inbox.reading { s.inbox_see() }
+        return
+    }
+    let rows = s.inbox_shown()
+    if rows.any({ x => x.id == s.inbox.open }) {
+        if s.inbox_reads() { s.inbox_see() }
+        return
+    }
+    // Someone who writes goes on, wherever it went.
+    if s.inbox_item(s.inbox.open) is .Some(item) && s.inbox_can_reply(item) && s.inbox.is_written(item) { return }
+    s.inbox_open(if rows.len() > 0 { rows[0].id.clone() } else { "" })
+}
+
+/// The person changed the reply that was there for them, or started their own.
+fn Inbox.is_written(inbox: Inbox, item: AttentionItem) -> bool {
+    let text = std.text.trim(seven.lines_text(inbox.reply))
+    text.len() > 0 && text != std.text.trim(item.draft)
+}
+
+priv fn App.inbox_see(mut s: App) {
+    if s.inbox_item(s.inbox.open) is .Some(item) && !has(s.inbox.seen, item.sight()) { s.inbox.seen.push(item.sight()) }
+}
+
+/// Shows this one, with the reply that the person started, or that a bot wrote for them.
+priv fn App.inbox_open(mut s: App, move id: str) {
+    if s.inbox.open == id && id.len() > 0 { return s.inbox_see() }
+    s.inbox_keep()
+    s.inbox.open = move id
+    s.inbox.steps_open = false
+    s.inbox.own.set("")
+    s.inbox.reply.set("")
+    s.inbox.learns = false
+    let .Some(item) = s.inbox_item(s.inbox.open) else {
+        s.inbox.reading = false
+        return
+    }
+    let text = if s.inbox.started.find_index({ x => x.0 == item.id }) is .Some(at) { s.inbox.started[at].1.clone() } else { item.draft.clone() }
+    seven.set_lines(mut s.inbox.reply, text)
+    if s.inbox_reads() { s.inbox_see() }
+}
+
+/// Keeps the reply that the person started, for when they come back to it.
+priv fn App.inbox_keep(mut s: App) {
+    let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+    s.inbox.started.retain({ x => x.0 != item.id })
+    if s.inbox.is_written(item) { s.inbox.started.push((item.id.clone(), seven.lines_text(s.inbox.reply))) }
+}
+
+priv fn App.inbox_ask(mut s: App, move ask: InboxAsk) { s.gateway_asks.push(.Inbox { turn: s.multiplayer.turn, tokens: s.tokens(), ask: move ask }) }
+
+/// Shows it in another part from now on, and opens the one that takes its place in the list.
+priv fn App.inbox_move(mut s: App, id: str, bucket: str, until: i64, reply: str = "") {
+    let place = s.inbox_shown().find_index({ x => x.id == id }) ?? 0
+    s.inbox.moved.retain({ x => x.id != id })
+    s.inbox.moved.push(Moved { id: id.clone(), bucket: bucket.clone(), until, reply: reply.clone() })
+    if s.inbox.open != id { return }
+    if !(s.inbox.view is .List) {
+        s.inbox.reading = false
+        return
+    }
+    let left = s.inbox_shown()
+    if left.any({ x => x.id == id }) { return }
+    if !s.inbox_is_both() { s.inbox.reading = false }
+    s.inbox_open(if left.len() == 0 { "" } else { left[std.num.min(place, left.len() - 1)].id.clone() })
+}
+
+/// Puts it into another part, for good.
+priv fn App.inbox_put(mut s: App, id: str, bucket: str, snoozed_until: i64, move said: str) {
+    let .Some(item) = s.inbox_item(id) else { return }
+    let was = s.bucket(item)
+    s.inbox_move(id, bucket, s.now + TRUST)
+    if snoozed_until > 0 { s.inbox_edit(id) { item => item.snoozed_until = snoozed_until } }
+    s.inbox_tell(id, bucket, snoozed_until)
+    s.say_later(move said)
+    s.inbox.undo = .Some(.Part { id: id.clone(), bucket: was, snoozed_until: item.snoozed_until })
+}
+
+priv fn App.inbox_tell(mut s: App, id: str, bucket: str, snoozed_until: i64) {
+    if bucket == "later" { s.inbox_ask(.Change { id: id.clone(), action: "snooze", change: ",\"snoozed_until\":${snoozed_until}" }) } else { s.inbox_ask(.Change { id: id.clone(), action: "set_bucket", change: ",\"bucket\":\"${bucket}\"" }) }
+}
+
+priv fn App.inbox_edit(mut s: App, id: str, change: |mut AttentionItem| -> ()) {
+    for i in 0..s.inbox.items.len() { if s.inbox.items[i].id == id { change(mut s.inbox.items[i]) } }
+}
+
+pub fn App.inbox_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: InboxMsg) {
+    let opener = s.inbox_opener()
+    match move act {
+        .Row(id, row_act) => match row_act {
+            .Open => {
+                s.inbox.reading = true
+                s.inbox_open(id)
+            }
+            .Done | .Return => {
+                if row_act is .Done { s.inbox_put(id, "done", 0, i18n.t(s.locale, .InboxNoticeMovedDone)) } else { s.inbox_return(id) }
+                s.inbox_next(mut cmds)
+            }
+            .Later => {
+                s.inbox.row = move id
+                s.inbox.menu = .RowLater
+            }
+            .Step(by) => s.inbox_step(mut cmds, id, by)
+            .Carry(by) => s.inbox_carry(id, by)
+            .Drop => {
+                let rows = s.inbox_shown()
+                let id = std.mem.replace(mut s.inbox.carried, "")
+                let at = rows.find_index({ x => x.id == id }) ?? return
+                if at != s.inbox.carried_from { s.inbox_ask(.Place { id, above: if at > 0 { rows[at - 1].id.clone() } else { "" }, below: if at + 1 < rows.len() { rows[at + 1].id.clone() } else { "" } }) } else { s.command("refresh", "") }
+            }
+            .Let => {
+                s.inbox.carried = ""
+                s.command("refresh", "")
+            }
+        }
+        .Letter(letter_act) => {
+            let id = s.inbox.open.clone()
+            match letter_act {
+                .Done => s.inbox_put(id, "done", 0, i18n.t(s.locale, .InboxNoticeMovedDone))
+                .Return => s.inbox_return(id)
+                .Later => s.inbox.menu = .Later
+                .More => {
+                    s.inbox.menu = .More
+                    if s.inbox_item(id) is .Some(item) && s.inbox.people_of != item.space_id { s.inbox_ask(.ListPeople { space_id: item.space_id.clone() }) }
+                }
+                .Steps => s.inbox.steps_open = !s.inbox.steps_open
+                .Place => if s.inbox_item(id) is .Some(item) { s.inbox_go(item) }
+                .Back => {
+                    s.inbox.reading = false
+                    cmds.focus(s.inbox_row_id(id))
+                }
+            }
+        }
+        .Ask(ask_act) => match move ask_act {
+            .Choose(at) => s.inbox_pick(mut cmds, at)
+            .Send => {
+                let text = std.text.trim(s.inbox.own.value)
+                if s.inbox_item(s.inbox.open) is .Some(item) && text.len() > 0 {
+                    if item.can_decide() { s.inbox_answer(item, "", text) } else { s.inbox_reply(item, text) }
+                    s.inbox_next(mut cmds)
+                }
+            }
+            .Go(id) => cmds.focus(id)
+            .Write(change) => { let _ = s.inbox.own.apply_change(change) }
+            .Back | .Skip => ()
+        }
+        .Pick(at) => if s.now >= s.inbox.picked_at + KEY_REST { s.inbox_pick(mut cmds, at) }
+        .Menu(menu) => {
+            let was = s.inbox.menu
+            s.inbox.menu = menu
+            if menu is .None && opener is .Some(id) { cmds.focus(if was is .RowLater { id } else { id.child("press") }) }
+        }
+        .View(view) => {
+            s.go(INBOX_PLACE.clone())
+            s.inbox.menu = .None
+            s.inbox.reading = false
+            if s.inbox.kind == HIDDEN { s.inbox.kind = 0 }
+            if view != s.inbox.view { s.inbox_open("") }
+            s.inbox.view = view
+            s.inbox_settle()
+        }
+        .Part(part) => {
+            s.go(INBOX_PLACE.clone())
+            s.inbox.menu = .None
+            s.inbox.reading = false
+            s.inbox.view = .List
+            if s.inbox.kind == HIDDEN { s.inbox.kind = 0 }
+            s.inbox.part = part
+            s.inbox_settle()
+        }
+        .Kind(kind) => {
+            s.inbox.menu = .None
+            s.inbox.reading = false
+            if kind == HIDDEN { s.inbox.view = .List }
+            s.inbox.kind = kind
+            s.inbox_settle()
+        }
+        .Until(which) => {
+            let id = if s.inbox.menu is .RowLater { s.inbox.row.clone() } else { s.inbox.open.clone() }
+            s.inbox.menu = .None
+            let (_, at) = s.later(which)
+            s.inbox_put(id, "later", at, match which { 0 => i18n.t(s.locale, .InboxNoticeSnoozedHour), 1 => i18n.t(s.locale, .InboxNoticeSnoozedTomorrow), _ => i18n.t(s.locale, .InboxNoticeSnoozedWeek) })
+        }
+        .Urgent => {
+            s.inbox.menu = .None
+            let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+            let urgency: i64 = if item.urgency >= URGENT { 5 } else { URGENT }
+            s.inbox_edit(item.id) { x => x.urgency = urgency }
+            s.inbox_ask(.Change { id: item.id.clone(), action: "set_urgency", change: ",\"urgency\":${urgency}" })
+        }
+        .Hold(held) => {
+            s.inbox.menu = .None
+            let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+            let (id, name) = if held { (s.multiplayer.view.user_id.clone(), s.me()) } else { ("", "") }
+            s.inbox_edit(item.id) { x =>
+                x.holder_id = id.clone()
+                x.holder = name.clone()
+            }
+            s.inbox_ask(.Hold { id: item.id.clone(), space_id: item.space_id.clone(), key: item.key.clone(), held })
+            s.say_later(if held { i18n.t(s.locale, .InboxNoticeClaimed) } else { i18n.t(s.locale, .InboxNoticeReleased) })
+        }
+        .HandTo(at) => {
+            s.inbox.menu = .None
+            let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+            if at < s.inbox.people.len() { s.inbox_ask(.HandTo { id: item.id.clone(), space_id: item.space_id.clone(), who: s.inbox.people[at].clone() }) }
+        }
+        .Freedom(at) => {
+            s.inbox.menu = .None
+            let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+            s.inbox_edit(item.id) { x => x.freedom = FREEDOMS[at].1.clone() }
+            s.inbox_ask(.Change { id: item.id.clone(), action: "set_autonomy", change: ",\"autonomy_mode\":\"${FREEDOMS[at].1}\"" })
+        }
+        .Hide => {
+            s.inbox.menu = .None
+            let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+            let first = std.text.trim(item.text).split("\n")
+            let about = "{\"sender\":${std.json.encode(item.sender)},\"subject\":${std.json.encode(item.title)},\"first_line\":${std.json.encode(first[0])}}"
+            let scope = if item.space_id.len() > 0 { "space" } else { "personal" }
+            s.inbox_sight(item.id, "hidden", .Change { id: item.id.clone(), action: "hide_and_remember", change: ",\"hidden_reason\":${std.json.encode(i18n.t(s.locale, .InboxHiddenReasonDefault))},\"remember\":true,\"scope\":\"${scope}\",\"payload\":${about}" }, i18n.t(s.locale, .InboxNoticeHiddenSimilar))
+            s.inbox_next(mut cmds)
+        }
+        .Always(at) => {
+            s.inbox.menu = .None
+            let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+            if at >= item.options.len() || !s.inbox_asks(item) { return }
+            let answer = item.options[at]
+            s.inbox_answer(item, answer.id, answer.label)
+            s.inbox_teach()
+            s.inbox.lesson = .Some(HeldAsk { ask: item.lesson("\"trigger\":\"recurring_decision\",\"question\":${std.json.encode(item.title)},\"chosen_option\":${std.json.encode(answer.label)},\"decision_id\":${std.json.encode(item.decision_id)},\"option_id\":${std.json.encode(answer.id)}"), at: s.now + HOLD })
+            s.inbox_next(mut cmds)
+        }
+        .Learn(learns) => s.inbox.learns = learns
+        .Write(change) => {
+            if change is .Paste { s.pasting = true }
+            if change is .Place { id, .. } { cmds.focus(id) }
+            let copied = seven.edit_lines(mut s.inbox.reply, move change)
+            if copied.len() > 0 { s.copied = move copied }
+        }
+        .Send => {
+            let text = std.text.trim(seven.lines_text(s.inbox.reply))
+            if s.inbox_item(s.inbox.open) is .Some(item) && text.len() > 0 && s.inbox_can_reply(item) {
+                let learns = s.inbox.learns && s.inbox.can_learn && item.draft.len() > 0 && item.can_teach() && s.inbox.is_written(item)
+                s.inbox_reply(item, text)
+                if learns {
+                    s.inbox_teach()
+                    s.inbox.lesson = .Some(HeldAsk { ask: item.lesson("\"trigger\":\"draft_edit\",\"original_draft\":${std.json.encode(item.draft)},\"edited_draft\":${std.json.encode(text)}"), at: s.now + 2 * TRUST })
+                }
+                s.inbox_next(mut cmds)
+            }
+        }
+        .Undo => {
+            let writes = s.inbox.undo is .Some(.Reply { .. })
+            s.inbox_undo()
+            if writes { cmds.focus(s.inbox_field()) } else { s.inbox_next(mut cmds) }
+        }
+        .Retry => s.command("refresh", "")
+        .Step(by) => s.inbox_step(mut cmds, s.inbox.open.clone(), by)
+        .Reply => cmds.focus(s.inbox_field())
+    }
+}
+
+/// Opens the one that is so many rows on, and gives it the keyboard.
+priv fn App.inbox_step(mut s: App, mut cmds: ui.Cmds<Msg>, id: str, by: i64) {
+    let rows = s.inbox_shown()
+    if rows.len() == 0 { return }
+    let at = rows.find_index({ x => x.id == id }) ?? 0
+    let to = std.num.clamp(at.to_i64() + by, 0, rows.len().to_i64() - 1).to_u64()
+    s.inbox_open(rows[to].id.clone())
+    cmds.focus(s.inbox_row_id(rows[to].id))
+}
+
+/// Moves the row that the pointer carries. What is urgent stays above the rest.
+priv fn App.inbox_carry(mut s: App, id: str, by: i64) {
+    let rows = s.inbox_shown()
+    let at = rows.find_index({ x => x.id == id }) ?? return
+    if s.inbox.carried != id { s.inbox.carried_from = at }
+    s.inbox.carried = id.clone()
+    let to = std.num.clamp(s.inbox.carried_from.to_i64() + by, 0, rows.len().to_i64() - 1).to_u64()
+    let urgent = rows[at].urgency >= URGENT
+    while to < at && (rows[to].urgency >= URGENT) != urgent { to += 1 }
+    while to > at && (rows[to].urgency >= URGENT) != urgent { to -= 1 }
+    if to == at { return }
+    let from = s.inbox.items.find_index({ x => x.id == id }) ?? return
+    let goal = s.inbox.items.find_index({ x => x.id == rows[to].id }) ?? return
+    let item = s.inbox.items.remove(from) ?? return
+    s.inbox.items.insert(goal, move item) ?? return
+}
+
+/// The keyboard goes on from the row that took the place of the last one.
+priv fn App.inbox_next(s: App, mut cmds: ui.Cmds<Msg>) { if s.inbox.open.len() > 0 { cmds.focus(s.inbox_row_id(s.inbox.open)) } }
+
+priv fn App.inbox_pick(mut s: App, mut cmds: ui.Cmds<Msg>, at: u64) {
+    let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+    if at >= item.options.len() || !s.inbox_asks(item) { return }
+    if item.can_decide() { s.inbox_answer(item, item.options[at].id, item.options[at].label) } else { s.inbox_reply(item, item.options[at].label) }
+    s.inbox_next(mut cmds)
+}
+
+priv fn App.inbox_answer(mut s: App, item: AttentionItem, option_id: str, text: str) {
+    s.inbox_let_go()
+    let ask: InboxAsk = .Answer { id: item.id.clone(), space_id: item.space_id.clone(), project_id: item.project_id.clone(), decision_id: item.decision_id.clone(), option_id: option_id.clone(), text: text.clone() }
+    s.inbox.picked_at = s.now
+    s.inbox.held = .Some(HeldAsk { ask, at: s.now + HOLD })
+    s.inbox_move(item.id, "done", s.now + HOLD + TRUST)
+    s.say_later(sending(s.locale, HOLD))
+    s.hush_at = s.now + HOLD
+    s.inbox.undo = .Some(.Answer { id: item.id.clone() })
+}
+
+/// What the bots of its project learn.
+priv fn AttentionItem.lesson(item: AttentionItem, words: str) -> InboxAsk { .Teach { id: item.id.clone(), space_id: item.space_id.clone(), project_id: item.project_id.clone(), lesson: "{\"scope\":\"space\",\"remember\":true,${words}}" } }
+
+/// Hides it or shows it again. bwf.chat hears of it when the notice is gone, because it remembers that for others.
+priv fn App.inbox_sight(mut s: App, id: str, bucket: str, move ask: InboxAsk, move said: str) {
+    s.inbox_let_go()
+    s.inbox.held = .Some(HeldAsk { ask: move ask, at: s.now + seven.NOTICE_STAY })
+    s.inbox_move(id, bucket, s.now + seven.NOTICE_STAY + TRUST)
+    s.say_later(move said)
+    s.inbox.undo = .Some(.Sight { id: id.clone() })
+}
+
+/// Brings back what was done, put off or hidden.
+priv fn App.inbox_return(mut s: App, id: str) {
+    let .Some(item) = s.inbox_item(id) else { return }
+    if s.bucket(item) != "hidden" { return s.inbox_put(id, "needs_you", 0, i18n.t(s.locale, .InboxNoticeMovedNeedsYou)) }
+    s.inbox_sight(id, if item.bucket == "done" { "needs_you" } else { item.bucket }, .Change { id: id.clone(), action: "restore_and_remember", change: ",\"remember\":true" }, i18n.t(s.locale, .InboxNoticeRestoredSimilar))
+}
+
+/// Sends what waits, and what the bots learn from it.
+pub fn App.inbox_let_go(mut s: App) {
+    let held = std.mem.replace(mut s.inbox.held, .None) ?? return
+    if s.inbox.lesson is .Some(lesson) && lesson.ask.item() == held.ask.item() { s.inbox_teach() }
+    s.inbox_ask(held.ask.clone())
+}
+
+priv fn App.inbox_teach(mut s: App) {
+    let lesson = std.mem.replace(mut s.inbox.lesson, .None) ?? return
+    s.inbox_ask(lesson.ask.clone())
+}
+
+/// It waits a few seconds at bwf.chat, so that the person can still take it back.
+priv fn App.inbox_reply(mut s: App, item: AttentionItem, text: str) {
+    s.inbox_ask(.Reply { id: item.id.clone(), space_id: item.space_id.clone(), project_id: item.project_id.clone(), thread_id: item.thread_id.clone(), text: text.clone() })
+    s.inbox.reply.set("")
+    s.inbox.started.retain({ x => x.0 != item.id })
+    s.inbox_move(item.id, if item.project_id.len() > 0 { "in_progress" } else { "done" }, s.now + 2 * TRUST, text)
+    s.say_later(i18n.t(s.locale, .InboxNoticeSending))
+}
+
+/// Shows it again where it was, with this reply in the box.
+priv fn App.inbox_restore(mut s: App, id: str, text: str) {
+    s.inbox.moved.retain({ x => x.id != id })
+    s.inbox.started.retain({ x => x.0 != id })
+    if text.len() > 0 { s.inbox.started.push((id.clone(), text.clone())) }
+    let .Some(item) = s.inbox_item(id) else { return }
+    let bucket = s.bucket(item)
+    if s.inbox.view is .List {
+        s.inbox.part = BUCKETS.find_index({ x => x.1 == bucket }) ?? 0
+        s.inbox.kind = if bucket == "hidden" { HIDDEN } else { 0 }
+    }
+    if s.inbox.open == id { s.inbox.open = "" }
+    s.inbox_open(id.clone())
+}
+
+priv fn App.inbox_undo(mut s: App) {
+    let undo = std.mem.replace(mut s.inbox.undo, .None) ?? return
+    s.hush()
+    match undo {
+        .Part { id, bucket, snoozed_until } => {
+            s.inbox_edit(id) { item => item.snoozed_until = snoozed_until }
+            s.inbox_restore(id, "")
+            s.inbox.moved.push(Moved { id: id.clone(), bucket: bucket.clone(), until: s.now + TRUST })
+            s.inbox.part = BUCKETS.find_index({ x => x.1 == bucket }) ?? 0
+            s.inbox_tell(id, bucket, snoozed_until)
+        }
+        .Reply { id, space_id, reply_id, text, .. } => {
+            s.inbox.lesson = .None
+            s.inbox_ask(.TakeBack { id: id.clone(), space_id: space_id.clone(), reply_id: reply_id.clone() })
+            s.inbox_restore(id, text)
+        }
+        .Answer { id } | .Sight { id } => {
+            s.inbox.held = .None
+            s.inbox.lesson = .None
+            s.inbox_restore(id, "")
+        }
+    }
+}
+
+pub fn App.hear_inbox_news(mut s: App, turn: u64, tokens: Tokens, news: InboxNews) {
+    if turn != s.multiplayer.turn || s.account is .None { return }
+    match news {
+        .Took | .TookBack { .. } => ()
+        .Scheduled { id, reply_id, at } => {
+            let .Some(item) = s.inbox_item(id) else { return }
+            let goes = s.now + at
+            let text = ""
+            for i in 0..s.inbox.moved.len() {
+                if s.inbox.moved[i].id == id {
+                    s.inbox.moved[i].until = goes + TRUST
+                    text = s.inbox.moved[i].reply.clone()
+                }
+            }
+            if s.inbox.lesson is .Some(lesson) && lesson.ask.item() == id { s.inbox.lesson = .Some(HeldAsk { ask: lesson.ask.clone(), at: goes }) }
+            s.say_later(sending(s.locale, at))
+            s.hush_at = goes
+            s.inbox.undo = .Some(.Reply { id: id.clone(), space_id: item.space_id.clone(), reply_id: reply_id.clone(), text, at: goes })
+        }
+        .Handed { id, name } => {
+            s.inbox_move(id, "done", s.now + TRUST)
+            s.inbox_tell(id, "done", 0)
+            s.say_later(i18n.fmt(s.locale, .InboxNoticeHandedTo, [("name", name.clone())]))
+        }
+        .People { space_id, people } => {
+            s.inbox.people_of = space_id.clone()
+            s.inbox.people = people.clone()
+            s.inbox.people.retain({ x => x.user_id != s.multiplayer.view.user_id })
+        }
+        .Talk { id, messages } => {
+            let .Some(item) = s.inbox_item(id) else { return }
+            if id != s.inbox.open { return }
+            if s.inbox.talk_of != id { s.inbox.talk_seek = item.message() }
+            s.inbox.talk_of = id.clone()
+            s.inbox.talk.view.rows = [SharedRow { id: x.id.clone(), author_id: x.author.userID.clone(), name: x.author.name.clone(), text: x.body.clone(), created_at: x.createdAt, edited_at: x.editedAt, attachments: x.attachments.clone(), reactions: x.reactions.clone() } for x in messages]
+            let names: Vec<str> = []
+            for x in messages { for who in x.mentions { if !has(names, who.name) { names.push(who.name.clone()) } } }
+            s.inbox.talk.read_rows(move names, s.inbox.zone)
+        }
+        .CanLearn => s.inbox.can_learn = true
+        .Taught => if s.notice.len() == 0 { s.say_later(i18n.t(s.locale, .InboxNoticeTaught)) }
+        .Refused { id, error, ask } => {
+            if error.status == 401 && tokens.access_token == s.multiplayer.tokens.access_token || error.status == 403 || error.status == 409 { s.command("refresh", "") }
+            match ask {
+                .ListPeople { .. } | .ReadTalk { .. } | .CanLearn => return
+                .TakeBack { .. } => {
+                    s.inbox.started.retain({ x => x.0 != id })
+                    s.say_later(i18n.t(s.locale, .InboxNoticeAlreadySent))
+                    s.command("refresh", "")
+                    return
+                }
+                .Teach { .. } => {
+                    s.say_later(i18n.t(s.locale, .InboxNoticeTeachFailed))
+                    return
+                }
+                .Reply { text, .. } => {
+                    s.inbox.lesson = .None
+                    s.inbox_restore(id, text)
+                }
+                _ => {
+                    s.inbox.moved.retain({ x => x.id != id })
+                    s.command("refresh", "")
+                }
+            }
+            s.say_later(gateway_words(error))
+        }
+    }
+}
+
+/// The message of a mention. Its key has the kind, the space, the channel, the message and the person.
+priv fn AttentionItem.message(item: AttentionItem) -> str {
+    let parts = item.key.split(":")
+    if parts.len() > 3 { parts[3].clone() } else { "" }
+}
+
+/// After a layout: scrolls as far as the end of the message that mentions the person. True when it has to be laid out again.
+pub fn App.seek_mention(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
+    let talk = s.inbox.talk
+    if s.inbox.talk_seek.len() == 0 || s.place != INBOX_PLACE { return false }
+    let page = inbox_frame().child("letter").child("body").child("scroll")
+    let .Some(at) = talk.view.rows.find_index({ x => x.id == s.inbox.talk_seek }) else {
+        s.inbox.talk_seek = ""
+        return false
+    }
+    let .Some(seen) = scene.rect_of(page) else { return false }
+    let row = page.child("middle").child("text").child("talk").child(talk_key(talk.view.rows[talk.heads[at]].id)).child("msg-${s.inbox.talk_seek}")
+    let .Some(place) = scene.rect_of(row) else { return false }
+    s.inbox.talk_seek = ""
+    // A long message starts at the top instead.
+    let top = place.y - seen.y - seven.INBOX_HEAD_HEIGHT - 8.0
+    let dy = std.f32.min(top, std.f32.max(place.y + place.h + 24.0 - seen.y - seen.h, 0.0))
+    if dy.abs() < 0.5 { return false }
+    let _ = scene.eph.scroll_by(page, dy, scene.scroll_of(page) + dy, scene.now_ns)
+    scene.invalidate()
+    true
+}
+
+/// While a mention is open, it shows what is said around it.
+priv fn App.inbox_read_talk(mut s: App) {
+    if s.place != INBOX_PLACE || !s.inbox_reads() { return }
+    let .Some(item) = s.inbox_item(s.inbox.open) else { return }
+    if item.kind != "mention" || item.space_id.len() == 0 || item.thread_id.len() == 0 || s.inbox.talk_asked == item.id && s.now < s.inbox.talk_due { return }
+    s.inbox.talk_asked = item.id.clone()
+    s.inbox.talk_due = s.now + TALK_STAYS
+    s.inbox_ask(.ReadTalk { id: item.id.clone(), space_id: item.space_id.clone(), channel_id: item.thread_id.clone(), message_id: item.message(), at: item.epoch })
+}
+
+priv fn sending(loc: i18n.Locale, left: i64) -> str { i18n.fmt(loc, .InboxNoticeSendingIn, [("seconds", std.text.show(std.num.max((left + 999) / 1000, 1)))]) }
+
+/// What time does to the inbox: the notice counts down, what was put off comes back, and what bwf.chat never did shows again.
+/// It says whether something looks different now.
+pub fn App.inbox_tick(mut s: App) -> bool {
+    let changed = false
+    let goes = if s.inbox.undo is .Some(.Reply { at, .. }) { at } else if s.inbox.undo is .Some(.Answer { .. }) && s.inbox.held is .Some(held) { held.at } else { 0 }
+    if s.inbox.held is .Some(held) && s.now >= held.at { s.inbox_let_go() }
+    if s.inbox.lesson is .Some(lesson) && s.now >= lesson.at { s.inbox_teach() }
+    if goes > s.now && s.notice.len() > 0 {
+        let text = sending(s.locale, goes - s.now)
+        if text != s.notice {
+            s.notice = move text
+            changed = true
+        }
+    }
+    for x in s.inbox.moved.clone() {
+        if x.until > s.now { continue }
+        s.inbox.moved.retain({ y => y.id != x.id })
+        if x.reply.len() > 0 && s.inbox_item(x.id) is .Some(item) && item.bucket == "needs_you" { s.say_later(i18n.fmt(s.locale, .InboxNoticeReplyFailed, [("sender", item.sender.clone())])) }
+        changed = true
+    }
+    s.inbox_read_talk()
+    // An update can add it while the app is open.
+    if s.place == INBOX_PLACE && s.inbox.heard && !s.inbox.can_learn && s.now / 60_000 != s.inbox.asked {
+        s.inbox.asked = s.now / 60_000
+        s.inbox_ask(.CanLearn)
+    }
+    if s.place == INBOX_PLACE && s.now / 60_000 != s.inbox.minute {
+        s.inbox.minute = s.now / 60_000
+        s.inbox_settle()
+        changed = true
+    }
+    changed
+}

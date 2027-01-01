@@ -1,0 +1,138 @@
+/// A menu to pick from while typing, for the properties of issues and their filters.
+namespace seven
+
+/// What stands at the start of a line.
+@derive(Copy)
+pub enum PickSign {
+    None
+    Issue(IssueSign)
+    Level(Priority)
+    /// Without a face it is nobody.
+    Person(Option<Face>)
+    Label(ui.Color)
+    Icon(Icon)
+    Project(Icon, Hue)
+}
+
+/// Whether what the menu is about has it: none of it, a part of it, or all of it.
+@derive(Copy, Eq)
+pub enum PickState { Off, Some, On }
+
+pub struct PickRow {
+    label: str
+    /// The name of the lines that follow. It can't be picked.
+    head: bool = false
+    sign: PickSign = .None
+    /// In a menu where several can be picked, each line has a box.
+    state: Option<PickState> = .None
+    /// The one that is picked in a menu where only one can be.
+    checked: bool = false
+    note: str = ""
+    keys: str = ""
+    more: bool = false
+    destructive: bool = false
+}
+
+pub fn PickRow.can(row: PickRow) -> bool { !row.head }
+
+const PICK_ROW: f32 = 30.0
+/// How many rows the menu shows. A longer one ends in half a row, which tells that it goes on.
+priv fn picks_seen(rows: u64) -> f32 { if rows <= 12 { rows.to_f32() } else { 11.5 } }
+
+/// Which extra bars a `pick_menu` has above its rows.
+@derive(Copy)
+pub struct PickParts {
+    finds: bool = false
+    title: bool = false
+}
+
+/// How high a `pick_menu` is with these rows, for a place where it fits.
+pub fn pick_height(rows: u64, parts: PickParts) -> f32 {
+    2.0 * (GAP + 1.0) + 2.0 * GAP + std.f32.max(picks_seen(rows), 1.0) * PICK_ROW + if parts.finds { 32.0 + GAP } else { 0.0 } + if parts.title { 24.0 + GAP } else { 0.0 }
+}
+
+/// Where the text of the field is, for the keyboard. `menu` is the id of the menu.
+pub fn pick_field(menu: ui.Id) -> ui.Id { menu.child("find").child("box").child("press") }
+
+pub fn pick_list(menu: ui.Id) -> ui.Id { menu.child("rows").child("scroll") }
+
+pub fn pick_place(menu: ui.Id, at: u64) -> ui.Id { pick_list(menu).child("row ${at}") }
+
+/// Draw it in `float_over`. `at` is the line that Enter picks. With a `query` it has a field, and `hint` is what that says.
+/// `write` gets what is typed, `press` the line that was picked, `move_to` the line that the arrows or the pointer go to.
+pub fn pick_menu<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, hint: str, query: Option<ui.TextField>, rows: [PickRow], at: u64, width: f32, write: |move ui.FieldChange| -> Msg, press: |u64| -> Msg, move_to: |u64| -> Msg) {
+    let can = at < rows.len() && rows[at].can()
+    v.key(.Up, ui.Mods {}, move_to(pick_next(rows, at, false)))
+    v.key(.Down, ui.Mods {}, move_to(pick_next(rows, at, true)))
+    if can && query is .None { v.key(.Enter, ui.Mods {}, press(at)) }
+    base(mut v, look, key, width) { v =>
+        if title.len() > 0 { menu_label(mut v, look, title) }
+        if query is .Some(field) {
+            text_field(mut v, look, look.base, "find", Field { label: "", hint: hint.clone(), icon: .Some(.Search) }, field, if can { .Some(press(at)) } else { .None }) { move change => write(move change) }
+        }
+        menu_panel(mut v, look, "rows") { v =>
+            if rows.len() == 0 { return v.row("none", ui.Box { h: .Fixed(PICK_ROW), ..middle() }) { v => words(mut v, "text", i18n.t(look.locale, .UiSearchEmpty), .Body, look.card.second) } }
+            let high = picks_seen(rows.len()) * PICK_ROW
+            v.scroll("scroll", ui.Box { h: .Fixed(high) }) { v =>
+                for i in 0..rows.len() {
+                    if rows[i].head {
+                        v.row("row ${i}", ui.Box { ..bar(PICK_ROW, 0.0, sides(8.0, 8.0)) }) { v => cut_words(mut v, "text", rows[i].label, .MetaStrong, look.card.third) }
+                        continue
+                    }
+                    pick_row(mut v, look, "row ${i}", rows[i], i == at, press(i))
+                    if i != at { v.on_input({ move ev => if ev.kind is .Move { .Send(move_to(i)) } else { .Pass } }) }
+                }
+            }
+        }
+    }
+}
+
+/// The next line that can be picked, around the ends.
+pub fn pick_next(rows: [PickRow], at: u64, down: bool) -> u64 {
+    let n = rows.len()
+    if n == 0 { return 0 }
+    let next = std.num.min(at, n - 1)
+    for _ in 0..n {
+        next = if down { (next + 1) % n } else { (next + n - 1) % n }
+        if rows[next].can() { return next }
+    }
+    at
+}
+
+priv fn pick_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, row: PickRow, here: bool, move msg: Msg) {
+    let card = look.card
+    let ink = if row.destructive { look.tone(.Red).text } else { card.ink }
+    let shape = Press { fill: if here { look.over.row } else { ui.Color.clear() }, pressed: look.over.row, hover: if here { look.over.row } else { ui.Color.clear() }, ring: ui.Color.clear() }
+    row_of(mut v, look, key, row.label, shape, PICK_ROW, ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        if row.state is .Some(state) { pick_box(mut v, look, state) }
+        pick_sign(mut v, look, card, row.sign, if row.destructive { ink } else { card.second })
+        cut_words(mut v, "label", row.label, .Body, ink)
+        if row.note.len() > 0 { words(mut v, "note", row.note, .Figures, card.third) }
+        if row.keys.len() > 0 { shortcut(mut v, row.keys, card.third) }
+        if row.checked { icon(mut v, "check", .Check, card.ink) }
+        if row.more { icon(mut v, "more", .ChevronRight, card.third) }
+    }
+    v.describe(if row.checked || row.state is .Some(.On) { ui.SELECTED } else { 0u8 }, if row.state is .Some(.Some) { i18n.t(look.locale, .UiIssuesSomeSelected) } else { "" })
+}
+
+/// The box before a line. With a line in it, only a part of what is picked has it.
+pub fn pick_box<Msg>(mut v: ui.View<Msg>, look: Look, state: PickState) {
+    let on = look.card
+    let full = !(state is .Off)
+    let style = v.style(ui.Style { bg: .Some(if full { on.ink } else { ui.Color.clear() }), radius: 4.0, border_w: 1.0, border: .Some(if full { on.ink } else { on.third }) })
+    v.row("box", ui.Box { style, w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { v =>
+        if full { icon(mut v, "sign", if state is .On { .Check } else { .Minus }, on.fill, 10.0) }
+    }
+}
+
+pub fn pick_sign<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, sign: PickSign, ink: ui.Color) {
+    match sign {
+        .None => ()
+        .Issue(own) => issue_sign(mut v, look, on, "sign", own)
+        .Level(level) => priority(mut v, look, on, "sign", level)
+        .Person(face) => if face is .Some(who) { avatar(mut v, look, on, "sign", who, 16.0) } else { icon(mut v, "sign", .Person, on.third) }
+        .Label(color) => v.row("sign", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), ..middle() }) { v => disc(mut v, "dot", color, 8.0) }
+        .Icon(which) => icon(mut v, "sign", which, ink)
+        .Project(which, hue) => icon(mut v, "sign", which, look.tone(hue).mark)
+    }
+}

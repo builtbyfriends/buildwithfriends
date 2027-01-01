@@ -1,0 +1,125 @@
+/// Where something stands in an order that a person makes by hand. A key is text, and between two keys there is always room for
+/// another one, so moving one thing changes only that thing. The server makes the same keys, after Rocicorp's `fractional-indexing`.
+namespace desktop
+
+/// The digits, in the order of their bytes.
+priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+priv const BASE: u64 = 62
+/// No key goes before this one.
+priv const LEAST: str = "A00000000000000000000000000"
+priv const FIRST_KEY: str = "a0"
+
+priv fn digit_at(value: u64) -> str { DIGITS[value..value + 1].clone() }
+
+/// Which digit a byte is. A byte that is none counts as the first.
+priv fn digit_of(byte: u8) -> u64 {
+    let b = byte.to_u64()
+    if b >= 97 && b <= 122 { b - 61 } else if b >= 65 && b <= 90 { b - 55 } else if b >= 48 && b <= 57 { b - 48 } else { 0 }
+}
+
+/// The first letter of a key says how long its whole part is.
+priv fn head_length(key: str) -> u64 {
+    if key.len() == 0 { return 0 }
+    let b = std.bytes.of_str(key)[0].to_u64()
+    if b >= 97 && b <= 122 { b - 95 } else if b >= 65 && b <= 90 { 92 - b } else { 0 }
+}
+
+/// If the server takes it.
+pub fn is_order_key(key: str) -> bool {
+    let long = head_length(key)
+    if long == 0 || long > key.len() || key == LEAST { return false }
+    for b in std.bytes.of_str(key) { if b != 48u8 && digit_of(b) == 0 { return false } }
+    key.len() == long || !key.ends_with("0")
+}
+
+/// The next whole part, or the one before. None at the end of all of them.
+priv fn step_head(head: str, up: bool) -> Option<str> {
+    let bytes = std.bytes.of_str(head)
+    let first = bytes[0]
+    let digits: Vec<u64> = [digit_of(b) for b in bytes[1..]]
+    for back in 0..digits.len() {
+        let i = digits.len() - 1 - back
+        if up && digits[i] + 1 < BASE || !up && digits[i] > 0 {
+            digits[i] = if up { digits[i] + 1 } else { digits[i] - 1 }
+            return .Some("${head[0..1]}${digits_text(digits)}")
+        }
+        digits[i] = if up { 0 } else { BASE - 1 }
+    }
+    // Upper case letters come before lower case ones, and there the length turns around.
+    if up {
+        if first == 90u8 { return .Some(FIRST_KEY.clone()) }
+        if first == 122u8 { return .None }
+    } else {
+        if first == 97u8 { return .Some("Zz") }
+        if first == 65u8 { return .None }
+    }
+    let next = digit_at(if up { digit_of(first) + 1 } else { digit_of(first) - 1 })
+    let grows = if up { first >= 97u8 } else { first <= 90u8 }
+    if grows { digits.push(if up { 0 } else { BASE - 1 }) } else { let _ = digits.pop() ?? 0 }
+    .Some("${next}${digits_text(digits)}")
+}
+
+priv fn digits_text(digits: Vec<u64>) -> str { std.text.join([digit_at(d) for d in digits], "") }
+
+/// What is in the middle of two fractions. Without `b` there is no end.
+priv fn midpoint(a: str, b: Option<str>) -> str {
+    if b is .Some(end) {
+        let (low, high) = (std.bytes.of_str(a), std.bytes.of_str(end))
+        let same = 0u64
+        while same < high.len() && (if same < low.len() { low[same] } else { 48u8 }) == high[same] { same += 1 }
+        if same > 0 { return "${end[0..same]}${midpoint(if same < a.len() { a[same..] } else { "" }, .Some(end[same..].clone()))}" }
+    }
+    let low = if a.len() > 0 { digit_of(std.bytes.of_str(a)[0]) } else { 0 }
+    let high = if b is .Some(end) && end.len() > 0 { digit_of(std.bytes.of_str(end)[0]) } else { BASE }
+    if high > low + 1 { return digit_at((low + high + 1) / 2) }
+    if b is .Some(end) && end.len() > 1 { return end[0..1].clone() }
+    "${digit_at(low)}${midpoint(if a.len() > 1 { a[1..] } else { "" }, .None)}"
+}
+
+/// A key after `a` and before `b`, where none is the start or the end. Two people can give two things the same key, and an old key
+/// can be none at all. Then the new one goes after `a`, or before `b` when only that one can be used.
+pub fn key_between(a: Option<str>, b: Option<str>) -> str {
+    let low: Option<str> = if a is .Some(x) && is_order_key(x) { a.clone() } else { .None }
+    let high: Option<str> = if b is .Some(x) && is_order_key(x) { b.clone() } else { .None }
+    let .Some(after) = low else {
+        let .Some(before) = high else { return FIRST_KEY.clone() }
+        let head = before[0..head_length(before)].clone()
+        if head == LEAST { return "${head}${midpoint("", .Some(before[head.len()..].clone()))}" }
+        if head.len() < before.len() { return head.clone() }
+        return step_head(head, false) ?? before.clone()
+    }
+    let head = after[0..head_length(after)].clone()
+    let rest = after[head.len()..].clone()
+    let next = step_head(head, true)
+    if high is .Some(before) && after < before {
+        let other = before[0..head_length(before)].clone()
+        if head == other { return "${head}${midpoint(rest, .Some(before[other.len()..].clone()))}" }
+        if next is .Some(x) && x < before { return x.clone() }
+        return "${head}${midpoint(rest, .None)}"
+    }
+    next ?? "${head}${midpoint(rest, .None)}"
+}
+
+/// `count` keys in a row, with as much room between them as there is.
+pub fn keys_between(a: Option<str>, b: Option<str>, count: u64) -> Vec<str> {
+    if count == 0 { return [] }
+    let middle = key_between(a, b)
+    if count == 1 { return [move middle] }
+    let keys: Vec<str> = []
+    if b is .None {
+        keys.push(move middle)
+        while keys.len() < count { keys.push(key_between(.Some(keys[keys.len() - 1].clone()), .None)) }
+        return keys
+    }
+    if a is .None {
+        keys.push(move middle)
+        while keys.len() < count { keys.push(key_between(.None, .Some(keys[keys.len() - 1].clone()))) }
+        keys.reverse()
+        return keys
+    }
+    let half = count / 2
+    keys = keys_between(a, .Some(middle.clone()), half)
+    keys.push(middle.clone())
+    for key in keys_between(.Some(middle), b, count - half - 1) { keys.push(key.clone()) }
+    keys
+}

@@ -1,0 +1,502 @@
+/// Edge Gateway HTTP client for multiplayer control-plane operations (spaces, projects, channels, invite links).
+/// Matches the routes and JSON schemas in `packages/protocol/src/groups/{tenant,project,channel,invite-link}.ts`
+/// and `packages/schema/src/{tenant,project,channel,invite-link}.ts`.
+namespace desktop
+
+pub const GATEWAY: str = "https://app.bwf.chat"
+
+@derive(Copy, Eq, Show)
+pub enum GatewayFault {
+    Offline
+    Unauthorized
+    Forbidden
+    NotFound
+    Conflict
+    Invalid
+    Unavailable
+    BadResponse
+    Other
+}
+
+@derive(Eq)
+pub struct GatewayError {
+    fault: GatewayFault
+    status: u64 = 0
+    message: str = ""
+}
+
+@derive(Eq)
+pub struct Gateway {
+    url: str = GATEWAY
+    auth_url: str = BWF
+}
+
+@derive(Eq)
+pub struct GatewayRequest {
+    method: str = "GET"
+    path: str
+    body: str = ""
+    traceparent: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct LinkedEmailInfo {
+    email: str
+    is_primary: bool = false
+    display_name: str = ""
+}
+
+/// A space (tenant) returned by `GET /api/tenants` or `POST /api/tenants` (`Tenant.Summary`).
+@derive(std.Json, Eq)
+pub struct Space {
+    id: str
+    slug: str
+    name: str
+    plan: str
+    role: str
+    landing_channel_id: str = ""
+    created_at: u64 = 0
+    updated_at: u64 = 0
+}
+
+@derive(Eq)
+pub struct CreateSpaceInput {
+    name: str
+    slug: str
+    /// For when another space has the first one.
+    spare_slug: str = ""
+}
+
+/// A project returned by `GET /api/tenants/:tenantID/projects` or `POST /api/tenants/:tenantID/projects` (`Project.Info`).
+@derive(std.Json, Eq)
+pub struct ProjectInfo {
+    id: str
+    tenant_id: str
+    slug: str
+    name: str
+    instructions: str = ""
+    repo: str = ""
+    coordinator_session_id: str = ""
+    /// Name of an icon in Seven Years.
+    icon: str = ""
+    created_at: u64 = 0
+    updated_at: u64 = 0
+}
+
+pub fn ProjectInfo.sign(p: ProjectInfo) -> seven.Icon { seven.icon_named(p.icon) ?? .Board }
+
+@derive(Eq)
+pub struct CreateProjectInput {
+    name: str
+    slug: str
+    repo: str = ""
+    instructions: str = ""
+}
+
+/// Mode of a project thread (`ProjectThreadSummary.mode`).
+@derive(std.Json, Copy, Eq)
+pub enum ThreadMode { Coding, Readonly }
+
+/// A project thread returned by `GET/POST /t/:tenantID/social/projects/:projectID/threads`.
+@derive(std.Json, Eq)
+pub struct ProjectThread {
+    thread_id: str
+    session_id: str
+    title: str
+    mode: ThreadMode = .Coding
+    branch: str = ""
+    checklist: str = ""
+    updated_at: u64 = 0
+    /// Its bot works now.
+    running: bool = false
+}
+
+/// Answer returned by `POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/side-query`.
+@derive(std.Json, Eq)
+pub struct SideQueryAnswer {
+    session_id: str
+    question: str = ""
+    text: str
+    input_tokens: u64 = 0
+    output_tokens: u64 = 0
+}
+
+/// Status of a project decision (`ProjectStore.DecisionStatus`).
+@derive(std.Json, Copy, Eq)
+pub enum DecisionStatus { Open, Answered, Closed, Expired }
+
+@derive(std.Json, Eq)
+pub struct DecisionOption {
+    id: str
+    label: str
+    description: str = ""
+}
+
+/// A decision card returned by `GET /t/:tenantID/social/projects/:projectID/decisions`.
+@derive(std.Json, Eq)
+pub struct ProjectDecision {
+    id: str
+    project_id: str
+    session_id: str
+    thread_id: str = ""
+    question: str
+    options: Vec<DecisionOption> = []
+    status: DecisionStatus = .Open
+    selected_option_id: str = ""
+    resolution: str = ""
+    approved_by_user_id: str = ""
+    approved_by_name: str = ""
+    expires_at: Option<u64> = .None
+    created_at: u64 = 0
+    resolved_at: Option<u64> = .None
+}
+
+/// Memory file category (`ProjectStore.MemoryType`).
+@derive(std.Json, Copy, Eq)
+pub enum MemoryType { User, Feedback, Project, Reference }
+
+/// A project memory file returned by `GET/PUT /t/:tenantID/social/projects/:projectID/memory`.
+@derive(std.Json, Eq)
+pub struct MemoryFile {
+    project_id: str
+    path: str
+    content: str = ""
+    memory_type: MemoryType = .Project
+    version: u64 = 1
+    updated_by: str = ""
+    updated_at: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum DocumentKind { Overview, Updates, Document, Link }
+
+/// Something written about the project in Linear, or a link that was added to the project there. Its text comes when it is opened.
+@derive(Eq)
+pub struct LinearDocument {
+    id: str
+    kind: DocumentKind = .Document
+    title: str
+    /// The issue it belongs to, such as `BWF-12`.
+    issue_key: str = ""
+    /// Its page in Linear, or where the link goes.
+    url: str
+    updated_at: u64 = 0
+}
+
+@derive(Eq)
+pub struct UpdateMemoryInput {
+    path: str
+    content: str
+    memory_type: MemoryType = .Project
+    expected_version: u64
+}
+
+@derive(Eq)
+pub enum MemorySaveOutcome {
+    Saved { file: MemoryFile }
+    Conflict { current: Option<MemoryFile> }
+}
+
+/// Background requests sent from the window loop to `gateway_worker`.
+@derive(Eq)
+pub enum GatewayAsk {
+    /// `turn` is the one of the sign-in, because the inbox belongs to no space.
+    Inbox { turn: u64, tokens: Tokens, ask: InboxAsk }
+    /// Tells the account which spotlights were seen, and gets all that it keeps.
+    Spotlights { turn: u64, tokens: Tokens, seen: Vec<str> }
+    ListSpaces { turn: u64, tokens: Tokens }
+    ListProjects { turn: u64, tokens: Tokens, tenant_id: str }
+    ListChannels { turn: u64, tokens: Tokens, tenant_id: str }
+    CreateChannel { turn: u64, tokens: Tokens, tenant_id: str, input: CreateChannelInput }
+    RenameChannel { turn: u64, tokens: Tokens, tenant_id: str, channel_id: str, name: str }
+    DeleteChannel { turn: u64, tokens: Tokens, tenant_id: str, channel_id: str }
+    MintVoiceToken { turn: u64, tokens: Tokens, tenant_id: str, channel_id: str, channel_name: str }
+    CreateProject { turn: u64, tokens: Tokens, tenant_id: str, input: CreateProjectInput }
+    RenameSpace { turn: u64, tokens: Tokens, tenant_id: str, name: str }
+    LeaveSpace { turn: u64, tokens: Tokens, tenant_id: str, user_id: str, name: str }
+    RenameProject { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, name: str }
+    DeleteProject { turn: u64, tokens: Tokens, tenant_id: str, project_id: str }
+    CreateSpace { turn: u64, tokens: Tokens, input: CreateSpaceInput }
+    LookAtInvite { turn: u64, tokens: Tokens, code: str }
+    JoinSpace { turn: u64, tokens: Tokens, code: str }
+    MakeInviteLink { turn: u64, tokens: Tokens, tenant_id: str }
+    ChangeIssues { turn: u64, tokens: Tokens, tenant_id: str, op: IssueOp }
+    SteerThread { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, session_id: str, note: str }
+    StopThread { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, session_id: str }
+    SideQueryThread { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, session_id: str, question: str }
+    AnswerDecision { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, decision_id: str, option_id: str }
+    ReadDocument { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, id: str }
+    SaveMemory { turn: u64, tokens: Tokens, tenant_id: str, project_id: str, input: UpdateMemoryInput }
+    ConnectGitHub { turn: u64, tokens: Tokens, tenant_id: str }
+    GetKetSource { turn: u64, tokens: Tokens, tenant_id: str }
+    ConnectKet { turn: u64, tokens: Tokens, tenant_id: str, url: str, key: str, gate_url: str, gate_key: str, gate_repo: str }
+    DisconnectKet { turn: u64, tokens: Tokens, tenant_id: str }
+    Linear { turn: u64, tokens: Tokens, tenant_id: str, op: LinearOp }
+    ListLinkedEmails { turn: u64, tokens: Tokens }
+    SendLinkCode { turn: u64, tokens: Tokens, email: str }
+    VerifyLinkCode { turn: u64, tokens: Tokens, email: str, code: str, display_name: str }
+    UpdateLinkedEmail { turn: u64, tokens: Tokens, email: str, display_name: Option<str>, make_primary: bool }
+    UnlinkEmail { turn: u64, tokens: Tokens, email: str }
+    ReadProfile { turn: u64, tokens: Tokens }
+    EditProfile { turn: u64, tokens: Tokens, edit: ProfileEdit }
+    SendPhoto { turn: u64, tokens: Tokens, who: str, cut: PhotoCut, folder: str }
+}
+
+@derive(Copy, Eq)
+pub enum GatewayAction { Read, Channel, Project, ThreadInput, Stop, Decision, Memory }
+
+/// Outcomes returned by `gateway_worker` via `Heard.Gateway`.
+@derive(Eq)
+pub enum GatewayNews {
+    Inbox { news: InboxNews }
+    Spotlights { seen: Vec<str> }
+    Spaces { spaces: Vec<Space> }
+    Projects { tenant_id: str, projects: Vec<ProjectInfo> }
+    Channels { tenant_id: str, channels: Vec<ChannelInfo> }
+    ChannelCreated { tenant_id: str, channel: ChannelInfo }
+    ChannelRenamed { tenant_id: str, channel: ChannelInfo }
+    ChannelDeleted { tenant_id: str, channel_id: str }
+    VoiceTokenMinted { tenant_id: str, channel_id: str, channel_name: str, token: VoiceTokenInfo }
+    VoiceTokenFailed { tenant_id: str, channel_id: str, error: GatewayError }
+    ProjectCreated { tenant_id: str, project: ProjectInfo }
+    SpaceRenamed { id: str, name: str }
+    SpaceLeft { id: str, name: str }
+    ProjectRenamed { tenant_id: str, project: ProjectInfo }
+    ProjectDeleted { tenant_id: str, project_id: str }
+    SpaceCreated { space: Space }
+    InviteSeen { invite: InvitePreview }
+    /// `channel_id` is where the invite leads to, if it names a channel.
+    SpaceJoined { space: Space, channel_id: str }
+    InviteLinkMade { tenant_id: str, link: InviteLinkInfo }
+    IssuesAnswered { tenant_id: str, answer: IssueAnswer }
+    ThreadSteered { tenant_id: str, project_id: str, session_id: str }
+    ThreadStopped { tenant_id: str, project_id: str, session_id: str }
+    ThreadSideQueried { tenant_id: str, project_id: str, answer: SideQueryAnswer }
+    DecisionAnswered { tenant_id: str, project_id: str, decision: ProjectDecision }
+    MemorySaved { tenant_id: str, project_id: str, file: MemoryFile }
+    MemoryConflict { tenant_id: str, project_id: str, path: str, current: Option<MemoryFile> }
+    /// Without a text it couldn’t be read.
+    DocumentRead { tenant_id: str, project_id: str, id: str, text: Option<str> }
+    /// The page where the person lets the space read its repositories, or why there is none.
+    GitHubPage { tenant_id: str, url: str, error: str }
+    KetSourceLoaded { tenant_id: str, source: Option<KetSourceInfo> }
+    KetSourceConnected { tenant_id: str, source: KetSourceInfo }
+    KetSourceDisconnected { tenant_id: str }
+    KetSourceFailed { tenant_id: str, message: str }
+    LinearAnswered { tenant_id: str, answer: LinearAnswer }
+    LinkedEmails { emails: Vec<LinkedEmailInfo> }
+    LinkCodeSent { email: str }
+    EmailLinked { email: LinkedEmailInfo, merged: bool }
+    LinkedEmailUpdated { email: LinkedEmailInfo }
+    EmailUnlinked { email: str }
+    AccountLinkFailed { message: str }
+    ProfileRead { info: ProfileInfo }
+    ProfileFailed { error: GatewayError }
+    Failed { action: GatewayAction, error: GatewayError }
+}
+
+/// Kind of a channel in a space (`Channel.Kind`).
+@derive(std.Json, Copy, Eq)
+pub enum ChannelKind { Build, Text, Voice }
+
+/// A channel returned by `GET /api/tenants/:tenantID/channels` or `POST /api/tenants/:tenantID/channels` (`Channel.Info`).
+@derive(std.Json, Eq)
+pub struct ChannelInfo {
+    id: str
+    tenant_id: str
+    slug: str
+    name: str
+    kind: ChannelKind
+    open_code_session_id: str = ""
+    preview_url: str = ""
+    repo: str = ""
+    created_at: u64 = 0
+    updated_at: u64 = 0
+}
+
+@derive(Eq)
+pub struct CreateChannelInput {
+    name: str
+    slug: str
+    kind: ChannelKind
+    open_code_session_id: str = ""
+}
+
+/// Scoped voice room token returned by `POST /api/voice/token` (`Voice.TokenResponse`).
+@derive(std.Json, Eq)
+pub struct VoiceTokenInfo {
+    url: str
+    room_name: str
+    token: str
+    expires_at: u64 = 0
+}
+
+/// Whose turn it is in a voice room, as `TenantSocialDO` says.
+@derive(Copy, Eq, Show)
+pub enum VoiceFloorState {
+    Idle
+    HumanSpeaking
+    AiListening
+    AiThinking
+    AiSpeaking
+    SpeculativeDuck
+}
+
+pub fn parse_voice_floor_state(text: str) -> VoiceFloorState {
+    match text {
+        "human_speaking" | "HumanSpeaking" => .HumanSpeaking
+        "ai_listening" | "AiListening" => .AiListening
+        "ai_thinking" | "AiThinking" => .AiThinking
+        "ai_speaking" | "AiSpeaking" => .AiSpeaking
+        "speculative_duck" | "SpeculativeDuck" => .SpeculativeDuck
+        _ => .Idle
+    }
+}
+
+/// What the server says about someone in a voice room, person or bot.
+@derive(Eq)
+pub struct VoiceParticipantMeta {
+    user_id: str
+    name: str
+    is_ai: bool = false
+    /// They talk to the bot, and not to the room.
+    push_to_address: bool = false
+}
+
+/// A bot that wants a word in a voice room.
+@derive(Eq)
+pub struct VoiceAiHand { channel_id: str, ai_id: str, topic: str }
+
+/// What a bot in a voice room thought and didn't say.
+@derive(Eq)
+pub struct VoiceAiThought {
+    channel_id: str
+    ai_id: str
+    turn_epoch: u64 = 0
+    turn_id: u64 = 0
+    text: str
+    timestamp_ms: i64 = 0
+}
+
+/// Role granted by a shareable invite link (`InviteLink.Role`).
+@derive(std.Json, Copy, Eq)
+pub enum InviteRole { Member, Viewer }
+
+/// Expiry policy when creating an invite link (`InviteLink.CreateInput.expiresIn`).
+@derive(std.Json, Copy, Eq)
+pub enum InviteExpiry {
+    /// Omit `expiresIn` so the server applies its default (7 days).
+    Default
+    /// Send `expiresIn: null` so the link never expires.
+    Never
+    /// Send `expiresIn: <seconds>`.
+    Seconds(u64)
+}
+
+@derive(Eq)
+pub struct CreateInviteLinkInput {
+    channel_id: str = ""
+    role: Option<InviteRole> = .None
+    expires_in: InviteExpiry = .Default
+    max_uses: Option<u64> = .None
+}
+
+/// An invite link returned by `POST /api/tenants/:tenantID/invite-links` (`InviteLink.Info`).
+@derive(std.Json, Eq)
+pub struct InviteLinkInfo {
+    code: str
+    tenant_id: str
+    channel_id: str = ""
+    role: InviteRole
+    created_by: str
+    created_by_name: str
+    expires_at: Option<u64> = .None
+    max_uses: Option<u64> = .None
+    uses: u64 = 0
+    cancelled_at: Option<u64> = .None
+    created_at: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum InviteState { Live, Expired, UsedUp, Cancelled }
+
+/// What an invite link leads to (`InviteLink.Preview`).
+@derive(Eq)
+pub struct InvitePreview {
+    code: str
+    state: InviteState
+    space_name: str
+    invited_by: str
+    role: InviteRole
+    channel_name: str = ""
+    /// The person is in this space already.
+    member: bool = false
+}
+
+
+/// Sends an authenticated request to the Edge Gateway, refreshing on HTTP 401 once,
+/// and returning the raw HTTP answer without treating 4xx/5xx as errors.
+pub fn Gateway.call_raw(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> Answer needs { std.sys.Process } fails { GatewayError } {
+    if tokens.access_token.len() == 0 {
+        fail GatewayError { fault: .Unauthorized, status: 401, message: "Missing access token." }
+    }
+    let first = send_gateway(g.url, tokens.access_token, req)?
+    if first.status == 401 && tokens.refresh_token.len() > 0 {
+        let fresh = try { refresh_tokens(g.auth_url, tokens.refresh_token)? } catch {
+            Closed { why } => fail GatewayError {
+                fault: if why is .Offline { .Offline } else { .Unauthorized }
+                status: 401
+                message: "Session expired."
+            }
+        }
+        tokens.access_token = fresh.access_token
+        tokens.refresh_token = fresh.refresh_token
+        return send_gateway(g.url, tokens.access_token, req)?
+    }
+    first
+}
+
+/// Sends an authenticated request to the Edge Gateway.
+/// On HTTP 401 with a `refresh_token`, refreshes tokens against `services/auth` (`/token`)
+/// and retries the request once with the new `access_token`.
+pub fn Gateway.call(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> Answer needs { std.sys.Process } fails { GatewayError } {
+    let answer = g.call_raw(mut tokens, req)?
+    if answer.status >= 400 { fail gateway_error_in(answer) }
+    answer
+}
+
+/// Builds the `curl --config -` stdin payload for an Edge Gateway request.
+/// Tokens and JSON bodies go through stdin so they never appear in process arguments.
+pub fn gateway_curl_config(base_url: str, access_token: str, req: GatewayRequest) -> str {
+    let lines: Vec<str> = [
+        "url = ${quoted("${base_url}${req.path}")}"
+        "request = ${quoted(req.method)}"
+        "header = ${quoted("Authorization: Bearer ${access_token}")}"
+    ]
+    if req.traceparent.len() > 0 {
+        lines.push("header = ${quoted("${TELEMETRY_TRACEPARENT_HEADER}: ${req.traceparent}")}")
+    }
+    if req.body.len() > 0 {
+        lines.push("header = \"Content-Type: application/json\"")
+        lines.push("data-raw = ${quoted(req.body)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn send_gateway(base_url: str, access_token: str, req: GatewayRequest) -> Answer needs { std.sys.Process } fails { GatewayError } {
+    run_curl(gateway_curl_config(base_url, access_token, req)) ?? fail GatewayError { fault: .Offline, status: 0, message: "Edge Gateway did not answer." }
+}
+
+pub fn gateway_error_in(answer: Answer) -> GatewayError {
+    let message = text_at(parsed(answer.body) ?? .Null, ["message"])
+    let fault: GatewayFault = match answer.status {
+        400 => .Invalid
+        401 => .Unauthorized
+        403 => .Forbidden
+        404 => .NotFound
+        409 => .Conflict
+        503 => .Unavailable
+        _ => .Other
+    }
+    GatewayError { fault, status: answer.status, message }
+}

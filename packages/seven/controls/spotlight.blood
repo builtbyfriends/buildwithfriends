@@ -1,0 +1,239 @@
+/// Something shown to a person once: what changed, what is new, or how to do it. Media, words and steps, in one component.
+/// Only the place around it differs: next to a control, in the middle of the window, on a page, or while the pointer is on something.
+namespace seven
+
+/// What one step says.
+pub struct SpotlightStep { title: str, text: str }
+
+/// The media of the step that shows: a picture, or the current frame of a film.
+@derive(Copy)
+pub struct SpotlightMedia { image: ui.ImageId, playing: Option<bool> = .None }
+
+/// Where the words are.
+@derive(Copy, Eq)
+pub enum SpotlightShape {
+    /// Below the media, with a dot for each step.
+    Below
+    /// Next to the media, with a list of all steps.
+    Beside
+}
+
+/// What it lies on.
+@derive(Copy, Eq)
+pub enum SpotlightPlace { Popover, Dialog, Card }
+
+pub struct Spotlight {
+    /// What all of it is about. It shows when the words are to the side.
+    name: str
+    steps: Vec<SpotlightStep>
+    at: u64 = 0
+    /// Without media the words stand alone. While a film loads there is an empty frame.
+    has_media: bool = true
+    media: Option<SpotlightMedia> = .None
+    /// It says "New" above the title.
+    fresh: bool = false
+    /// The words on the last button. They name what happens next.
+    last: str = ""
+    /// A quiet button before that one, for a way to see more.
+    more: str = ""
+    /// Its only step can be put off.
+    later: bool = false
+}
+
+@derive(Copy)
+pub enum SpotlightAct {
+    Go(u64)
+    /// The last button.
+    Finish
+    More
+    Close
+    Play(bool)
+}
+
+const SPOTLIGHT_BELOW: f32 = 360.0
+const SPOTLIGHT_BESIDE: f32 = 680.0
+const SPOTLIGHT_HOVER: f32 = 280.0
+priv const BESIDE_HIGH: f32 = 320.0
+priv const BESIDE_MEDIA: f32 = 400.0
+/// How far it is from what it is about, and from the edge of the window.
+priv const APART: f32 = 12.0
+/// A title and two lines, so that it keeps its height from step to step.
+priv const WORDS_HIGH: f32 = 64.0
+
+/// The size of its media in points. Make pictures twice as large.
+pub fn SpotlightShape.media(shape: SpotlightShape) -> ui.Size {
+    if shape is .Beside { ui.Size { w: BESIDE_MEDIA, h: BESIDE_HIGH } } else { ui.Size { w: SPOTLIGHT_BELOW, h: 225.0 } }
+}
+
+/// How large it is. The words below the media can take a little more.
+priv fn Spotlight.size(s: Spotlight, shape: SpotlightShape) -> ui.Size {
+    if shape is .Beside { ui.Size { w: SPOTLIGHT_BESIDE, h: BESIDE_HIGH } } else { ui.Size { w: SPOTLIGHT_BELOW, h: 130.0 + if s.has_media { 225.0 } else { 0.0 } } }
+}
+
+/// Next to `about`, which is lit up with corners of `round`. The page around it stays in use, and it moves along with the steps.
+/// Draw it last in a stack that fills the window, which is `room` large.
+pub fn spotlight_popover<Msg>(mut v: ui.View<Msg>, look: Look, key: str, s: Spotlight, shape: SpotlightShape, about: ui.Rect, round: f32, room: ui.Size, send: |SpotlightAct| -> Msg) {
+    let at = place_by(about, s.size(shape), room)
+    let x = std.f32.round(v.spring("spotlight x", at.0, motion.LEAD))
+    let y = std.f32.round(v.spring("spotlight y", at.1, motion.LEAD))
+    // Only what shows floats. A box around it that does would take the clicks of the whole window.
+    v.stack("${key} about", ui.Box { w: .Fixed(about.x + about.w), h: .Fixed(about.y + about.h), pad: insets(about.x, about.y, 0.0, 0.0) }) { v =>
+        v.rect("lit", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(look.page.ink.with_alpha(if look.dark { 0.02 } else { 0.05 })), radius: round, fade_enter: true }), ..ui.Box.fill() })
+    }
+    v.stack(key, ui.Box { w: .Fixed(x + s.size(shape).w), h: .Hug, pad: insets(x, y, 0.0, 0.0) }) { v => spotlight(mut v, look, "spotlight", s, shape, .Popover, send) }
+}
+
+/// At its right, else at its left, else above it, and always whole in the window.
+priv fn place_by(about: ui.Rect, size: ui.Size, room: ui.Size) -> (f32, f32) {
+    let right = about.x + about.w + APART
+    let left = about.x - APART - size.w
+    let (x, y) = if right + size.w + APART <= room.w { (right, about.y - APART) } else if left >= APART { (left, about.y - APART) } else { (about.x, about.y - APART - size.h) }
+    (std.f32.max(APART, std.f32.min(x, room.w - size.w - APART)), std.f32.max(APART, std.f32.min(y, room.h - size.h - APART)))
+}
+
+/// In the middle of the window, for when there is nothing on the page to point at.
+pub fn spotlight_dialog<Msg: std.Clone>(mut v: ui.View<Msg>, look: Look, key: str, s: Spotlight, shape: SpotlightShape, send: |SpotlightAct| -> Msg) {
+    in_middle(mut v, look, key, send(.Close)) { v => spotlight(mut v, look, "frame", s, shape, .Dialog, send) }
+}
+
+/// The component itself, for a place that is already there.
+pub fn spotlight<Msg>(mut v: ui.View<Msg>, look: Look, key: str, s: Spotlight, shape: SpotlightShape, on: SpotlightPlace, send: |SpotlightAct| -> Msg) {
+    if s.steps.len() == 0 { return }
+    let size = s.size(shape)
+    let style = v.style(spotlight_surface(look, on))
+    if shape is .Beside {
+        v.row(key, ui.Box { style, w: .Fixed(size.w), h: .Fixed(size.h) }) { v =>
+            media(mut v, look, s, shape.media(), send)
+            v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(look.card.line) }), w: .Fixed(1.0), h: .Fill })
+            v.col("words", ui.Box { h: .Fill, pad: ui.Insets.all(8.0) }) { v => beside(mut v, look, s, send) }
+        }
+    } else {
+        v.col(key, ui.Box { style, w: .Fixed(size.w) }) { v =>
+            if s.has_media {
+                media(mut v, look, s, shape.media(), send)
+                across(mut v, "line", look.card.line)
+            }
+            v.col("words", ui.Box { gap: 12.0, pad: insets(16.0, 14.0, 12.0, 12.0) }) { v => below(mut v, look, s, send) }
+        }
+    }
+    if on is .Popover { v.on_key(.Escape, ui.Mods {}, send(.Close)) }
+    v.describe(0, s.name)
+}
+
+/// One flat surface, so that the media ends at its edges.
+priv fn spotlight_surface(look: Look, on: SpotlightPlace) -> ui.Style {
+    let shape = ui.Style { bg: .Some(look.card.fill), radius: look.round(BASE_RADIUS), border_w: 1.0, border: .Some(look.card.strong_line), clip_children: true, blocks_input: true }
+    if on is .Card { return ui.Style { shadow_blur: look.card_shadow.blur, shadow_dy: look.card_shadow.dy, shadow_alpha: look.card_shadow.alpha, ..shape } }
+    let shadow = if on is .Dialog { look.dialog_shadow } else { look.menu_shadow }
+    ui.Style { overlay: true, fade_enter: true, shadow_blur: shadow.blur, shadow_dy: shadow.dy, shadow_alpha: shadow.alpha, ..shape }
+}
+
+priv fn media<Msg>(mut v: ui.View<Msg>, look: Look, s: Spotlight, size: ui.Size, send: |SpotlightAct| -> Msg) {
+    let beside = size.w == BESIDE_MEDIA
+    v.stack("media", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { bg: .Some(look.inset.fill), clip_children: true }) }) { v =>
+        if s.media is .Some(shown) { v.image("picture", size, shown.image) }
+        v.col("over", ui.Box { h: .Fill, align: .End, pad: ui.Insets.all(8.0) }) { v =>
+            // Next to a list it is above the list.
+            if !beside { on_media(mut v, look, "close", i18n.t(look.locale, .UiActionClose), .Close, send(.Close)) }
+            v.spacer("rest", .Fixed(1.0), .Fill)
+            if s.media is .Some(shown) && shown.playing is .Some(playing) {
+                on_media(mut v, look, "play", i18n.t(look.locale, if playing { .UiSpotlightPause } else { .UiSpotlightPlay }), if playing { .Pause } else { .Play }, send(.Play(!playing)))
+            }
+        }
+    }
+}
+
+/// It has its own ground, because anything can be under it.
+priv fn on_media<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, which: Icon, move msg: Msg) {
+    let ground = look.card.fill
+    let shape = Press { fill: ground.with_alpha(0.82), hover: ground, pressed: ground, radius: CONTROL_RADIUS, ring: look.card.ink, shrink: 0.92 }
+    press(mut v, look, key, label, shape, .Fixed(28.0), .Fixed(28.0), middle(), .Some(move msg)) { v, over => icon(mut v, "icon", which, if over { look.card.ink } else { look.card.second }) }
+}
+
+priv fn below<Msg>(mut v: ui.View<Msg>, look: Look, s: Spotlight, send: |SpotlightAct| -> Msg) {
+    let at = std.num.min(s.at, s.steps.len() - 1)
+    let step = s.steps[at]
+    let many = s.steps.len() > 1
+    v.row("top", ui.Box { gap: 4.0 }) { v =>
+        v.stack("say", ui.Box { h: .Hug }) { v =>
+            if many { v.spacer("room", .Fixed(1.0), .Fixed(WORDS_HIGH)) }
+            v.col("text", ui.Box { gap: 4.0 }) { v =>
+                if s.fresh { words(mut v, "new", i18n.t(look.locale, .UiSpotlightNew), .MetaStrong, look.tone(.Blue).text) }
+                paragraph(mut v, "title", step.title, .PanelTitle, look.card.ink)
+                paragraph(mut v, "about", step.text, .Body, look.card.second)
+            }
+        }
+        if !s.has_media { icon_button(mut v, look, look.card, "close", i18n.t(look.locale, .UiActionClose), .Close, .Some(send(.Close))) }
+    }
+    v.row("foot", ui.Box { align: .Center, gap: 4.0 }) { v =>
+        if many { dots(mut v, look, s.steps, at) { i => send(.Go(i)) } }
+        push(mut v, "rest")
+        if many && at > 0 { button(mut v, look, look.card, "back", i18n.t(look.locale, .UiActionBack), Button { kind: .Ghost }, .Some(send(.Go(at - 1)))) }
+        if !many && s.later { button(mut v, look, look.card, "later", i18n.t(look.locale, .UiActionNotNow), Button { kind: .Ghost }, .Some(send(.Close))) }
+        onward(mut v, look, s, at, send)
+    }
+}
+
+/// To the next step, or what the last one leads to.
+priv fn onward<Msg>(mut v: ui.View<Msg>, look: Look, s: Spotlight, at: u64, send: |SpotlightAct| -> Msg) {
+    let ends = at + 1 >= s.steps.len()
+    let label = if !ends { i18n.t(look.locale, .UiSpotlightNext) } else if s.last.len() > 0 { s.last } else { i18n.t(look.locale, .UiActionDone) }
+    button(mut v, look, look.card, "next", label, Button { kind: .Solid }, .Some(send(if ends { .Finish } else { .Go(at + 1) })))
+}
+
+/// One for each step. The one that shows is longer, so that it doesn't tell by color alone.
+priv fn dots<Msg>(mut v: ui.View<Msg>, look: Look, steps: [SpotlightStep], at: u64, go: |u64| -> Msg) {
+    v.row("dots", ui.Box { w: .Hug, pad: insets(0.0, 0.0, 4.0, 0.0) }) { v =>
+        for i in 0..steps.len() {
+            let here = i == at
+            press(mut v, look, "dot ${i}", steps[i].title, Press { radius: 6.0, ring: look.card.ink }, .Hug, .Fixed(24.0), ui.Box { align: .Center, pad: sides(if i == 0 { 0.0 } else { 3.0 }, 3.0) }, .Some(go(i))) { v, over =>
+                let w = v.spring("w", if here { 16.0 } else { 6.0 }, motion.LEAD)
+                v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(if here { look.card.ink } else if over { look.card.second } else { look.card.fourth }), radius: 3.0 }), w: .Fixed(w), h: .Fixed(6.0) })
+            }
+            if here { v.describe(ui.SELECTED, "") }
+        }
+    }
+}
+
+/// Every step is in the list, and the one that shows says more.
+priv fn beside<Msg>(mut v: ui.View<Msg>, look: Look, s: Spotlight, send: |SpotlightAct| -> Msg) {
+    let at = std.num.min(s.at, s.steps.len() - 1)
+    v.row("head", ui.Box { align: .Center, ..bar(32.0, 4.0, sides(10.0, 0.0)) }) { v =>
+        cut_words(mut v, "name", s.name, .PanelTitle, look.card.ink)
+        icon_button(mut v, look, look.card, "close", i18n.t(look.locale, .UiActionClose), .Close, .Some(send(.Close)))
+    }
+    v.col("steps", ui.Box { h: .Fill, gap: 2.0, pad: insets(0.0, 4.0, 0.0, 0.0) }) { v => for i in 0..s.steps.len() { step_row(mut v, look, s.steps[i], i, i == at, .Some(send(.Go(i)))) } }
+    v.row("foot", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.all(4.0) }) { v =>
+        if s.more.len() > 0 { button(mut v, look, look.card, "more", s.more, Button { kind: .Ghost }, .Some(send(.More))) }
+        push(mut v, "rest")
+        onward(mut v, look, s, at, send)
+    }
+}
+
+priv fn step_row<Msg>(mut v: ui.View<Msg>, look: Look, step: SpotlightStep, at: u64, here: bool, move msg: Option<Msg>) {
+    let lit = look.card.hover
+    let name = if step.title.len() > 0 { step.title } else { step.text }
+    v.stack("step ${at}", ui.Box { h: .Hug }) { v =>
+        if msg is .Some(go) { v.col("under", ui.Box.fill()) { v => press(mut v, look, "step", name, Press { fill: if here { lit } else { ui.Color.clear() }, hover: lit, pressed: lit, radius: CONTROL_RADIUS, ring: look.card.ink, out: RING_IN }, .Fill, .Fill, ui.Box {}, .Some(go)) { _, _ => () } } }
+        if here { v.describe(ui.SELECTED, "") }
+        v.col("say", ui.Box { gap: 2.0, pad: insets(12.0, 6.0, 12.0, 6.0) }) { v =>
+            let ink = if here { look.card.ink } else { look.card.second }
+            if step.title.len() > 0 { paragraph(mut v, "title", step.title, .BodyStrong, ink) } else if here { paragraph(mut v, "title", name, .Body, ink) } else { cut_words(mut v, "title", name, .Body, ink) }
+            if here && step.title.len() > 0 { paragraph(mut v, "about", step.text, .Body, look.card.second) }
+        }
+    }
+}
+
+/// While the pointer is on something: one step, and nothing to press.
+pub fn spotlight_hover<Msg>(mut v: ui.View<Msg>, look: Look, key: str, step: SpotlightStep, picture: Option<ui.ImageId>) {
+    v.col(key, ui.Box { style: v.style(ui.Style { blocks_input: false, radius: look.round(PANEL_RADIUS), ..spotlight_surface(look, .Popover) }), w: .Fixed(SPOTLIGHT_HOVER) }) { v =>
+        if picture is .Some(image) {
+            v.image("picture", ui.Size { w: SPOTLIGHT_HOVER, h: 175.0 }, image)
+            across(mut v, "line", look.card.line)
+        }
+        v.col("words", ui.Box { pad: insets(12.0, 10.0, 12.0, 12.0) }) { v =>
+            paragraph(mut v, "title", step.title, .BodyStrong, look.card.ink)
+            paragraph(mut v, "about", step.text, .Body, look.card.second)
+        }
+    }
+}

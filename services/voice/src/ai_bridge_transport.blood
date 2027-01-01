@@ -1,0 +1,660 @@
+namespace voice_gateway.ai_bridge
+
+// ============================================================================
+// Pluggable AI Backend Wire Contract (S2S & Modular STT -> LLM -> TTS)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct BridgeToBackendMsg {
+    pub kind: str
+    pub mode: str
+    pub room_id: str
+    pub ai_id: str
+    pub model: str
+    pub turn_epoch: u64
+    pub turn_id: u64
+    pub speaker_ssrc: u32
+    pub seq: u16
+    pub timestamp: u32
+    pub audio_level: u8
+    pub vad_prob_permille: u16
+    pub smart_turn_permille: u16
+    pub payload_b64: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BackendToBridgeMsg {
+    pub kind: str
+    pub turn_epoch: u64 = 0u64
+    pub turn_id: u64 = 0u64
+    pub seq: u16 = 0u16
+    pub payload_b64: str = ""
+    pub audio_level: u8 = 80u8
+    pub text: str = ""
+    pub stage: str = "s2s"
+    pub call_id: u64 = 0u64
+    pub tool_name: str = ""
+    pub topic: str = ""
+    pub confidence: f64 = 0.0f64
+    pub addressed_ssrc: u32 = 0u32
+}
+
+priv fn backend_mode_str(mode: AiBackendMode) -> str {
+    match mode {
+        .SpeechToSpeech => "speech_to_speech",
+        .ModularPipeline => "modular_pipeline",
+    }
+}
+
+@derive(Eq, Show)
+priv struct ParsedBackendUrl {
+    is_ws: bool
+    host: str
+    port: u16
+    path: str
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn parse_backend_url(url: str) -> Option<ParsedBackendUrl> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let is_ws = false
+    let rest = trimmed.clone()
+    if trimmed.starts_with("ws://") {
+        is_ws = true
+        rest = trimmed[5..trimmed.len()].clone()
+    } else if trimmed.starts_with("tcp://") {
+        is_ws = false
+        rest = trimmed[6..trimmed.len()].clone()
+    }
+
+    let path = "/stream"
+    let host_port = rest.clone()
+    let slash_opt: Option<u64> = try {
+        Option.Some(rest.find("/")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if slash_opt is .Some(slash_idx) {
+        host_port = rest[0..slash_idx].clone()
+        path = rest[slash_idx..rest.len()].clone()
+    }
+
+    let colon = try {
+        host_port.find(":")?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let host = host_port[0..colon].clone()
+    let port_str = host_port[(colon + 1u64)..host_port.len()].clone()
+    let .Some(port_u64) = parse_u64_strict(port_str) else {
+        return .None
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    .Some(ParsedBackendUrl {
+        is_ws,
+        host,
+        port: port_u64.to_u16(),
+        path,
+    })
+}
+
+/// Encodes a client-to-server RFC 6455 WebSocket text frame (masked per RFC 6455 §5.1).
+priv fn encode_ws_client_text_frame(text: str, mask_seed: u64) -> Vec<u8> {
+    let payload = std.bytes.of_str(text)
+    let plen = payload.len()
+    let out = std.bytes.Bytes.with_capacity(plen + 14u64)
+    out.push_byte(0x81u8)
+    if plen <= 125u64 {
+        out.push_byte(0x80u8 | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(plen)
+    }
+    let m0 = ((mask_seed ^ 0x5Au64) & 0xFFu64).to_u8()
+    let m1 = (((mask_seed >> 8u64) ^ 0xA5u64) & 0xFFu64).to_u8()
+    let m2 = (((mask_seed >> 16u64) ^ 0x3Cu64) & 0xFFu64).to_u8()
+    let m3 = (((mask_seed >> 24u64) ^ 0xC3u64) & 0xFFu64).to_u8()
+    out.push_byte(m0)
+    out.push_byte(m1)
+    out.push_byte(m2)
+    out.push_byte(m3)
+    for i in 0..plen {
+        let rem = i % 4u64
+        let key = if rem == 0u64 { m0 } else if rem == 1u64 { m1 } else if rem == 2u64 { m2 } else { m3 }
+        out.push_byte(payload[i] ^ key)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct BackendConn {
+    fd: std.os.Fd
+    is_ws: bool
+    rx_buf: std.bytes.Bytes
+    mask_counter: u64
+}
+
+priv fn connect_backend(url: str) -> Option<BackendConn>
+needs { std.sys.Net } {
+    let .Some(parsed) = parse_backend_url(url) else {
+        return .None
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(parsed.host)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: parsed.port }
+    let fd_res: Result<std.os.Fd, std.sys.IoKind> = try {
+        Result.Ok(std.sys.Net.connect(addr, .None)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(kind)
+    }
+    let .Ok(fd) = move fd_res else {
+        return .None
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+
+    if parsed.is_ws {
+        let path = parsed.path
+        let host = parsed.host
+        let port = parsed.port
+        let req = "GET $path HTTP/1.1\r\nHost: $host:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let sent_ok = try {
+            std.sys.Net.send(fd, std.bytes.of_str(req))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !sent_ok {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        let header_end: Option<u64> = .None
+        for _attempt in 0..16u64 {
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut rx_buf, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 {
+                break
+            }
+            header_end = voice_gateway.transport.find_http_header_end(rx_buf.view_of())
+            if header_end.is_some() {
+                break
+            }
+        }
+        let .Some(hend) = header_end else {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        let status_ok = try {
+            let head_str = std.text.from_utf8_slice(rx_buf.view_of()[0..hend])?
+            head_str.starts_with("HTTP/1.1 101") || head_str.starts_with("HTTP/1.0 101")
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !status_ok {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        voice_gateway.transport.consume_prefix(mut rx_buf, hend)
+    }
+
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    .Some(BackendConn {
+        fd,
+        is_ws: parsed.is_ws,
+        rx_buf,
+        mask_counter: 1u64,
+    })
+}
+
+priv fn backend_conn_send_msg(mut conn: BackendConn, msg: BridgeToBackendMsg) -> bool
+needs { std.sys.Net } {
+    let json = std.json.encode<BridgeToBackendMsg>(msg)
+    let wire = if conn.is_ws {
+        conn.mask_counter = conn.mask_counter + 1u64
+        encode_ws_client_text_frame(json, conn.mask_counter)
+    } else {
+        voice_gateway.transport.encode_ndjson_line(json)
+    }
+    try {
+        std.sys.Net.send(conn.fd, wire)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn backend_conn_poll_messages(mut conn: BackendConn) -> Vec<BackendToBridgeMsg>
+needs { std.sys.Net } {
+    let out: Vec<BackendToBridgeMsg> = []
+    for _iter in 0..32u64 {
+        let n_res: Result<u64, std.sys.IoKind> = try {
+            Result.Ok(std.sys.Net.recv_upto(conn.fd, mut conn.rx_buf, 16384u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err(kind)
+        }
+        match n_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+
+    loop {
+        if conn.is_ws {
+            let decoded = voice_gateway.transport.try_decode_ws_frame(conn.rx_buf.view_of())
+            match move decoded {
+                .NeedMore => break,
+                .Text { payload, consumed } => {
+                    voice_gateway.transport.consume_prefix(mut conn.rx_buf, consumed)
+                    let msg_opt: Option<BackendToBridgeMsg> = try {
+                        Option.Some(std.json.decode<BackendToBridgeMsg>(payload)?)
+                    } catch {
+                        std.json.Bad { .. } => Option.None
+                    }
+                    if move msg_opt is .Some(m) {
+                        out.push(move m)
+                    }
+                },
+                .Ping { payload, consumed } => {
+                    voice_gateway.transport.consume_prefix(mut conn.rx_buf, consumed)
+                    let pong = voice_gateway.transport.encode_ws_pong_frame(payload)
+                    let _ = try {
+                        std.sys.Net.send(conn.fd, pong)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                },
+                .Pong { consumed } => {
+                    voice_gateway.transport.consume_prefix(mut conn.rx_buf, consumed)
+                },
+                .Close { consumed } => {
+                    voice_gateway.transport.consume_prefix(mut conn.rx_buf, consumed)
+                    break
+                },
+                .ProtocolError => {
+                    conn.rx_buf.clear()
+                    break
+                },
+            }
+        } else {
+            let line_opt = voice_gateway.transport.try_decode_ndjson_line(conn.rx_buf.view_of())
+            let .Some(nd) = move line_opt else {
+                break
+            }
+            voice_gateway.transport.consume_prefix(mut conn.rx_buf, nd.consumed)
+            let trimmed = nd.line.trim()
+            if !trimmed.is_empty() {
+                let msg_opt: Option<BackendToBridgeMsg> = try {
+                    Option.Some(std.json.decode<BackendToBridgeMsg>(trimmed)?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                if move msg_opt is .Some(m) {
+                    out.push(move m)
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Gateway Signaling Link (Forward SignalFrame TX + Reverse Delivery RX)
+// ============================================================================
+
+priv linear struct GatewayLink {
+    fd: std.os.Fd
+    rx_buf: std.bytes.Bytes
+}
+
+priv fn connect_gateway_link(
+    cfg: AiBridgeConfig,
+    now_secs: i64,
+) -> Option<GatewayLink>
+needs { std.sys.Net } {
+    if cfg.gateway_addr.is_empty() {
+        return .None
+    }
+    let .Some(gaddr) = voice_gateway.sfu.parse_socket_addr_v4(cfg.gateway_addr) else {
+        return .None
+    }
+    let gres: Result<std.os.Fd, std.sys.IoKind> = try {
+        Result.Ok(std.sys.Net.connect(gaddr, .None)?)
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(kind)
+    }
+    let .Ok(fd) = move gres else {
+        return .None
+    }
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let token = voice_gateway.token.sign_edge_voice_token(
+        voice_gateway.token.EdgeVoiceClaims {
+            iss: voice_gateway.token.EXPECTED_ISSUER,
+            aud: voice_gateway.token.EXPECTED_AUDIENCE,
+            sub: cfg.ai_id.clone(),
+            room: "${cfg.tenant_id}:${cfg.room_id}",
+            tenantID: cfg.tenant_id.clone(),
+            channelID: cfg.room_id.clone(),
+            role: "ai",
+            name: cfg.ai_id.clone(),
+            avatarURL: "",
+            iat: now_secs,
+            nbf: now_secs,
+            exp: now_secs + 86400i64,
+        },
+        cfg.jwt_secret,
+    )
+    let id_frame = voice.proto.new_signal_frame(
+        0u64,
+        .Identify(voice.proto.IdentifyPayload {
+            token,
+            tenant_id: cfg.tenant_id.clone(),
+            channel_id: cfg.room_id.clone(),
+            participant_id: cfg.ai_id.clone(),
+            resume_token: "",
+            supports_dave: false,
+        }),
+    )
+    let line = voice_gateway.transport.encode_ndjson_line(voice.proto.encode_signal_frame(id_frame))
+    let sent_ok = try {
+        std.sys.Net.send(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(GatewayLink {
+        fd,
+        rx_buf: std.bytes.Bytes.with_capacity(4096u64),
+    })
+}
+
+priv fn gateway_link_send_line(link: GatewayLink, json: str) -> bool
+needs { std.sys.Net } {
+    let line = voice_gateway.transport.encode_ndjson_line(json)
+    try {
+        std.sys.Net.send(link.fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn gateway_link_poll_frames(mut link: GatewayLink) -> (Vec<voice.proto.SignalFrame>, bool)
+needs { std.sys.Net } {
+    let out: Vec<voice.proto.SignalFrame> = []
+    let alive = true
+    for _iter in 0..16u64 {
+        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+        let n_res: Result<u64, std.sys.IoKind> = try {
+            Result.Ok(std.sys.Net.recv_upto(link.fd, mut tmp, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err(kind)
+        }
+        match n_res {
+            .Ok(0u64) => {
+                alive = false
+                break
+            },
+            .Ok(_) => link.rx_buf.push_bytes(tmp.view_of()),
+            .Err(kind) => {
+                if kind != .WouldBlock {
+                    alive = false
+                }
+                break
+            },
+        }
+    }
+
+    while voice_gateway.transport.try_decode_ndjson_line(link.rx_buf.view_of()) is .Some(dec) {
+        voice_gateway.transport.consume_prefix(mut link.rx_buf, dec.consumed)
+        let trimmed = dec.line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let frame_res: Result<voice.proto.SignalFrame, voice.proto.ProtoError> = try {
+            Result.Ok(voice.proto.decode_signal_frame(trimmed)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        if move frame_res is .Ok(frame) {
+            out.push(move frame)
+        }
+    }
+    (out, alive)
+}
+
+priv fn gateway_link_close(move link: GatewayLink)
+needs { std.sys.Net } {
+    let GatewayLink { fd, rx_buf: _ } = move link
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ============================================================================
+// Fast RTP Inspector, Fallback VAD & PMTU-Clamped RTP Encoder
+// ============================================================================
+
+@overflow(wrap)
+priv fn wrapping_add_u16(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@derive(Copy)
+priv struct ParsedRtp {
+    seq: u16
+    timestamp: u32
+    ssrc: u32
+    header_len: u64
+    payload_len: u64
+    has_audio_level: bool
+    audio_level: u8
+}
+
+priv fn inspect_rtp(pkt: [u8]) -> Option<ParsedRtp> {
+    if pkt.len() < 12u64 {
+        return .None
+    }
+    let b0 = pkt[0]
+    let ver = (b0 >> 6u8) & 0x03u8
+    if ver != voice.proto.RTP_VERSION {
+        return .None
+    }
+    let b1 = pkt[1]
+    if b1 >= 200u8 && b1 <= 210u8 {
+        return .None
+    }
+    let cc = (b0 & 0x0Fu8).to_u64()
+    let has_ext = (b0 & 0x10u8) != 0u8
+    let seq = (pkt[2].to_u16() << 8u16) | pkt[3].to_u16()
+    let timestamp =
+        (pkt[4].to_u32() << 24u32) |
+        (pkt[5].to_u32() << 16u32) |
+        (pkt[6].to_u32() << 8u32) |
+        pkt[7].to_u32()
+    let ssrc =
+        (pkt[8].to_u32() << 24u32) |
+        (pkt[9].to_u32() << 16u32) |
+        (pkt[10].to_u32() << 8u32) |
+        pkt[11].to_u32()
+
+    let hdr_len = 12u64 + cc * 4u64
+    if pkt.len() < hdr_len {
+        return .None
+    }
+
+    let has_audio_level = false
+    let audio_level: u8 = 0u8
+
+    if has_ext {
+        if pkt.len() < hdr_len + 4u64 {
+            return .None
+        }
+        let ext_profile = (pkt[hdr_len].to_u16() << 8u16) | pkt[hdr_len + 1u64].to_u16()
+        let ext_words = ((pkt[hdr_len + 2u64].to_u16() << 8u16) | pkt[hdr_len + 3u64].to_u16()).to_u64()
+        let ext_bytes = ext_words * 4u64
+        let ext_start = hdr_len + 4u64
+        if pkt.len() < ext_start + ext_bytes {
+            return .None
+        }
+        if ext_profile == RTP_EXT_ONE_BYTE_PROFILE && ext_bytes >= 2u64 {
+            let ext_end = ext_start + ext_bytes
+            let pos = ext_start
+            while pos < ext_end {
+                let id_len = pkt[pos]
+                if id_len == 0u8 {
+                    pos = pos + 1u64
+                    continue
+                }
+                let ext_id = (id_len >> 4u8) & 0x0Fu8
+                let elem_len = ((id_len & 0x0Fu8).to_u64()) + 1u64
+                if ext_id == 15u8 || pos + 1u64 + elem_len > ext_end {
+                    break
+                }
+                if ext_id == 1u8 && elem_len == 1u64 {
+                    let dbov = pkt[pos + 1u64] & 0x7Fu8
+                    audio_level = 127u8 - dbov
+                    has_audio_level = true
+                    break
+                }
+                pos = pos + 1u64 + elem_len
+            }
+        }
+        hdr_len = ext_start + ext_bytes
+    }
+
+    let payload_len = pkt.len() - hdr_len
+    .Some(ParsedRtp {
+        seq,
+        timestamp,
+        ssrc,
+        header_len: hdr_len,
+        payload_len,
+        has_audio_level,
+        audio_level,
+    })
+}
+
+priv fn is_stun_packet(pkt: [u8]) -> bool {
+    if pkt.len() < 20u64 {
+        return false
+    }
+    if pkt[0] >= 4u8 {
+        return false
+    }
+    pkt[4] == 0x21u8 && pkt[5] == 0x12u8 && pkt[6] == 0xA4u8 && pkt[7] == 0x42u8
+}
+
+@derive(Copy)
+priv struct VadResult {
+    is_speech: bool
+    level: u8
+    prob_permille: u16
+}
+
+priv fn evaluate_fallback_vad(
+    payload: [u8],
+    has_audio_level: bool,
+    audio_level: u8,
+    threshold: u8,
+) -> VadResult {
+    if payload.len() <= 2u64 {
+        return VadResult { is_speech: false, level: 0u8, prob_permille: 0u16 }
+    }
+    if has_audio_level {
+        let pm = if audio_level >= threshold { 750u16 } else { 50u16 }
+        return VadResult {
+            is_speech: audio_level >= threshold,
+            level: audio_level,
+            prob_permille: pm,
+        }
+    }
+    let sample_count = if payload.len() > 64u64 { 64u64 } else { payload.len() }
+    let sum: u64 = 0u64
+    for i in 0..sample_count {
+        sum = sum + payload[i].to_u64()
+    }
+    let avg = sum / sample_count
+    let level: u8 = if avg > 127u64 { 127u8 } else { avg.to_u8() }
+    let active = level >= threshold
+    VadResult {
+        is_speech: active,
+        level,
+        prob_permille: if active { 750u16 } else { 50u16 },
+    }
+}
+
+/// Encodes an RTP packet with RFC 6464 1-byte audio-level extension for AI audio TX,
+/// clamping strictly to `MAX_UDP_DATAGRAM_BYTES` (1200 B PMTU).
+priv fn encode_ai_rtp_packet(
+    ssrc: u32,
+    seq: u16,
+    timestamp: u32,
+    audio_level: u8,
+    payload: [u8],
+) -> Option<Vec<u8>> {
+    if 20u64 + payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(20u64 + payload.len())
+    out.push_byte((voice.proto.RTP_VERSION << 6u8) | 0x10u8)
+    out.push_byte(RTP_PAYLOAD_TYPE_OPUS & 0x7Fu8)
+    out.push_u16_be(seq)
+    out.push_u32_be(timestamp)
+    out.push_u32_be(ssrc)
+    out.push_u16_be(RTP_EXT_ONE_BYTE_PROFILE)
+    out.push_u16_be(1u16)
+    out.push_byte(0x10u8)
+    let clamped_level = if audio_level > 127u8 { 127u8 } else { audio_level }
+    let dbov = 127u8 - clamped_level
+    out.push_byte(0x80u8 | (dbov & 0x7Fu8))
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_bytes(payload)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

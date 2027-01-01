@@ -1,0 +1,585 @@
+namespace voice.dave
+
+// ============================================================================
+// TreeKEM Lifecycle, Per-Leaf Sender Keys, FS/PCS & SFrame AAD v2 Tests
+// ============================================================================
+
+test "dave treekem lifecycle: add/remove/update, per-leaf sender keys, FS/PCS, and AAD tamper rejection" {
+    provide { TestDaveCrypto() } {
+        let kp_a = Crypto.ed25519_keypair_from_seed(seed_from(1u8))?
+        let kp_b = Crypto.ed25519_keypair_from_seed(seed_from(2u8))?
+        let kp_c = Crypto.ed25519_keypair_from_seed(seed_from(3u8))?
+        let kp_ai = Crypto.ed25519_keypair_from_seed(seed_from(4u8))?
+
+        let id_a = MemberIdentity {
+            participant_id: "human_a",
+            ssrc: 0x1001u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_a.public_key,
+        }
+        let id_b = MemberIdentity {
+            participant_id: "human_b",
+            ssrc: 0x1002u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_b.public_key,
+        }
+        let id_c = MemberIdentity {
+            participant_id: "human_c",
+            ssrc: 0x1003u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_c.public_key,
+        }
+        let id_ai = MemberIdentity {
+            participant_id: "ai_host",
+            ssrc: 0x9001u32,
+            kind: MemberKind.Ai,
+            model: "gemini-live",
+            identity_pub: kp_ai.public_key,
+        }
+
+        // Epoch 1: Human A creates group
+        let grp_a = Group.create("room_dave_1", id_a, kp_a.secret_key, seed_from(11u8), seed_from(21u8))?
+        assert grp_a.epoch == 1u32
+        assert !grp_a.has_ai_members()
+
+        let rtp_ep1 = voice.proto.RtpHeader {
+            payload_type: 111u8,
+            seq: 10u16,
+            timestamp: 9600u32,
+            ssrc: 0x1001u32,
+        }
+        let ctx_ep1 = voice.proto.DaveFrameContext {
+            ssrc: 0x1001u32,
+            turn_id: 7u32,
+            vad: 1u8,
+            addressee: 0u32,
+        }
+        let opus_ep1: [u8; 6] = [0xF8u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+        let enc_ep1 = grp_a.encrypt_opus(rtp_ep1, ctx_ep1, opus_ep1)?
+
+        let meta1 = inspect_sfu_frame(enc_ep1.wire_payload)?
+        assert meta1.opus_toc == 0xF8u8
+        assert meta1.epoch == 1u32
+        assert !meta1.is_dtx
+        assert meta1.magic == DAVE_MAGIC_MARKER
+
+        // Epoch 2: Add Human B
+        let b_kp = create_key_package(id_b, kp_b.secret_key, seed_from(12u8))?
+        let (_, welcome_b) = grp_a.commit_add(b_kp, seed_from(31u8), seed_from(41u8), 1000u64, DEFAULT_EPOCH_GRACE_MS)?
+        let roster_ep2: [str] = ["human_a", "human_b"]
+        let grp_b = Group.from_welcome(welcome_b, id_b, kp_b.secret_key, seed_from(12u8), "room_dave_1", roster_ep2)?
+        assert grp_a.epoch == 2u32
+        assert grp_b.epoch == 2u32
+        assert grp_a.tree_hash == grp_b.tree_hash
+
+        // Per-leaf sender key isolation: A and B have distinct sender keys, but agree on each other's slot
+        assert grp_a.local_sender_slot.sender_key != grp_b.local_sender_slot.sender_key
+        let b_slot_for_a = grp_b.resolve_rx_sender_key(2u32, 0x1001u32, 1000u64)?
+        assert b_slot_for_a.sender_key == grp_a.local_sender_slot.sender_key
+        assert b_slot_for_a.base_nonce == grp_a.local_sender_slot.base_nonce
+
+        // B cannot encrypt with A's SSRC using B's own local sender key
+        let spoof_res = try grp_b.encrypt_opus(rtp_ep1, ctx_ep1, opus_ep1)
+        assert spoof_res.is_err()
+
+        // Forward Secrecy: Human B (joined at epoch 2) MUST NOT decrypt epoch 1 frame
+        let fs_res = try grp_b.decrypt_opus(rtp_ep1, ctx_ep1, 1u32, enc_ep1.wire_payload, enc_ep1.auth_tag, 1000u64)
+        assert fs_res.is_err()
+
+        // Epoch 3: Add Human C
+        let c_kp = create_key_package(id_c, kp_c.secret_key, seed_from(13u8))?
+        let (commit_c, welcome_c) = grp_a.commit_add(c_kp, seed_from(32u8), seed_from(42u8), 2000u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_b.apply_commit(commit_c, 2000u64, DEFAULT_EPOCH_GRACE_MS)?
+        let roster_ep3: [str] = ["human_a", "human_b", "human_c"]
+        let grp_c = Group.from_welcome(welcome_c, id_c, kp_c.secret_key, seed_from(13u8), "room_dave_1", roster_ep3)?
+        assert grp_a.tree_hash == grp_c.tree_hash
+        assert grp_b.tree_hash == grp_c.tree_hash
+
+        // Dual-epoch grace window: Human B can still decrypt an in-flight epoch-2 frame from A at t=2500ms
+        let rtp_ep2 = voice.proto.RtpHeader {
+            payload_type: 111u8,
+            seq: 11u16,
+            timestamp: 10560u32,
+            ssrc: 0x1001u32,
+        }
+        let ctx_ep2 = voice.proto.DaveFrameContext {
+            ssrc: 0x1001u32,
+            turn_id: 9u32,
+            vad: 1u8,
+            addressee: 0x9001u32,
+        }
+        let opus_ep2: [u8; 5] = [0x78u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+        let enc_ep2 = encrypt_opus_frame(grp_a.previous_senders[0], rtp_ep2, ctx_ep2, opus_ep2)?
+        let dec_grace = grp_b.decrypt_opus(rtp_ep2, ctx_ep2, 2u32, enc_ep2.wire_payload, enc_ep2.auth_tag, 2500u64)?
+        assert dec_grace.len() == 5u64
+        assert dec_grace[0] == 0x78u8 && dec_grace[4] == 0xDDu8
+
+        // After grace window expires (t=5000ms), epoch 2 is rejected
+        let dec_expired = try grp_b.decrypt_opus(rtp_ep2, ctx_ep2, 2u32, enc_ep2.wire_payload, enc_ep2.auth_tag, 5000u64)
+        assert dec_expired.is_err()
+
+        // Epoch 4: Add explicit AI member
+        let ai_kp = create_key_package(id_ai, kp_ai.secret_key, seed_from(14u8))?
+        let (commit_ai, welcome_ai) = grp_a.commit_add(ai_kp, seed_from(33u8), seed_from(43u8), 5000u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_b.apply_commit(commit_ai, 5000u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_c.apply_commit(commit_ai, 5000u64, DEFAULT_EPOCH_GRACE_MS)?
+        let roster_ep4: [str] = ["human_a", "human_b", "human_c", "ai_host"]
+        let grp_ai = Group.from_welcome(welcome_ai, id_ai, kp_ai.secret_key, seed_from(14u8), "room_dave_1", roster_ep4)?
+
+        assert grp_a.has_ai_members()
+        let ai_roster = grp_c.ai_members_present()
+        assert ai_roster.len() == 1u64
+        assert ai_roster[0].participant_id == "ai_host"
+        assert ai_roster[0].model == "gemini-live"
+        assert ai_roster[0].identity_pub == kp_ai.public_key
+
+        // Epoch 5: Human C commits an Update (exercises TreeKEM non-creator committer + parent_hash)
+        let commit_upd = grp_c.commit_update(seed_from(34u8), seed_from(53u8), 5500u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_a.apply_commit(commit_upd, 5500u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_b.apply_commit(commit_upd, 5500u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_ai.apply_commit(commit_upd, 5500u64, DEFAULT_EPOCH_GRACE_MS)?
+        assert grp_a.tree_hash == grp_c.tree_hash
+        assert grp_b.tree_hash == grp_c.tree_hash
+        assert grp_ai.tree_hash == grp_c.tree_hash
+
+        // Epoch 6: Remove Human B -> Post-Compromise Security
+        let commit_rm = grp_a.commit_remove("human_b", seed_from(35u8), seed_from(44u8), 6000u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_c.apply_commit(commit_rm, 6000u64, DEFAULT_EPOCH_GRACE_MS)?
+        grp_ai.apply_commit(commit_rm, 6000u64, DEFAULT_EPOCH_GRACE_MS)?
+
+        // Removed Human B MUST fail to apply the remove commit
+        let rm_apply_b = try grp_b.apply_commit(commit_rm, 6000u64, DEFAULT_EPOCH_GRACE_MS)
+        assert rm_apply_b.is_err()
+
+        // Epoch 6 frame from AI decrypts on Human A and Human C, fails on removed Human B
+        let rtp_ep6 = voice.proto.RtpHeader {
+            payload_type: 111u8,
+            seq: 50u16,
+            timestamp: 48000u32,
+            ssrc: 0x9001u32,
+        }
+        let ctx_ep6 = voice.proto.DaveFrameContext {
+            ssrc: 0x9001u32,
+            turn_id: 42u32,
+            vad: 1u8,
+            addressee: 0x1001u32,
+        }
+        let opus_ep6: [u8; 5] = [0xF8u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let enc_ep6 = grp_ai.encrypt_opus(rtp_ep6, ctx_ep6, opus_ep6)?
+        let dec_a = grp_a.decrypt_opus(rtp_ep6, ctx_ep6, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)?
+        assert dec_a[0] == 0xF8u8 && dec_a[4] == 0xEFu8
+        let dec_c = grp_c.decrypt_opus(rtp_ep6, ctx_ep6, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)?
+        assert dec_c[0] == 0xF8u8 && dec_c[4] == 0xEFu8
+        let pcs_b = try grp_b.decrypt_opus(rtp_ep6, ctx_ep6, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)
+        assert pcs_b.is_err()
+
+        // SFrame AAD v2 tamper rejection for EVERY bound field: ssrc, turn_id, vad, addressee, and Opus TOC
+        let bad_ssrc_hdr = voice.proto.RtpHeader {
+            payload_type: 111u8,
+            seq: 50u16,
+            timestamp: 48000u32,
+            ssrc: 0x9002u32,
+        }
+        let bad_ssrc_ctx = voice.proto.DaveFrameContext {
+            ssrc: 0x9002u32,
+            turn_id: 42u32,
+            vad: 1u8,
+            addressee: 0x1001u32,
+        }
+        let r_ssrc = try grp_c.decrypt_opus(bad_ssrc_hdr, bad_ssrc_ctx, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)
+        assert r_ssrc.is_err()
+
+        let r_ctx_mismatch = try grp_c.decrypt_opus(rtp_ep6, bad_ssrc_ctx, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)
+        assert r_ctx_mismatch.is_err()
+
+        let bad_turn = voice.proto.DaveFrameContext {
+            ssrc: 0x9001u32,
+            turn_id: 43u32,
+            vad: 1u8,
+            addressee: 0x1001u32,
+        }
+        let r_turn = try grp_c.decrypt_opus(rtp_ep6, bad_turn, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)
+        assert r_turn.is_err()
+
+        let bad_vad = voice.proto.DaveFrameContext {
+            ssrc: 0x9001u32,
+            turn_id: 42u32,
+            vad: 0u8,
+            addressee: 0x1001u32,
+        }
+        let r_vad = try grp_c.decrypt_opus(rtp_ep6, bad_vad, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)
+        assert r_vad.is_err()
+
+        let bad_addr = voice.proto.DaveFrameContext {
+            ssrc: 0x9001u32,
+            turn_id: 42u32,
+            vad: 1u8,
+            addressee: 0x1003u32,
+        }
+        let r_addr = try grp_c.decrypt_opus(rtp_ep6, bad_addr, 6u32, enc_ep6.wire_payload, enc_ep6.auth_tag, 6010u64)
+        assert r_addr.is_err()
+
+        let tampered_toc = std.bytes.Bytes.with_capacity(enc_ep6.wire_payload.len())
+        tampered_toc.push_bytes(enc_ep6.wire_payload)
+        let tv = std.bytes.Bytes.into_vec(move tampered_toc)
+        tv[0] = tv[0] ^ 0x01u8
+        let r_toc = try grp_c.decrypt_opus(rtp_ep6, ctx_ep6, 6u32, tv, enc_ep6.auth_tag, 6010u64)
+        assert r_toc.is_err()
+    }
+}
+
+test "dave treekem O(log N) copath scaling and parent_hash tamper rejection" {
+    provide { TestDaveCrypto() } {
+        let kps: Vec<Ed25519Keypair> = []
+        let ids: Vec<MemberIdentity> = []
+        for i in 0..8u64 {
+            let tag = (i + 10u64).to_u8()
+            let kp = Crypto.ed25519_keypair_from_seed(seed_from(tag))?
+            ids.push(MemberIdentity {
+                participant_id: "member_$i",
+                ssrc: 0x2000u32 + i.to_u32(),
+                kind: MemberKind.Human,
+                model: "",
+                identity_pub: kp.public_key,
+            })
+            kps.push(move kp)
+        }
+
+        let groups: Vec<Group> = []
+        let g0 = Group.create("tree_scale_room", ids[0], kps[0].secret_key, seed_from(60u8), seed_from(70u8))?
+        groups.push(move g0)
+
+        let roster: Vec<str> = ["member_0"]
+        for i in 1..8u64 {
+            let id_i = ids[i]
+            let kp_i = kps[i]
+            let leaf_sec = seed_from((80u64 + i).to_u8())
+            let pkg = create_key_package(id_i, kp_i.secret_key, leaf_sec)?
+            roster.push(id_i.participant_id.clone())
+            let (commit, welcome) = groups[0].commit_add(
+                pkg,
+                seed_from((100u64 + i).to_u8()),
+                seed_from((120u64 + i).to_u8()),
+                i * 100u64,
+                DEFAULT_EPOCH_GRACE_MS,
+            )?
+            for j in 1..groups.len() {
+                groups[j].apply_commit(commit, i * 100u64, DEFAULT_EPOCH_GRACE_MS)?
+            }
+            let gi = Group.from_welcome(welcome, id_i, kp_i.secret_key, leaf_sec, "tree_scale_room", roster)?
+            groups.push(move gi)
+        }
+
+        // Have member 7 (rightmost subtree) commit an Update so its subtree parent nodes are populated
+        let upd7 = groups[7].commit_update(seed_from(140u8), seed_from(150u8), 900u64, DEFAULT_EPOCH_GRACE_MS)?
+        for j in 0..7u64 {
+            groups[j].apply_commit(upd7, 900u64, DEFAULT_EPOCH_GRACE_MS)?
+        }
+        // Have member 3 (left-right subtree) commit an Update too
+        let upd3 = groups[3].commit_update(seed_from(141u8), seed_from(151u8), 950u64, DEFAULT_EPOCH_GRACE_MS)?
+        for j in 0..8u64 {
+            if j != 3u64 {
+                groups[j].apply_commit(upd3, 950u64, DEFAULT_EPOCH_GRACE_MS)?
+            }
+        }
+
+        // Now all subtree parents are populated; an Update from member 0 encrypts strictly
+        // to the 3 copath resolution nodes (O(log2 8) == 3 boxes, NOT 7 flat boxes!)
+        let upd0 = groups[0].commit_update(seed_from(142u8), seed_from(152u8), 1000u64, DEFAULT_EPOCH_GRACE_MS)?
+        assert upd0.encrypted_path_secrets.len() == 3u64
+        for j in 1..8u64 {
+            groups[j].apply_commit(upd0, 1000u64, DEFAULT_EPOCH_GRACE_MS)?
+            assert groups[j].tree_hash == groups[0].tree_hash
+        }
+
+        // Tampering with commit's tree_hash or path_parent_hashes MUST fail apply_commit
+        let next_upd = groups[0].commit_update(seed_from(143u8), seed_from(153u8), 1100u64, DEFAULT_EPOCH_GRACE_MS)?
+        let bad_tree_hash = next_upd.tree_hash
+        bad_tree_hash[0] = bad_tree_hash[0] ^ 0xFFu8
+        let bad_commit_th = Commit {
+            group_id: next_upd.group_id.clone(),
+            epoch: next_upd.epoch,
+            committer_leaf_index: next_upd.committer_leaf_index,
+            committer_new_leaf_pub: next_upd.committer_new_leaf_pub,
+            action: CommitAction.Update,
+            direct_path_pubs: next_upd.direct_path_pubs,
+            path_parent_hashes: next_upd.path_parent_hashes,
+            encrypted_path_secrets: next_upd.encrypted_path_secrets,
+            tree_hash: bad_tree_hash,
+            roster_hash: next_upd.roster_hash,
+            transcript_hash: next_upd.transcript_hash,
+            signature: next_upd.signature,
+        }
+        let th_res = try groups[1].apply_commit(bad_commit_th, 1100u64, DEFAULT_EPOCH_GRACE_MS)
+        assert th_res.is_err()
+    }
+}
+
+test "dave timeout-bounded MLS transitions reject expired and oversized windows" {
+    provide { TestDaveCrypto() } {
+        let kp_a = Crypto.ed25519_keypair_from_seed(seed_from(21u8))?
+        let kp_b = Crypto.ed25519_keypair_from_seed(seed_from(22u8))?
+        let id_a = MemberIdentity {
+            participant_id: "a",
+            ssrc: 0x3001u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_a.public_key,
+        }
+        let id_b = MemberIdentity {
+            participant_id: "b",
+            ssrc: 0x3002u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_b.public_key,
+        }
+        let grp_a = Group.create("tx_room", id_a, kp_a.secret_key, seed_from(23u8), seed_from(24u8))?
+        let b_pkg = create_key_package(id_b, kp_b.secret_key, seed_from(25u8))?
+        let (commit_b, _) = grp_a.commit_add(b_pkg, seed_from(26u8), seed_from(27u8), 100u64, DEFAULT_EPOCH_GRACE_MS)?
+
+        // Oversized transition window (> 5000ms) is rejected
+        let too_long = try grp_a.begin_transition(1u16, 2u32, commit_b.tree_hash, 100u64, MAX_TRANSITION_WINDOW_MS + 1u64)
+        assert too_long.is_err()
+
+        // Valid transition completes when all members ack before deadline
+        grp_a.begin_transition(10u16, 2u32, commit_b.tree_hash, 1000u64, MAX_TRANSITION_WINDOW_MS)?
+        assert grp_a.has_pending_transition(10u16)
+        let done1 = grp_a.ack_transition(0x3001u32, 10u16, 2000u64)?
+        assert !done1
+        let done2 = grp_a.ack_transition(0x3002u32, 10u16, 3000u64)?
+        assert done2
+
+        // Late ack past deadline (> 1000 + 500 = 1500) fails with TransitionTimedOut and expires transition
+        grp_a.begin_transition(11u16, 3u32, commit_b.tree_hash, 1000u64, 500u64)?
+        let late_res = try grp_a.ack_transition(0x3001u32, 11u16, 1501u64)
+        let timed_out_ok = match late_res {
+            .Err(DaveError.TransitionTimedOut { transition_id: 11u16, .. }) => true,
+            _ => false,
+        }
+        assert timed_out_ok
+        assert !grp_a.has_pending_transition(11u16)
+
+        // Explicit expire_transitions sweeps expired pending transitions
+        grp_a.begin_transition(12u16, 4u32, commit_b.tree_hash, 2000u64, 1000u64)?
+        let expired = grp_a.expire_transitions(3500u64)
+        assert expired.len() == 1u64
+        assert expired[0].transition_id == 12u16
+        assert !grp_a.has_pending_transition(12u16)
+    }
+}
+
+priv fn clone_vec_u8(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+priv fn clone_vec_u32(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+priv fn clone_id(id: MemberIdentity) -> MemberIdentity {
+    MemberIdentity {
+        participant_id: id.participant_id.clone(),
+        ssrc: id.ssrc,
+        kind: id.kind,
+        model: id.model.clone(),
+        identity_pub: id.identity_pub,
+    }
+}
+
+priv fn clone_gm_list(ms: [GroupMember]) -> Vec<GroupMember> {
+    let out: Vec<GroupMember> = Vec.with_capacity<GroupMember>(ms.len())
+    for m in ms {
+        out.push(GroupMember {
+            leaf_index: m.leaf_index,
+            identity: clone_id(m.identity),
+            leaf_pub: m.leaf_pub,
+            joined_epoch: m.joined_epoch,
+            key_package_sig: m.key_package_sig,
+        })
+    }
+    out
+}
+
+priv fn clone_tree_list(ts: [TreeNode]) -> Vec<TreeNode> {
+    let out: Vec<TreeNode> = Vec.with_capacity<TreeNode>(ts.len())
+    for n in ts {
+        match n {
+            .Blank => out.push(TreeNode.Blank),
+            .Leaf { identity, leaf_pub, joined_epoch, key_package_sig } => out.push(TreeNode.Leaf {
+                identity: clone_id(identity),
+                leaf_pub,
+                joined_epoch,
+                key_package_sig,
+            }),
+            .Parent { node_pub, parent_hash, unmerged_leaves } => out.push(TreeNode.Parent {
+                node_pub,
+                parent_hash,
+                unmerged_leaves: clone_vec_u32(unmerged_leaves),
+            }),
+        }
+    }
+    out
+}
+
+priv fn clone_welcome(w: Welcome) -> Welcome {
+    Welcome {
+        group_id: w.group_id.clone(),
+        epoch: w.epoch,
+        committer_leaf_index: w.committer_leaf_index,
+        recipient_leaf_index: w.recipient_leaf_index,
+        members: clone_gm_list(w.members),
+        tree: clone_tree_list(w.tree),
+        tree_hash: w.tree_hash,
+        roster_hash: w.roster_hash,
+        transcript_hash: w.transcript_hash,
+        ephemeral_pub: w.ephemeral_pub,
+        encrypted_joiner_secret: clone_vec_u8(w.encrypted_joiner_secret),
+        auth_tag: w.auth_tag,
+        lca_node_index: w.lca_node_index,
+        lca_ephemeral_pub: w.lca_ephemeral_pub,
+        encrypted_lca_path_secret: clone_vec_u8(w.encrypted_lca_path_secret),
+        lca_auth_tag: w.lca_auth_tag,
+        signature: w.signature,
+    }
+}
+
+test "dave strict Welcome validation rejects unauthorized roster, duplicates, tampered hashes, and forged sigs" {
+    provide { TestDaveCrypto() } {
+        let kp_a = Crypto.ed25519_keypair_from_seed(seed_from(31u8))?
+        let kp_b = Crypto.ed25519_keypair_from_seed(seed_from(32u8))?
+        let kp_ai = Crypto.ed25519_keypair_from_seed(seed_from(33u8))?
+
+        let id_a = MemberIdentity {
+            participant_id: "human_a",
+            ssrc: 0x4001u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_a.public_key,
+        }
+        let id_b = MemberIdentity {
+            participant_id: "human_b",
+            ssrc: 0x4002u32,
+            kind: MemberKind.Human,
+            model: "",
+            identity_pub: kp_b.public_key,
+        }
+        let bad_ai = MemberIdentity {
+            participant_id: "silent_ai",
+            ssrc: 0x9999u32,
+            kind: MemberKind.Ai,
+            model: "",
+            identity_pub: kp_ai.public_key,
+        }
+        let no_model_res = try create_key_package(bad_ai, kp_ai.secret_key, seed_from(39u8))
+        assert no_model_res.is_err()
+
+        let grp_a = Group.create("welcome_room", id_a, kp_a.secret_key, seed_from(34u8), seed_from(35u8))?
+        let b_pkg = create_key_package(id_b, kp_b.secret_key, seed_from(36u8))?
+        let (_, w) = grp_a.commit_add(b_pkg, seed_from(37u8), seed_from(38u8), 100u64, DEFAULT_EPOCH_GRACE_MS)?
+
+        // 1. Unauthorized participant not in expected_roster_ids -> UnauthorizedWelcomeRoster
+        let unauth_res = try Group.from_welcome(
+            w,
+            id_b,
+            kp_b.secret_key,
+            seed_from(36u8),
+            "welcome_room",
+            ["human_b"],
+        )
+        let is_unauth = match unauth_res {
+            .Err(DaveError.UnauthorizedWelcomeRoster) => true,
+            _ => false,
+        }
+        assert is_unauth
+
+        // 2. Mismatched group_id
+        let wrong_gid = try Group.from_welcome(
+            w,
+            id_b,
+            kp_b.secret_key,
+            seed_from(36u8),
+            "other_room",
+            ["human_a", "human_b"],
+        )
+        assert wrong_gid.is_err()
+
+        // 3. Epoch 0 rejected
+        let w_ep0 = clone_welcome(w)
+        w_ep0.epoch = 0u32
+        let ep0_res = try Group.from_welcome(w_ep0, id_b, kp_b.secret_key, seed_from(36u8), "welcome_room", ["human_a", "human_b"])
+        assert ep0_res.is_err()
+
+        // 4. Tampered tree_hash rejected
+        let bad_th = w.tree_hash
+        bad_th[0] = bad_th[0] ^ 0xAAu8
+        let w_bad_th = clone_welcome(w)
+        w_bad_th.tree_hash = bad_th
+        let th_res = try Group.from_welcome(w_bad_th, id_b, kp_b.secret_key, seed_from(36u8), "welcome_room", ["human_a", "human_b"])
+        assert th_res.is_err()
+
+        // 5. Tampered roster_hash rejected
+        let bad_rh = w.roster_hash
+        bad_rh[1] = bad_rh[1] ^ 0x55u8
+        let w_bad_rh = clone_welcome(w)
+        w_bad_rh.roster_hash = bad_rh
+        let rh_res = try Group.from_welcome(w_bad_rh, id_b, kp_b.secret_key, seed_from(36u8), "welcome_room", ["human_a", "human_b"])
+        assert rh_res.is_err()
+
+        // 6. Forged signature rejected
+        let bad_sig = w.signature
+        bad_sig[0] = bad_sig[0] ^ 0xFFu8
+        let w_bad_sig = clone_welcome(w)
+        w_bad_sig.signature = bad_sig
+        let sig_res = try Group.from_welcome(w_bad_sig, id_b, kp_b.secret_key, seed_from(36u8), "welcome_room", ["human_a", "human_b"])
+        assert sig_res.is_err()
+
+        // 7. Duplicate SSRC/leaf rejected
+        let dup_members: Vec<GroupMember> = []
+        dup_members.push(GroupMember {
+            leaf_index: w.members[0].leaf_index,
+            identity: clone_id(w.members[0].identity),
+            leaf_pub: w.members[0].leaf_pub,
+            joined_epoch: w.members[0].joined_epoch,
+            key_package_sig: w.members[0].key_package_sig,
+        })
+        dup_members.push(GroupMember {
+            leaf_index: w.members[0].leaf_index,
+            identity: MemberIdentity {
+                participant_id: w.members[1].identity.participant_id.clone(),
+                ssrc: w.members[0].identity.ssrc,
+                kind: w.members[1].identity.kind,
+                model: w.members[1].identity.model.clone(),
+                identity_pub: w.members[1].identity.identity_pub,
+            },
+            leaf_pub: w.members[1].leaf_pub,
+            joined_epoch: w.members[1].joined_epoch,
+            key_package_sig: w.members[1].key_package_sig,
+        })
+        let w_dup = clone_welcome(w)
+        w_dup.members = dup_members
+        let dup_res = try Group.from_welcome(w_dup, id_b, kp_b.secret_key, seed_from(36u8), "welcome_room", ["human_a", "human_b"])
+        assert dup_res.is_err()
+    }
+}
+
+test "a day of talking in 20 ms frames repeats no nonce when the sequence number wraps" {
+    let base: [u8; 12] = [7u8; 12]
+    let first = voice.proto.RtpHeader { payload_type: 111u8, seq: 1u16, timestamp: 0u32, ssrc: 0x1001u32 }
+    let nonce = build_frame_nonce(base, first, 1u32)
+    // The same sequence number comes around every 65,536 frames.
+    for lap in 1u32..66u32 {
+        let later = voice.proto.RtpHeader { payload_type: 111u8, seq: 1u16, timestamp: lap * 65_536u32 * 960u32, ssrc: 0x1001u32 }
+        assert build_frame_nonce(base, later, 1u32) != nonce
+    }
+}

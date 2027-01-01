@@ -1,0 +1,76 @@
+name: deploy-voice
+
+# Checks packages/voice and deploys the bwf-voice SFU + signaling gateway to Fly.io.
+#
+# Required repository secrets:
+#   FLY_API_TOKEN  Fly.io deploy token for the bwf-voice app
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/voice/**"
+      - "packages/voice/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".github/workflows/deploy-voice.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-voice
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  deploy:
+    name: check and deploy bwf-voice
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        env:
+          BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+        run: |
+          if ! command -v blood >/dev/null 2>&1; then
+            mkdir -p "$HOME/.blood"
+            tarball="$(mktemp)"
+            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$tarball"
+            echo "${BLOOD_SHA256}  ${tarball}" | sha256sum -c -
+            tar -xzf "$tarball" -C "$HOME/.blood"
+            rm -f "$tarball"
+            echo "$HOME/.blood" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check packages/voice
+        run: packages/voice/tools/check.sh
+
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa # master
+
+      - name: Deploy bwf-voice to Fly.io
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -z "${FLY_API_TOKEN:-}" ] && command -v bwf >/dev/null 2>&1; then
+            sec_id="$(bwf secret find FLY_API_TOKEN --local 2>/dev/null | bun -e 'const d = JSON.parse(await Bun.stdin.text() || "{}"); const m = (d.matches || [])[0]; if (m) console.log(m.id)' 2>/dev/null || true)"
+            if [ -n "$sec_id" ]; then
+              exec bwf secret run --secret "$sec_id" --local -- flyctl deploy --config services/voice/fly.toml --dockerfile services/voice/Dockerfile --remote-only .
+            fi
+          fi
+          if [ -z "${FLY_API_TOKEN:-}" ] && ! flyctl auth whoami >/dev/null 2>&1; then
+            echo "::error::FLY_API_TOKEN is not set"
+            exit 1
+          fi
+          flyctl deploy --config services/voice/fly.toml --dockerfile services/voice/Dockerfile --remote-only .

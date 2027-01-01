@@ -1,0 +1,76 @@
+/// Another person's pointer on the same page, with their name beside it.
+namespace seven
+
+priv const CURSOR_HUES: [Hue; 8] = [.Blue, .Green, .Orange, .Purple, .Cyan, .Magenta, .Yellow, .Red]
+
+/// Picks a stable hue for a peer from a hashed identifier.
+@budget(max_heap_allocs: 0)
+pub fn cursor_hue(seed: u64) -> Hue { CURSOR_HUES[seed % 8] }
+
+@budget(max_heap_allocs: 0)
+priv fn with_opacity(ink: ui.Color, alpha: f32) -> ui.Color {
+    let clamped = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+    ink.with_alpha(ink.a * clamped)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_pointer(mut c: ui.canvas.Ctx, fill: ui.Color, halo: ui.Color) {
+    // Tip at (1.5, 1.5); outer halo first so the pointer reads on both light and dark surfaces.
+    let tip = ui.canvas.Pt.new(1.5, 1.5)
+    let left = ui.canvas.Pt.new(2.2, 15.0)
+    let notch = ui.canvas.Pt.new(6.2, 11.2)
+    let right = ui.canvas.Pt.new(12.2, 10.6)
+    let mid = ui.canvas.Pt.new(5.4, 8.6)
+    let outer = ui.canvas.StrokeStyle { width: 4.0, ink: halo, caps: ui.CAP_ROUND }
+    let inner = ui.canvas.StrokeStyle { width: 2.0, ink: fill, caps: ui.CAP_ROUND }
+    let body = ui.canvas.StrokeStyle { width: 3.4, ink: fill, caps: ui.CAP_ROUND }
+    c.line(tip, left, outer)
+    c.line(left, notch, outer)
+    c.line(notch, right, outer)
+    c.line(right, tip, outer)
+    c.line(ui.canvas.Pt.new(3.8, 5.2), mid, body)
+    c.line(ui.canvas.Pt.new(4.2, 7.8), ui.canvas.Pt.new(7.4, 9.6), body)
+    c.line(ui.canvas.Pt.new(3.2, 10.8), notch, body)
+    c.line(tip, left, inner)
+    c.line(left, notch, inner)
+    c.line(notch, right, inner)
+    c.line(right, tip, inner)
+}
+
+/// A remote peer's cursor overlay at window coordinates `(x, y)`.
+/// `alpha` fades the entire cursor; `label_alpha` fades the name pill independently when idle.
+pub fn remote_cursor<Msg>(mut v: ui.View<Msg>, look: Look, key: str, name: str, hue: Hue, x: f32, y: f32, alpha: f32 = 1.0, label_alpha: f32 = 1.0) {
+    if alpha <= 0.01 { return }
+    let mark = look.tone(hue).mark
+    let fill = with_opacity(mark, alpha)
+    let halo = with_opacity(look.page.fill, alpha * 0.92)
+    let pill_a = alpha * label_alpha
+    let px = if x < 0.0 { 0.0 } else { x }
+    let py = if y < 0.0 { 0.0 } else { y }
+    v.stack(key, ui.Box { pad: insets(px, py, 0.0, 0.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { v =>
+        v.stack("pin", ui.Box {}) { v =>
+            v.canvas_static("arrow", ui.Size { w: 16.0, h: 18.0 }) { c => paint_pointer(mut c, fill, halo) }
+            if name.len() > 0 && pill_a > 0.02 {
+                let bg = with_opacity(mark, pill_a)
+                let border = with_opacity(look.page.fill, pill_a * 0.45)
+                let ink = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: pill_a }
+                let style = v.style(ui.Style {
+                    bg: .Some(bg)
+                    radius: 10.0
+                    border_w: HAIRLINE
+                    border: .Some(border)
+                    shadow_blur: 4.0
+                    shadow_dy: 1.0
+                    shadow_alpha: 0.18 * pill_a
+                })
+                let pill_w = std.f32.min(std.f32.ceil(v.measure_text(name, Type.Meta.font())) + 14.0, 148.0)
+                v.row("tag", ui.Box { pad: insets(12.0, 14.0, 0.0, 0.0) }) { v =>
+                    v.row("pill", ui.Box { style, w: .Fixed(pill_w), h: .Fixed(20.0), align: .Center, pad: sides(7.0, 7.0) }) { v =>
+                        cut_words(mut v, "name", name, .Meta, ink)
+                    }
+                }
+            }
+        }
+    }
+    v.decorative()
+}

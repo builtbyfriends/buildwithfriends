@@ -1,0 +1,96 @@
+name: deploy-services
+
+# Applies control-plane database migrations, then deploys all Cloudflare Workers services (including ket-gate).
+# Runs when service or core package code lands on main, or by hand.
+#
+# Required repository secrets:
+#   CLOUDFLARE_ACCOUNT_ID     Cloudflare account ID for all Worker configs
+#   CLOUDFLARE_API_TOKEN      Workers, Durable Objects, Containers, KV, R2, Hyperdrive and route edit on the BWF account
+#   CLOUDFLARE_HYPERDRIVE_ID  Hyperdrive config ID for DB-backed Workers (api, auth, chat)
+#   CLOUDFLARE_AUTH_KV_ID     KV namespace ID for auth sessions (auth)
+#   BWF_GITHUB_APP_ID         BWF GitHub App ID (mapped to GITHUB_APP_ID for ai, api, app-sandbox)
+#   DATABASE_URL              direct Postgres connection string for the control-plane database (not the Hyperdrive one)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/agent-cli-runner/**"
+      - "services/ai/**"
+      - "services/api/**"
+      - "services/app-sandbox/**"
+      - "services/auth/**"
+      - "services/chat/**"
+      - "services/qa-mailbox/**"
+      - "services/users/**"
+      - "services/ket-gate/**"
+      - "packages/core/**"
+      - "packages/db/**"
+      - "packages/i18n/**"
+      - "packages/protocol/**"
+      - "packages/schema/**"
+      - "bun.lock"
+      - "script/deploy-services.ts"
+      - ".github/workflows/deploy-services.yml"
+  workflow_dispatch:
+    inputs:
+      migrate:
+        description: Apply pending database migrations before deploying
+        type: boolean
+        default: true
+
+# Never run two deploys at once, and never cancel one halfway through.
+concurrency:
+  group: deploy-services
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  deploy:
+    name: migrate and deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Typecheck and test services
+        run: |
+          bun turbo typecheck:tsc --concurrency=3
+          GITHUB_ACTIONS=false bun turbo test --filter='./services/*' --filter='./packages/client' --filter='./packages/core' --filter='./packages/db' --filter='./packages/protocol' --filter='./packages/schema' --concurrency=3
+
+      - name: Migrate and deploy services
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_HYPERDRIVE_ID: ${{ secrets.CLOUDFLARE_HYPERDRIVE_ID }}
+          CLOUDFLARE_AUTH_KV_ID: ${{ secrets.CLOUDFLARE_AUTH_KV_ID }}
+          GITHUB_APP_ID: ${{ secrets.BWF_GITHUB_APP_ID }}
+          AXIOM_API_TOKEN: ${{ secrets.AXIOM_API_TOKEN }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          INPUT_MIGRATE: ${{ inputs.migrate }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${INPUT_MIGRATE}" = "false" ]; then
+              bun script/deploy-services.ts --no-migrate
+            else
+              bun script/deploy-services.ts
+            fi
+          else
+            bun script/deploy-services.ts --changed
+          fi

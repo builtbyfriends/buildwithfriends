@@ -1,0 +1,131 @@
+/// The time of day where the person is. Times are milliseconds since 1970, and `zone` is how many minutes the computer is ahead of UTC.
+namespace desktop
+
+priv const ONE_MINUTE: i64 = 60_000
+pub const ONE_HOUR: i64 = 60 * ONE_MINUTE
+priv const ONE_DAY: i64 = 24 * ONE_HOUR
+priv const WEEK: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const FULL_MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `ui` and `std` don't know the zone of the computer, so a program that does is asked.
+pub fn computer_zone() -> Option<i64> needs { std.sys.Process } {
+    let ask = if std.os.target() is .Windows { std.sys.command("powershell") } else { std.sys.command("date") }
+    if std.os.target() is .Windows { for word in ["-NoProfile", "-Command", "Get-Date -Format zzz"] { std.sys.arg(mut ask, word) } } else { std.sys.arg(mut ask, "+%z") }
+    let result = std.sys.Process.run(ask) ?? return .None
+    zone_of(std.text.trim(result.stdout))
+}
+
+/// Reads "+0200" or "+02:00".
+fn zone_of(text: str) -> Option<i64> {
+    let digits = std.text.replace(text, ":", "")
+    if digits.len() != 5 { return .None }
+    let hours = (std.text.parse_u64(digits[1..3]) ?? return .None).to_i64()
+    let minutes = (std.text.parse_u64(digits[3..5]) ?? return .None).to_i64()
+    let total = hours * 60 + minutes
+    .Some(if digits.starts_with("-") { -total } else { total })
+}
+
+priv fn day_of(at: i64, zone: i64) -> i64 { (at + zone * ONE_MINUTE) / ONE_DAY }
+
+/// 1970 began on a Thursday.
+priv fn weekday(day: i64) -> i64 { (day + 4) % 7 }
+
+/// How long ago something was, as short as it can be: "now", "5m", "3h", "Yesterday", "Mon", "Dec 12". Nothing for a time that isn't known.
+pub fn when_came(at: i64, now: i64, zone: i64) -> str {
+    if at <= 0 { return "" }
+    let (day, today) = (day_of(at, zone), day_of(now, zone))
+    if now - at < ONE_MINUTE { return "now" }
+    if now - at < ONE_HOUR { return "${(now - at) / ONE_MINUTE}m" }
+    if day == today { return "${(now - at) / ONE_HOUR}h" }
+    if day == today - 1 { return "Yesterday" }
+    if today - day < 7 { return WEEK[weekday(day).to_u64()] }
+    let (month, date) = month_and_date(day)
+    "${MONTHS[month]} ${date}"
+}
+
+/// The same in a sentence: "just now", "5m ago", "yesterday", "on Dec 12".
+pub fn when_said(at: i64, now: i64, zone: i64) -> str {
+    let short = when_came(at, now, zone)
+    if short.len() == 0 { short } else if now - at < ONE_MINUTE { "just now" } else if short.ends_with("m") || short.ends_with("h") { "${short} ago" } else if short == "Yesterday" { "yesterday" } else { "on ${short}" }
+}
+
+/// When something comes back: "3:20 PM", "Tomorrow", "Mon", "Dec 12".
+pub fn when_back(at: i64, now: i64, zone: i64) -> str {
+    let (day, today) = (day_of(at, zone), day_of(now, zone))
+    if day <= today { return time_of_day(at, zone) }
+    if day == today + 1 { return "Tomorrow" }
+    if day - today < 7 { return WEEK[weekday(day).to_u64()] }
+    let (month, date) = month_and_date(day)
+    "${MONTHS[month]} ${date}"
+}
+
+/// The day that something was on: "Today", "Yesterday", "Dec 12", or "Dec 12, 2025" in another year.
+pub fn day_name(at: i64, now: i64, zone: i64) -> str {
+    let (day, today) = (day_of(at, zone), day_of(now, zone))
+    if day >= today { return "Today" }
+    if day == today - 1 { return "Yesterday" }
+    let (month, date) = month_and_date(day)
+    let year = year_of(day)
+    if year == year_of(today) { "${MONTHS[month]} ${date}" } else { "${MONTHS[month]} ${date}, ${year}" }
+}
+
+/// "March 2026".
+pub fn month_name(at: i64, zone: i64) -> str {
+    let day = day_of(at, zone)
+    "${FULL_MONTHS[month_and_date(day).0]} ${year_of(day)}"
+}
+
+priv fn year_of(day: i64) -> i32 { std.time.at_offset(std.time.Timestamp { ns: day * ONE_DAY * 1_000_000 }, 0).date.year }
+
+/// Something at `at` is on another day than what came `before`.
+pub fn starts_day(before: i64, at: i64, zone: i64) -> bool { day_of(before, zone) != day_of(at, zone) }
+
+pub fn time_of_day(at: i64, zone: i64) -> str {
+    let minutes = (at + zone * ONE_MINUTE) % ONE_DAY / ONE_MINUTE
+    let hour = minutes / 60
+    let shown = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let rest = minutes % 60
+    "${shown}:${if rest < 10 { "0" } else { "" }}${rest} ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+/// Nine in the morning of tomorrow, or of the next Monday.
+pub fn morning(now: i64, zone: i64, monday: bool) -> i64 {
+    let today = day_of(now, zone)
+    let day = if monday { today + 1 + (7 - weekday(today)) % 7 } else { today + 1 }
+    day * ONE_DAY + 9 * ONE_HOUR - zone * ONE_MINUTE
+}
+
+/// The month from 0, and the date in it.
+priv fn month_and_date(day: i64) -> (u64, i64) {
+    // Years start in March here, so that the odd day of a leap year is the last one.
+    let z = day + 719_468
+    let of_era = (z) % 146_097
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let month = (5 * of_year + 2) / 153
+    (((month + 2) % 12).to_u64(), of_year - (153 * month + 2) / 5 + 1)
+}
+
+test "times are short, and in the zone of the person" {
+    assert zone_of("-0730") == .Some(-450)
+    assert zone_of("+02:00") == .Some(120)
+    // Sunday, December 27, 2026, 05:15 UTC, which is still Saturday evening seven hours behind.
+    let now = 1_798_348_500_000i64
+    assert time_of_day(now, 0) == "5:15 AM"
+    assert time_of_day(now, -420) == "10:15 PM"
+    assert when_came(now - 5 * ONE_MINUTE, now, 0) == "5m"
+    assert when_came(now - 6 * ONE_HOUR, now, 0) == "Yesterday"
+    assert when_came(now - 6 * ONE_HOUR, now, -420) == "6h"
+    assert when_came(now - 3 * ONE_DAY, now, 0) == "Thu"
+    assert when_came(now - 20 * ONE_DAY, now, 0) == "Dec 7"
+    assert when_came(now - 300 * ONE_DAY, now, 0) == "Mar 2"
+    assert day_name(now, now, 0) == "Today"
+    assert day_name(now - 6 * ONE_HOUR, now, 0) == "Yesterday"
+    assert day_name(now - 20 * ONE_DAY, now, 0) == "Dec 7"
+    assert day_name(now - 370 * ONE_DAY, now, 0) == "Dec 22, 2025"
+    assert when_back(morning(now, 0, true), now, 0) == "Tomorrow"
+    assert morning(now, 0, true) == morning(now, 0, false)
+    assert when_back(morning(now, -420, true), now, -420) == "Mon"
+    assert time_of_day(morning(now, -420, false), -420) == "9:00 AM"
+}

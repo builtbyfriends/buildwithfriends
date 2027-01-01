@@ -1,0 +1,615 @@
+namespace voice_gateway.gateway
+
+priv linear struct ShardConn {
+    session_id: u64
+    fd: std.os.Fd
+    raw_fd: i32
+    proto: voice_gateway.transport.ConnProtocol
+    identified: bool
+    last_rx_ms: u64
+    rx_buf: std.bytes.Bytes
+    tx_buf: std.bytes.Bytes
+    close_after_write: bool
+    explicit_leave: bool
+    timed_out: bool
+}
+
+priv fn ShardConn.close_and_cleanup(
+    move conn: ShardConn,
+    mut poller: std.sys.Poller,
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    sync_remote: bool,
+    now_ms: u64,
+)
+needs { std.sys.Poll, std.sys.Net } {
+    let ShardConn {
+        session_id,
+        fd,
+        raw_fd,
+        explicit_leave,
+        timed_out,
+        ..
+    } = move conn
+    let dereg_ok = try {
+        std.sys.Poll.deregister(mut poller, raw_fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = dereg_ok
+    let kind = if explicit_leave {
+        DisconnectKind.ExplicitLeave
+    } else if timed_out {
+        DisconnectKind.HeartbeatTimeout
+    } else {
+        DisconnectKind.TransientDrop
+    }
+    gateway_sync_leave(state, session_id, kind, sync_remote, now_ms)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv linear struct ShardConnTable {
+    slots: Vec<Option<ShardConn>>
+    sid_to_slot: Map<u64, u64>
+    free_slots: Vec<u64>
+}
+
+priv fn ShardConnTable.new() -> ShardConnTable {
+    ShardConnTable {
+        slots: [],
+        sid_to_slot: Map.new<u64, u64>(),
+        free_slots: [],
+    }
+}
+
+priv fn ShardConnTable.insert(mut tbl: ShardConnTable, sid: u64, move conn: ShardConn) {
+    let slot = try {
+        tbl.free_slots.pop()?
+    } catch {
+        std.NotFound { .. } => {
+            let idx = tbl.slots.len()
+            tbl.slots.push(.Some(move conn))
+            tbl.sid_to_slot.insert(sid, idx)
+            return
+        }
+    }
+    let prev = std.mem.replace(mut tbl.slots[slot], .Some(move conn))
+    // Free slot is always .None
+    let _ = match move prev {
+        .None => (),
+        .Some(c) => {
+            let ShardConn { fd, .. } = move c
+            let _ = std.os.into_raw(move fd)
+        },
+    }
+    tbl.sid_to_slot.insert(sid, slot)
+}
+
+priv fn ShardConnTable.remove(mut tbl: ShardConnTable, sid: u64) -> Option<ShardConn> {
+    let .Some(slot) = tbl.sid_to_slot.remove(sid) else {
+        return .None
+    }
+    let taken = std.mem.replace(mut tbl.slots[slot], .None)
+    tbl.free_slots.push(slot)
+    taken
+}
+
+priv fn ShardConnTable.all_sids(tbl: ShardConnTable) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(tbl.sid_to_slot.len())
+    for k in tbl.sid_to_slot.keys_view() {
+        out.push(k)
+    }
+    out
+}
+
+priv fn ShardConnTable.close_all(
+    move tbl: ShardConnTable,
+    mut poller: std.sys.Poller,
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    now_ms: u64,
+)
+needs { std.sys.Poll, std.sys.Net } {
+    let ShardConnTable { slots, .. } = move tbl
+    for opt in move slots {
+        match move opt {
+            .Some(c) => c.close_and_cleanup(mut poller, state, false, now_ms),
+            .None => {},
+        }
+    }
+}
+
+priv fn run_shard_worker(
+    shard_idx: u64,
+    inbox: std.sync.Channel<std.os.Fd>,
+    waker_reg: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.Waker>>>>,
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    shutdown: std.tasks.CancelSource,
+    heartbeat_timeout_ms: u64,
+)
+needs { std.tasks.Tasks, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let my_waker_opt: Option<std.sys.Waker> = try {
+        Option.Some(poller.waker(std.sys.Token { raw: 0u64 })?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if move my_waker_opt is .Some(w) {
+        std.sync.Shared.with_mutex<Vec<Option<std.sys.Waker>>, ()>(waker_reg, |mut list: Vec<Option<std.sys.Waker>>| {
+            if shard_idx < list.len() {
+                let prev = std.mem.replace(mut list[shard_idx], .Some(move w))
+                match move prev {
+                    .Some(old) => std.sys.Waker.release(move old),
+                    .None => {},
+                }
+            } else {
+                std.sys.Waker.release(move w)
+            }
+        })
+    }
+
+    let conns = ShardConnTable.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256u64)
+    let tok = shutdown.token()
+    let read_interest = std.sys.Interest.of(.Readable)
+    let rw_interest = std.sys.Interest.of(.Readable).with(.Writable)
+    let last_timeout_check_ms: u64 = 0u64
+
+    defer {
+        // Cleanly close all remaining connections on shard exit (zero leaked fds/state).
+        let (exit_ms, _exit_secs) = now_wall_ms_and_secs()
+        conns.close_all(mut poller, state, exit_ms)
+        let closed_ok = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = closed_ok
+    }
+
+    while !tok.is_cancelled() {
+        // 1. Drain newly accepted sockets from inbox into this shard's epoll poller.
+        let (now_ms, _now_secs) = now_wall_ms_and_secs()
+        loop {
+            match inbox.try_recv() {
+                .Ok(fd) => {
+                    let nb_ok = try {
+                        std.sys.Net.set_nonblocking(fd, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    let _ = nb_ok
+                    let raw_fd = fd.borrow().raw_fd()
+                    let sid = std.sync.Shared.with_mutex<Core, u64>(state, |mut core: Core| {
+                        core.alloc_session_id(shard_idx)
+                    })
+                    let reg_ok = try {
+                        std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: sid }, read_interest)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if reg_ok {
+                        conns.insert(
+                            sid,
+                            ShardConn {
+                                session_id: sid,
+                                fd: move fd,
+                                raw_fd,
+                                proto: .Detecting,
+                                identified: false,
+                                last_rx_ms: now_ms,
+                                rx_buf: std.bytes.Bytes.with_capacity(2048u64),
+                                tx_buf: std.bytes.Bytes.with_capacity(2048u64),
+                                close_after_write: false,
+                                explicit_leave: false,
+                                timed_out: false,
+                            },
+                        )
+                    } else {
+                        std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                            core.disconnect_session(sid, .ExplicitLeave)
+                        })
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+
+        // 2. Drain any outbound frames enqueued by cross-shard broadcasts or SFU_MIGRATE failover.
+        let all_sids = conns.all_sids()
+        for sid in all_sids {
+            let outbound = std.sync.Shared.with_mutex<Core, Vec<voice_gateway.fanout.OutboundFrame>>(state, |mut core: Core| {
+                core.drain_session_outbound(sid)
+            })
+            if !outbound.is_empty() {
+                if conns.remove(sid) is .Some(c) {
+                    for out in outbound {
+                        let wire = voice_gateway.transport.encode_outbound_wire(c.proto, out.wire_json)
+                        c.tx_buf.push_bytes(wire)
+                    }
+                    let alive = flush_conn_tx(mut c)
+                    if !alive {
+                        c.close_and_cleanup(mut poller, state, true, now_ms)
+                    } else {
+                        if !c.tx_buf.is_empty() {
+                            let mod_ok = try {
+                                std.sys.Poll.modify(mut poller, c.raw_fd, std.sys.Token { raw: sid }, rw_interest)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            let _ = mod_ok
+                        }
+                        conns.insert(sid, move c)
+                    }
+                }
+            }
+        }
+
+        // 3. Enforce heartbeat timeouts periodically across all connections in this shard.
+        if last_timeout_check_ms == 0u64 || (now_ms > last_timeout_check_ms && now_ms - last_timeout_check_ms >= 250u64) {
+            last_timeout_check_ms = now_ms
+            let check_sids = conns.all_sids()
+            for sid in check_sids {
+                if conns.remove(sid) is .Some(c) {
+                    if now_ms > c.last_rx_ms && (now_ms - c.last_rx_ms) >= heartbeat_timeout_ms {
+                        c.timed_out = true
+                        c.explicit_leave = false
+                        c.close_and_cleanup(mut poller, state, true, now_ms)
+                    } else {
+                        conns.insert(sid, move c)
+                    }
+                }
+            }
+        }
+
+        // 4. Wait for socket readiness or waker notification (50 ms max poll timeout).
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(50000000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        let (ev_ms, ev_secs) = now_wall_ms_and_secs()
+        for ev in events {
+            let sid = ev.token.raw
+            if sid == 0u64 {
+                continue
+            }
+            let .Some(c) = conns.remove(sid) else {
+                continue
+            }
+            let should_close = false
+
+            if ev.error {
+                should_close = true
+            }
+
+            if !should_close && ev.readable {
+                let tmp = std.bytes.Bytes.with_capacity(4096u64)
+                let read_res: Result<u64, std.sys.IoKind> = try {
+                    Result.Ok(std.sys.Net.recv_upto(c.fd, mut tmp, 4096u64)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => Result.Err(kind)
+                }
+                match read_res {
+                    .Ok(0u64) => {
+                        should_close = true
+                    },
+                    .Ok(_n) => {
+                        c.last_rx_ms = ev_ms
+                        c.rx_buf.push_bytes(tmp.view_of())
+
+                        // Protocol auto-detection on first bytes (HTTP/WS vs NDJSON TCP).
+                        if c.proto == .Detecting && c.rx_buf.len() >= 1u64 {
+                            if voice_gateway.transport.starts_with_http(c.rx_buf.view_of()) {
+                                if voice_gateway.transport.find_http_header_end(c.rx_buf.view_of()) is .Some(end_idx) {
+                                    let head_opt: Option<str> = try {
+                                        Option.Some(std.text.from_utf8_slice(c.rx_buf.view_of()[0..end_idx])?)
+                                    } catch {
+                                        std.Malformed { .. } => Option.None
+                                    }
+                                    voice_gateway.transport.consume_prefix(mut c.rx_buf, end_idx)
+                                    let head_parsed: Option<voice_gateway.transport.HttpHead> = match move head_opt {
+                                        .Some(head_str) => voice_gateway.transport.parse_http_head(head_str),
+                                        .None => Option.None,
+                                    }
+                                    match move head_parsed {
+                                        .Some(head) => {
+                                            if head.is_ws_upgrade {
+                                                c.proto = .WebSocket
+                                                let hs = voice_gateway.transport.encode_ws_handshake_response(head.ws_key)
+                                                c.tx_buf.push_bytes(hs)
+                                            } else {
+                                                let headers_only = head.method == "HEAD"
+                                                let resp = handle_http_admin(head, state, shutdown, waker_reg, ev_ms)
+                                                let sent = if headers_only {
+                                                    voice_gateway.transport.find_http_header_end(resp.view_of()) ?? resp.len()
+                                                } else {
+                                                    resp.len()
+                                                }
+                                                c.tx_buf.push_bytes(resp.view_of()[0..sent])
+                                                c.explicit_leave = true
+                                                c.close_after_write = true
+                                            }
+                                        },
+                                        .None => {
+                                            should_close = true
+                                        },
+                                    }
+                                }
+                            } else if c.rx_buf.len() >= 4u64 || c.rx_buf.view_of()[0] == 123u8 {
+                                c.proto = .Ndjson
+                            }
+                        }
+
+                        // Frame decoding loop.
+                        if !should_close && !c.close_after_write {
+                            match c.proto {
+                                .Ndjson => {
+                                    while !c.close_after_write {
+                                        let .Some(dec) = voice_gateway.transport.try_decode_ndjson_line(c.rx_buf.view_of()) else {
+                                            break
+                                        }
+                                        voice_gateway.transport.consume_prefix(mut c.rx_buf, dec.consumed)
+                                        if !dec.line.is_empty() {
+                                            process_signal_text(mut c, shard_idx, dec.line, state, waker_reg, ev_ms, ev_secs)
+                                        }
+                                    }
+                                },
+                                .WebSocket => {
+                                    while !c.close_after_write {
+                                        match voice_gateway.transport.try_decode_ws_frame(c.rx_buf.view_of()) {
+                                            .NeedMore => break,
+                                            .Text { payload, consumed } => {
+                                                voice_gateway.transport.consume_prefix(mut c.rx_buf, consumed)
+                                                process_signal_text(mut c, shard_idx, payload, state, waker_reg, ev_ms, ev_secs)
+                                            },
+                                            .Ping { payload, consumed } => {
+                                                voice_gateway.transport.consume_prefix(mut c.rx_buf, consumed)
+                                                let pong = voice_gateway.transport.encode_ws_pong_frame(payload)
+                                                c.tx_buf.push_bytes(pong)
+                                            },
+                                            .Pong { consumed } => {
+                                                voice_gateway.transport.consume_prefix(mut c.rx_buf, consumed)
+                                            },
+                                            .Close { consumed } => {
+                                                voice_gateway.transport.consume_prefix(mut c.rx_buf, consumed)
+                                                let cf = voice_gateway.transport.encode_ws_close_frame()
+                                                c.tx_buf.push_bytes(cf)
+                                                c.explicit_leave = true
+                                                c.close_after_write = true
+                                            },
+                                            .ProtocolError => {
+                                                should_close = true
+                                                break
+                                            },
+                                        }
+                                    }
+                                },
+                                .Detecting => {},
+                            }
+                        }
+                    },
+                    .Err(kind) => {
+                        if kind != .WouldBlock {
+                            should_close = true
+                        }
+                    },
+                }
+            }
+
+            if !should_close {
+                // Drain any frames just enqueued for this session (e.g. HeartbeatAck).
+                let local_out = std.sync.Shared.with_mutex<Core, Vec<voice_gateway.fanout.OutboundFrame>>(state, |mut core: Core| {
+                    core.drain_session_outbound(sid)
+                })
+                for out in local_out {
+                    let wire = voice_gateway.transport.encode_outbound_wire(c.proto, out.wire_json)
+                    c.tx_buf.push_bytes(wire)
+                }
+                if !flush_conn_tx(mut c) {
+                    should_close = true
+                } else if c.close_after_write && c.tx_buf.is_empty() {
+                    should_close = true
+                } else if ev.hangup && c.tx_buf.is_empty() {
+                    should_close = true
+                }
+            }
+
+            if should_close {
+                c.close_and_cleanup(mut poller, state, true, ev_ms)
+            } else {
+                let want = if !c.tx_buf.is_empty() { rw_interest } else { read_interest }
+                let mod_ok = try {
+                    std.sys.Poll.modify(mut poller, c.raw_fd, std.sys.Token { raw: sid }, want)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                let _ = mod_ok
+                conns.insert(sid, move c)
+            }
+        }
+    }
+}
+
+/// Runs the production voice signaling gateway server on TCP/WebSocket inside a
+/// structured concurrency `scope` with sharded epoll workers and a channel supervisor.
+pub fn run_gateway_server(move config: Config)
+needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed } {
+    let ip = std.sys.Ipv4Addr.parse(config.host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port: config.port }
+    let listener = std.sys.Net.listen(
+        addr,
+        std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 4096i32,
+        },
+    )?
+    defer {
+        std.sys.Net.close_quiet(move listener)
+    }
+
+    let bound_port = std.sys.Net.local_port(listener)?
+    let shard_count = if config.shard_count == 0u64 { 4u64 } else { config.shard_count }
+    let hb_timeout = config.heartbeat_timeout_ms
+    let node_id = config.node_id.clone()
+    let host_str = config.host.clone()
+
+    std.sys.Net.set_nonblocking(listener, true)?
+    let accept_poller = std.sys.Poll.open()?
+    std.sys.Poll.register(
+        mut accept_poller,
+        listener.borrow().raw_fd(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let accept_waker = accept_poller.waker(std.sys.Token { raw: 0u64 })?
+
+    let state = std.sync.Shared.new_mutex<Core>(Core.new(move config))
+
+    let shutdown = std.tasks.CancelSource.new()
+
+    // Create shared Waker registry (shard_count shards + 1 accept poller waker) and per-shard inbox channels.
+    let init_wakers: Vec<Option<std.sys.Waker>> = Vec.with_capacity<Option<std.sys.Waker>>(shard_count + 1u64)
+    let inboxes: Vec<std.sync.Channel<std.os.Fd>> = []
+    let inbox_sinks: Vec<std.sync.Sink<std.os.Fd>> = []
+
+    for _i in 0..shard_count {
+        init_wakers.push(.None)
+        let ch = std.sync.Channel.new<std.os.Fd>(0u64)
+        let sink = ch.sink()
+        inboxes.push(move ch)
+        inbox_sinks.push(move sink)
+    }
+
+    init_wakers.push(.Some(move accept_waker))
+    let waker_reg = std.sync.Shared.new_mutex<Vec<Option<std.sys.Waker>>>(move init_wakers)
+
+    std.sys.Stdio.eprintln("voice-gateway listening on $host_str:$bound_port (node=$node_id, shards=$shard_count)")
+
+    scope {
+        // Channel/room supervisor task (periodic expiry sweep until shutdown).
+        let sup_task = fork {
+            let sup_state = state.share()
+            let sup_shutdown = shutdown.share()
+            run_channel_scope(sup_state, sup_shutdown, 1000u64)
+            std.tasks.CancelSource.close(move sup_shutdown)
+            std.sync.Shared.release_mutex(move sup_state)
+        }
+
+        // Launch sharded epoll worker tasks (each borrows its inbox Channel and opens its own Poller).
+        let shard_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for idx in 0..shard_count {
+            let my_idx = idx
+            let t = fork {
+                let st = state.share()
+                let sh = shutdown.share()
+                let wr = waker_reg.share()
+                run_shard_worker(my_idx, inboxes[my_idx], wr, st, sh, hb_timeout)
+                std.sync.Shared.release_mutex_with<Vec<Option<std.sys.Waker>>>(move wr) { move list =>
+                    for opt in move list {
+                        match move opt {
+                            .Some(w) => std.sys.Waker.release(move w),
+                            .None => {},
+                        }
+                    }
+                }
+                std.tasks.CancelSource.close(move sh)
+                std.sync.Shared.release_mutex(move st)
+            }
+            shard_tasks.push(move t)
+        }
+
+        // High-throughput non-blocking epoll accept loop woken immediately by /admin/shutdown.
+        let tok = shutdown.token()
+        let accept_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+        let rr: u64 = 0u64
+        while !tok.is_cancelled() {
+            accept_events.clear()
+            let _ = try {
+                std.sys.Poll.wait(mut accept_poller, mut accept_events, .Some(50000000u64))?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if tok.is_cancelled() {
+                break
+            }
+            let touched_any = false
+            loop {
+                let accepted_res: Result<std.os.Fd, std.sys.IoKind> = try {
+                    Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => Result.Err(kind)
+                }
+                match move accepted_res {
+                    .Ok(client_fd) => {
+                        let target_shard = rr % shard_count
+                        rr = rr + 1u64
+                        let send_res = inbox_sinks[target_shard].try_send(move client_fd)
+                        match move send_res {
+                            .Ok(_) => {
+                                touched_any = true
+                            },
+                            .Err(.Closed { item }) => {
+                                std.sys.Net.close_quiet(move item)
+                            },
+                            .Err(.Full { item }) => {
+                                std.sys.Net.close_quiet(move item)
+                            },
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            if touched_any {
+                wake_all_shards(waker_reg)
+            }
+        }
+
+        // Shutdown sequence: wake all shards, close sinks, join all tasks cleanly.
+        wake_all_shards(waker_reg)
+        for s in move inbox_sinks {
+            std.sync.Sink.release(move s)
+        }
+        for t in move shard_tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+        std.tasks.Task.join_ok(move sup_task)
+    }
+
+    let accept_closed = try {
+        std.sys.Poll.close(mut accept_poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = accept_closed
+
+    for ch in move inboxes {
+        std.sync.Channel.close_drain(move ch) { move fd =>
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    std.sync.Shared.release_mutex_with<Vec<Option<std.sys.Waker>>>(move waker_reg) { move list =>
+        for opt in move list {
+            match move opt {
+                .Some(w) => std.sys.Waker.release(move w),
+                .None => {},
+            }
+        }
+    }
+    std.tasks.CancelSource.close(move shutdown)
+    std.sync.Shared.release_mutex(move state)
+}

@@ -1,0 +1,230 @@
+/// Member listing, view preferences, and personal/project memory sync for SyncEngine.
+namespace daemon
+
+/// Lists space members via `GET /api/tenants/:tenant_id/members` for handoff/assignment pickers.
+pub fn SyncEngine.list_members(
+    mut engine: SyncEngine,
+    tenant_id: str,
+) -> MemberListReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return MemberListReport { ok: false, status: 401, tenant_id: tenant_id.clone(), error: "Signed out" }
+    }
+    if !is_safe_path_segment(tenant_id) {
+        return MemberListReport {
+            ok: false
+            status: 400
+            tenant_id: tenant_id.clone()
+            error: "Invalid or missing tenant_id"
+        }
+    }
+    let url = "${engine.config.server_url}/api/tenants/${tenant_id}/members"
+    let ans = http_request("GET", url, auth_headers(engine.config.access_token, false), "") ?? return MemberListReport {
+        ok: false
+        status: 503
+        tenant_id: tenant_id.clone()
+        error: "Gateway unreachable"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return MemberListReport { ok: false, status: 401, tenant_id: tenant_id.clone(), error: "Unauthorized" }
+    }
+    if ans.status < 200 || ans.status >= 300 {
+        let err_msg = match json_parse(ans.body) {
+            .Some(v) => {
+                let m = json_str_at(v, ["message"])
+                if m.len() > 0 { m } else { "Failed to fetch space members" }
+            }
+            .None => "Failed to fetch space members"
+        }
+        return MemberListReport { ok: false, status: ans.status, tenant_id: tenant_id.clone(), error: err_msg }
+    }
+    let members: Vec<MemberRecord> = []
+    if json_parse(ans.body) is .Some(root) {
+        let top_arr = json_array_at(root, [])
+        let arr = if top_arr.len() > 0 { top_arr } else { json_array_at(root, ["members"]) }
+        for item in arr {
+            if decode_member_value(item, tenant_id) is .Some(member) {
+                members.push(member)
+            }
+        }
+    }
+    MemberListReport { ok: true, status: 200, tenant_id: tenant_id.clone(), members }
+}
+
+/// Reads the current user's local attention view preference (`inbox` | `board` | `digest`).
+pub fn SyncEngine.get_view_preference(
+    mut engine: SyncEngine,
+) -> UpstreamProxyResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let view = engine.store.get_view_pref(engine.config.server_url, engine.config.account_id)?
+    let encoded = std.json.encode(ViewPreferencePayload { ok: true, view })
+    UpstreamProxyResult { status: 200, body: encoded }
+}
+
+/// Validates and persists the current user's attention view preference in local SQLite.
+pub fn SyncEngine.set_view_preference(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let root = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let view = json_str_at(root, ["view"])
+    if !is_valid_view_mode(view) {
+        return UpstreamProxyResult {
+            status: 400
+            body: "{\"ok\":false,\"error\":\"Invalid view mode (expected 'inbox', 'board', or 'digest')\"}"
+        }
+    }
+    engine.store.set_view_pref(engine.config.server_url, engine.config.account_id, view, now_ms())?
+    let encoded = std.json.encode(ViewPreferencePayload { ok: true, view })
+    UpstreamProxyResult { status: 200, body: encoded }
+}
+
+/// Proxies `GET /u/memory/personal` with the authenticated user's token.
+pub fn SyncEngine.get_personal_memory(
+    mut engine: SyncEngine,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let url = "${engine.config.server_url}/u/memory/personal"
+    let ans = http_request("GET", url, auth_headers(engine.config.access_token, false), "") ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}
+
+/// Proxies `PUT /u/memory/personal` preserving CAS `200`/`409` responses verbatim.
+pub fn SyncEngine.put_personal_memory(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let _ = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let url = "${engine.config.server_url}/u/memory/personal"
+    let ans = http_request("PUT", url, auth_headers(engine.config.access_token, true), body) ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}
+
+/// Proxies "Teach the Inbox" memory rule capture to either `/u/memory/teach` (personal) or
+/// `/t/:tenant_id/social/projects/:project_id/memory/teach` (space).
+pub fn SyncEngine.teach_memory(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let root = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let tid_raw = json_str_at(root, ["tenant_id"])
+    let tenant_id = if tid_raw.len() > 0 { tid_raw } else { json_str_at(root, ["space_id"]) }
+    let project_id = json_str_at(root, ["project_id"])
+    let scope = json_str_at(root, ["scope"])
+    let url = if scope == "personal" || (scope != "space" && tenant_id.len() == 0 && project_id.len() == 0) {
+        "${engine.config.server_url}/u/memory/teach"
+    } else {
+        if !is_safe_path_segment(tenant_id) || !is_safe_path_segment(project_id) {
+            return UpstreamProxyResult {
+                status: 400
+                body: "{\"ok\":false,\"error\":\"Invalid or missing tenant_id or project_id\"}"
+            }
+        }
+        "${engine.config.server_url}/t/${tenant_id}/social/projects/${project_id}/memory/teach"
+    }
+    let ans = http_request("POST", url, auth_headers(engine.config.access_token, true), body) ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}
+
+/// Proxies `GET /t/:tenant_id/social/projects/:project_id/memory`.
+pub fn SyncEngine.get_project_memory(
+    mut engine: SyncEngine,
+    tenant_id: str,
+    project_id: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    if !is_safe_path_segment(tenant_id) || !is_safe_path_segment(project_id) {
+        return UpstreamProxyResult {
+            status: 400
+            body: "{\"ok\":false,\"error\":\"Invalid or missing tenant_id or project_id\"}"
+        }
+    }
+    let url = "${engine.config.server_url}/t/${tenant_id}/social/projects/${project_id}/memory"
+    let ans = http_request("GET", url, auth_headers(engine.config.access_token, false), "") ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}
+
+/// Proxies `PUT /t/:tenant_id/social/projects/:project_id/memory` preserving CAS `200`/`403`/`409`.
+pub fn SyncEngine.put_project_memory(
+    mut engine: SyncEngine,
+    body: str,
+) -> UpstreamProxyResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if engine.ephemeral.signed_out {
+        return UpstreamProxyResult { status: 401, body: "{\"ok\":false,\"error\":\"Signed out\"}" }
+    }
+    let root = json_parse(body) ?? return UpstreamProxyResult {
+        status: 400
+        body: "{\"ok\":false,\"error\":\"Invalid JSON body\"}"
+    }
+    let tid_raw = json_str_at(root, ["tenant_id"])
+    let tenant_id = if tid_raw.len() > 0 { tid_raw } else { json_str_at(root, ["space_id"]) }
+    let project_id = json_str_at(root, ["project_id"])
+    if !is_safe_path_segment(tenant_id) || !is_safe_path_segment(project_id) {
+        return UpstreamProxyResult {
+            status: 400
+            body: "{\"ok\":false,\"error\":\"Invalid or missing tenant_id or project_id\"}"
+        }
+    }
+    let url = "${engine.config.server_url}/t/${tenant_id}/social/projects/${project_id}/memory"
+    let ans = http_request("PUT", url, auth_headers(engine.config.access_token, true), body) ?? return UpstreamProxyResult {
+        status: 503
+        body: "{\"ok\":false,\"error\":\"Gateway unreachable\"}"
+    }
+    if ans.status == 401 {
+        let _ = engine.revoke("", true)?
+        return UpstreamProxyResult { status: 401, body: ans.body }
+    }
+    UpstreamProxyResult { status: ans.status.to_u16(), body: ans.body }
+}

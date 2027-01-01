@@ -1,0 +1,680 @@
+namespace voice.client.dave_native
+
+priv fn run_dave_verification() -> bool needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice.client.ffi.VoiceNativeFfi,
+    voice.dave.Crypto,
+} fails {
+    std.sys.IoError,
+    voice.client.ClientError,
+    voice.dave.DaveError,
+    voice.proto.ProtoError,
+} {
+    println_out("=== BWF-3300 DAVE / MLS End-to-End Encryption Real Loopback Verification ===")?
+
+    try {
+        voice.client.ffi.init_sodium()?
+    } catch {
+        e => fail voice.client.ClientError.Ffi(e)
+    }
+
+    // Bind real 127.0.0.1 UDP sockets for Human A, SFU Relay, Human B, Human C, and AI Member
+    let (sock_a, _) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_a) }
+    let (sock_sfu, addr_sfu) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_sfu) }
+    let (sock_b, addr_b) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_b) }
+    let (sock_c, addr_c) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_c) }
+    let (sock_ai, addr_ai) = bind_loopback_udp()?
+    defer { close_socket_logged(move sock_ai) }
+
+    println_out("udp.sockets: bound real 127.0.0.1 UDP endpoints for HumanA -> SFU -> (HumanB, HumanC, AiMember)")?
+
+    // Generate real CSPRNG Ed25519 identity keypairs & X25519 leaf secrets via libsodium
+    let kp_a = voice.dave.Crypto.ed25519_keypair_from_seed(voice.client.ffi.random_bytes_32())?
+    let kp_b = voice.dave.Crypto.ed25519_keypair_from_seed(voice.client.ffi.random_bytes_32())?
+    let kp_c = voice.dave.Crypto.ed25519_keypair_from_seed(voice.client.ffi.random_bytes_32())?
+    let kp_ai = voice.dave.Crypto.ed25519_keypair_from_seed(voice.client.ffi.random_bytes_32())?
+
+    let leaf_a_init = voice.client.ffi.random_bytes_32()
+    let leaf_b_init = voice.client.ffi.random_bytes_32()
+    let leaf_c_init = voice.client.ffi.random_bytes_32()
+    let leaf_ai_init = voice.client.ffi.random_bytes_32()
+
+    let id_a = voice.dave.MemberIdentity {
+        participant_id: "human_a",
+        ssrc: 0xA1000001u32,
+        kind: voice.dave.MemberKind.Human,
+        model: "",
+        identity_pub: kp_a.public_key,
+    }
+    let id_b = voice.dave.MemberIdentity {
+        participant_id: "human_b",
+        ssrc: 0xB2000002u32,
+        kind: voice.dave.MemberKind.Human,
+        model: "",
+        identity_pub: kp_b.public_key,
+    }
+    let id_c = voice.dave.MemberIdentity {
+        participant_id: "human_c",
+        ssrc: 0xC3000003u32,
+        kind: voice.dave.MemberKind.Human,
+        model: "",
+        identity_pub: kp_c.public_key,
+    }
+    let id_ai = voice.dave.MemberIdentity {
+        participant_id: "ai_copilot",
+        ssrc: 0x9A000004u32,
+        kind: voice.dave.MemberKind.Ai,
+        model: "gemini-live",
+        identity_pub: kp_ai.public_key,
+    }
+
+    // Epoch progression exercised below:
+    //   1: Human A creates the MLS group (captures epoch-1 frames for forward-secrecy checks)
+    //   2: Human B joins (baseline two-party call)
+    //   3: Human C joins (verifies forward secrecy: cannot decrypt epochs 1–2)
+    //   4: AI copilot joins
+    //   5: Human B is removed (verifies post-compromise security: cannot decrypt epoch 5)
+    let grp_a = voice.dave.Group.create(
+        "bwf_voice_room_3300",
+        id_a,
+        kp_a.secret_key,
+        leaf_a_init,
+        voice.client.ffi.random_bytes_32(),
+    )?
+
+    let cfg = voice.client.VoiceClientConfig {
+        sample_rate: voice.client.SAMPLE_RATE,
+        channels: 1u8,
+        bitrate_bps: 48000i32,
+        enable_dtx: true,
+        enable_inband_fec: true,
+        expected_packet_loss_perc: 0i32,
+        vad_dbfs_threshold: -45.0f64,
+        vad_hangover_frames: 6u32,
+        enable_aec3: false,
+        enable_ns: false,
+        enable_agc2: false,
+        dred_duration_10ms: 0i32,
+    }
+
+    let client_a = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move client_a) }
+    let client_b = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move client_b) }
+    let client_c = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move client_c) }
+    let client_ai = voice.client.VoiceClient.create(cfg)?
+    defer { voice.client.VoiceClient.destroy(move client_ai) }
+
+    client_a.join("bwf_voice_room_3300", id_a.ssrc, grp_a.epoch, grp_a.local_sender_slot.sender_key)
+    client_a.install_dave_group(grp_a, 0u64, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+    client_a.set_turn_context(7u32, 0x9A000004u32)
+
+    // Capture a real Epoch 1 UDP frame from Human A for Forward Secrecy verification later
+    let ep1_pcm = generate_tone_frame(0u64, 440.0f64, 16000.0f64)
+    let ep1_pkt = client_a.capture_and_encode(ep1_pcm)?
+    let saved_epoch1_datagram: Vec<u8> = match move ep1_pkt {
+        .Some(p) => move p.datagram,
+        .None => [],
+    }
+    let has_epoch1_frame = saved_epoch1_datagram.len() > 20u64
+
+    // Epoch 1 -> Epoch 2: Human B joins via signed KeyPackage + MLS Commit/Welcome
+    let kp_b_pkg = voice.dave.create_key_package(id_b, kp_b.secret_key, leaf_b_init)?
+    let (commit_b, welcome_b) = grp_a.commit_add(
+        kp_b_pkg,
+        voice.client.ffi.random_bytes_32(),
+        voice.client.ffi.random_bytes_32(),
+        100u64,
+        voice.dave.DEFAULT_EPOCH_GRACE_MS,
+    )?
+
+    // Strict Welcome roster validation: unauthorized roster MUST fail with UnauthorizedWelcomeRoster
+    let unauth_welcome_res = try voice.dave.Group.from_welcome(
+        welcome_b,
+        id_b,
+        kp_b.secret_key,
+        leaf_b_init,
+        "bwf_voice_room_3300",
+        ["human_b"],
+    )
+    let welcome_unauth_rejected = match unauth_welcome_res {
+        .Err(voice.dave.DaveError.UnauthorizedWelcomeRoster) => true,
+        _ => false,
+    }
+
+    let roster_ep2: [str] = ["human_a", "human_b"]
+    let grp_b = voice.dave.Group.from_welcome(
+        welcome_b,
+        id_b,
+        kp_b.secret_key,
+        leaf_b_init,
+        "bwf_voice_room_3300",
+        roster_ep2,
+    )?
+
+    // Verify per-leaf sender key isolation: A and B have distinct sender keys!
+    let per_leaf_keys_distinct = grp_a.local_sender_slot.sender_key != grp_b.local_sender_slot.sender_key
+
+    // Verify timeout-bounded MLS transitions: valid ack succeeds, expired ack returns TransitionTimedOut
+    grp_a.begin_transition(1u16, 2u32, commit_b.tree_hash, 100u64, voice.dave.MAX_TRANSITION_WINDOW_MS)?
+    let ack_a = grp_a.ack_transition(id_a.ssrc, 1u16, 150u64)?
+    let ack_b = grp_a.ack_transition(id_b.ssrc, 1u16, 160u64)?
+    grp_a.begin_transition(2u16, 2u32, commit_b.tree_hash, 100u64, 50u64)?
+    let late_ack = try grp_a.ack_transition(id_a.ssrc, 2u16, 200u64)
+    let transition_timeout_ok = ack_b && !ack_a && match late_ack {
+        .Err(voice.dave.DaveError.TransitionTimedOut { transition_id: 2u16, .. }) => true,
+        _ => false,
+    }
+
+    client_a.install_dave_group(grp_a, 100u64, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+    client_b.join("bwf_voice_room_3300", id_b.ssrc, grp_b.epoch, grp_b.local_sender_slot.sender_key)
+    client_b.install_dave_group(grp_b, 100u64, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+
+    println_out("mls.epoch_transition: 1 -> ${grp_a.epoch} (Human B joined; members=${grp_a.member_count()}, per_leaf_distinct=$per_leaf_keys_distinct, welcome_unauth_rejected=$welcome_unauth_rejected, transition_timeout_ok=$transition_timeout_ok)")?
+
+    // Forward Secrecy check #1: Human B (joined at epoch 2) MUST fail to decrypt Epoch 1 frame
+    let fs_b_rejected = !client_b.ingest_packet(saved_epoch1_datagram, 120u64)?
+    println_out("security.fs_human_b_rejects_epoch1: $fs_b_rejected")?
+
+    // Tracking SFU zero-key opacity, entropy, TOC preservation, and per-receiver continuity
+    let sfu_histogram: [u64; 256] = [0u64; 256]
+    let sfu_ct_bytes_total: u64 = 0u64
+    let sfu_frames_forwarded: u64 = 0u64
+    let sfu_toc_preserved_ok = true
+    let sfu_magic_ok = true
+    let sfu_plaintext_mismatch_ok = true
+
+    let b_rx_expected: u64 = 0u64
+    let b_rx_ok: u64 = 0u64
+    let c_rx_expected: u64 = 0u64
+    let c_rx_ok: u64 = 0u64
+    let ai_rx_expected: u64 = 0u64
+    let ai_rx_ok: u64 = 0u64
+
+    let c_joined = false
+    let ai_joined = false
+    let b_removed = false
+    let b_pcs_commit_rejected = false
+    let b_pcs_frame_rejected = false
+    let c_fs_epoch1_rejected = false
+    let tamper_ct_rejected = false
+    let tamper_toc_rejected = false
+    let tamper_aad_ctx_rejected = false
+    let ai_attestation_ok = false
+
+    let delayed_queue: Vec<DelayedUdp> = []
+    let rx_tmp = std.bytes.Bytes.with_capacity(2048u64)
+
+    // Hold optional group states for C and AI after they join
+    let grp_c_opt: Option<voice.dave.Group> = .None
+    let grp_ai_opt: Option<voice.dave.Group> = .None
+
+    // Stream 100 x 20ms (2.0s) continuous 440 Hz audio over real UDP sockets through SFU relay:
+    //   Ticks  0..25  (Epoch 2): Human A -> SFU -> Human B
+    //   Tick  25 (Epoch 2 -> 3): Mid-call join of Human C (while 2 Epoch-2 UDP frames are in flight!)
+    //   Ticks 25..50  (Epoch 3): Human A -> SFU -> Human B, Human C
+    //   Tick  50 (Epoch 3 -> 4): Mid-call join of explicit AI member ("gemini-live") (with in-flight Epoch-3 frames!)
+    //   Ticks 50..75  (Epoch 4): Human A -> SFU -> Human B, Human C, AI Member
+    //   Tick  75 (Epoch 4 -> 5): Mid-call removal of Human B (PCS!) (with in-flight Epoch-4 frames!)
+    //   Ticks 75..100 (Epoch 5): Human A -> SFU -> Human C, AI Member (and verify removed Human B fails!)
+    for tick in 0..100u64 {
+        let now_ms = 200u64 + tick * 20u64
+
+        // Trigger mid-call MLS commits right at ticks 25, 50, 75
+        if tick == 25u64 {
+            let kp_c_pkg = voice.dave.create_key_package(id_c, kp_c.secret_key, leaf_c_init)?
+            let (commit_c, welcome_c) = grp_a.commit_add(
+                kp_c_pkg,
+                voice.client.ffi.random_bytes_32(),
+                voice.client.ffi.random_bytes_32(),
+                now_ms,
+                voice.dave.DEFAULT_EPOCH_GRACE_MS,
+            )?
+            grp_b.apply_commit(commit_c, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)?
+            let roster_ep3: [str] = ["human_a", "human_b", "human_c"]
+            let grp_c = voice.dave.Group.from_welcome(
+                welcome_c,
+                id_c,
+                kp_c.secret_key,
+                leaf_c_init,
+                "bwf_voice_room_3300",
+                roster_ep3,
+            )?
+
+            client_a.install_dave_group(grp_a, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+            client_b.install_dave_group(grp_b, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+            client_c.join("bwf_voice_room_3300", id_c.ssrc, grp_c.epoch, grp_c.local_sender_slot.sender_key)
+            client_c.install_dave_group(grp_c, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+
+            // Forward Secrecy: newly joined Human C MUST fail to decrypt Epoch 1 frame
+            c_fs_epoch1_rejected = !client_c.ingest_packet(saved_epoch1_datagram, now_ms)?
+            c_joined = true
+            println_out("mls.epoch_transition: 2 -> ${grp_a.epoch} (Human C joined mid-call; members=${grp_a.member_count()}, c_fs_rejects_ep1=$c_fs_epoch1_rejected)")?
+            grp_c_opt = .Some(move grp_c)
+        }
+
+        if tick == 50u64 {
+            let kp_ai_pkg = voice.dave.create_key_package(id_ai, kp_ai.secret_key, leaf_ai_init)?
+            let (commit_ai, welcome_ai) = grp_a.commit_add(
+                kp_ai_pkg,
+                voice.client.ffi.random_bytes_32(),
+                voice.client.ffi.random_bytes_32(),
+                now_ms,
+                voice.dave.DEFAULT_EPOCH_GRACE_MS,
+            )?
+            grp_b.apply_commit(commit_ai, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)?
+            match move std.mem.take(mut grp_c_opt) {
+                .Some(gc) => {
+                    gc.apply_commit(commit_ai, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)?
+                    client_c.install_dave_group(gc, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+                    let roster = gc.ai_members_present()
+                    ai_attestation_ok = roster.len() == 1u64
+                        && roster[0].participant_id == "ai_copilot"
+                        && roster[0].model == "gemini-live"
+                        && roster[0].identity_pub == kp_ai.public_key
+                    grp_c_opt = .Some(move gc)
+                }
+                .None => {}
+            }
+            let roster_ep4: [str] = ["human_a", "human_b", "human_c", "ai_copilot"]
+            let grp_ai = voice.dave.Group.from_welcome(
+                welcome_ai,
+                id_ai,
+                kp_ai.secret_key,
+                leaf_ai_init,
+                "bwf_voice_room_3300",
+                roster_ep4,
+            )?
+
+            client_a.install_dave_group(grp_a, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+            client_b.install_dave_group(grp_b, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+            client_ai.join("bwf_voice_room_3300", id_ai.ssrc, grp_ai.epoch, grp_ai.local_sender_slot.sender_key)
+            client_ai.install_dave_group(grp_ai, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+
+            ai_joined = true
+            println_out("mls.epoch_transition: 3 -> ${grp_a.epoch} (Explicit AI member 'ai_copilot' [gemini-live] joined; ai_attestation_ok=$ai_attestation_ok)")?
+            grp_ai_opt = .Some(move grp_ai)
+        }
+
+        if tick == 75u64 {
+            let commit_rm = grp_a.commit_remove(
+                "human_b",
+                voice.client.ffi.random_bytes_32(),
+                voice.client.ffi.random_bytes_32(),
+                now_ms,
+                voice.dave.DEFAULT_EPOCH_GRACE_MS,
+            )?
+            // Removed Human B MUST fail to apply the removal commit (no PathSecretBox addressed to B)
+            let b_apply_res = try grp_b.apply_commit(commit_rm, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+            b_pcs_commit_rejected = b_apply_res.is_err()
+
+            match move std.mem.take(mut grp_c_opt) {
+                .Some(gc) => {
+                    gc.apply_commit(commit_rm, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)?
+                    client_c.install_dave_group(gc, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+                    grp_c_opt = .Some(move gc)
+                }
+                .None => {}
+            }
+            match move std.mem.take(mut grp_ai_opt) {
+                .Some(gai) => {
+                    gai.apply_commit(commit_rm, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)?
+                    client_ai.install_dave_group(gai, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+                    grp_ai_opt = .Some(move gai)
+                }
+                .None => {}
+            }
+            client_a.install_dave_group(grp_a, now_ms, voice.dave.DEFAULT_EPOCH_GRACE_MS)
+            b_removed = true
+            println_out("mls.epoch_transition: 4 -> ${grp_a.epoch} (Human B removed; members=${grp_a.member_count()}, b_pcs_commit_rejected=$b_pcs_commit_rejected)")?
+        }
+
+        // Capture & encode real 48 kHz / 20 ms Opus frame on Human A
+        let pcm = generate_tone_frame((tick + 1u64) * 960u64, 440.0f64, 16000.0f64)
+        if client_a.capture_and_encode(pcm)? is .Some(pkt) {
+            // Deliberately delay the 2 frames right before each rotation by 40ms so in-flight
+            // prior-epoch packets arrive AFTER receivers rotated (proving dual-epoch grace window!)
+            let is_pre_rotation = (tick == 23u64 || tick == 24u64 || tick == 48u64 || tick == 49u64 || tick == 73u64 || tick == 74u64)
+            if is_pre_rotation {
+                delayed_queue.push(DelayedUdp {
+                    deliver_at_ms: now_ms + 40u64,
+                    datagram: move pkt.datagram,
+                })
+            } else {
+                let _ = std.sys.Net.send_to(sock_a, addr_sfu, pkt.datagram)?
+            }
+        }
+
+        // Release any due delayed packets over real UDP socket A -> SFU
+        let still_delayed: Vec<DelayedUdp> = []
+        for dp in move std.mem.take(mut delayed_queue) {
+            if dp.deliver_at_ms <= now_ms {
+                let _ = std.sys.Net.send_to(sock_a, addr_sfu, dp.datagram)?
+            } else {
+                still_delayed.push(move dp)
+            }
+        }
+        delayed_queue = move still_delayed
+
+        // SFU relay: receives real UDP datagrams, inspects ONLY unencrypted Opus TOC + DAVE footer
+        // (zero decryption keys!), measures ciphertext entropy, and fans out over real UDP sockets.
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_sfu, mut rx_tmp)? {
+                break
+            }
+            let dgram = rx_tmp.view_of()
+            let env = voice.proto.decode_srtp_envelope(dgram)?
+            let meta = voice.dave.inspect_sfu_frame(env.ciphertext)?
+            sfu_frames_forwarded = sfu_frames_forwarded + 1u64
+            if meta.magic != voice.dave.DAVE_MAGIC_MARKER || meta.epoch != env.dave_epoch {
+                sfu_magic_ok = false
+            }
+            if meta.unencrypted_len != 1u8 {
+                sfu_toc_preserved_ok = false
+            }
+            // Accumulate byte histogram of ONLY the encrypted Opus body (excluding 1B TOC & 10B footer)
+            let body_end = env.ciphertext.len() - voice.dave.DAVE_FOOTER_LEN
+            for i in 1..body_end {
+                let b = env.ciphertext[i].to_u64()
+                sfu_histogram[b] = sfu_histogram[b] + 1u64
+                sfu_ct_bytes_total = sfu_ct_bytes_total + 1u64
+            }
+            // Verify ciphertext body is not all zeros / plaintext-identical
+            let all_zero = true
+            for i in 1..body_end {
+                if env.ciphertext[i] != 0u8 {
+                    all_zero = false
+                }
+            }
+            if all_zero && body_end > 1u64 {
+                sfu_plaintext_mismatch_ok = false
+            }
+
+            // One-time tamper tests at tick 10: 1-byte ciphertext flip, 1-byte Opus TOC flip,
+            // and 1-bit SFrame AAD v2 context flip (`{turn_id, vad, addressee}` in RTP ext)
+            if tick == 10u64 && !tamper_ct_rejected {
+                let hdr_dec = voice.proto.decode_rtp_header(dgram)?
+                let hdr_len = hdr_dec.header_len
+
+                let t1 = std.bytes.Bytes.with_capacity(dgram.len())
+                t1.push_bytes(dgram)
+                let tv1 = std.bytes.Bytes.into_vec(move t1)
+                if tv1.len() > hdr_len + 7u64 {
+                    tv1[hdr_len + 6u64] = tv1[hdr_len + 6u64] ^ 0x40u8
+                }
+                tamper_ct_rejected = !client_b.ingest_packet(tv1, now_ms)?
+
+                let t2 = std.bytes.Bytes.with_capacity(dgram.len())
+                t2.push_bytes(dgram)
+                let tv2 = std.bytes.Bytes.into_vec(move t2)
+                if tv2.len() > hdr_len + 5u64 {
+                    tv2[hdr_len + 4u64] = tv2[hdr_len + 4u64] ^ 0x01u8
+                }
+                tamper_toc_rejected = !client_b.ingest_packet(tv2, now_ms)?
+
+                // Tamper turn_id / addressee inside RTP 1-byte header extension -> SFrame AAD v2 must reject!
+                let t3 = std.bytes.Bytes.with_capacity(dgram.len())
+                t3.push_bytes(dgram)
+                let tv3 = std.bytes.Bytes.into_vec(move t3)
+                if hdr_len > 16u64 {
+                    tv3[hdr_len - 2u64] = tv3[hdr_len - 2u64] ^ 0x01u8
+                }
+                tamper_aad_ctx_rejected = !client_b.ingest_packet(tv3, now_ms)?
+            }
+
+            // Fan out over real loopback UDP to active subscribers (and also send Epoch 5 to removed B to prove PCS!)
+            if !b_removed {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_b, dgram)?
+                b_rx_expected = b_rx_expected + 1u64
+            } else if env.dave_epoch == 5u32 && !b_pcs_frame_rejected {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_b, dgram)?
+            }
+            if c_joined && env.dave_epoch >= 3u32 {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_c, dgram)?
+                c_rx_expected = c_rx_expected + 1u64
+            }
+            if ai_joined && env.dave_epoch >= 4u32 {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_ai, dgram)?
+                ai_rx_expected = ai_rx_expected + 1u64
+            }
+        }
+
+        // Drain receivers over real UDP sockets
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_b, mut rx_tmp)? {
+                break
+            }
+            let ok = client_b.ingest_packet(rx_tmp.view_of(), now_ms)?
+            if !b_removed {
+                if ok {
+                    b_rx_ok = b_rx_ok + 1u64
+                }
+            } else {
+                if !ok {
+                    b_pcs_frame_rejected = true
+                }
+            }
+        }
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_c, mut rx_tmp)? {
+                break
+            }
+            if client_c.ingest_packet(rx_tmp.view_of(), now_ms)? {
+                c_rx_ok = c_rx_ok + 1u64
+            }
+        }
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_ai, mut rx_tmp)? {
+                break
+            }
+            if client_ai.ingest_packet(rx_tmp.view_of(), now_ms)? {
+                ai_rx_ok = ai_rx_ok + 1u64
+            }
+        }
+
+        // Advance playout ticks on active receivers
+        if !b_removed {
+            let _ = client_b.playout_tick()?
+        }
+        if c_joined {
+            let _ = client_c.playout_tick()?
+        }
+        if ai_joined {
+            let _ = client_ai.playout_tick()?
+        }
+    }
+
+    // Post-loop deterministic drain: poll SFU & receivers up to 50 ms until all in-flight
+    // loopback UDP packets arrive so non-blocking timing jitter never drops the final tick.
+    let drain_start_ns = std.sys.Clock.now()
+    while (std.sys.Clock.now() - drain_start_ns) < 50000000u64 {
+        let progressed = false
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_sfu, mut rx_tmp)? {
+                break
+            }
+            progressed = true
+            let dgram = rx_tmp.view_of()
+            let env = voice.proto.decode_srtp_envelope(dgram)?
+            sfu_frames_forwarded = sfu_frames_forwarded + 1u64
+            if !b_removed {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_b, dgram)?
+                b_rx_expected = b_rx_expected + 1u64
+            } else if env.dave_epoch == 5u32 && !b_pcs_frame_rejected {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_b, dgram)?
+            }
+            if c_joined && env.dave_epoch >= 3u32 {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_c, dgram)?
+                c_rx_expected = c_rx_expected + 1u64
+            }
+            if ai_joined && env.dave_epoch >= 4u32 {
+                let _ = std.sys.Net.send_to(sock_sfu, addr_ai, dgram)?
+                ai_rx_expected = ai_rx_expected + 1u64
+            }
+        }
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_b, mut rx_tmp)? {
+                break
+            }
+            progressed = true
+            let ok = client_b.ingest_packet(rx_tmp.view_of(), 2200u64)?
+            if !b_removed {
+                if ok {
+                    b_rx_ok = b_rx_ok + 1u64
+                }
+            } else if !ok {
+                b_pcs_frame_rejected = true
+            }
+        }
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_c, mut rx_tmp)? {
+                break
+            }
+            progressed = true
+            if client_c.ingest_packet(rx_tmp.view_of(), 2200u64)? {
+                c_rx_ok = c_rx_ok + 1u64
+            }
+        }
+        for _ in 0..16u64 {
+            if !try_recv_datagram(sock_ai, mut rx_tmp)? {
+                break
+            }
+            progressed = true
+            if client_ai.ingest_packet(rx_tmp.view_of(), 2200u64)? {
+                ai_rx_ok = ai_rx_ok + 1u64
+            }
+        }
+        if !progressed
+            && b_rx_ok >= b_rx_expected
+            && c_rx_ok >= c_rx_expected
+            && ai_rx_ok >= ai_rx_expected
+            && b_pcs_frame_rejected
+        {
+            break
+        }
+    }
+
+    let sfu_entropy_bits = compute_shannon_entropy(sfu_histogram, sfu_ct_bytes_total)
+    let snap_b = client_b.telemetry_snapshot()
+    let snap_c = client_c.telemetry_snapshot()
+    let snap_ai = client_ai.telemetry_snapshot()
+
+    let b_dropped = b_rx_expected - b_rx_ok
+    let c_dropped = c_rx_expected - c_rx_ok
+    let ai_dropped = ai_rx_expected - ai_rx_ok
+    let total_dropped = b_dropped + c_dropped + ai_dropped
+
+    println_out("--- DAVE E2EE Live Verification Summary ---")?
+    println_out("sfu.frames_forwarded: $sfu_frames_forwarded (ct_bytes=$sfu_ct_bytes_total, shannon_entropy=$sfu_entropy_bits bits/byte)")?
+    println_out("sfu.codec_aware_toc_preserved: $sfu_toc_preserved_ok (magic_0xFAFA=$sfu_magic_ok, opaque_ct=$sfu_plaintext_mismatch_ok)")?
+    println_out("crypto.tamper_rejected: ciphertext_1byte=$tamper_ct_rejected, opus_toc_1byte=$tamper_toc_rejected, aad_v2_ctx=$tamper_aad_ctx_rejected")?
+    println_out("mls.grace_window_rx: human_b_prev_epoch_rx=${snap_b.prev_epoch_rx_packets}, human_c_prev_epoch_rx=${snap_c.prev_epoch_rx_packets}, ai_prev_epoch_rx=${snap_ai.prev_epoch_rx_packets}")?
+    println_out("mls.rotation_continuity: b=$b_rx_ok/$b_rx_expected, c=$c_rx_ok/$c_rx_expected, ai=$ai_rx_ok/$ai_rx_expected (dropped_during_rotation=$total_dropped)")?
+    println_out("security.forward_secrecy: human_b_rejects_ep1=$fs_b_rejected, human_c_rejects_ep1=$c_fs_epoch1_rejected")?
+    println_out("security.post_compromise: removed_b_commit_rejected=$b_pcs_commit_rejected, removed_b_ep5_frame_rejected=$b_pcs_frame_rejected")?
+    println_out("security.hardening: per_leaf_keys_distinct=$per_leaf_keys_distinct, welcome_unauth_rejected=$welcome_unauth_rejected, transition_timeout_ok=$transition_timeout_ok")?
+    println_out("security.ai_explicit_attestation: $ai_attestation_ok")?
+
+    let passed = has_epoch1_frame
+        && fs_b_rejected
+        && c_fs_epoch1_rejected
+        && b_pcs_commit_rejected
+        && b_pcs_frame_rejected
+        && per_leaf_keys_distinct
+        && welcome_unauth_rejected
+        && transition_timeout_ok
+        && ai_attestation_ok
+        && sfu_toc_preserved_ok
+        && sfu_magic_ok
+        && sfu_plaintext_mismatch_ok
+        && tamper_ct_rejected
+        && tamper_toc_rejected
+        && tamper_aad_ctx_rejected
+        && sfu_entropy_bits >= 6.5f64
+        && total_dropped == 0u64
+        && snap_b.prev_epoch_rx_packets > 0u64
+        && snap_c.prev_epoch_rx_packets > 0u64
+        && snap_ai.prev_epoch_rx_packets > 0u64
+
+    if passed {
+        println_out("RESULT: PASS — All BWF-3300 DAVE/MLS E2EE, FS, PCS, explicit AI attestation, codec-aware TOC & zero-dropout rotation gates passed")?
+    } else {
+        println_out("RESULT: FAIL — One or more BWF-3300 verification gates failed")?
+    }
+    passed
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice.client.ffi.VoiceNativeFfi,
+} {
+    provide { voice.client.ffi.VoiceNativeFfi } {
+        provide { NativeDaveCrypto() } {
+            try {
+                if run_dave_verification()? { 0u8 } else { 1u8 }
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("FAIL: IO error on $path")
+                    1u8
+                }
+                voice.client.ClientError.NotConnected
+                | voice.client.ClientError.InvalidChannels { .. }
+                | voice.client.ClientError.Ffi(_)
+                | voice.client.ClientError.Proto(_) => {
+                    std.sys.Stdio.eprintln("FAIL: voice client error")
+                    1u8
+                }
+                voice.dave.DaveError.InvalidKeyLen { .. }
+                | voice.dave.DaveError.InvalidNonceLen { .. }
+                | voice.dave.DaveError.InvalidSignature
+                | voice.dave.DaveError.InvalidProtocolVersion { .. }
+                | voice.dave.DaveError.InvalidEpoch { .. }
+                | voice.dave.DaveError.MemberAlreadyExists
+                | voice.dave.DaveError.MemberNotFound
+                | voice.dave.DaveError.AiModelRequired
+                | voice.dave.DaveError.CommitNotAddressedToSelf
+                | voice.dave.DaveError.WelcomeNotAddressedToSelf
+                | voice.dave.DaveError.DecryptFailed
+                | voice.dave.DaveError.KeyDerivationFailed
+                | voice.dave.DaveError.DhFailed
+                | voice.dave.DaveError.MalformedFrame
+                | voice.dave.DaveError.RosterMismatch
+                | voice.dave.DaveError.EpochKeyUnavailable { .. }
+                | voice.dave.DaveError.UnauthorizedWelcomeRoster
+                | voice.dave.DaveError.TreeHashMismatch
+                | voice.dave.DaveError.ParentHashMismatch
+                | voice.dave.DaveError.SenderKeyUnavailable { .. }
+                | voice.dave.DaveError.ContextMismatch
+                | voice.dave.DaveError.TransitionTimedOut { .. }
+                | voice.dave.DaveError.TransitionNotFound { .. }
+                | voice.dave.DaveError.TransitionAlreadyExists { .. }
+                | voice.dave.DaveError.TransitionWindowTooLarge { .. }
+                | voice.dave.DaveError.Proto(_) => {
+                    std.sys.Stdio.eprintln("FAIL: dave mls error")
+                    1u8
+                }
+                voice.proto.ProtoError.Truncated { .. }
+                | voice.proto.ProtoError.InvalidVersion { .. }
+                | voice.proto.ProtoError.InvalidMagic { .. }
+                | voice.proto.ProtoError.InvalidPacketType { .. }
+                | voice.proto.ProtoError.InvalidFormat { .. }
+                | voice.proto.ProtoError.InvalidLength { .. }
+                | voice.proto.ProtoError.TrailingBytes { .. }
+                | voice.proto.ProtoError.MalformedJson
+                | voice.proto.ProtoError.BufferTooLarge { .. } => {
+                    std.sys.Stdio.eprintln("FAIL: proto error")
+                    1u8
+                }
+            }
+        }
+    }
+}

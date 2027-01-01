@@ -1,0 +1,605 @@
+/// The models that the bots can think with: the menu in the message box, and their page in the settings.
+namespace desktop
+
+/// How many models the menu suggests, and how many of the last picked ones it keeps.
+priv const SUGGESTED: u64 = 6
+priv const RECENT: u64 = 3
+/// More rows than this only slow a list down. The search finds the rest.
+priv const MOST: u64 = 60
+/// The list of all models has them below their source, so it can be longer.
+priv const FINDER_MOST: u64 = 300
+/// One company can have more on its page, so that a whole catalog like that of OpenAI fits.
+priv const COMPANY_MOST: u64 = 120
+/// A short list needs no search.
+priv const FEW: u64 = 12
+
+@derive(Copy, Eq)
+pub enum ModelMenu { Closed, Short, All, Effort }
+
+/// What someone just picked for a shared talk, until the service has it.
+pub struct Picking { model: ModelItem, effort: str }
+
+pub enum ModelAct {
+    Toggle
+    /// Shows all of them, with a search.
+    More
+    Type(ui.FieldChange)
+    Pick(ModelItem)
+    /// Shows how long the model of a shared talk can think, and picks one of them.
+    Efforts
+    PickEffort(str)
+    /// Shows a model in the menu, or leaves it out.
+    Switch(ModelItem)
+    /// Those of one company, or with nothing all that the provider has.
+    SwitchAll { provider: str, company: Option<str>, on: bool }
+    /// The page of one provider, or with nothing the list of them.
+    Provider(str)
+    Search(ui.FieldChange)
+}
+
+/// The models in the answer to `GET /api/model`, with the newest first. Those that a provider only passes on come last.
+pub fn models_in(answer: std.json.Value) -> Vec<ModelItem> {
+    let all: Vec<ModelItem> = []
+    for one in list_at(answer, ["data"]) {
+        let .Some(model) = model_of(one) else { continue }
+        all.push(move model)
+    }
+    all.sort_by({ a, b => if a.is_passed_on() != b.is_passed_on() { if a.is_passed_on() { .Greater } else { .Less } } else if a.released != b.released { b.released.cmp(a.released) } else { a.name.len().cmp(b.name.len()) } })
+    all
+}
+
+/// The model in the answer to `GET /api/model/default`.
+pub fn default_model_in(answer: std.json.Value) -> Option<ModelItem> { model_of(answer.get_view("data")?) }
+
+priv fn model_of(one: std.json.Value) -> Option<ModelItem> {
+    let (id, provider_id) = (text_at(one, ["id"]), text_at(one, ["providerID"]))
+    if id.len() == 0 || provider_id.len() == 0 { return .None }
+    let name = text_at(one, ["name"])
+    let status = text_at(one, ["status"])
+    let family = text_at(one, ["family"])
+    let efforts = [text_at(x, ["id"]) for x in list_at(one, ["variants"])]
+    efforts.retain({ x => x.len() > 0 })
+    .Some(ModelItem {
+        company: maker_of(id, family, provider_id)
+        name: if name.len() > 0 { name } else { id.clone() }
+        family: if family.len() > 0 { family } else { id.clone() }
+        released: if one.get_view("time") is .Some(time) && time.get_view("released") is .Some(at) { at.as_i64() ?? 0 } else { 0 }
+        enabled: if one.get_view("enabled") is .Some(x) { x.as_bool() ?? true } else { true }
+        steady: (status.len() == 0 || status == "active") && id != "muse-ember-1.1-free"
+        efforts
+        usual_effort: text_at(one, ["experimental", "defaultVariant"])
+        id
+        provider_id
+    })
+}
+
+pub fn ModelItem.key(m: ModelItem) -> str { "${m.provider_id}/${m.id}" }
+
+/// Who made it, when the provider passes on the models of others: "maker/model".
+priv fn ModelItem.maker(m: ModelItem) -> str {
+    let parts = m.id.split("/")
+    if parts.len() > 1 { parts[0].clone() } else { "" }
+}
+
+priv fn ModelItem.is_passed_on(m: ModelItem) -> bool { std.text.contains(m.id, "/") }
+
+pub fn App.shows_model(s: App, m: ModelItem) -> bool {
+    let key = m.key()
+    m.enabled && !s.hidden_models.any({ x => x == key })
+}
+
+/// What came from the server. The person's own pick stays as long as it is there.
+pub fn App.hear_models(mut s: App, all: Vec<ModelItem>, usual: Option<ModelItem>) {
+    s.models = all.clone()
+    s.usual_model = usual.clone()
+    if s.models.len() == 0 { return }
+    let mine = s.model.clone()
+    if mine is .Some(m) && s.models.find_index({ x => x.provider_id == m.provider_id && x.id == m.id }) is .Some(at) {
+        s.model = .Some(s.models[at].clone())
+        return
+    }
+    s.model = if usual is .Some(m) { .Some(m.clone()) } else { .Some(s.models[0].clone()) }
+}
+
+pub fn App.model_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ModelAct) {
+    match move act {
+        .Toggle => {
+            s.model_menu = if s.model_menu is .Closed | .Effort { .Short } else { .Closed }
+            if s.model_menu is .Short { s.suggested = s.suggest() }
+        }
+        .More => {
+            s.model_menu = .All
+            s.model_query.set("")
+            s.finder_opened += 1
+            cmds.focus(seven.finder_field(ui.key("window").child("model menu").child("place").child(s.finder_key())))
+        }
+        .Type(change) => { let _ = s.model_query.apply_change(change) }
+        .Pick(model) => {
+            let key = model.key()
+            let recent: Vec<str> = [key.clone()]
+            for x in s.recent_models { if x != key && recent.len() < RECENT { recent.push(x.clone()) } }
+            s.recent_models = move recent
+            if s.builds(s.main) {
+                // It goes on thinking as long as before, if it can.
+                let effort = s.main.effort()
+                if !has(model.efforts, effort) { effort = "" }
+                s.pick_shared(move model, move effort)
+            } else { s.model = .Some(move model) }
+            s.model_menu = .Closed
+            cmds.focus(s.chat_field())
+        }
+        .Efforts => s.model_menu = if s.model_menu is .Effort { .Closed } else { .Effort }
+        .PickEffort(effort) => {
+            if s.model_of(s.main) is .Some(model) { s.pick_shared(model, move effort) }
+            s.model_menu = .Closed
+            cmds.focus(s.chat_field())
+        }
+        .Switch(model) => {
+            let key = model.key()
+            if s.hidden_models.any({ x => x == key }) { s.hidden_models.retain({ x => x != key }) } else { s.hidden_models.push(key) }
+        }
+        .SwitchAll { provider, company, on } => {
+            let keys = [m.key() for m in s.models if m.provider_id == provider && (company is .None || company == .Some(m.company.clone()))]
+            s.hidden_models.retain({ x => !keys.any({ key => key == x }) })
+            if !on { for key in keys { s.hidden_models.push(key.clone()) } }
+        }
+        .Provider(id) => {
+            s.models_of = move id
+            s.model_search.set("")
+        }
+        .Search(change) => { let _ = s.model_search.apply_change(change) }
+    }
+}
+
+/// The models whose name has these words, or the ones that the menu starts with.
+pub fn App.models_with(s: App, words: str) -> Vec<ModelItem> {
+    if s.in_local_build() {
+        let all = s.local_build_models()
+        if words.len() == 0 { return all }
+        return [m.clone() for m in all if fits(m, words)]
+    }
+    if words.len() == 0 { return s.suggest() }
+    s.some_models({ m => s.shows_model(m) && fits(m, words) })
+}
+
+/// What most people look for: the newest one of each kind, a few of every provider, and what this person picked last.
+pub fn App.suggest(s: App) -> Vec<ModelItem> {
+    if s.in_local_build() { return s.local_build_models() }
+    let shown: Vec<ModelItem> = []
+    let here = if s.model_here() is .Some(m) { m.provider_id.clone() } else { "" }
+    // The models of another account of the same tool have the same names. "More models" has them.
+    for m in s.models { if s.shows_model(m) && s.source_state(m.provider_id).can_answer() && (source_base(m.provider_id) == m.provider_id || m.provider_id == here) { shown.push(m.clone()) } }
+    if shown.len() <= SUGGESTED + RECENT { return shown }
+    let own: Vec<ModelItem> = []
+    for m in shown { if !m.is_passed_on() { own.push(m.clone()) } }
+    // One that passes on the models of others has hundreds, so it counts only when there is nothing else.
+    let from = if own.len() > 0 { own } else { shown.clone() }
+    let providers: Vec<str> = []
+    for m in from { if !providers.any({ x => x == m.provider_id }) { providers.push(m.provider_id.clone()) } }
+    let each = std.num.max(2, SUGGESTED / providers.len())
+    let list: Vec<ModelItem> = []
+    for provider in providers {
+        let kinds: Vec<str> = []
+        for m in from {
+            if kinds.len() == each { break }
+            if m.provider_id != provider || !m.steady || kinds.any({ x => x == m.family }) || is_variant(from, m) { continue }
+            kinds.push(m.family.clone())
+            if list.len() < SUGGESTED { list.push(m.clone()) }
+        }
+    }
+    let first: Vec<ModelItem> = []
+    let known = s.recent_models.clone()
+    if s.model_here() is .Some(m) && !known.any({ x => x == m.key() }) { known.push(m.key()) }
+    for key in known {
+        if list.any({ x => x.key() == key }) { continue }
+        if shown.find_index({ x => x.key() == key }) is .Some(at) { first.push(shown[at].clone()) }
+    }
+    for m in list { first.push(m.clone()) }
+    first
+}
+
+/// "gpt-5-fast" is one of "gpt-5", and "gpt-5-2" is not.
+priv fn is_variant(all: [ModelItem], m: ModelItem) -> bool {
+    all.any({ x =>
+        let end = if x.provider_id == m.provider_id && m.id.starts_with(x.id) { m.id[x.id.len()..].clone() } else { "" }
+        end.len() > 1 && (end[0..1] == "-" || end[0..1] == ":") && (std.num.parse_u64(end[1..2]) ?? 10) == 10
+    })
+}
+
+priv fn fits(m: ModelItem, wanted: str) -> bool { wanted.len() == 0 || std.text.contains(std.text.lower(m.name), wanted) || std.text.contains(std.text.lower(m.id), wanted) }
+
+/// Nothing until the server says which models there are.
+priv fn model_name(s: App) -> str { if s.model is .Some(m) { m.name.clone() } else { "" } }
+
+pub fn model_button_width(mut v: ui.View<Msg>, s: App) -> f32 {
+    let name = model_name(s)
+    if name.len() == 0 { 0.0 } else { seven.model_button_width(mut v, name, s.model_logo() is .Some(_)) }
+}
+
+pub fn model_button(mut v: ui.View<Msg>, s: App) {
+    let name = model_name(s)
+    if name.len() == 0 { return }
+    seven.model_button(mut v, s.look.own, s.look.own.card, "model", .None, name, !(s.model_menu is .Closed), .Some(.Model(.Toggle)), s.model_logo())
+}
+
+/// The logo of who made the picked model.
+priv fn App.model_logo(s: App) -> Option<seven.Logo> { if s.model is .Some(m) { s.look.logo(m.company) } else { .None } }
+
+/// What opens the menu of a build channel: a row of its details while those are there, or else the button in its bar.
+pub fn App.model_button_id(s: App) -> ui.Id {
+    let both = seven.main_pane(PANES).child("both")
+    if s.shows_column() { return seven.side_place(both.child("details").child("column"), "model").child(if s.model_menu is .Effort { "effort" } else { "model" }) }
+    both.child("chat").child("bar").child("in").child("start").child("model")
+}
+
+/// The button in the bar of a build channel. Whoever can write there can pick another one, for everyone.
+pub fn shared_model_button(mut v: ui.View<Msg>, s: App, small: bool) {
+    let can = s.can_send(s.main) && s.models.len() > 0
+    let now = s.model_of(s.main)
+    if now is .None && !can { return }
+    let (name, logo): (str, Option<seven.Logo>) = if now is .Some(m) { (m.name.clone(), s.look.logo(m.company)) } else { (i18n.t(s.locale, .ModelsPick), .None) }
+    seven.model_button(mut v, s.look.own, s.look.own.page, "model", .None, name, !(s.model_menu is .Closed), if can { .Some(.Model(.Toggle)) } else { .None }, logo, if s.efforts().len() > 0 { s.effort_name(s.effort_here()) } else { "" }, if small { .Compact } else { .Full })
+}
+
+/// How long the model of the open build channel can think, and how long it does. Nothing when it can't be told.
+pub fn App.efforts(s: App) -> Vec<str> { if s.model_of(s.main) is .Some(m) { m.efforts.clone() } else { [] } }
+
+priv fn Talk.effort(t: Talk) -> str { if t.picking is .Some(p) { p.effort.clone() } else { t.view.effort.clone() } }
+
+pub fn App.effort_here(s: App) -> str {
+    let .Some(model) = s.model_of(s.main) else { return "" }
+    let picked = s.main.effort()
+    if model.efforts.len() == 0 { "" } else if has(model.efforts, picked) { picked } else { model.usual_effort.clone() }
+}
+
+pub fn App.effort_name(s: App, effort: str) -> str {
+    let loc = s.locale
+    match effort {
+        "" => i18n.t(loc, .BuildEffortUsual)
+        "none" => i18n.t(loc, .BuildEffortNone)
+        "minimal" => i18n.t(loc, .BuildEffortMinimal)
+        "low" => i18n.t(loc, .BuildEffortLow)
+        "medium" => i18n.t(loc, .BuildEffortMedium)
+        "high" => i18n.t(loc, .BuildEffortHigh)
+        "xhigh" => i18n.t(loc, .BuildEffortXhigh)
+        "max" => i18n.t(loc, .BuildEffortMax)
+        // One that only this model has comes with its own name.
+        _ => name_of_model(effort)
+    }
+}
+
+/// People build something in this talk with a bot, and all of them share its model.
+pub fn App.builds(s: App, t: Talk) -> bool { !t.is_thread() && s.active_channel() is .Some(ch) && ch.kind is .Build }
+
+/// The one that a menu of models has as picked.
+pub fn App.model_here(s: App) -> Option<ModelItem> { if s.builds(s.main) { s.model_of(s.main) } else { s.model.clone() } }
+
+/// The model that answers next in a shared talk.
+pub fn App.model_of(s: App, t: Talk) -> Option<ModelItem> {
+    if t.picking is .Some(p) { return .Some(p.model.clone()) }
+    if t.view.model.len() > 0 { .Some(s.model_named(t.view.model, t.view.provider)) } else { s.usual_model.clone() }
+}
+
+/// A model by its id, also when the server doesn't have it any more.
+pub fn App.model_named(s: App, id: str, provider: str) -> ModelItem {
+    if s.models.find_index({ m => m.id == id && m.provider_id == provider }) is .Some(at) { return s.models[at].clone() }
+    ModelItem { id: id.clone(), provider_id: provider.clone(), name: name_of_model(id), company: maker_of(id, "", provider) }
+}
+
+/// A name for people from an id: "Claude Opus 5.6" from "claude-opus-5-6".
+pub fn name_of_model(id: str) -> str {
+    let path = id.split("/")
+    let out = ""
+    let number = false
+    for word in path[path.len() - 1].split("-") {
+        let digits = word.len() > 0 && std.bytes.of_str(word).all({ b => b >= 48u8 && b <= 57u8 })
+        // The day that it came out.
+        if word.len() == 0 || digits && word.len() >= 6 { continue }
+        let shown = if ["gpt", "glm"].any({ x => x == word }) { word.upper() } else if word.is_char_boundary(1) { "${word[..1].upper()}${word[1..]}" } else { word.clone() }
+        out = if out.len() == 0 { shown } else if digits && number { "${out}.${shown}" } else { "${out} ${shown}" }
+        number = digits
+    }
+    if out.len() > 0 { out } else { id.clone() }
+}
+
+pub fn Picking.id(p: Picking) -> str { "model/${p.model.key()}/${p.effort}" }
+
+/// The bot of this talk goes on with this model, for everyone. The person sees it at once.
+priv fn App.pick_shared(mut s: App, move model: ModelItem, move effort: str) {
+    if s.in_local_build() {
+        s.pick_local_model(model)
+        return
+    }
+    if !s.can_send(s.main) { return }
+    let variant = if effort.len() > 0 { ",\"variant\":${std.json.encode(effort)}" } else { "" }
+    let picking = Picking { model, effort }
+    s.command("bot/model", "{\"model\":{\"id\":${std.json.encode(picking.model.id)},\"providerID\":${std.json.encode(picking.model.provider_id)}${variant}}}", picking.id())
+    s.main.picking = .Some(move picking)
+}
+
+/// It hangs below what opened it in a build channel, or ends above the one in the message box. `right` and `bottom` are where that is in the window.
+pub fn model_menu(mut v: ui.View<Msg>, s: App, right: f32, bottom: f32) {
+    if s.model_menu is .Closed { return }
+    if s.builds(s.main) {
+        let wide = if s.model_menu is .All { seven.FINDER_WIDTH } else { s.model_menu_width() }
+        let x = std.f32.min(s.model_place.x, v.vp().w - wide - SIDES)
+        seven.float_over(mut v, "model menu", x, s.model_place.y + s.model_place.h + 4.0, .Model(if s.model_menu is .Effort { .Efforts } else { .Toggle })) { v => model_menus(mut v, s) }
+    } else { seven.float_above(mut v, "model menu", right, bottom, .Model(.Toggle)) { v => model_menus(mut v, s) } }
+}
+
+/// In the details of a build channel it is as wide as the row that it belongs to.
+priv fn App.model_menu_width(s: App) -> f32 { if s.shows_column() { s.model_place.w } else { seven.MENU_WIDTH } }
+
+priv fn effort_rows(mut v: ui.View<Msg>, s: App) {
+    let now = s.effort_here()
+    // The model didn't say how long it thinks on its own.
+    if s.model_of(s.main) is .Some(m) && m.usual_effort.len() == 0 { seven.menu_item(mut v, s.look.own, "usual", s.effort_name(""), seven.MenuItem { checked: now.len() == 0 }, .Some(.Model(.PickEffort("")))) }
+    for x in s.efforts() { seven.menu_item(mut v, s.look.own, x, s.effort_name(x), seven.MenuItem { checked: x == now }, .Some(.Model(.PickEffort(x.clone())))) }
+}
+
+/// What everyone in a build channel should know before they pick.
+priv fn shared_note(mut v: ui.View<Msg>, s: App) { v.row("shared", bar(28.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", i18n.t(s.locale, .BuildModelShared), .Meta, s.look.own.card.second) } }
+
+priv fn model_menus(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let builds = s.builds(s.main)
+    if s.model_menu is .Effort {
+        seven.base(mut v, look, "efforts", s.model_menu_width()) { v =>
+            seven.menu_panel(mut v, look, "rows") { v => effort_rows(mut v, s) }
+            seven.menu_panel(mut v, look, "more") { v => shared_note(mut v, s) }
+        }
+        return
+    }
+    if s.model_menu is .Short {
+        let rows = [seven.ModelRow { name: m.name.clone(), note: s.told_apart(s.suggested, m), logo: s.look.logo(m.company) } for m in s.suggested]
+        seven.model_menu(mut v, look, "models", rows, s.picked_in(s.suggested), { i => .Model(.Pick(s.suggested[i].clone())) }, { id => .Focus(id) }, if builds { s.model_menu_width() } else { seven.MENU_WIDTH }) { v =>
+            if builds && !s.shows_column() && s.efforts().len() > 0 {
+                seven.menu_panel(mut v, look, "effort") { v =>
+                    v.row("title", bar(28.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", i18n.t(loc, .BuildColumnEffort), .Meta, look.card.second) }
+                    effort_rows(mut v, s)
+                }
+            }
+            seven.menu_panel(mut v, look, "more") { v =>
+                // With everything turned off, only the settings can help.
+                if s.suggested.len() > 0 && s.models.len() > s.suggested.len() {
+                    seven.menu_item(mut v, look, "all", i18n.t(loc, .ModelsMenuMore), seven.MenuItem { more: true }, .Some(.Model(.More)))
+                } else { manage(mut v, s) }
+                if builds { shared_note(mut v, s) }
+            }
+        }
+        return
+    }
+    let found = s.find_models(std.text.lower(std.text.trim(s.model_query.value)))
+    seven.model_finder(mut v, look, s.finder_key(), s.model_query, found.rows, found.picked, rest_words(loc, found.rest), { move change => .Model(.Type(move change)) }, { i =>
+        match found.does[i] {
+            .Pick(at) => .Model(.Pick(s.models[at].clone()))
+            .Fold(key) => .Fold(key.clone())
+        }
+    }, { id => .Focus(id) }) { v =>
+        seven.menu_panel(mut v, look, "more") { v => manage(mut v, s) }
+    }
+}
+
+/// Each time it opens it is a new one, so that it starts at the top.
+priv fn App.finder_key(s: App) -> str { "models ${s.finder_opened}" }
+
+priv fn manage(mut v: ui.View<Msg>, s: App) { seven.menu_item(mut v, s.look.own, "manage", i18n.t(s.locale, .ModelsMenuManage), seven.MenuItem { icon: .Some(.Settings) }, .Some(.ModelSettings)) }
+
+priv fn rest_words(loc: i18n.Locale, rest: u64) -> str { if rest == 0 { "" } else { i18n.fmt(loc, .ModelsRest, [("count", "${rest}")]) } }
+
+priv fn App.picked_in(s: App, list: [ModelItem]) -> Option<u64> {
+    let .Some(mine) = s.model_here() else { return .None }
+    list.find_index({ m => m.provider_id == mine.provider_id && m.id == mine.id })
+}
+
+priv enum FoundAct { Pick(u64), Fold(str) }
+
+/// What the list of all models shows, what a press on each row does, and how many models are left out.
+priv struct FoundModels { rows: Vec<seven.FinderRow>, does: Vec<FoundAct>, picked: Option<u64>, rest: u64 }
+
+/// Whether this provider has models of more than one company.
+priv fn App.has_several(s: App, provider: str) -> bool {
+    let .Some(first) = s.models.find_index({ m => m.provider_id == provider }) else { return false }
+    s.models.any({ m => m.provider_id == provider && m.company != s.models[first].company })
+}
+
+/// Below where they come from, and there below who made them. A source with models of one company alone doesn't name that again. A source with a whole
+/// catalog starts with only the companies, as on its page in the settings, and a search opens everything.
+priv fn App.find_models(s: App, wanted: str) -> FoundModels {
+    let out = FoundModels { rows: [], does: [], picked: .None, rest: 0 }
+    let sources = s.sources_in_order()
+    let mine = s.model_here()
+    let shown: u64 = 0
+    for id in sources {
+        let name = s.provider_name(id)
+        let several = s.has_several(id)
+        let made = s.shown_from(id, if std.text.contains(std.text.lower(name), wanted) { "" } else { wanted })
+        if made.len() == 0 { continue }
+        let all: u64 = 0
+        for x in made { all += x.models.len() }
+        let folds = wanted.len() == 0
+        let key = "menu/${id}"
+        let open = !folds || s.is_open(key)
+        out.rows.push(.Head { name, logo: s.look.provider_logo(id), note: if s.source_state(id).can_answer() { "${all}" } else { s.source_state(id).words(s.locale) }, inner: false, open: if folds { .Some(open) } else { .None } })
+        out.does.push(.Fold(key.clone()))
+        if !open { continue }
+        for x in made {
+            if several {
+                let inner = "${key}/${x.company}"
+                let opened = !folds || s.is_open(inner) == (all <= 2 * FEW)
+                out.rows.push(.Head { name: company_name(x.company, s.locale), logo: s.look.logo(x.company), note: "${x.models.len()}", inner: true, open: if folds { .Some(opened) } else { .None } })
+                out.does.push(.Fold(inner))
+                if !opened { continue }
+            }
+            for i in x.models {
+                if shown == FINDER_MOST {
+                    out.rest += 1
+                    continue
+                }
+                shown += 1
+                if mine is .Some(mine) && mine.provider_id == id && mine.id == s.models[i].id { out.picked = .Some(out.rows.len()) }
+                out.rows.push(.Model(s.models[i].name.clone()))
+                out.does.push(.Pick(i))
+            }
+        }
+    }
+    out
+}
+
+/// Whether a provider has a model with these words in its name, and doesn't only pass it on.
+pub fn App.has_own_model(s: App, provider: str, wanted: str) -> bool { s.models.any({ m => m.provider_id == provider && !m.is_passed_on() && fits(m, wanted) }) }
+
+/// Those that can't answer come last.
+pub fn App.sources_in_order(s: App) -> Vec<str> {
+    let (signed, others) = s.used_providers()
+    for id in others { signed.push(id.clone()) }
+    signed.retain({ id => !s.is_listed_twice(id) || s.model_here() is .Some(m) && m.provider_id == id })
+    let all = [id.clone() for id in signed if s.source_state(id).can_answer()]
+    for id in signed { if !has(all, id) { all.push(id.clone()) } }
+    all
+}
+
+/// Where this model comes from, when another one in the list has the same name.
+pub fn App.told_apart(s: App, list: [ModelItem], m: ModelItem) -> str {
+    if list.any({ x => x.name == m.name && x.provider_id != m.provider_id }) { if s.account_of(m.provider_id).len() > 0 { s.account_of(m.provider_id) } else { s.provider_name(m.provider_id) } } else { "" }
+}
+
+/// The first of those that fit.
+priv fn App.some_models(s: App, fit: |ModelItem| -> bool) -> Vec<ModelItem> {
+    let list: Vec<ModelItem> = []
+    for m in s.models { if list.len() < MOST && fit(m) { list.push(m.clone()) } }
+    list
+}
+
+/// Where the models come from, whether each of those works, and how to connect more.
+pub fn models_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    if s.online && s.models_of.len() > 0 { return provider_page(mut v, s, width) }
+    settings_frame(mut v, s, width, i18n.t(s.locale, .SettingsPageModels)) { v =>
+        if s.online { settings_scroll(mut v) { v => sources(mut v, s) } } else { seven.settings_list(mut v, s.look.own, "engine", "") { v => engine_setting(mut v, s) } }
+    }
+}
+
+/// Those with an account, and those that have models without one: the space has a key for them, or a tool on the person's computer runs them.
+pub fn App.used_providers(s: App) -> (Vec<str>, Vec<str>) {
+    let signed: Vec<str> = []
+    let others: Vec<str> = []
+    for x in s.providers { if x.accounts.len() > 0 { signed.push(x.id.clone()) } }
+    for m in s.models { if !signed.any({ x => x == m.provider_id }) && !others.any({ x => x == m.provider_id }) { others.push(m.provider_id.clone()) } }
+    (signed, others)
+}
+
+/// The models of one company that a provider has: where they are in `App.models`.
+pub struct Made { company: str, models: Vec<u64> }
+
+/// They come in the order of the companies, and the newest model of each is its first.
+priv fn App.made_for(s: App, provider: str, wanted: str) -> Vec<Made> {
+    let all: Vec<Made> = []
+    for i in 0..s.models.len() {
+        let m = s.models[i]
+        if m.provider_id != provider || !(fits(m, wanted) || std.text.contains(std.text.lower(company_name(m.company, s.locale)), wanted)) { continue }
+        if all.find_index({ x => x.company == m.company }) is .Some(at) { all[at].models.push(i) } else { all.push(Made { company: m.company.clone(), models: [i] }) }
+    }
+    all.sort_by({ a, b => company_order(a.company).cmp(company_order(b.company)) })
+    all
+}
+
+/// The same, without those that the person left out of the menu.
+pub fn App.shown_from(s: App, provider: str, wanted: str) -> Vec<Made> {
+    let made = s.made_for(provider, wanted)
+    for x in mut made { x.models.retain({ i => s.shows_model(s.models[i]) }) }
+    made.retain({ x => x.models.len() > 0 })
+    made
+}
+
+priv fn App.shown_of(s: App, models: [u64]) -> u64 {
+    let on: u64 = 0
+    for i in models { if s.shows_model(s.models[i]) { on += 1 } }
+    on
+}
+
+/// The models of one provider, below who made them. Those that are on show in the menu of the message box.
+priv fn provider_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let id = s.models_of.clone()
+    settings_frame(mut v, s, width, s.provider_name(id), .Some(.Model(.Provider("")))) { v =>
+        let wanted = std.text.lower(std.text.trim(s.model_search.value))
+        let made = s.made_for(id, wanted)
+        let (all, on): (u64, u64) = (0, 0)
+        for x in made {
+            all += x.models.len()
+            on += s.shown_of(x.models)
+        }
+        let searches = all > FEW || wanted.len() > 0
+        if searches { seven.text_field(mut v, look, look.page, "search", seven.Field { label: "", hint: i18n.t(loc, .ModelsSearchModels), icon: .Some(.Search) }, s.model_search) { move change => .Model(.Search(move change)) } }
+        settings_scroll(mut v, 12.0) { v =>
+            if all == 0 && wanted.len() > 0 { seven.words(mut v, "none", i18n.t(loc, .SettingsSearchEmpty), .Body, look.page.second) }
+            let many = made.len() > 1
+            if many && wanted.len() == 0 {
+                v.row("whole", bar(28.0, 8.0, sides(12.0, 16.0))) { v =>
+                    seven.cut_words(mut v, "count", i18n.fmt(loc, .ModelsEnabledRatio, [("on", "${on}"), ("all", "${all}")]), .Figures, look.page.second)
+                    seven.switch(mut v, look, look.page, "all", i18n.fmt(loc, .ModelsAllOf, [("name", s.provider_name(id))]), on > 0, .Some(.Model(.SwitchAll { provider: id.clone(), company: .None, on: on == 0 })))
+                }
+            }
+            for x in made {
+                // A long list starts with only the companies.
+                let key = "models/${id}/${x.company}"
+                let closes = many && wanted.len() == 0
+                let open = !closes || s.is_open(key) == (all <= 2 * FEW)
+                company_models(mut v, s, id, x, if closes { .Some(open) } else { .None }, .Fold(key), wanted.len() == 0)
+            }
+            if s.provider_at(source_base(id)) is .Some(_) {
+                let state = s.source_state(id)
+                seven.settings_list(mut v, look, "accounts", "") { v => seven.setting_link(mut v, look, "all", seven.SettingLink { title: i18n.t(loc, .ConnectAccounts), text: "", icon: .Some(.Person), state: .Some((state.hue(), state.words(loc))), first: true, last: true }, .Connect(.Look(source_base(id)))) }
+            }
+        }
+    }
+}
+
+/// `open` is nothing when it can't be closed. `whole` says that these are all the models of this company, and not only what a search found.
+priv fn company_models(mut v: ui.View<Msg>, s: App, provider: str, made: Made, open: Option<bool>, move fold: Msg, whole: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let brand = s.look.brand(made.company)
+    let on = look.company_ground(brand)
+    let shown = s.shown_of(made.models)
+    let head = seven.CompanyHead { name: company_name(made.company, loc), note: i18n.fmt(loc, .ModelsEnabledRatio, [("on", "${shown}"), ("all", "${made.models.len()}")]), open }
+    seven.company_tray(mut v, look, "company ${made.company}", on, brand, head, if open is .Some(_) { .Some(move fold) } else { .None }, { v =>
+        if whole { seven.switch(mut v, look, on, "all", i18n.fmt(loc, .ModelsAllOf, [("name", head.name.clone())]), shown > 0, .Some(.Model(.SwitchAll { provider: provider.clone(), company: .Some(made.company.clone()), on: shown == 0 }))) }
+    }) { v =>
+        if open ?? true {
+            let kinds = s.kinds_of(made)
+            for kind in kinds {
+                if kinds.len() > 1 { seven.company_kind(mut v, on, "kind ${kind.name}", kind.name) }
+                seven.card(mut v, look, "models ${kind.name}") { v =>
+                    for i in 0..kind.models.len() {
+                        let m = s.models[kind.models[i]]
+                        seven.switch_row(mut v, look, m.id, m.name, if made.company.len() == 0 { m.maker() } else { "" }, s.shows_model(m), if i == 0 { .First } else { .After }, .Model(.Switch(m.clone())))
+                    }
+                }
+            }
+            if made.models.len() > COMPANY_MOST { v.row("rest", bar(28.0, 8.0, sides(12.0, 12.0))) { v => seven.words(mut v, "text", rest_words(loc, made.models.len() - COMPANY_MOST), .Meta, on.third) } }
+        }
+    }
+}
+
+priv struct Kind { name: str, models: Vec<u64> }
+
+/// A long list in parts, such as "Sol" and "Astra". A kind with only one model goes with the others of its sort, below "More".
+priv fn App.kinds_of(s: App, made: Made) -> Vec<Kind> {
+    let some = made.models[..std.num.min(made.models.len(), COMPANY_MOST)]
+    let all: Vec<Kind> = []
+    if some.len > FEW && made.company.len() > 0 {
+        for i in some {
+            let name = model_kind(s.models[i].name, made.company)
+            if all.find_index({ x => x.name == name }) is .Some(at) { all[at].models.push(i) } else { all.push(Kind { name, models: [i] }) }
+        }
+    }
+    let kinds: Vec<Kind> = []
+    let more: Vec<u64> = []
+    for x in all { if x.models.len() > 1 { kinds.push(x.clone()) } else { more.push(x.models[0]) } }
+    if kinds.len() == 0 { return [Kind { name: "", models: [i for i in some] }] }
+    if more.len() > 0 { kinds.push(Kind { name: i18n.t(s.locale, .ModelsKindMore), models: more }) }
+    kinds
+}

@@ -1,0 +1,246 @@
+namespace desktop
+
+/// The app's own notifications on macOS, in `mac/notifications.m`.
+@target(os: "macos")
+pub extern service MacAlerts {
+    /// 0 when the app isn't in a bundle, as when it was built from source.
+    priv fn notify(id: [u8], title: [u8], body: [u8], sound: u8) -> u8 = "bwf_notify"
+    priv fn play_sound(kind: u8) = "bwf_notify_sound"
+    priv fn dismiss(id: [u8]) = "bwf_notify_dismiss"
+    /// The length of the id of the oldest click, or 0.
+    priv fn clicked(mut into: [u8]) -> u64 = "bwf_notify_clicked"
+}
+
+/// Blood's Linux desktop host currently returns Unsupported. Keep the optional
+/// notification process off the UI thread and private text out of argv.
+pub fn linux_mentions(mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>, locale: i18n.Locale = .En) needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) { return }
+    let actions: Option<bool> = .None
+    let app_name = i18n.t(locale, .NotificationsAppName)
+    let mention_body = i18n.t(locale, .NotificationsLinuxMention)
+    loop {
+        let item = mentions.recv() ?? return
+        if item.place.len() == 0 { return }
+        if actions is .None {
+            let help = std.sys.command("notify-send")
+            std.sys.arg(mut help, "--help")
+            std.sys.timeout(mut help, 2_000_000_000)
+            let info = std.sys.Process.run(help) ?? continue
+            actions = .Some(std.text.contains(info.stdout, "--action"))
+        }
+        let cmd = std.sys.command("notify-send")
+        std.sys.timeout(mut cmd, 6_000_000_000)
+        if actions == .Some(true) { std.sys.arg(mut cmd, "--action=default=Open") }
+        for word in ["--app-name=${app_name}", "--expire-time=5000", app_name.clone(), mention_body.clone()] { std.sys.arg(mut cmd, word) }
+        let result = std.sys.Process.run(cmd) ?? continue
+        if result.status == (.Code { code: 0u8 }) && std.text.trim(result.stdout) == "default" {
+            let _ = clicks.try_send(item.clone())
+        }
+    }
+}
+
+/// Keep the destination in memory. A stale click has no authority after a restart,
+/// membership removal, or account replacement.
+pub struct Posted { id: str, turn: u64, place: str }
+
+pub fn Posted.allowed(item: Posted, state: App) -> bool {
+    item.turn == state.multiplayer.turn && state.account is .Some(_) &&
+        state.multiplayer.view.spaces.any({ x => x.kind == "space" && item.place.starts_with("${x.place}/") })
+}
+
+pub fn App.open_mention(mut state: App, item: Posted) {
+    let parts = item.place.split("/")
+    if parts.len() == 3 && parts[1] == state.active_space_id && state.channels.any({ c => c.id == parts[2] }) {
+        state.go(channel_place(parts[2]))
+        return
+    }
+    state.go(item.place.clone())
+}
+
+priv const ID_ROOM: u64 = 64
+
+priv fn new_alert_id() -> Option<str> needs { std.sys.Random } {
+    let random = std.sys.Random.bytes(16) ?? return .None
+    .Some(std.enc.base64_str(random, .UrlNoPad))
+}
+
+pub fn dismiss_alert(id: str) needs { MacAlerts } {
+    match std.os.target() {
+        .MacOs => MacAlerts.dismiss(std.bytes.of_str(id))
+        _ => ()
+    }
+}
+
+priv fn clicked_alert() -> Option<str> needs { MacAlerts } {
+    match std.os.target() {
+        .MacOs => provide { std.mem.Arena } {
+            let into: [u8] = std.slice.new<u8>(ID_ROOM, 0u8)
+            let len = MacAlerts.clicked(mut into)
+            if len == 0 { return .None }
+            .Some(std.text.from_utf8_lossy(into[..len]))
+        }
+        _ => .None
+    }
+}
+
+/// A mention, which opens where it was written when the person clicks on it.
+pub fn post(mut alerts: Vec<Posted>, update: SharedView, sound: bool, locale: i18n.Locale = .En) needs { MacAlerts, std.sys.Process, std.sys.Random } {
+    let id = new_alert_id() ?? return
+    send_alert(id, BotAlert { title: i18n.t(locale, .NotificationsAppName), body: update.notice.clone(), sound })
+    if alerts.len() == 32 {
+        let old = alerts.remove(0) ?? return
+        dismiss_alert(old.id)
+    }
+    alerts.push(Posted { id, turn: update.turn, place: update.mention.clone() })
+}
+
+pub fn follow_alert(mut state: App, mut alerts: Vec<Posted>) -> bool needs { MacAlerts } {
+    let clicked = clicked_alert()
+    let opened = false
+    let index = alerts.len()
+    while index > 0 {
+        index -= 1
+        let item = alerts[index].clone()
+        if item.allowed(state) {
+            if clicked != .Some(item.id.clone()) { continue }
+            state.open_mention(item)
+            opened = true
+        }
+        let _ = alerts.remove(index) ?? continue
+        dismiss_alert(item.id)
+    }
+    opened
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Notifications {
+    enabled: bool = true
+    approval: bool = true
+    reply: bool = true
+    sound: bool = true
+    background_only: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum NotifyToggle {
+    Enabled
+    Approval
+    Reply
+    Sound
+    BackgroundOnly
+}
+
+/// A desktop notification waiting for the window's loop to send.
+@derive(Eq)
+pub struct BotAlert {
+    title: str
+    body: str
+    sound: bool
+    /// Route/place this alert belongs to (empty = global).
+    place: str = ""
+    /// 0 = mention/DM, 1 = reply done, 2 = approval needed.
+    sound_kind: u8 = 0u8
+    /// The person asked to see it, so it also comes while they look at the app.
+    preview: bool = false
+}
+
+pub fn App.toggle_notification(mut s: App, which: NotifyToggle) {
+    match which {
+        .Enabled => { s.notifications.enabled = !s.notifications.enabled }
+        .Approval => { s.notifications.approval = !s.notifications.approval }
+        .Reply => { s.notifications.reply = !s.notifications.reply }
+        .Sound => { s.notifications.sound = !s.notifications.sound }
+        .BackgroundOnly => { s.notifications.background_only = !s.notifications.background_only }
+    }
+}
+
+/// Whether the user is currently looking at this exact route/panel.
+pub fn App.is_viewing(s: App, target: str) -> bool {
+    if target.len() == 0 { return false }
+    if target == s.place || target == s.subscription() { return true }
+    s.sees_thread() && target == s.side.place
+}
+
+/// Whether a notification should be delivered now:
+/// - Unfocused window: always deliver (even if that route is open).
+/// - Focused window: deliver if the user is NOT viewing that exact route/panel.
+pub fn should_deliver(n: Notifications, active: Option<bool>, viewing: bool = false) -> bool {
+    if !n.enabled { return false }
+    if active is .Some(true) && viewing { return false }
+    true
+}
+
+/// Whether there is a kind of notification to show an example of.
+pub fn App.has_preview(s: App) -> bool { s.notifications.enabled && (!s.mentions_quiet || s.notifications.approval || s.notifications.reply) }
+
+/// Queues an example of each kind of notification that is on.
+pub fn App.preview_notifications(mut s: App) {
+    if !s.has_preview() { return }
+    let n = s.notifications
+    let loc = s.locale
+    if !s.mentions_quiet {
+        let body = if std.os.target() is .Linux { i18n.t(loc, .NotificationsLinuxMention) } else { i18n.t(loc, .NotificationsPreviewMention) }
+        s.bot_alerts.push(BotAlert { title: i18n.t(loc, .NotificationsAppName), body, sound: n.sound, sound_kind: 0u8, preview: true })
+    }
+    if n.approval { s.bot_alerts.push(BotAlert { title: i18n.t(loc, .NotificationsApprovalTitle), body: i18n.fmt(loc, .NotificationsPreviewApproval, [("name", s.own_model().name)]), sound: n.sound, sound_kind: 2u8, preview: true }) }
+    if n.reply { s.bot_alerts.push(BotAlert { title: i18n.t(loc, .NotificationsPreviewReplyTitle), body: i18n.t(loc, .NotificationsPreviewReplyBody), sound: n.sound, sound_kind: 1u8, preview: true }) }
+    s.say_later(i18n.t(loc, .NotificationsPreviewHint))
+}
+
+/// Queues a desktop notification when a bot asks for approval.
+pub fn App.notify_approval(mut s: App, bot: str, wish: Wish) {
+    if !s.notifications.enabled || !s.notifications.approval { return }
+    s.bot_alerts.push(BotAlert { title: i18n.t(s.locale, .NotificationsApprovalTitle), body: "${bot} ${wish_words(wish)}", sound: s.notifications.sound, sound_kind: 2u8 })
+}
+
+/// Queues a desktop notification when a bot finishes or fails an answer.
+pub fn App.notify_reply(mut s: App, place: str, r: Reply) {
+    if !s.notifications.enabled || !s.notifications.reply { return }
+    if !(r.stage is .Done | .Failed) { return }
+    let title = if s.chat_at(place) is .Some(at) { s.chats[at].title.clone() } else { s.reply_author(r).name }
+    let body = if r.stage is .Failed { trouble_words(r) } else { reply_preview(s.locale, r.text()) }
+    s.bot_alerts.push(BotAlert { title, body, sound: s.notifications.sound, place: place.clone(), sound_kind: 1u8 })
+}
+
+priv const PREVIEW: u64 = 120
+
+priv fn reply_preview(loc: i18n.Locale, text: str) -> str {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0 { return i18n.t(loc, .NotificationsReplyFinished) }
+    let lines = trimmed.lines()
+    let line = if lines.len() > 0 { std.text.trim(lines[0]) } else { "" }
+    if line.len() == 0 { return i18n.t(loc, .NotificationsReplyFinished) }
+    if line.len() <= PREVIEW { return line.clone() }
+    "${std.text.trim_end(line[..line.floor_char_boundary(PREVIEW)])}…"
+}
+
+/// Sends one notification through the computer's own notification service, without waiting for it.
+pub fn send_bot_notification(alert: BotAlert) needs { MacAlerts, std.sys.Process, std.sys.Random } {
+    let id = new_alert_id() ?? return
+    send_alert(id, alert)
+}
+
+priv fn send_alert(id: str, alert: BotAlert) needs { MacAlerts, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            if alert.sound { MacAlerts.play_sound(alert.sound_kind) }
+            let own = MacAlerts.notify(std.bytes.of_str(id), std.bytes.of_str(alert.title), std.bytes.of_str(alert.body), 0u8)
+            if own != 0u8 { return }
+            // Without a bundle the app has no name for macOS to show, so Script Editor's stands in.
+            // Arguments go through `argv` so quotes or newlines in a message never touch AppleScript.
+            let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+            let command = std.sys.command("osascript")
+            for word in ["-e", script, "--", alert.title.clone(), alert.body.clone()] { std.sys.arg(mut command, word) }
+            let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) ?? return
+            let_go(move child)
+        }
+        .Linux => {
+            let command = std.sys.command("notify-send")
+            let hint = if alert.sound { "string:sound-name:message-new-instant" } else { "boolean:suppress-sound:true" }
+            for word in ["--app-name=Build with Friends", "--hint=${hint}", "--", alert.title.clone(), alert.body.clone()] { std.sys.arg(mut command, word) }
+            let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) ?? return
+            let_go(move child)
+        }
+        _ => ()
+    }
+}

@@ -1,0 +1,166 @@
+/// What is done with diagnostic captures: taking, finding and reading them.
+namespace desktop
+
+/// What a file can unpack to at most.
+pub const CAPTURE_READ: u64 = 16_777_216
+priv const LISTED: u64 = 8
+
+pub struct CaptureFile { name: str, path: str, bytes: u64, at: i64 }
+
+pub enum CaptureAsk {
+    Make { taken: CaptureTaken, folder: str }
+    List { turn: u64, folder: str }
+    Read { turn: u64, path: str }
+}
+
+@derive(Copy, Eq)
+pub enum CaptureFail { NoFile, Bad(BadCapture) }
+
+/// `turn` tells an answer that nobody waits for any more.
+pub enum CaptureNews {
+    Saved { name: str, cut: u64, ok: bool }
+    Listed { turn: u64, files: Vec<CaptureFile> }
+    Opened { turn: u64, view: CaptureView }
+    Failed { turn: u64, label: str, reason: CaptureFail }
+}
+
+pub enum CaptureStage {
+    Closed
+    /// The person picks a file.
+    Choosing { files: Option<Vec<CaptureFile>> }
+    Loading { label: str }
+    /// Replay shows `Captures.view` instead of the recording.
+    Open
+    Failed { label: str, why: str }
+}
+
+pub struct Captures {
+    stage: CaptureStage = .Closed
+    view: CaptureView = CaptureView {}
+    turn: u64 = 0
+    /// The window's loop takes one after the next frame.
+    wants: bool = false
+    path: ui.TextField = ui.TextField {}
+    /// The window's loop hands these to the worker.
+    asks: Vec<CaptureAsk> = []
+}
+
+pub enum CaptureAct {
+    /// Saves the recording, or without one what the window shows now.
+    Take
+    Choose
+    Path(ui.FieldChange)
+    Read(str)
+    Close
+}
+
+pub fn App.capture_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: CaptureAct) {
+    match act {
+        .Take => { s.capture.wants = true }
+        .Choose => {
+            s.capture.turn += 1
+            s.capture.stage = .Choosing { files: .None }
+            s.capture.path.set("")
+            s.capture.asks.push(.List { turn: s.capture.turn, folder: "${s.home}/Downloads" })
+            cmds.focus(CAPTURE_PATH)
+        }
+        .Path(change) => { let _ = s.capture.path.apply_change(change.clone()) }
+        .Read(path) => {
+            let path = std.text.trim(path)
+            if path.len() == 0 { return }
+            s.capture.turn += 1
+            s.capture.stage = .Loading { label: last_of(path) }
+            s.capture.asks.push(.Read { turn: s.capture.turn, path: if path.starts_with("~/") { "${s.home}${path[1..]}" } else { path } })
+        }
+        .Close => {
+            s.capture.turn += 1
+            s.capture.stage = .Closed
+            s.capture.view = CaptureView {}
+        }
+    }
+}
+
+pub fn App.hear_capture(mut s: App, move news: CaptureNews) {
+    let loc = s.locale
+    match move news {
+        .Saved { name, cut, ok } => {
+            let text = if !ok {
+                i18n.fmt(loc, .PaneNoticeExportFailed, [("name", name)])
+            } else if cut > 0 {
+                i18n.plural(loc, .CaptureNoticeSavedCut, cut, [("name", name)])
+            } else {
+                i18n.fmt(loc, .PaneNoticeExportSaved, [("name", name)])
+            }
+            s.say_later(move text)
+        }
+        .Listed { turn, files } => if turn == s.capture.turn && s.capture.stage is .Choosing { .. } { s.capture.stage = .Choosing { files: .Some(move files) } }
+        .Opened { turn, view } => if turn == s.capture.turn {
+            s.capture.view = move view
+            s.capture.stage = .Open
+            s.tools.docks.show(DevTab.Replay.key())
+        }
+        .Failed { turn, label, reason } => if turn == s.capture.turn {
+            let why = match reason {
+                .NoFile => i18n.t(loc, .CaptureErrorNoFile)
+                .Bad(b) => b.text(loc)
+            }
+            s.capture.stage = .Failed { label: move label, why }
+        }
+    }
+}
+
+priv fn last_of(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Packs, writes and reads captures, so that the window never waits for it.
+pub fn capture_worker(asks: std.sync.Channel<CaptureAsk>, out: std.sync.Channel<CaptureNews>) needs { std.sys.Fs } {
+    loop {
+        let ask = asks.recv() ?? return
+        let news = match ask {
+            .Make { taken, folder } => {
+                let (bytes, cut) = taken.file()
+                save_capture(folder, taken.facts.at, bytes, cut)
+            }
+            .List { turn, folder } => CaptureNews.Listed { turn, files: captures_in(folder) }
+            .Read { turn, path } => {
+                let label = last_of(path)
+                let file = std.sys.Fs.read_regular_bounded(path, CAPTURE_READ) catch {
+                    std.sys.IoError { .. } => {
+                        let _ = out.send(.Failed { turn, label, reason: .NoFile })
+                        continue
+                    }
+                }
+                opened(turn, label, file.view_of())
+            }
+        }
+        let _ = out.send(move news)
+    }
+}
+
+priv fn opened(turn: u64, label: str, bytes: [u8]) -> CaptureNews {
+    let view = read_capture(label, bytes) catch { why => return .Failed { turn, label: label.clone(), reason: .Bad(why) } }
+    .Opened { turn, view }
+}
+
+priv fn save_capture(folder: str, at: u64, bytes: [u8], cut: u64) -> CaptureNews needs { std.sys.Fs } {
+    let name = "buildwithfriends-capture-${at / 1000}${CAPTURE_END}"
+    let _ = std.sys.Fs.make_dir_all(folder) ?? ()
+    std.sys.Fs.write_atomic("${folder}/${name}", bytes) catch { std.sys.IoError { .. } => return .Saved { name, cut: 0, ok: false } }
+    .Saved { name, cut, ok: true }
+}
+
+/// The newest captures in a folder.
+priv fn captures_in(folder: str) -> Vec<CaptureFile> needs { std.sys.Fs } {
+    let list: Vec<CaptureFile> = []
+    for x in std.sys.Fs.list(folder) ?? [] {
+        if !x.name.ends_with(CAPTURE_END) { continue }
+        let path = "${folder}/${x.name}"
+        let stat = std.sys.Fs.stat(path) ?? continue
+        list.push(CaptureFile { name: x.name.clone(), path, bytes: stat.len, at: stat.modified.ns })
+    }
+    list.sort_by({ a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } })
+    list.truncate(LISTED)
+    list
+}

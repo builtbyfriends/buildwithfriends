@@ -1,0 +1,461 @@
+/// Finds what a snippet can hide, so that only its types and signatures stay.
+namespace seven
+
+/// Code that is hidden while a snippet is folded.
+@derive(Eq)
+pub struct Fold {
+    /// The lines from `from`, without `to`. They are the same when only the end of a line is hidden.
+    from: u64
+    to: u64
+    /// Where a body starts in the line before `from`: after its bracket, arrow or colon. Without one this is code that is neither
+    /// a type nor a signature, such as imports, and nothing stands for it.
+    cut: Option<u64> = .None
+    /// What stands after the dots: a closing bracket or nothing.
+    end: str = ""
+}
+
+/// A longer line takes more than one line in a chat.
+priv const SHORT_LINE: u64 = 60
+/// A snippet that gets shorter by less isn't folded.
+priv const LEAST_HIDDEN: u64 = 2
+
+/// The parts to hide, in order. None is in another one. `quoted` is what strings and comments take in each line. There are none if
+/// nothing in the code is a type or a signature, or if hiding the rest wouldn't make it shorter. A body that isn't closed yet goes on to the end.
+pub fn find_folds(which: syntax.Lang, lines: [str], quoted: [Vec<(u64, u64)>]) -> Vec<Fold> {
+    if which is .Plain | .Shell | .Json | .Sql | .Config | .Diff { return [] }
+    let f = Folder { which, text: [masked(lines[i], quoted[i]) for i in 0..lines.len()], keep: Vec.filled(lines.len(), false), alone: Vec.filled(lines.len(), false), heads: Vec.filled(lines.len(), false), folds: [], found: false, hides: false }
+    if which is .Python { f.read_indented(0, lines.len(), false) } else { f.read_level(0, lines.len(), .Top) }
+    if !f.found { return [] }
+    f.finish()
+}
+
+/// Only what counts for its structure: comments become spaces, and strings become quotes. Every byte keeps its place.
+priv fn masked(line: str, quoted: [(u64, u64)]) -> str {
+    let out = ""
+    let k = 0u64
+    for i in 0..line.len() {
+        while k < quoted.len() && quoted[k].1 <= i { k += 1 }
+        let c = line.byte(i)
+        if k < quoted.len() && i >= quoted[k].0 {
+            let from = quoted[k].0
+            let rest = line[line.floor_char_boundary(from)..]
+            let note = rest.starts_with("//") || rest.starts_with("/*") || rest.starts_with("#") || from == spaces(line) && quoted[k].1 == line.len() && !(rest.starts_with("\"") || rest.starts_with("'") || rest.starts_with("`"))
+            out.push(if note { " " } else { "\"" })
+        } else if c >= 128 { out.push("x") } else { out.push(line[i..i + 1]) }
+    }
+    out
+}
+
+/// Where the reader is: beside the code, in something that has methods, or in a type whose fields all stay.
+@derive(Copy, Eq)
+priv enum Level { Top, Class, Type }
+
+@derive(Copy, Eq)
+priv enum Declared { Note, Other, Type, Class, Function, Value, Field }
+
+/// `line` and `at` are a place, `to` is the line after the end.
+@derive(Copy)
+priv struct Extent { body: Option<(u64, u64)>, to: u64, bracket: bool, function: bool }
+
+/// Without a bracket around its body.
+priv fn Extent.ended(value: Option<(u64, u64)>, arrow: Option<(u64, u64)>, to: u64) -> Extent { Extent { body: if arrow is .Some(_) { arrow } else { value }, to, bracket: false, function: arrow is .Some(_) } }
+
+priv struct Folder {
+    which: syntax.Lang
+    text: Vec<str>
+    keep: Vec<bool>
+    /// What starts and ends in this line. Such lines need no room between them.
+    alone: Vec<bool>
+    /// The last line before what is in a class.
+    heads: Vec<bool>
+    folds: Vec<Fold>
+    /// Something is a type or a signature.
+    found: bool
+    /// Something that is hidden is more than comments.
+    hides: bool
+}
+
+priv const MODIFIERS: [str; 38] = ["pub", "priv", "export", "default", "declare", "public", "private", "protected", "internal", "fileprivate", "static", "async", "abstract", "final", "override", "readonly", "unsafe", "extern", "inline", "virtual", "open", "sealed", "data", "suspend", "companion", "mutating", "lazy", "weak", "indirect", "partial", "synchronized", "native", "external", "operator", "infix", "linear", "tailrec", "constexpr"]
+priv const TYPES: [str; 11] = ["struct", "enum", "union", "interface", "type", "typedef", "typealias", "record", "protocol", "effect", "associatedtype"]
+priv const CLASSES: [str; 12] = ["class", "trait", "impl", "extension", "object", "actor", "handler", "service", "layer", "module", "mod", "namespace"]
+priv const FUNCTIONS: [str; 4] = ["fn", "func", "fun", "function"]
+priv const CONTROL: [str; 25] = ["if", "for", "while", "switch", "return", "else", "do", "try", "catch", "match", "loop", "with", "new", "throw", "await", "yield", "case", "guard", "defer", "using", "assert", "super", "this", "import", "test"]
+/// A bracket after one of these holds a type.
+priv const BEFORE_TYPES: [str; 8] = ["needs", "fails", "ensures", "requires", "interface", "struct", "extends", "keyof"]
+/// A line that starts with one goes on with the one before it.
+priv const GOES_ON: [str; 15] = ["{", "where ", "->", ":", "=", "needs ", "fails ", "ensures ", "requires ", "throws ", "extends ", "implements ", "|", "&", "."]
+
+priv fn is_one_of(word: str, all: [str]) -> bool {
+    for x in all { if x == word { return true } }
+    false
+}
+
+priv fn Folder.byte(f: Folder, line: u64, at: u64) -> u8 { if at < f.text[line].len() { f.text[line].byte(at) } else { ' ' } }
+
+priv fn Folder.is_blank(f: Folder, line: u64) -> bool { spaces(f.text[line]) == f.text[line].len() }
+
+/// The next place that isn't a space, in the same line.
+priv fn Folder.skip(f: Folder, line: u64, at: u64) -> u64 {
+    let n = at
+    while n < f.text[line].len() && f.text[line].byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// Where the word that starts at `at` ends.
+priv fn Folder.word_end(f: Folder, line: u64, at: u64) -> u64 {
+    let n = at
+    while n < f.text[line].len() && in_word(f.text[line].byte(n)) { n += 1 }
+    n
+}
+
+priv fn in_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' }
+
+/// The place after the bracket that closes the one at `at`, if that is in the same line.
+priv fn Folder.after_bracket(f: Folder, line: u64, at: u64) -> Option<u64> {
+    let depth = 0u64
+    for n in at..f.text[line].len() {
+        let c = f.text[line].byte(n)
+        if opens(c) || c == '<' { depth += 1 } else if closes(c) || c == '>' {
+            depth = std.num.max(depth, 1) - 1
+            if depth == 0 { return .Some(n + 1) }
+        }
+    }
+    .None
+}
+
+priv fn opens(c: u8) -> bool { c == '(' || c == '[' || c == '{' }
+priv fn closes(c: u8) -> bool { c == ')' || c == ']' || c == '}' }
+
+/// What starts in this line, the place after its modifiers, and whether others can use it.
+priv fn Folder.part_at(f: Folder, line: u64, level: Level) -> (Declared, u64, bool) {
+    let at = f.skip(line, 0)
+    if at == f.text[line].len() { return (.Note, at, false) }
+    let shared = false
+    loop {
+        at = f.skip(line, at)
+        if at == f.text[line].len() { return (.Note, at, shared) }
+        let c = f.byte(line, at)
+        // An attribute.
+        if c == '@' || c == '#' && f.byte(line, at + 1) == '[' {
+            at = f.word_end(line, at + 1)
+            let next = f.byte(line, at)
+            if next == '(' || next == '[' {
+                let .Some(end) = f.after_bracket(line, at) else { return (.Other, at, shared) }
+                at = end
+            }
+            continue
+        }
+        if c == '#' { return (.Other, at, shared) }
+        if c == '"' { at += 1; continue }
+        let end = f.word_end(line, at)
+        if end == at { return (.Other, at, shared) }
+        let word = f.text[line][at..end]
+        let next = f.skip(line, end)
+        if word == "template" && f.byte(line, next) == '<' { at = f.after_bracket(line, next) ?? f.text[line].len(); continue }
+        // `const fn` and `const enum`, but not `const x`.
+        let after = f.text[line][next..f.word_end(line, next)]
+        if word == "const" && (is_one_of(after, FUNCTIONS) || after == "enum" || after == "unsafe" || after == "async") { at = next; continue }
+        if is_one_of(word, MODIFIERS) && (in_word(f.byte(line, next)) || f.byte(line, next) == '"' || f.byte(line, next) == '*' || word == "pub" || word == "companion") {
+            if word is "pub" | "export" | "public" { shared = true }
+            at = if word == "pub" && f.byte(line, end) == '(' { f.after_bracket(line, end) ?? next } else { next }
+            continue
+        }
+        return (f.part_of(line, at, word, next, level), at, shared)
+    }
+}
+
+priv fn Folder.part_of(f: Folder, line: u64, at: u64, word: str, next: u64, level: Level) -> Declared {
+    let c = f.byte(line, next)
+    let named = in_word(c) && next < f.text[line].len()
+    if is_one_of(word, FUNCTIONS) && (named || c == '*' || c == '`' || c == '(' && word is "function" | "func" || c == '<' && word == "fun") { return .Function }
+    if is_one_of(word, TYPES) && (named || c == '{') { return .Type }
+    if is_one_of(word, CLASSES) && (named || c == '{' && word is "object" | "namespace" || c == '<' && word == "impl") { return .Class }
+    if named && word is "const" | "let" | "var" | "val" { return if level is .Top { .Value } else { .Field } }
+    if is_one_of(word, CONTROL) { return .Other }
+    // A method, or a function that starts with its type: a name right before the first bracket.
+    let paren = f.text[line].find_from("(", at) ?? f.text[line].len()
+    if paren < f.text[line].len() {
+        let before = f.text[line][at..paren]
+        let calls = before.contains("=") || before.contains(".") || before.contains("\"") || before.contains("{") || before.contains(":") && !before.contains("::")
+        let last = if before.len() > 0 { before.byte(before.len() - 1) } else { ' ' }
+        if !calls && (in_word(last) || last == '>') {
+            if !(level is .Top) { return .Function }
+            // Without a type before it, or a body, this is a call.
+            if f.which is .WebScript { return if f.reach(line, at, f.text.len(), .Function).body is .Some(_) { .Function } else { .Other } }
+            if f.which is .C | .Generic && before.contains(" ") { return .Function }
+        }
+    }
+    if level is .Top { .Other } else { .Field }
+}
+
+/// Whether the bracket at this place holds a type or a value, and not a body.
+priv fn Folder.holds_type(f: Folder, line: u64, at: u64) -> bool {
+    let n = at
+    while n > 0 && f.byte(line, n - 1) == ' ' { n -= 1 }
+    if n == 0 { return false }
+    let c = f.byte(line, n - 1)
+    if c == ':' || c == '|' || c == '&' || c == '<' || c == ',' || c == '=' || c == '?' { return true }
+    let from = n
+    while from > 0 && in_word(f.byte(line, from - 1)) { from -= 1 }
+    is_one_of(f.text[line][from..n], BEFORE_TYPES)
+}
+
+/// Whether what ends in this line, outside of all brackets, goes on in the next one.
+priv fn Folder.goes_on(f: Folder, line: u64, stop: u64) -> bool {
+    let n = f.text[line].len()
+    while n > 0 && f.byte(line, n - 1) == ' ' { n -= 1 }
+    if n == 0 { return true }
+    let c = f.byte(line, n - 1)
+    if c == ',' || c == '=' || c == '|' || c == '&' || c == ':' || c == '>' && n > 1 && (f.byte(line, n - 2) == '=' || f.byte(line, n - 2) == '-') { return true }
+    if f.text[line].trim() == "where" { return true }
+    let next = line + 1
+    while next < stop && f.is_blank(next) { next += 1 }
+    if next == stop { return false }
+    let start = "${f.text[next].trim()} "
+    for x in GOES_ON { if start.starts_with(x) { return true } }
+    false
+}
+
+/// The place where the bracket before (`line`, `at`) closes, or the last one before `stop`.
+priv fn Folder.close_of(f: Folder, line: u64, at: u64, stop: u64) -> (u64, u64) {
+    let depth = 1u64
+    for i in line..stop {
+        for n in (if i == line { at } else { 0u64 })..f.text[i].len() {
+            let c = f.text[i].byte(n)
+            if opens(c) { depth += 1 } else if closes(c) {
+                depth -= 1
+                if depth == 0 { return (i, n) }
+            }
+        }
+    }
+    (stop - 1, f.text[stop - 1].len())
+}
+
+/// How far a part goes that starts at (`line`, `at`), and where its body starts.
+priv fn Folder.reach(f: Folder, line: u64, at: u64, stop: u64, part: Declared) -> Extent {
+    let depth = 0u64
+    let parens = false
+    // The value after a "=", and the arrow of a function in it.
+    let value: Option<(u64, u64)> = .None
+    let arrow: Option<(u64, u64)> = .None
+    let has_body = part is .Function | .Class | .Value | .Field
+    for i in line..stop {
+        let n = if i == line { at } else { 0u64 }
+        while n < f.text[i].len() {
+            let c = f.text[i].byte(n)
+            if c == '{' && depth == 0 && has_body && !f.holds_type(i, n) && (arrow is .Some(_) || (value is .None && (parens || !(part is .Function)))) {
+                let (end, _) = f.close_of(i, n + 1, stop)
+                return Extent { body: .Some((i, n + 1)), to: end + 1, bracket: true, function: arrow is .Some(_) || part is .Function }
+            }
+            if opens(c) {
+                if c == '(' && depth == 0 { parens = true }
+                depth += 1
+            } else if closes(c) {
+                // What is around it ends here.
+                if depth == 0 { return Extent.ended(value, arrow, i + 1) }
+                depth -= 1
+            } else if c == ';' && depth == 0 {
+                return Extent.ended(value, arrow, i + 1)
+            } else if c == '=' && depth == 0 {
+                let after = f.byte(i, n + 1)
+                let before = if n > 0 { f.byte(i, n - 1) } else { ' ' }
+                if after == '>' {
+                    if value is .Some(_) && arrow is .None && part is .Value | .Field { arrow = .Some((i, n + 2)) }
+                    n += 1
+                } else if after == '=' { n += 1 } else if value is .None && !(before == '<' || before == '>' || before == '!') {
+                    if part is .Value | .Field {
+                        value = .Some((i, n + 1))
+                        let start = f.skip(i, n + 1)
+                        let word = f.text[i][start..f.word_end(i, start)]
+                        let next = f.skip(i, start + word.len())
+                        if f.which is .WebScript && (word == "function" || word == "async" && f.text[i][next..].starts_with("function")) {
+                            let inner = f.reach(i, next, stop, .Function)
+                            if inner.body is .Some(_) { return inner }
+                        }
+                    }
+                    // The body of a function can be one expression.
+                    if part is .Function && f.which is .Kotlin && parens { value = .Some((i, n + 1)) }
+                }
+            }
+            n += 1
+        }
+        if depth == 0 && !(part is .Function && !parens) && !f.goes_on(i, stop) {
+            return Extent.ended(value, arrow, i + 1)
+        }
+    }
+    Extent.ended(value, arrow, stop)
+}
+
+priv fn Folder.keep_lines(mut f: Folder, from: u64, to: u64) { for i in from..to { f.keep[i] = true } }
+
+/// Keeps a part and hides its body.
+priv fn Folder.fold(mut f: Folder, line: u64, reach: Extent) {
+    let .Some((at, cut)) = reach.body else {
+        f.keep_lines(line, reach.to)
+        if reach.to == line + 1 { f.alone[line] = true }
+        return
+    }
+    f.keep_lines(line, at + 1)
+    if at == line { f.alone[line] = true }
+    if reach.bracket {
+        let (end, last) = f.close_of(at, cut, f.text.len())
+        // An empty body says as much.
+        if end == at && f.skip(at, cut) >= last { return }
+    } else if reach.to == at + 1 && f.skip(at, cut) == f.text[at].len() { return }
+    f.folds.push(Fold { from: at + 1, to: std.num.max(reach.to, at + 1), cut: .Some(cut), end: if reach.bracket { "}" } else { "" } })
+    f.hides = true
+}
+
+priv fn Folder.read_level(mut f: Folder, from: u64, to: u64, level: Level) {
+    let i = from
+    while i < to {
+        let (part, at, shared) = f.part_at(i, level)
+        if part is .Note {
+            if level is .Type { f.keep[i] = true }
+            i += 1
+            continue
+        }
+        let reach = f.reach(i, at, to, part)
+        match part {
+            .Function => { f.found = true; f.fold(i, reach) }
+            .Type => {
+                f.found = true
+                f.keep_lines(i, reach.to)
+                if reach.to == i + 1 { f.alone[i] = true }
+                // Types of these languages can have methods.
+                if f.which is .Swift | .Kotlin | .C | .Generic {
+                    let class = f.reach(i, at, to, .Class)
+                    if class.body is .Some((line, _)) && class.bracket && class.to > line + 2 { f.read_level(line + 1, class.to - 1, .Type) }
+                }
+            }
+            .Class => if reach.body is .Some((line, _)) && reach.bracket {
+                f.found = true
+                f.keep_lines(i, line + 1)
+                if reach.to > line + 1 {
+                    f.heads[line] = true
+                    f.keep[reach.to - 1] = true
+                    f.read_level(line + 1, reach.to - 1, .Class)
+                } else { f.alone[i] = true }
+            } else if f.which is .Kotlin | .Swift {
+                f.found = true
+                f.keep_lines(i, reach.to)
+            }
+            .Value | .Field => {
+                if reach.function { f.found = true }
+                let typed = f.byte(i, f.skip(i, f.word_end(i, f.skip(i, f.word_end(i, at))))) == ':'
+                let is_const = f.text[i][at..].starts_with("const ")
+                if level is .Top && !reach.function && !shared && !(typed && is_const) { f.hides = true } else if !reach.function && (level is .Type && !reach.bracket || reach.to == i + 1) {
+                    f.keep_lines(i, reach.to)
+                    if reach.to == i + 1 { f.alone[i] = true }
+                } else { f.fold(i, reach) }
+            }
+            .Other => f.hides = true
+            .Note => ()
+        }
+        i = std.num.max(reach.to, i + 1)
+    }
+}
+
+/// The same for code whose structure is its indentation.
+priv fn Folder.read_indented(mut f: Folder, from: u64, to: u64, class: bool) {
+    let i = from
+    while i < to {
+        let start = f.skip(i, 0)
+        // A string of its own says what the code does.
+        if start == f.text[i].len() || f.byte(i, start) == '"' { i += 1; continue }
+        let word = f.text[i][start..f.word_end(i, start)]
+        let next = f.skip(i, start + word.len())
+        let defines = word == "def" || word == "async" && f.text[i][next..].starts_with("def ")
+        let (line, colon) = f.header_end(i, start, to)
+        let end = line + 1
+        if defines || word == "class" {
+            // What is empty at the end isn't a part of it.
+            for k in line + 1..to {
+                if f.is_blank(k) { continue }
+                if f.skip(k, 0) <= start && f.byte(k, 0) != '"' { break }
+                end = k + 1
+            }
+        }
+        if defines {
+            f.found = true
+            f.keep_lines(i, line + 1)
+            if line == i { f.alone[i] = true }
+            let stub = f.text[line][std.num.min(colon, f.text[line].len())..].trim() == "..."
+            if !stub && (end > line + 1 || f.skip(line, colon) < f.text[line].len()) {
+                f.folds.push(Fold { from: line + 1, to: end, cut: .Some(colon) })
+                f.hides = true
+            }
+        } else if word == "class" {
+            f.found = true
+            f.keep_lines(i, line + 1)
+            f.heads[line] = true
+            f.read_indented(line + 1, end, true)
+        } else if f.byte(i, start) == '@' {
+            // What is put on a function isn't a part of its signature.
+        } else if class || word == "type" && in_word(f.byte(i, next)) && next < f.text[i].len() {
+            f.keep_lines(i, line + 1)
+            if line == i { f.alone[i] = true }
+            if !class { f.found = true }
+        } else { f.hides = true }
+        i = end
+    }
+}
+
+/// The place after the colon that ends a header, or the end of the line where all brackets are closed.
+priv fn Folder.header_end(f: Folder, line: u64, at: u64, stop: u64) -> (u64, u64) {
+    let depth = 0u64
+    for i in line..stop {
+        for n in (if i == line { at } else { 0u64 })..f.text[i].len() {
+            let c = f.text[i].byte(n)
+            if opens(c) { depth += 1 } else if closes(c) { depth = std.num.max(depth, 1) - 1 } else if c == ':' && depth == 0 { return (i, n + 1) }
+        }
+        if depth == 0 { return (i, f.text[i].len()) }
+    }
+    (stop - 1, f.text[stop - 1].len())
+}
+
+/// All folds in order, with the code between that is neither a type nor a signature.
+priv fn Folder.finish(move f: Folder) -> Vec<Fold> {
+    if !f.hides { return [] }
+    let all: Vec<Fold> = []
+    let bodies = std.mem.replace(mut f.folds, [])
+    let next = 0u64
+    let hidden = 0u64
+    let i = 0u64
+    // The line before it that stays.
+    let last: Option<u64> = .None
+    while i < f.text.len() {
+        if next < bodies.len() && bodies[next].from == i {
+            hidden += bodies[next].to - i
+            i = bodies[next].to
+            all.push(bodies[next].clone())
+            next += 1
+            continue
+        }
+        if f.keep[i] { last = .Some(i); i += 1; continue }
+        let from = i
+        while i < f.text.len() && !f.keep[i] && !(next < bodies.len() && bodies[next].from == i) { i += 1 }
+        // One empty line stays between two parts, unless both are only a line.
+        let room = false
+        if last is .Some(before) && i < f.text.len() {
+            let first = f.byte(i, f.skip(i, 0))
+            room = f.is_empty_between(from, i) && !(f.is_short(before) && f.is_short(i)) && !closes(first) && !f.heads[before]
+        }
+        let kept = if room { f.first_blank(from, i) } else { i }
+        if kept > from { all.push(Fold { from, to: kept }); hidden += kept - from }
+        if kept < i && kept + 1 < i { all.push(Fold { from: kept + 1, to: i }); hidden += i - kept - 1 }
+    }
+    // The end of the last line.
+    if next < bodies.len() { all.push(bodies[next].clone()) }
+    if hidden < LEAST_HIDDEN { [] } else { all }
+}
+
+/// Whether a part is only this line, and stays one line in a chat.
+priv fn Folder.is_short(f: Folder, line: u64) -> bool { f.alone[line] && f.text[line].len() <= SHORT_LINE }
+
+priv fn Folder.first_blank(f: Folder, from: u64, to: u64) -> u64 {
+    for i in from..to { if f.text[i].len() == 0 { return i } }
+    to
+}
+
+priv fn Folder.is_empty_between(f: Folder, from: u64, to: u64) -> bool { f.first_blank(from, to) < to }

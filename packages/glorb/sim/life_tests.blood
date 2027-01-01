@@ -1,0 +1,107 @@
+namespace glorb.sim
+
+fn lively() -> Body {
+    let b = Body.new()
+    b.lively = true
+    b.nap_after = 0.0
+    b
+}
+
+fn run(mut b: Body, seconds: f64) { for _ in 0..(seconds * 60.0).to_u64() { b.advance(STEP) } }
+
+test "holds its three own states for as long as it is asked to" {
+    for cue in [Cue.NeedsYou, Cue.Done, Cue.Asleep] {
+        let b = Body.new()
+        b.cue(cue)
+        for _ in 0..90 {
+            run(mut b, 1.0)
+            assert b.task == cue && b.gesture is .None
+            let v = b.pose.volume()
+            assert v > 0.3 && v < 0.75
+            for x in b.pose.rig { assert x == x && x.abs() < 1.0e6 }
+        }
+        b.cue(.Ready)
+        run(mut b, 1.0)
+        assert b.task == .Ready
+    }
+}
+
+test "the star and the raised hand come round again" {
+    assert shining(1.0) == 1.0 && shining(4.0) == 2.5 && shining(8.5) == 1.5 && shining(9.5) == 2.5
+    assert asking(1.0).0 == 1.0 && asking(3.0) == (2.6, 0.0) && asking(5.5).0 == 1.5 && asking(5.5).1 != 0.0
+}
+
+test "three quick taps make it giggle and six make it huff" {
+    let b = lively()
+    for i in 0..6 {
+        b.touch(.Tap, 0.1, 0.0)
+        run(mut b, 0.3)
+        if i == 1 { assert b.gesture is .None }
+        if i == 2 { assert b.gesture == .Some(.Joy) }
+    }
+    assert b.gesture == .Some(.Frustrated)
+    let plain = Body.new()
+    for _ in 0..6 {
+        plain.touch(.Tap, 0.1, 0.0)
+        run(mut plain, 0.3)
+    }
+    assert plain.gesture is .None
+}
+
+test "stroking it closes its eyes and earns a heart" {
+    let b = lively()
+    let hearts = false
+    let smiled = 0.0f64
+    for f in 0..360 {
+        b.touch(.Look, 0.3 * sin(f.to_f64() * 0.13), 0.1)
+        b.advance(STEP)
+        smiled = max(smiled, b.pose.eyes[3])
+        if b.gesture == .Some(.Love) { hearts = true }
+    }
+    assert smiled > 0.7 && hearts
+}
+
+test "a pointer that rushes at it makes it pull away" {
+    let b = lively()
+    let calm = lively()
+    b.touch(.Look, 1.2, 0.0)
+    calm.touch(.Look, 1.2, 0.0)
+    b.advance(STEP)
+    calm.advance(STEP)
+    b.touch(.Look, 0.7, 0.0)
+    calm.touch(.Look, 1.19, 0.0)
+    run(mut b, 0.1)
+    run(mut calm, 0.1)
+    assert b.pose.rig[0] < calm.pose.rig[0] - 0.02
+}
+
+test "left alone it yawns, falls asleep, and wakes when poked" {
+    let b = lively()
+    b.nap_after = 6.0
+    run(mut b, 4.0)
+    assert b.gesture == .Some(.Drowsy)
+    run(mut b, 10.0)
+    assert b.task == .Asleep
+    // A pointer parked far away doesn't count as company.
+    b.touch(.Look, 1.6, 1.0)
+    run(mut b, 1.0)
+    assert b.task == .Asleep
+    b.touch(.Tap, 0.0, 0.1)
+    run(mut b, 0.1)
+    assert b.task == .Ready && b.gesture == .Some(.Startled)
+    // Somebody who asked for sleep gets it, whatever touches it.
+    b.cue(.Asleep)
+    b.touch(.Tap, 0.0, 0.1)
+    run(mut b, 0.5)
+    assert b.task == .Asleep
+}
+
+test "a neighbour's reaction catches its eye, and then it looks away again" {
+    let b = lively()
+    run(mut b, 0.5)
+    b.notice(1.0, 0.0, 0.1)
+    run(mut b, 0.6)
+    assert b.pose.face[2] > 0.3
+    run(mut b, 2.0)
+    assert b.pose.face[2] < 0.3
+}

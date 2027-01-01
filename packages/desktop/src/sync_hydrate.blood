@@ -1,0 +1,578 @@
+/// Cache hydration, prefetch, and background sync methods for `Worker`.
+namespace desktop
+
+/// Full-jitter backoff (Marc Brooker) to prevent reconnect thundering herds across spaces.
+fn jittered_delay(cap: u64) -> u64 needs { std.sys.Random } {
+    if cap <= 250 { return cap }
+    let span = cap - 250
+    let bytes = std.sys.Random.bytes(4) ?? return cap
+    let raw = (bytes[0].to_u64() << 24) | (bytes[1].to_u64() << 16) | (bytes[2].to_u64() << 8) | bytes[3].to_u64()
+    250 + (raw % span)
+}
+
+fn Worker.stale(mut w: Worker, now: u64, status: str) needs { std.sys.Random } {
+    w.view.talk.writable = false
+    w.view.status = status.clone()
+    w.view.failed = true
+    if w.is_blank() { let _ = w.show_page() }
+    w.reject_pending()
+    w.view.thread.writable = false
+    w.aside_due = 0
+    w.retry = now + jittered_delay(w.backoff)
+    w.backoff = std.num.min(w.backoff * 2, 30_000)
+    w.page_due = 0
+}
+
+fn Worker.clear_page(mut w: Worker) {
+    w.view.project = .None
+    w.main.clear(mut w.view.talk)
+    w.open_aside("")
+    w.history = []
+    w.showing = PAGE
+    w.replace_history = true
+    w.view.position = ""
+    w.earlier = []
+    w.oldest = ""
+    w.more = true
+    w.pending = []
+    w.page_due = 0
+}
+
+/// Nothing of the open place was read yet.
+fn Worker.is_blank(w: Worker) -> bool { w.view.talk.rows.len() == 0 && w.view.project is .None }
+
+/// Notes the page that is open, before another one opens.
+fn Worker.keep_page(mut w: Worker) {
+    if w.is_blank() || w.resource.len() == 0 { return }
+    w.keep(ReadPage { place: w.view.place.clone(), title: w.view.talk.title.clone(), session: w.view.talk.session.clone(), rows: w.view.talk.rows.clone(), project: w.view.project.clone(), history: w.history.clone(), oldest: w.oldest.clone() })
+}
+
+/// The same for the thread next to it.
+fn Worker.keep_aside(mut w: Worker) {
+    if w.view.thread.rows.len() == 0 { return }
+    w.keep(ReadPage { place: w.view.thread.place.clone(), title: w.view.thread.title.clone(), session: w.view.thread.session.clone(), rows: w.view.thread.rows.clone(), project: .None, history: [], oldest: "" })
+}
+
+fn Worker.keep(mut w: Worker, move page: ReadPage) {
+    w.pages.retain({ x => x.place != page.place })
+    if w.pages.len() == PAGES { let _ = w.pages.remove(0) ?? return }
+    w.pages.push(move page)
+}
+
+/// Shows the open place as it was the last time.
+fn Worker.show_page(mut w: Worker) -> bool {
+    let place = w.view.place.clone()
+    let .Some(at) = w.pages.find_index({ x => x.place == place }) else { return false }
+    let page = w.pages[at].clone()
+    w.view.talk.title = page.title.clone()
+    w.view.talk.session = page.session.clone()
+    w.view.project = page.project.clone()
+    w.view.talk.rows = page.rows.clone()
+    w.oldest = page.oldest.clone()
+    w.history = page.history.clone()
+    if w.history.len() > 0 { w.chat_rows() }
+    true
+}
+
+/// Takes in what happened in the chat of the page.
+fn Worker.session_event(mut w: Worker, frame: Frame, now: u64) {
+    // The list of threads says which of them work.
+    if frame.state == ELSEWHERE {
+        if w.view.project is .Some(p) && p.threads.any({ x => x.session_id == frame.text }) { w.page_due = std.num.min(w.page_due, now + 150) }
+        return
+    }
+    if w.main.hear(mut w.view.talk, frame, now) is .Some(due) { w.page_due = std.num.min(w.page_due, due) }
+}
+
+/// Opens a thread of the open project next to its chat, or none.
+fn Worker.open_aside(mut w: Worker, session: str) {
+    w.keep_aside()
+    let old = w.view.thread.place.clone()
+    w.pending.retain({ x => x.place != old })
+    w.aside.clear(mut w.view.thread)
+    w.aside_due = 0
+    if session.len() == 0 { return }
+    let place = "${w.view.place}/${session}"
+    if w.pages.find_index({ x => x.place == place }) is .Some(at) && w.view.link is .Lost {
+        w.view.thread.title = w.pages[at].title.clone()
+        w.view.thread.rows = w.pages[at].rows.clone()
+    }
+    w.view.thread.place = move place
+}
+
+/// Hydrates an open thread directly from SQLite or recent memory so it shows without waiting on HTTP.
+fn Worker.hydrate_aside(mut w: Worker, mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if w.view.thread.place.len() == 0 { return false }
+    let parts = w.view.thread.place.split("/")
+    if parts.len() < 4 { return false }
+    let session = parts[3].clone()
+    if w.view.project is .Some(p) && p.threads.find_index({ x => x.session_id == session }) is .Some(at) {
+        w.view.thread.title = p.threads[at].title.clone()
+    }
+    w.view.thread.session = session
+    let write = w.online && (w.role == "owner" || w.role == "member" || w.role == "admin")
+    if w.aside.hydrate_cached(mut w.view.thread, w.owner, mut db, w.tenant, w.resource)? {
+        w.view.thread.writable = write
+        w.receipts()
+        return true
+    }
+    let place = w.view.thread.place.clone()
+    if w.pages.find_index({ x => x.place == place }) is .Some(at) {
+        w.view.thread.title = w.pages[at].title.clone()
+        w.view.thread.rows = w.pages[at].rows.clone()
+        w.view.thread.writable = write
+        return true
+    }
+    false
+}
+
+/// Hydrates the active space's sidebar rooms from SQLite while fresh inventory refreshes.
+fn Worker.hydrate_inventory(mut w: Worker, mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(inventory) = w.owner.cached_snapshot(mut db, w.tenant, "inventory", "/social/inventory")? else { return false }
+    let rooms: Vec<Destination> = []
+    let projects: Vec<ProjectInfo> = []
+    let channels: Vec<ChannelInfo> = []
+    for key in ["channels", "projects"] {
+        for item in list_at(inventory, [key.clone()]) {
+            if text_at(item, ["tenantID"]) != w.tenant { return false }
+            if key == "projects" {
+                let .Some(p) = decode_project_value(item) else { return false }
+                projects.push(p)
+            } else {
+                let .Some(c) = decode_channel_value(item) else { return false }
+                channels.push(c)
+            }
+            let kind = if key == "projects" { "project" } else { text_at(item, ["kind"]) }
+            let session = text_at(item, [if key == "projects" { "coordinatorSessionID" } else { "openCodeSessionID" }])
+            rooms.push(Destination { place: "shared/${w.tenant}/${text_at(item, ["id"])}", name: text_at(item, ["name"]), kind, session })
+        }
+    }
+    w.view.rooms = move rooms
+    w.view.projects = move projects
+    w.view.channels = move channels
+    true
+}
+
+/// Hydrates the selected channel or project directly from SQLite for an already-authorized space.
+fn Worker.hydrate_page(mut w: Worker, mut db: bsqlite.Database, now: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(at) = w.view.rooms.find_index({ x => x.place == "shared/${w.tenant}/${w.resource}" }) else { return false }
+    let room = w.view.rooms[at].clone()
+    let write = w.online && (w.role == "owner" || w.role == "member" || w.role == "admin")
+    w.view.removed = false
+    w.view.talk.title = room.name.clone()
+    w.view.status = if w.online { "" } else { "Reconnecting…" }
+    if room.kind == "text" {
+        let (rows, position, first_id) = w.owner.cached_chat(mut db, w.tenant, w.resource)?
+        if position.len() == 0 { return false }
+        w.oldest = first_id
+        w.history = move rows
+        w.view.position = position.clone()
+        w.replace_history = false
+        w.chat_rows()
+        w.view.talk.writable = write
+        let up_to_date = w.online && w.heads.any({ h => h.tenant == w.tenant && h.channel == w.resource && position == "${h.epoch}:${h.head}" })
+        w.page_due = if up_to_date { now + 60_000 } else { 0 }
+        return true
+    }
+    if room.kind == "voice" {
+        w.view.talk.rows = []
+        for roster in w.voice {
+            if roster.channel == w.resource {
+                for person in roster.people { w.view.talk.rows.push(SharedRow { name: person.name.clone(), text: "In voice" }) }
+            }
+        }
+        if w.view.talk.rows.len() == 0 && w.online { w.view.talk.rows.push(SharedRow { text: "Nobody is in voice." }) }
+        w.page_due = now + 60_000
+        return true
+    }
+    let hydrated = false
+    if room.kind == "project" {
+        if w.owner.cached_snapshot(mut db, w.tenant, w.resource, "/social/projects/${w.resource}/sync")? is .Some(project) {
+            let snapshot = ProjectSnapshot { id: w.resource.clone() }
+            let ok = true
+            for issue in list_at(project, ["issues"]) {
+                if decode_issue(issue) is .Some(x) { snapshot.issues.push(x) } else { ok = false }
+            }
+            for file in list_at(project, ["memory"]) {
+                if decode_memory_file_value(file) is .Some(m) { snapshot.memory.push(m) } else { ok = false }
+            }
+            for thread in list_at(project, ["threads"]) {
+                if decode_project_thread_value(thread) is .Some(t) { snapshot.threads.push(t) } else { ok = false }
+            }
+            for decision in list_at(project, ["decisions"]) {
+                if decode_project_decision_value(decision) is .Some(d) { snapshot.decisions.push(d) } else { ok = false }
+            }
+            if ok {
+                snapshot.summary = text_at(project, ["status", "summary"])
+                snapshot.documents = decode_documents(project)
+                w.view.project = .Some(move snapshot)
+                hydrated = true
+            }
+        }
+    }
+    if room.session.len() > 0 {
+        w.view.talk.session = room.session.clone()
+        w.view.talk.with_steps = room.kind == "build"
+        if w.main.hydrate_cached(mut w.view.talk, w.owner, mut db, w.tenant, w.resource)? {
+            w.receipts()
+            hydrated = true
+        }
+    }
+    if !hydrated { return false }
+    w.view.talk.writable = write
+    w.page_due = 0
+    true
+}
+
+/// Hydrates members, changes, providers, and models for the active space directly from SQLite.
+fn Worker.hydrate_space_cache(mut w: Worker, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if w.people.len() == 0 {
+        if w.owner.cached_document(mut db, w.tenant, "members", "members")? is .Some(body) {
+            w.people = std.json.decode<Vec<desktop.replica.Author>>(body) ?? []
+        }
+    }
+    if w.issues_head == 0 {
+        if w.owner.cached_document(mut db, w.tenant, "issues", "issues")? is .Some(body) && decode_issues(w.tenant, true, body) is .Some(news) {
+            w.issues_head = news.head
+            w.view.issues = .Some(move news)
+        }
+    }
+    if w.view.changes is .None {
+        if w.owner.cached_document(mut db, w.tenant, "changes", "changes")? is .Some(body) {
+            if decode_change_list(body) is .Some(list) { w.view.changes = .Some(move list) }
+        }
+    }
+    if w.view.providers.len() == 0 {
+        if w.owner.cached_document(mut db, w.tenant, "providers", "providers")? is .Some(body) {
+            if parsed(body) is .Some(json) { w.view.providers = providers_in(json) }
+        }
+    }
+    if w.view.models.len() == 0 {
+        if w.owner.cached_document(mut db, w.tenant, "models", "models")? is .Some(body) {
+            if parsed(body) is .Some(json) { w.view.models = models_in(json) }
+        }
+        if w.owner.cached_document(mut db, w.tenant, "models", "default_model")? is .Some(body) {
+            if parsed(body) is .Some(json) { w.view.default_model = default_model_in(json) }
+        }
+    }
+}
+
+/// Hydrates a single change detail directly from SQLite.
+fn Worker.hydrate_change_detail(mut w: Worker, mut db: bsqlite.Database, change_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(body) = w.owner.cached_document(mut db, w.tenant, "changes", "changes/${change_id}")? else { return false }
+    let .Some(detail) = decode_change(body) else { return false }
+    w.view.change_detail = .Some(move detail)
+    w.view.change_detail_trouble = ""
+    true
+}
+
+/// Queues a project's child thread sessions for background SQLite pre-sync.
+fn Worker.queue_project_threads(mut w: Worker, project_id: str, project: std.json.Value) {
+    for thread in list_at(project, ["threads"]) {
+        let sid = text_at(thread, ["sessionID"])
+        if sid.len() == 0 { continue }
+        if !w.prefetch_threads.any({ item => item.0 == project_id && item.1 == sid }) {
+            w.prefetch_threads.push((project_id.clone(), sid))
+        }
+    }
+}
+
+/// Counting the issues of every project is one read for many changes that come together.
+priv const STATS_WAIT: u64 = 700
+/// With more changes than this since the kept copy, the next start would read too many again.
+priv const MOST_LATER: u64 = 50
+
+/// Reads the issues of the space: all of them the first time, and then what changed since.
+fn Worker.sync_issues(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    w.issues_due = now + 60_000
+    let all = w.issues_head == 0 || w.issues_all_due > 0 && now >= w.issues_all_due
+    let base = "/t/${escaped(w.tenant)}/social/issues?includeCanceled=1"
+    try {
+        let body = if all { w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "issues", query: "issues" }, base)? } else { w.owner.request("${base}&sinceSeq=${w.issues_head}")?.body }
+        let .Some(news) = decode_issues(w.tenant, all, body) else {
+            w.view.issues_trouble = "bwf.chat gave an answer that this app can’t read."
+            return
+        }
+        w.issues_all_due = if !all && news.issues.len() > MOST_LATER { now + 5_000 } else { 0 }
+        w.issues_head = news.head
+        w.view.issues_trouble = ""
+        // What the app hasn't heard yet, such as the kept copy, comes together with what is new.
+        w.view.issues = .Some(if std.mem.replace(mut w.view.issues, .None) is .Some(waiting) && !news.full { waiting.with(news) } else { news.clone() })
+    } catch {
+        SyncFailure { status, denied_read } => {
+            if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            w.view.issues_trouble = if status == 404 { "Issues aren’t on bwf.chat yet." } else { "Couldn’t load the issues." }
+        }
+        _ => ?
+    }
+}
+
+/// Reads the open issue with its comments.
+fn Worker.sync_open_issue(mut w: Worker, now: u64) needs { SyncHost } fails { SyncFailure } {
+    w.open_issue_due = now + 60_000
+    try {
+        let body = w.owner.request("/t/${escaped(w.tenant)}/social/issues/${escaped(w.open_issue)}")?.body
+        w.view.issue_detail = decode_issue_detail(w.tenant, body)
+    } catch { SyncFailure { status, denied_read } => if status == 401 || denied_read { fail SyncFailure { status, denied_read } } }
+}
+
+fn Worker.sync_issue_stats(mut w: Worker, now: u64) needs { SyncHost } fails { SyncFailure } {
+    w.stats_due = now + 60_000
+    try {
+        if decode_project_stats(w.owner.request("/t/${escaped(w.tenant)}/social/projects/stats")?.body) is .Some(stats) { w.view.issue_stats = move stats }
+    } catch { SyncFailure { status, denied_read } => if status == 401 || denied_read { fail SyncFailure { status, denied_read } } }
+}
+
+/// Syncs the active space's changes list into SQLite and queues recent change details.
+fn Worker.sync_changes(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    w.changes_due = now + 60_000
+    try {
+        let body = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "changes", query: "changes" }, "/api/tenants/${escaped(w.tenant)}/changes")?
+        let .Some(list) = decode_change_list(body) else {
+            std.Log.warn("answer couldn’t be read")
+            w.view.change_trouble = "Invalid changes response."
+            return
+        }
+        w.view.change_trouble = ""
+        let limit = std.num.min(list.changes.len(), 8)
+        for i in 0..limit {
+            let cid = list.changes[i].id.clone()
+            if cid.len() > 0 && !has(w.prefetch_changes, cid) { w.prefetch_changes.push(cid) }
+        }
+        w.view.changes = .Some(move list)
+    } catch {
+        SyncFailure { status, denied_read } => {
+            if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            w.view.change_trouble = if status == 503 { "Changes are unavailable right now." } else { "Couldn’t load changes." }
+        }
+        _ => ?
+    }
+}
+
+/// Syncs the currently open change detail into SQLite.
+fn Worker.sync_open_change(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    w.open_change_due = now + 60_000
+    if w.open_change.len() == 0 { return }
+    let cid = w.open_change.clone()
+    try {
+        let body = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "changes", query: "changes/${cid}" }, "/api/tenants/${escaped(w.tenant)}/changes/${escaped(cid)}")?
+        let .Some(detail) = decode_change(body) else {
+            std.Log.warn("answer couldn’t be read")
+            w.view.change_detail_trouble = "Invalid change response."
+            return
+        }
+        w.view.change_detail_trouble = ""
+        w.view.change_detail = .Some(move detail)
+    } catch {
+        SyncFailure { status, denied_read } => {
+            if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            if status == 404 {
+                w.open_change = ""
+                w.view.change_detail_trouble = "This change no longer exists."
+            } else {
+                w.view.change_detail_trouble = if status == 503 { "This change is unavailable right now." } else { "Couldn’t load this change." }
+            }
+        }
+        _ => ?
+    }
+}
+
+/// Takes what the page looks at: how closely, and below that the run and the workflow that it shows.
+fn Worker.watch_runs(mut w: Worker, watch: str) {
+    let parts = watch.split("\n")
+    let run = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let log = if parts.len() > 2 { parts[2].clone() } else { "" }
+    w.runs_watch = parts[0].clone()
+    w.runs_due = 0
+    if run != w.run_open || log != w.log_open {
+        w.log_due = 0
+        w.log_next = 0
+    }
+    if run != w.run_open {
+        w.run_due = 0
+        w.view.run = .None
+    }
+    w.view.run_trouble = ""
+    w.run_open = run
+    w.log_open = log
+}
+
+/// Reads one thing of what Ket runs: the end of the log first, because it changes the most. None of it is kept,
+/// because what ran an hour ago would look as if it runs now.
+fn Worker.sync_runs(mut w: Worker, now: u64) needs { SyncHost } fails { SyncFailure } {
+    let root = "/api/tenants/${escaped(w.tenant)}/runs"
+    let (reads_log, reads_run) = (w.log_open.len() > 0 && now >= w.log_due, w.run_open.len() > 0 && now >= w.run_due)
+    let closely = w.runs_watch == "closely"
+    if reads_log { w.log_due = now + RUNS_SOON } else if reads_run { w.run_due = now + RUNS_SOON } else { w.runs_due = now + if closely { RUNS_SOON } else { 30_000 } }
+    try {
+        if reads_log {
+            let from = w.log_next
+            let answer = parsed(w.owner.request("${root}/${escaped(w.run_open)}/log?workflow=${escaped(w.log_open)}&offset=${from}")?.body) ?? fail SyncFailure { status: 502 }
+            let text = text_at(answer, ["text"])
+            let done = yes_at(answer, "done")
+            w.log_next = u64_at(answer, ["next"]) ?? from
+            // More waits already when it is long.
+            if done { w.log_due = NEVER } else if text.len() > 32_000 { w.log_due = now }
+            if text.len() > 0 || from == 0 || done { w.view.run_log = .Some(RunLogNews { run: w.run_open.clone(), file: w.log_open.clone(), from, text, done }) }
+        } else if reads_run {
+            let detail = decode_run(w.owner.request("${root}/${escaped(w.run_open)}")?.body) ?? fail SyncFailure { status: 502 }
+            if detail.info.finished_at is .Some(_) { w.run_due = NEVER }
+            w.view.run_trouble = ""
+            w.view.run = .Some(move detail)
+        } else {
+            let list = decode_run_list(w.owner.request(root)?.body) ?? fail SyncFailure { status: 502 }
+            if closely && !list.runs.any({ x => x.status() is .Running }) { w.runs_due = now + RUNS_QUIET }
+            w.view.runs_trouble = ""
+            w.view.runs = .Some(move list)
+        }
+    } catch {
+        SyncFailure { status, denied_read } => {
+            if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            // A workflow has no log before its first line.
+            if reads_log { return }
+            let why = if status == 404 && reads_run { "This run isn’t here any more." } else { "Ket doesn’t answer right now." }
+            if reads_run { w.view.run_trouble = why } else { w.view.runs_trouble = why }
+        }
+    }
+}
+
+/// Syncs the active space's providers and models into SQLite.
+fn Worker.sync_providers(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    w.providers_due = now + 120_000
+    try {
+        let pbody = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "providers", query: "providers" }, "/t/${w.tenant}/api/integration")?
+        if parsed(pbody) is .Some(pjson) { w.view.providers = providers_in(pjson) }
+        let mbody = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "models" }, "/t/${w.tenant}/api/model")?
+        if parsed(mbody) is .Some(mjson) { w.view.models = models_in(mjson) }
+        let dbody = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "default_model" }, "/t/${w.tenant}/api/model/default")?
+        if parsed(dbody) is .Some(djson) { w.view.default_model = default_model_in(djson) }
+    } catch {
+        SyncFailure { status, denied_read } => {
+            if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+        }
+        _ => ?
+    }
+}
+
+/// Syncs one background item (room, thread, change detail, or other space) into SQLite.
+fn Worker.prefetch_next(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    w.prefetch_due = now + 150
+    if w.prefetch.len() > 0 {
+        let room = w.prefetch.remove(0) ?? return
+        let parts = room.place.split("/")
+        if parts.len() < 3 || parts[1] != w.tenant { return }
+        let resource = parts[2].clone()
+        if resource == w.resource { return }
+        try {
+            if room.kind == "text" {
+                let _ = w.owner.timeline(mut db, w.tenant, resource, false)?
+            } else {
+                if room.kind == "project" {
+                    let project = w.owner.snapshot(mut db, w.tenant, resource, "/social/projects/${resource}/sync")?
+                    w.queue_project_threads(resource, project)
+                }
+                if room.session.len() > 0 {
+                    let _ = w.owner.snapshot(mut db, w.tenant, resource, "/api/session/${escaped(room.session)}/message?limit=${PAGE}&order=desc")?
+                }
+            }
+        } catch {
+            SyncFailure { status, denied_read } => {
+                if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            }
+            _ => ?
+        }
+        return
+    }
+    if w.prefetch_threads.len() > 0 {
+        let item = w.prefetch_threads.remove(0) ?? return
+        try {
+            let _ = w.owner.snapshot(mut db, w.tenant, item.0, "/api/session/${escaped(item.1)}/message?limit=${PAGE}&order=desc")?
+        } catch {
+            SyncFailure { status, denied_read } => {
+                if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            }
+            _ => ?
+        }
+        return
+    }
+    if w.prefetch_changes.len() > 0 {
+        let cid = w.prefetch_changes.remove(0) ?? return
+        try {
+            let _ = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "changes", query: "changes/${cid}" }, "/api/tenants/${escaped(w.tenant)}/changes/${escaped(cid)}")?
+        } catch {
+            SyncFailure { status, denied_read } => {
+                if status == 401 || denied_read { fail SyncFailure { status, denied_read } }
+            }
+            _ => ?
+        }
+        return
+    }
+    if w.prefetch_spaces.len() > 0 {
+        let other = w.prefetch_spaces.remove(0) ?? return
+        if other == w.tenant || !w.view.spaces.any({ s => s.place == "shared/${other}" }) { return }
+        try {
+            let _ = w.owner.snapshot(mut db, other, "inventory", "/social/inventory")?
+            let _ = w.owner.document(mut db, DocumentKey { tenant: other.clone(), resource: "members", query: "members" }, "/api/tenants/${other}/members")?
+            let _ = w.owner.document(mut db, DocumentKey { tenant: other.clone(), resource: "changes", query: "changes" }, "/api/tenants/${escaped(other)}/changes")?
+        } catch {
+            SyncFailure { status, denied_read } => {
+                if status == 401 { fail SyncFailure { status } }
+                if denied_read { w.removed(mut db, other)?; w.account_due = 0 }
+            }
+            _ => ?
+        }
+    }
+}
+
+/// Reads the thread that is open next to the chat, once the project names it.
+priv fn read_aside(mut w: Worker, mut db: bsqlite.Database, now: u64, write: bool, earlier: bool) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
+    if w.view.thread.place.len() == 0 { return }
+    let session = w.view.thread.place.split("/")[3].clone()
+    let title = ""
+    if w.view.project is .Some(p) && p.threads.find_index({ x => x.session_id == session }) is .Some(at) { title = p.threads[at].title.clone() }
+    if title.len() == 0 { return }
+    w.view.thread.title = move title
+    if now < w.aside_due && !earlier { return }
+    w.view.thread.session = move session
+    try { w.aside.read(mut w.view.thread, mut w.owner, mut db, w.tenant, w.resource, earlier)? } catch {
+        SyncFailure { status, denied_read } => {
+            if status != 404 || denied_read { fail SyncFailure { status, denied_read } }
+            // Its session is gone, and the project goes on without it.
+            w.view.thread.writable = false
+            w.aside_due = now + 60_000
+            return
+        }
+        _ => ?
+    }
+    w.view.thread.writable = write
+    w.receipts()
+    w.aside_due = now + if w.view.thread.streaming { 60_000 } else { 5000 }
+}
+
+/// The newest messages with these small letters, queried directly from SQLite FTS5 across the open space.
+fn Worker.find(w: Worker, mut db: bsqlite.Database, wanted: str) -> Vec<FoundMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hits = desktop.replica.search_messages(mut db, desktop.replica.AccountScope { origin: w.owner.origin.clone(), user: w.owner.ticket.user.clone(), tenant: w.tenant.clone() }, wanted, MOST_FOUND)?
+    [FoundMessage { id: h.id.clone(), channel: h.channel.clone(), name: h.name.clone(), text: h.text.clone() } for h in hits]
+}
+
+/// Queries the space's server-side unified FTS5 index across all entities (messages, issues, comments, decisions, memory, media).
+fn Worker.find_remote(mut w: Worker, wanted: str) -> Vec<RemoteHit> needs { Server } {
+    if w.tenant.len() == 0 || !has(w.authorized_tenants, w.tenant) || wanted.len() < 2 { return [] }
+    let .Ok(answer) = try w.owner.request("/t/${escaped(w.tenant)}/social/search?q=${escaped(wanted)}&limit=16") else { return [] }
+    let .Some(doc) = parsed(answer.body) else { return [] }
+    let out: Vec<RemoteHit> = []
+    for item in list_at(doc, ["hits"]) {
+        let id = text_at(item, ["id"])
+        let kind = text_at(item, ["kind"])
+        if id.len() == 0 || kind.len() == 0 { continue }
+        out.push(RemoteHit {
+            id
+            kind
+            scope_id: text_at(item, ["scopeID"])
+            title: text_at(item, ["title"])
+            snippet: text_at(item, ["snippet"])
+            author_name: text_at(item, ["authorName"])
+        })
+    }
+    out
+}

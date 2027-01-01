@@ -1,0 +1,278 @@
+/// A diagnostic capture: the window as it is and its last minute, as a file that says nothing about what was in it.
+namespace desktop
+
+pub const CAPTURE: ui.Id = ui.key("window").child("capture")
+priv const FORMAT: str = "bwf.capture.v1"
+pub const CAPTURE_END: str = ".bwfcap"
+/// A file has at most this many bytes. The oldest frames go first.
+pub const CAPTURE_MOST: u64 = 524_288
+/// Numbers of one part in a frame: which part, its place in quarter points, and how opaque it is in hundredths, or -1 when it left.
+priv const NUMBERS: u64 = 6
+priv const PER_POINT: f32 = 4.0
+priv const MOST_FRAMES: u64 = 20_000
+priv const FARTHEST: i64 = 4_000_000
+/// What is never in a file.
+pub const LEFT_OUT: [str; 6] = ["Words and names", "What was typed", "Keys and pointer", "Pictures", "Accounts and addresses", "Network and files"]
+
+pub fn left_out_labels(loc: i18n.Locale) -> [(str, str); 6] {
+    [
+        ("Words and names", i18n.t(loc, .CaptureLeftOutWords))
+        ("What was typed", i18n.t(loc, .CaptureLeftOutTyped))
+        ("Keys and pointer", i18n.t(loc, .CaptureLeftOutInput))
+        ("Pictures", i18n.t(loc, .CaptureLeftOutPictures))
+        ("Accounts and addresses", i18n.t(loc, .CaptureLeftOutAccounts))
+        ("Network and files", i18n.t(loc, .CaptureLeftOutNetwork))
+    ]
+}
+
+/// One part of the window at the moment of the capture. `up` is what it is in, and `part` is its number in the frames.
+@derive(std.Json)
+pub struct CaptureNode {
+    kind: str
+    up: i64 = -1
+    part: i64 = -1
+    /// Left, top, width, height and opacity, as in the frames.
+    place: Vec<i64>
+    presses: bool = false
+    words: bool = false
+    focused: bool = false
+}
+
+@derive(std.Json)
+pub struct CapturePart { kind: str, up: i64 = -1 }
+
+/// `at` counts from the first frame, in microseconds. `took` is in milliseconds.
+@derive(std.Json)
+pub struct CaptureFrame { at: u64, w: f32, h: f32, moves: Vec<i64>, pressed: bool = false, took: f32 = 0.0 }
+
+/// What the capture is of.
+@derive(std.Json)
+pub struct CaptureFacts {
+    app: str = "buildwithfriends"
+    os: str = ""
+    /// Milliseconds on the clock of the computer.
+    at: u64 = 0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Pixels for each point, or zero when the system doesn't say.
+    scale: f32 = 0.0
+    dark: bool = false
+    /// The window was recorded, so that there can be frames.
+    recorded: bool = false
+    left_out: Vec<str> = []
+    /// Frames that didn't fit into the file.
+    cut: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Capture {
+    format: str = FORMAT
+    facts: CaptureFacts = CaptureFacts {}
+    nodes: Vec<CaptureNode> = []
+    parts: Vec<CapturePart> = []
+    /// Where everything was before the first frame.
+    start: Vec<i64> = []
+    frames: Vec<CaptureFrame> = []
+}
+
+/// What the window's loop hands over to be made into a file. It has no words any more.
+pub struct CaptureTaken {
+    facts: CaptureFacts
+    nodes: Vec<CaptureNode>
+    parts: Vec<CapturePart>
+    taken: Vec<Taken>
+    now: Vec<Option<Shot>>
+}
+
+priv fn quarters(x: f32) -> i64 { std.f32.round(x * PER_POINT).to_i64() }
+
+priv fn numbers_of(shot: Shot) -> Vec<i64> { [quarters(shot.x), quarters(shot.y), quarters(shot.w), quarters(shot.h), std.f32.round(shot.alpha * 100.0).to_i64()] }
+
+priv fn put_shot(mut list: Vec<i64>, part: u64, shot: Option<Shot>) {
+    list.push(part.to_i64())
+    match shot {
+        .Some(x) => for n in numbers_of(x) { list.push(n) }
+        .None => for n in [0i64, 0, 0, 0, -1] { list.push(n) }
+    }
+}
+
+/// Everything that a capture has, without copying a single word out of the window.
+pub fn App.capture_of(s: App, scene: ui.Scene<Msg>, scale: f32) -> CaptureTaken {
+    let decl = scene.slab.v.decl
+    let size = scene.vp()
+    let nodes: Vec<CaptureNode> = []
+    let kept = std.Vec.filled(decl.len(), -1i64)
+    let focus = scene.focused()
+    let i = 0u64
+    let n = std.num.min(decl.len(), scene.slab.shown.id.len())
+    while i < n {
+        let (node, id) = (i, decl.id[i])
+        if is_left_out(id) {
+            i = std.num.max(decl.end[i].to_u64(), i + 1)
+            continue
+        }
+        i += 1
+        let .Some(shot) = in_view(scene, node) else { continue }
+        let up = decl.parent[node].to_u64()
+        kept[node] = nodes.len().to_i64()
+        nodes.push(CaptureNode {
+            kind: kind_of(decl.kind[node])
+            up: if up < node { kept[up] } else { -1 }
+            part: if s.rewind.tape.numbers.lookup(id.bits) is .Some(part) { part.to_i64() } else { -1 }
+            place: numbers_of(shot)
+            presses: decl.msg[node] is .Some(_)
+            words: decl.text_len[node] > 0
+            focused: id == focus
+        })
+    }
+    let parts: Vec<CapturePart> = []
+    for x in s.rewind.tape.parts { parts.push(CapturePart { kind: x.kind.clone(), up: if x.parent is .Some(up) { up.to_i64() } else { -1 } }) }
+    let left_out: Vec<str> = []
+    for x in LEFT_OUT { left_out.push(x.clone()) }
+    CaptureTaken {
+        facts: CaptureFacts { os: os_name(), at: s.now.to_u64(), w: size.w, h: size.h, scale, dark: s.is_dark(), recorded: !(s.rewind.stage is .Off), left_out }
+        nodes
+        parts
+        taken: s.rewind.tape.taken.clone()
+        now: s.rewind.tape.now.clone()
+    }
+}
+
+/// The capture without its first `cut` frames, and only with the parts that the others name.
+priv fn CaptureTaken.from(t: CaptureTaken, cut: u64) -> Capture {
+    let state = t.now.clone()
+    let at = t.taken.len()
+    while at > cut {
+        at -= 1
+        for m in t.taken[at].moves { state[m.part.to_u64()] = m.before }
+    }
+    let used = std.Vec.filled(t.parts.len(), false)
+    for i in 0..state.len() { if state[i] is .Some(_) { used[i] = true } }
+    for i in cut..t.taken.len() { for m in t.taken[i].moves { used[m.part.to_u64()] = true } }
+    for x in t.nodes { if x.part >= 0 { used[x.part.to_u64()] = true } }
+    // What a part is in has a lower number, so one way back finds all of them.
+    for i in 0..t.parts.len() {
+        let part = t.parts.len() - 1 - i
+        if used[part] && t.parts[part].up >= 0 { used[t.parts[part].up.to_u64()] = true }
+    }
+    let next = std.Vec.filled(t.parts.len(), -1i64)
+    let parts: Vec<CapturePart> = []
+    for i in 0..t.parts.len() {
+        if !used[i] { continue }
+        next[i] = parts.len().to_i64()
+        parts.push(CapturePart { kind: t.parts[i].kind.clone(), up: if t.parts[i].up >= 0 { next[t.parts[i].up.to_u64()] } else { -1 } })
+    }
+    let start: Vec<i64> = []
+    for i in 0..state.len() { if state[i] is .Some(_) { put_shot(mut start, next[i].to_u64(), state[i]) } }
+    let zero = if cut < t.taken.len() { t.taken[cut].at } else { 0 }
+    let frames: Vec<CaptureFrame> = []
+    for i in cut..t.taken.len() {
+        let moves: Vec<i64> = []
+        for m in t.taken[i].moves { put_shot(mut moves, next[m.part.to_u64()].to_u64(), m.after) }
+        frames.push(CaptureFrame { at: (t.taken[i].at - zero) / 1000, w: t.taken[i].w, h: t.taken[i].h, moves: move moves, pressed: t.taken[i].pressed, took: t.taken[i].took })
+    }
+    let nodes: Vec<CaptureNode> = []
+    for x in t.nodes { nodes.push(CaptureNode { part: if x.part >= 0 { next[x.part.to_u64()] } else { -1 }, ..x.clone() }) }
+    Capture { facts: CaptureFacts { cut, ..t.facts.clone() }, nodes, parts, start, frames }
+}
+
+/// The file, which any `gunzip` turns into JSON, and how many frames didn't fit.
+pub fn CaptureTaken.file(t: CaptureTaken) -> (Vec<u8>, u64) {
+    let cut = 0u64
+    loop {
+        let bytes = std.compress.gzip.compress(std.bytes.of_str(std.json.encode(t.from(cut))).view_of())
+        let left = t.taken.len() - cut
+        if bytes.len() <= CAPTURE_MOST || left == 0 { return (bytes, cut) }
+        // As many frames as fit when all of them are the same size, and a few less, so that it seldom takes a third time.
+        cut = t.taken.len() - std.num.min(left - 1, left * CAPTURE_MOST * 9 / bytes.len() / 10)
+    }
+}
+
+/// A capture as Replay shows it.
+pub struct CaptureView {
+    /// The name of its file.
+    label: str = ""
+    facts: CaptureFacts = CaptureFacts {}
+    r: Rewind = Rewind {}
+}
+
+/// The place that starts at `at` with the number of its part.
+priv fn shot_of(list: [i64], at: u64) -> Option<Shot> {
+    if list[at + 5] < 0 { return .None }
+    .Some(Shot { x: list[at + 1].to_f32() / PER_POINT, y: list[at + 2].to_f32() / PER_POINT, w: list[at + 3].to_f32() / PER_POINT, h: list[at + 4].to_f32() / PER_POINT, alpha: list[at + 5].to_f32() / 100.0 })
+}
+
+priv fn is_sound(list: [i64], parts: u64) -> bool {
+    if list.len() % NUMBERS != 0 { return false }
+    for i in 0..list.len() { if if i % NUMBERS == 0 { list[i] < 0 || list[i] >= parts.to_i64() } else { list[i].abs() > FARTHEST } { return false } }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum BadCapture { NotOne, OtherVersion, TooLarge, Damaged }
+
+pub fn BadCapture.text(b: BadCapture, loc: i18n.Locale = .En) -> str {
+    match b {
+        .NotOne => i18n.t(loc, .CaptureErrorNotOne)
+        .OtherVersion => i18n.t(loc, .CaptureErrorOtherVersion)
+        .TooLarge => i18n.t(loc, .CaptureErrorTooLarge)
+        .Damaged => i18n.t(loc, .CaptureErrorDamaged)
+    }
+}
+
+/// Reads a file from anywhere, so it takes nothing in it for granted.
+pub fn read_capture(label: str, file: [u8]) -> CaptureView fails { BadCapture } {
+    let plain: Vec<u8> = []
+    let reader = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: CAPTURE_READ })
+    let _ = reader.push_bounded(file, 0, mut plain) catch { e => fail unpacked(e) }
+    let _ = reader.finish(mut plain) catch { e => fail unpacked(e) }
+    let c = std.json.decode<Capture>(std.text.from_utf8_lossy(plain)) catch { _ => fail .NotOne }
+    if c.format != FORMAT { fail .OtherVersion }
+    let n = c.parts.len()
+    let sound = c.frames.len() <= MOST_FRAMES && is_sound(c.start, n) && c.frames.all({ x => is_sound(x.moves, n) && x.w > 0.0 && x.h > 0.0 }) && c.facts.w > 0.0 && c.facts.h > 0.0
+    if !sound { fail .Damaged }
+    for i in 0..n { if c.parts[i].up >= i.to_i64() { fail .Damaged } }
+    for i in 0..c.nodes.len() {
+        let x = c.nodes[i]
+        if x.up >= i.to_i64() || x.part >= n.to_i64() || x.place.len() != NUMBERS - 1 || x.place.any({ y => y.abs() > FARTHEST }) { fail .Damaged }
+    }
+    let tape = Tape {}
+    for i in 0..n { tape.parts.push(Piece { name: "${c.parts[i].kind} ${i + 1}", kind: c.parts[i].kind.clone(), parent: if c.parts[i].up >= 0 { .Some(c.parts[i].up.to_u32()) } else { .None } }) }
+    let state: Vec<Option<Shot>> = std.Vec.filled(n, .None)
+    for i in 0..c.start.len() / NUMBERS { state[c.start[i * NUMBERS].to_u64()] = shot_of(c.start, i * NUMBERS) }
+    let last = 0u64
+    for frame in c.frames {
+        if frame.at < last { fail .Damaged }
+        last = frame.at
+        let moves: Vec<Move> = []
+        for i in 0..frame.moves.len() / NUMBERS {
+            let part = frame.moves[i * NUMBERS].to_u64()
+            let after = shot_of(frame.moves, i * NUMBERS)
+            moves.push(Move { part: part.to_u32(), before: state[part], after })
+            state[part] = after
+        }
+        tape.taken.push(Taken { at: frame.at * 1000, w: frame.w, h: frame.h, moves, pressed: frame.pressed, took: frame.took })
+    }
+    tape.now = move state
+    // Without a recording there is still the moment of the capture, as one frame.
+    if tape.taken.len() == 0 {
+        tape = Tape {}
+        for x in c.nodes {
+            tape.parts.push(Piece { name: "${x.kind} ${tape.parts.len() + 1}", kind: x.kind.clone(), parent: if x.up >= 0 { .Some(x.up.to_u32()) } else { .None } })
+            tape.now.push(node_place(x))
+        }
+        tape.taken.push(Taken { at: 0, w: c.facts.w, h: c.facts.h, moves: [] })
+    }
+    let r = Rewind { tape: move tape }
+    r.open_at_fault()
+    CaptureView { label: label.clone(), facts: c.facts.clone(), r: move r }
+}
+
+priv fn unpacked(e: std.compress.gzip.Error) -> BadCapture { match e { .BadMagic => .NotOne, .OutputTooLarge => .TooLarge, _ => .Damaged } }
+
+/// Where a part was at the moment of the capture.
+priv fn node_place(x: CaptureNode) -> Option<Shot> {
+    let list: Vec<i64> = [0]
+    for n in x.place { list.push(n) }
+    shot_of(list, 0)
+}

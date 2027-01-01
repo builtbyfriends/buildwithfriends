@@ -1,0 +1,393 @@
+/// Multiplayer cursor overlays: page-scoped presence, element anchoring, and smooth interpolation.
+namespace desktop
+
+/// How often outbound pointer moves are sent (milliseconds, ~30 Hz).
+priv const CURSOR_SEND_MS: i64 = 33
+/// Minimum pointer travel in points before sending another move (unless the anchor changed).
+priv const CURSOR_MIN_MOVE: f32 = 2.0
+/// Milliseconds of stillness before a peer's name pill starts fading out.
+priv const CURSOR_LABEL_HOLD_MS: i64 = 2_000
+/// Duration of the name pill fade-out in milliseconds.
+priv const CURSOR_LABEL_FADE_MS: i64 = 500
+/// Milliseconds of stillness before the entire cursor starts fading out.
+priv const CURSOR_TTL_HOLD_MS: i64 = 4_500
+/// Duration of the cursor fade-out before pruning, in milliseconds.
+priv const CURSOR_TTL_FADE_MS: i64 = 500
+/// Fixed-point scale for normalized coordinates stored in `RemoteCursor` (`1.0 == 10000`).
+pub const CURSOR_FP: f32 = 10_000.0
+/// Convergence speed (1/s) for exponential smoothing toward target coordinates.
+priv const CURSOR_SMOOTH: f32 = 18.0
+
+/// Wire/sync snapshot of one remote peer's cursor. Normalized coords are stored in 1/10000ths for exact `Eq`.
+@derive(Eq)
+pub struct RemoteCursor {
+    user_id: str
+    name: str
+    page: str
+    x_fp: i64 = 0
+    y_fp: i64 = 0
+    anchor: str = ""
+    ax_fp: i64 = 0
+    ay_fp: i64 = 0
+    updated_at: u64 = 0
+}
+
+/// Interpolated cursor state rendered in the desktop overlay.
+pub struct LiveCursor {
+    user_id: str
+    name: str
+    page: str
+    x: f32 = 0.0
+    y: f32 = 0.0
+    target_x: f32 = 0.0
+    target_y: f32 = 0.0
+    norm_x: f32 = 0.0
+    norm_y: f32 = 0.0
+    anchor: str = ""
+    ax: f32 = 0.0
+    ay: f32 = 0.0
+    updated_at: u64 = 0
+    last_move_ms: i64 = 0
+    alpha: f32 = 1.0
+    label_alpha: f32 = 1.0
+    placed: bool = false
+    visible: bool = true
+}
+
+pub struct CursorOverlay {
+    live: Vec<LiveCursor> = []
+    /// `(user_id, updated_at)` pairs already expired by UI TTL so stale `SharedView` snapshots cannot resurrect them.
+    pruned: Vec<(str, u64)> = []
+    /// Last canonical page announced to `TenantSocialDO` (`""` when not subscribed).
+    page: str = ""
+    sent_at: i64 = 0
+    sent_x: f32 = -1000.0
+    sent_y: f32 = -1000.0
+    sent_anchor: str = ""
+    active: bool = false
+    last_step_ns: u64 = 0
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn cursor_hash(id: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..id.len() {
+        h = (h ^ id.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fade_curve(age_ms: i64, hold_ms: i64, fade_ms: i64) -> f32 {
+    if age_ms <= hold_ms { return 1.0 }
+    let past = age_ms - hold_ms
+    if past >= fade_ms { return 0.0 }
+    1.0 - (past.to_f32() / fade_ms.to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cursor_in_rect(r: ui.Rect, x: f32, y: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+/// Canonical shareable page key for the view the user is currently on, or `""` for private/local pages.
+pub fn App.cursor_page(s: App) -> str {
+    if s.account is .None || s.active_space_id.len() == 0 { return "" }
+    if s.gate is .Some(_) || s.stories.open || s.board.composer is .Full { return "" }
+    if s.place == "Settings" || s.place == INBOX_PLACE || s.place.len() == 0 { return "" }
+    if s.active_channel() is .Some(ch) { return "channel:${ch.id}" }
+    if s.active_project() is .Some(p) { return "project:${p.id}" }
+    if s.place == ISSUES_PLACE { return "issues" }
+    if is_issue_place(s.place) { return "issue:${s.place}" }
+    if s.place == CHANGES { return "changes" }
+    ""
+}
+
+priv fn App.find_cursor_anchor(s: App, scene: ui.Scene<Msg>, px: f32, py: f32) -> (str, f32, f32) {
+    if s.shared_room() {
+        if scene.rect_of(s.messages()) is .Some(viewport) && cursor_in_rect(viewport, px, py) {
+            for row in s.main.view.rows {
+                if row.id.len() == 0 { continue }
+                if scene.rect_of(s.message_place(row.id)) is .Some(r) && cursor_in_rect(r, px, py) {
+                    return ("msg:${row.id}", clamp01((px - r.x) / r.w), clamp01((py - r.y) / r.h))
+                }
+            }
+        }
+    }
+    if s.place == ISSUES_PLACE {
+        for lane in s.board.lanes {
+            if lane.hidden { continue }
+            for idx in lane.rows {
+                if idx >= s.issues.all.len() { continue }
+                let id = s.issues.all[idx].id
+                if scene.rect_of(s.issue_row_id(lane.key, id)) is .Some(r) && cursor_in_rect(r, px, py) {
+                    return ("issue:${id}", clamp01((px - r.x) / r.w), clamp01((py - r.y) / r.h))
+                }
+            }
+        }
+    }
+    ("", 0.0, 0.0)
+}
+
+priv fn App.resolve_cursor_anchor(s: App, scene: ui.Scene<Msg>, anchor: str) -> Option<(ui.Rect, Option<ui.Rect>)> {
+    if anchor.starts_with("msg:") && s.shared_room() {
+        let id = anchor[4..]
+        if !s.main.view.rows.any({ r => r.id == id }) { return .None }
+        if scene.rect_of(s.message_place(id)) is .Some(r) {
+            return .Some((r, scene.rect_of(s.messages())))
+        }
+        return .None
+    }
+    if anchor.starts_with("issue:") && s.place == ISSUES_PLACE {
+        let id = anchor[6..]
+        for lane in s.board.lanes {
+            if lane.hidden { continue }
+            if scene.rect_of(s.issue_row_id(lane.key, id)) is .Some(r) {
+                return .Some((r, .Some(s.page_area(scene.vp()))))
+            }
+        }
+    }
+    .None
+}
+
+priv fn App.resolve_cursor_pos(s: App, scene: ui.Scene<Msg>, c: LiveCursor) -> Option<(f32, f32)> {
+    let area = s.page_area(scene.vp())
+    if c.anchor.len() > 0 && s.resolve_cursor_anchor(scene, c.anchor) is .Some((r, clip)) {
+        let tx = r.x + c.ax * r.w
+        let ty = r.y + c.ay * r.h
+        if clip is .Some(box) && !cursor_in_rect(box, tx, ty) { return .None }
+        if !cursor_in_rect(area, tx, ty) { return .None }
+        return .Some((tx, ty))
+    }
+    .Some((area.x + c.norm_x * area.w, area.y + c.norm_y * area.h))
+}
+
+/// Announces page changes (or disables cursor presence when hidden/covered) to `TenantSocialDO`.
+pub fn App.sync_cursor_page(mut s: App, covered: bool) {
+    let want = if s.show_cursors && !covered { s.cursor_page() } else { "" }
+    if want == s.cursors.page { return }
+    s.cursors.page = want.clone()
+    s.cursors.active = false
+    s.cursors.sent_at = 0
+    s.cursors.sent_anchor = ""
+    s.cursors.live.retain({ c => want.len() > 0 && c.page == want })
+    s.command("cursor_page", want)
+}
+
+/// Handles a single decoded `ui.Input` (used by both the live host loop and `--inspect-socket`).
+pub fn App.hear_cursor_input(mut s: App, scene: ui.Scene<Msg>, input: ui.Input) {
+    if !s.show_cursors { return }
+    let page = s.cursor_page()
+    if page.len() == 0 { return }
+    match input {
+        .Move { x, y } => s.send_cursor_move(scene, page, x, y)
+        .Cancel => {
+            if s.cursors.active {
+                s.cursors.active = false
+                s.command("cursor_leave", page)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn App.send_cursor_move(mut s: App, scene: ui.Scene<Msg>, page: str, px: f32, py: f32) {
+    let area = s.page_area(scene.vp())
+    if !cursor_in_rect(area, px, py) {
+        if s.cursors.active {
+            s.cursors.active = false
+            s.command("cursor_leave", page)
+        }
+        return
+    }
+    if s.cursors.sent_at > 0 && s.now - s.cursors.sent_at < CURSOR_SEND_MS { return }
+    let (anchor, ax, ay) = s.find_cursor_anchor(scene, px, py)
+    let dx = px - s.cursors.sent_x
+    let dy = py - s.cursors.sent_y
+    if s.cursors.active && anchor == s.cursors.sent_anchor && dx * dx + dy * dy < CURSOR_MIN_MOVE * CURSOR_MIN_MOVE {
+        return
+    }
+    let nx = clamp01((px - area.x) / area.w)
+    let ny = clamp01((py - area.y) / area.h)
+    s.cursors.sent_at = s.now
+    s.cursors.sent_x = px
+    s.cursors.sent_y = py
+    s.cursors.sent_anchor = anchor.clone()
+    s.cursors.active = true
+    let x_fp = std.f32.round(nx * CURSOR_FP).to_i64()
+    let y_fp = std.f32.round(ny * CURSOR_FP).to_i64()
+    let ax_fp = std.f32.round(ax * CURSOR_FP).to_i64()
+    let ay_fp = std.f32.round(ay * CURSOR_FP).to_i64()
+    s.command("cursor_move", "${page}|${x_fp}|${y_fp}|${anchor}|${ax_fp}|${ay_fp}")
+}
+
+/// Reads raw host pointer/blur events and throttles outbound `cursor.move` / `cursor.leave` commands.
+pub fn App.hear_cursor_events(mut s: App, scene: ui.Scene<Msg>, events: [ui.engine.HostEvent], covered: bool) {
+    if !s.show_cursors || covered { return }
+    let page = s.cursor_page()
+    if page.len() == 0 { return }
+    let moved = false
+    let left = false
+    let px: f32 = 0.0
+    let py: f32 = 0.0
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.kind == 0u32 { continue }
+        if ev.kind == ui.engine.EV_BLUR {
+            left = true
+            continue
+        }
+        if ev.input(0.0, 0.0) is .Some(input) {
+            match input {
+                .Move { x, y } => {
+                    px = x
+                    py = y
+                    moved = true
+                    left = false
+                }
+                .Cancel => left = true
+                _ => ()
+            }
+        }
+    }
+    if left {
+        if s.cursors.active {
+            s.cursors.active = false
+            s.command("cursor_leave", page)
+        }
+        return
+    }
+    if !moved { return }
+    s.send_cursor_move(scene, page, px, py)
+}
+
+/// Syncs remote cursor snapshots from `SharedView.cursors` into interpolated `LiveCursor` entries.
+pub fn App.ingest_cursors(mut s: App, incoming: Vec<RemoteCursor>, now_ms: i64) {
+    let page = if s.show_cursors { s.cursor_page() } else { "" }
+    if page.len() == 0 {
+        s.cursors.live = []
+        s.cursors.pruned = []
+        return
+    }
+    // Remove peers no longer present on this page.
+    s.cursors.live.retain({ live => incoming.any({ inc => inc.page == page && inc.user_id == live.user_id }) })
+    s.cursors.pruned.retain({ p => incoming.any({ inc => inc.user_id == p.0 && inc.updated_at == p.1 }) })
+    for inc in incoming {
+        if inc.page != page || inc.user_id == s.multiplayer.view.user_id { continue }
+        if s.cursors.pruned.any({ p => p.0 == inc.user_id && p.1 == inc.updated_at }) { continue }
+        let nx = inc.x_fp.to_f32() / CURSOR_FP
+        let ny = inc.y_fp.to_f32() / CURSOR_FP
+        let ax = inc.ax_fp.to_f32() / CURSOR_FP
+        let ay = inc.ay_fp.to_f32() / CURSOR_FP
+        if s.cursors.live.find_index({ c => c.user_id == inc.user_id }) is .Some(at) {
+            let changed = s.cursors.live[at].updated_at != inc.updated_at || s.cursors.live[at].norm_x != nx || s.cursors.live[at].norm_y != ny || s.cursors.live[at].anchor != inc.anchor || s.cursors.live[at].ax != ax || s.cursors.live[at].ay != ay
+            s.cursors.live[at].name = inc.name.clone()
+            s.cursors.live[at].page = inc.page.clone()
+            s.cursors.live[at].norm_x = nx
+            s.cursors.live[at].norm_y = ny
+            s.cursors.live[at].anchor = inc.anchor.clone()
+            s.cursors.live[at].ax = ax
+            s.cursors.live[at].ay = ay
+            s.cursors.live[at].updated_at = inc.updated_at
+            if changed { s.cursors.live[at].last_move_ms = now_ms }
+        } else {
+            s.cursors.live.push(LiveCursor {
+                user_id: inc.user_id.clone()
+                name: inc.name.clone()
+                page: inc.page.clone()
+                norm_x: nx
+                norm_y: ny
+                anchor: inc.anchor.clone()
+                ax
+                ay
+                updated_at: inc.updated_at
+                last_move_ms: now_ms
+            })
+        }
+    }
+}
+
+/// Advances interpolation and fade curves. Returns `true` only when a visible property changed.
+pub fn App.step_cursors(mut s: App, scene: ui.Scene<Msg>, now_ns: u64, now_ms: i64) -> bool {
+    if !s.show_cursors || s.cursors.live.len() == 0 {
+        s.cursors.last_step_ns = now_ns
+        return false
+    }
+    let dt_ns = if s.cursors.last_step_ns > 0 && now_ns > s.cursors.last_step_ns { now_ns - s.cursors.last_step_ns } else { 16_000_000u64 }
+    s.cursors.last_step_ns = now_ns
+    let dt = std.f32.min(dt_ns.to_f32() / 1_000_000_000.0, 0.1)
+    let blend = clamp01(dt * CURSOR_SMOOTH)
+    let dirty = false
+    let page = s.cursor_page()
+    for c in s.cursors.live {
+        let age = if now_ms > c.last_move_ms { now_ms - c.last_move_ms } else { 0i64 }
+        if c.page == page && age >= CURSOR_TTL_HOLD_MS + CURSOR_TTL_FADE_MS {
+            s.cursors.pruned.retain({ p => p.0 != c.user_id })
+            s.cursors.pruned.push((c.user_id.clone(), c.updated_at))
+        }
+    }
+    let before = s.cursors.live.len()
+    s.cursors.live.retain({ c =>
+        let age = if now_ms > c.last_move_ms { now_ms - c.last_move_ms } else { 0i64 }
+        c.page == page && age < CURSOR_TTL_HOLD_MS + CURSOR_TTL_FADE_MS
+    })
+    if s.cursors.live.len() != before { dirty = true }
+    for i in 0..s.cursors.live.len() {
+        let age = if now_ms > s.cursors.live[i].last_move_ms { now_ms - s.cursors.live[i].last_move_ms } else { 0i64 }
+        if s.resolve_cursor_pos(scene, s.cursors.live[i]) is .Some((tx, ty)) {
+            if !s.cursors.live[i].visible {
+                s.cursors.live[i].visible = true
+                dirty = true
+            }
+            s.cursors.live[i].target_x = tx
+            s.cursors.live[i].target_y = ty
+            if !s.cursors.live[i].placed {
+                s.cursors.live[i].x = tx
+                s.cursors.live[i].y = ty
+                s.cursors.live[i].placed = true
+                dirty = true
+            } else {
+                let dx = tx - s.cursors.live[i].x
+                let dy = ty - s.cursors.live[i].y
+                if dx * dx + dy * dy > 0.25 {
+                    s.cursors.live[i].x += dx * blend
+                    s.cursors.live[i].y += dy * blend
+                    dirty = true
+                } else if dx != 0.0 || dy != 0.0 {
+                    s.cursors.live[i].x = tx
+                    s.cursors.live[i].y = ty
+                    dirty = true
+                }
+            }
+        } else if s.cursors.live[i].visible {
+            s.cursors.live[i].visible = false
+            dirty = true
+        }
+        let next_alpha = fade_curve(age, CURSOR_TTL_HOLD_MS, CURSOR_TTL_FADE_MS)
+        let next_label = fade_curve(age, CURSOR_LABEL_HOLD_MS, CURSOR_LABEL_FADE_MS)
+        if (next_alpha - s.cursors.live[i].alpha).abs() > 0.005 || (next_label - s.cursors.live[i].label_alpha).abs() > 0.005 {
+            s.cursors.live[i].alpha = next_alpha
+            s.cursors.live[i].label_alpha = next_label
+            dirty = true
+        }
+    }
+    dirty
+}
+
+/// Draws every active remote cursor on the current page above content and below menus/dialogs.
+pub fn cursors_layer(mut v: ui.View<Msg>, s: App) {
+    if !s.show_cursors || s.cursors.live.len() == 0 { return }
+    let page = s.cursor_page()
+    if page.len() == 0 { return }
+    let look = s.look.own
+    for c in s.cursors.live {
+        if c.page != page || !c.placed || !c.visible { continue }
+        seven.remote_cursor(mut v, look, "cursor-${c.user_id}", c.name, seven.cursor_hue(cursor_hash(c.user_id)), c.x, c.y, c.alpha, c.label_alpha)
+    }
+}

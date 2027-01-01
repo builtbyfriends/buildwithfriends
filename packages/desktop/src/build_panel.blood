@@ -1,0 +1,272 @@
+/// What stands beside the chat of a build channel: its app, its code, the instructions for the bots, and what they made.
+namespace desktop
+
+/// Lines of a file until someone asks for the rest.
+priv const LINES_SHOWN: u64 = 200
+priv const PANEL_SIDE: f32 = 12.0
+
+pub fn App.build_tab(s: App, key: str) -> seven.Tab {
+    let loc = s.locale
+    if output_path(key) is .Some(path) { return seven.Tab { label: file_basename(path), icon: .Some(icon_of_kind(kind_of_mime(mime_of_path(path), path))) } }
+    match key {
+        "code" => seven.Tab { label: i18n.t(loc, .BuildTabCode), icon: .Some(.Code) }
+        x if x == TOLD_TAB => seven.Tab { label: i18n.t(loc, .BuildColumnInstructions), icon: .Some(.Book) }
+        _ => if s.app_health() is .Broken { seven.Tab { label: i18n.t(loc, .BuildTabApp), icon: .Some(.Error), hue: .Some(.Red) } } else { seven.Tab { label: i18n.t(loc, .BuildTabApp), icon: .Some(.Globe) } }
+    }
+}
+
+priv fn App.app_health(s: App) -> AppHealth { if s.build.state is .Some(state) { state.app } else { .Asleep } }
+
+pub fn build_body(mut v: ui.View<Msg>, s: App, key: str, width: f32) {
+    if output_path(key) is .Some(path) { return output_page(mut v, s, path, width) }
+    match key {
+        "code" => code_tab(mut v, s, width)
+        x if x == TOLD_TAB => told_page(mut v, s, width)
+        _ => app_tab(mut v, s)
+    }
+}
+
+/// Where the picture of the app is.
+pub fn App.app_view_id(s: App) -> ui.Id { s.panes.body(PANES, "app").child("app").child("view") }
+
+/// What the app is called and which of its pages shows. Its own address is long and says nothing, and "Open in the browser" goes there.
+priv fn App.app_address(s: App) -> str {
+    let name = if s.build.state is .Some(state) && state.repository.len() > 0 { file_basename(state.repository) } else if s.active_channel() is .Some(ch) { ch.name.clone() } else { "" }
+    if s.build.screen.path == "/" { name } else { "${name}${s.build.screen.path}" }
+}
+
+priv fn app_tab(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let screen = s.build.screen
+    let url = s.active_preview_url()
+    v.col("app", ui.Box.fill()) { v =>
+        v.row("bar", bar(40.0, 4.0, sides(16.0, PANEL_SIDE))) { v =>
+            seven.cut_words(mut v, "address", s.app_address(), .Body, on.second)
+            seven.icon_button(mut v, look, on, "phone", i18n.t(loc, .BuildAppPhone), .Phone, .Some(.Build(.Phone(true))), .Ghost, .Regular, screen.phone)
+            seven.icon_button(mut v, look, on, "computer", i18n.t(loc, .BuildAppComputer), .Computer, .Some(.Build(.Phone(false))), .Ghost, .Regular, !screen.phone)
+            seven.icon_button(mut v, look, on, "reload", i18n.t(loc, .BuildAppReload), .Reload, .Some(.Build(.Reload)))
+            seven.icon_button(mut v, look, on, "browser", i18n.t(loc, .BuildAppOpenBrowser), .Globe, if url.len() > 0 { .Some(.OpenUrl("${url}${screen.path}")) } else { .None })
+        }
+        seven.across(mut v, "line", on.line)
+        v.col("view", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+            match s.app_health() {
+                .Broken => if s.build.starting == 0 { broken_app(mut v, s) } else { opening(mut v, s) }
+                .Off => if s.build.starting == 0 { no_app(mut v, s) } else { opening(mut v, s) }
+                .Asleep => opening(mut v, s)
+                .Open => if screen.image is .Some(image) { app_picture(mut v, s, image) } else { opening(mut v, s) }
+            }
+        }
+    }
+}
+
+priv fn opening(mut v: ui.View<Msg>, s: App) {
+    v.row("opening", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { v =>
+        seven.spinner(mut v, s.look.own, "spinner", s.look.own.page.second)
+        seven.words(mut v, "text", i18n.t(s.locale, .BuildAppLoading), .Body, s.look.own.page.second)
+    }
+}
+
+/// The app as it looks in the cloud now. What a person does in the picture is done there, and the next picture shows what came of it.
+priv fn app_picture(mut v: ui.View<Msg>, s: App, image: ui.ImageId) {
+    let size = ui.Size { w: s.build.screen.width, h: s.build.screen.height }
+    v.image("picture", size, image)
+    v.describe(0, i18n.t(s.locale, .BuildTabApp))
+    v.on_input { move ev => match ev.kind {
+        .Down { button: .Left, .. } => .Send(.Build(.Click { x: ev.x, y: ev.y }))
+        .Wheel { dx, dy, .. } => .Send(.Build(.Wheel { x: ev.x, y: ev.y, dx, dy }))
+        .Text { text } => .Send(.Build(.Write(text.clone())))
+        .Key { key, .. } => if key_name(key) is .Some(name) { .Send(.Build(.Key(name))) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+/// The keys that do something in the app. Letters come as text.
+priv fn key_name(key: ui.KeyIn) -> Option<str> {
+    match key {
+        .Enter => .Some("Enter")
+        .Backspace => .Some("Backspace")
+        .Delete => .Some("Delete")
+        .Left => .Some("ArrowLeft")
+        .Right => .Some("ArrowRight")
+        .Up => .Some("ArrowUp")
+        .Down => .Some("ArrowDown")
+        _ => .None
+    }
+}
+
+priv fn no_app(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    v.col("none", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { v =>
+        seven.words(mut v, "title", i18n.t(loc, .BuildAppNoneTitle), .PanelTitle, look.page.ink)
+        seven.words(mut v, "text", i18n.t(loc, .BuildAppNoneText), .Body, look.page.second)
+        if s.can_send(s.main) && !s.main.bot_works() {
+            gap(mut v, "gap", 8.0)
+            seven.button(mut v, look, look.page, "ask", i18n.t(loc, .BuildAppAskForOne), seven.Button {}, .Some(.Build(.AskForApp)))
+        }
+    }
+}
+
+/// Who can look into it: "Claude" is short for its models, and others have their whole name.
+priv fn App.fixer(s: App) -> str { if s.model_of(s.main) is .Some(m) && m.company != "anthropic" { m.name.clone() } else { "Claude" } }
+
+/// A panel that is narrower has them below each other.
+priv const ACTS_ROW: f32 = 360.0
+
+priv fn broken_app(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let .Some(state) = s.build.state else { return }
+    let last = state.last_turn()
+    v.col("broken", ui.Box { gap: 12.0, pad: sides(32.0, 32.0) }) { v =>
+        v.row("title", ui.Box { gap: 8.0 }) { v =>
+            v.row("sign", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { v => seven.icon(mut v, "icon", .Error, look.tone(.Red).text) }
+            v.col("words", ui.Box { gap: 2.0 }) { v =>
+                seven.paragraph(mut v, "title", i18n.t(loc, .BuildAppBrokenTitle), .PanelTitle, on.ink)
+                // The first change of all can't have broken what was there before.
+                if state.turns.len() > 1 && last is .Some(id) && s.time_of_turn(id) is .Some(time) { seven.paragraph(mut v, "since", i18n.fmt(loc, .BuildAppBrokenAfter, [("time", time)]), .Body, on.second) }
+            }
+        }
+        if state.error.len() > 0 { seven.error_box(mut v, look, "error", state.error) }
+        if s.can_send(s.main) {
+            if s.build.room.w < ACTS_ROW { v.col("acts", ui.Box { gap: 8.0, align: .Start }) { v => broken_acts(mut v, s, last) } } else { v.row("acts", ui.Box { gap: 8.0 }) { v => broken_acts(mut v, s, last) } }
+        }
+    }
+}
+
+priv fn broken_acts(mut v: ui.View<Msg>, s: App, last: Option<str>) {
+    let look = s.look.own
+    let loc = s.locale
+    let free = s.can_change_files()
+    seven.button(mut v, look, look.page, "fix", i18n.fmt(loc, .BuildAppFix, [("name", s.fixer())]), seven.Button { kind: .Solid }, if free { .Some(.Build(.Fix)) } else { .None })
+    if last is .Some(id) { seven.button(mut v, look, look.page, "undo", i18n.t(loc, .BuildAppUndo), seven.Button { loading: s.build.busy == id }, if free { .Some(.Build(.Undo(id.clone()))) } else { .None }) }
+}
+
+priv fn App.time_of_turn(s: App, turn: str) -> Option<str> {
+    let rows = s.main.view.rows
+    let at = rows.find_index({ x => x.has_message(turn) })?
+    if rows[at].created_at == 0 { return .None }
+    .Some(time_of_day(rows[at].created_at.to_i64(), s.inbox.zone))
+}
+
+/// What changed, by what people asked for: first what isn't on the main branch yet, the newest at the top, and below that what is there already.
+priv fn code_tab(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let .Some(state) = s.build.state else { return }
+    let wide = width - 2.0 * PANEL_SIDE
+    let branch = [("branch", s.base_branch())]
+    let count = state.waiting.len() + if state.other.len() > 0 { 1 } else { 0 }
+    v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+        v.col("in", ui.Box { gap: 8.0, pad: insets(PANEL_SIDE, 8.0, PANEL_SIDE, 32.0) }) { v =>
+            v.row("push", bar(36.0, 8.0, sides(8.0, 0.0))) { v =>
+                seven.cut_words(mut v, "text", if count > 0 { i18n.plural(loc, .BuildCodeKeptBy, count, branch) } else { i18n.fmt(loc, .BuildCodeAllOn, branch) }, .Body, on.second)
+                if count > 0 && state.repository.len() > 0 && s.can_send(s.main) {
+                    seven.button(mut v, look, on, "act", i18n.fmt(loc, .BuildCodePush, branch), seven.Button { kind: .Solid, loading: s.build.busy == "push" }, if s.can_change_files() { .Some(.Build(.Push)) } else { .None })
+                }
+            }
+            if state.other.len() > 0 { change_group(mut v, s, "other", state.other, wide) }
+            for at in 0..state.turns.len() {
+                let turn = state.turns[state.turns.len() - 1 - at]
+                if has(state.waiting, turn.id) { change_group(mut v, s, turn.id, turn.files, wide) }
+            }
+            let first = true
+            for at in 0..state.turns.len() {
+                let turn = state.turns[state.turns.len() - 1 - at]
+                if turn.undone_by.len() > 0 || turn.files.len() == 0 || has(state.waiting, turn.id) { continue }
+                if first && count > 0 { v.row("on main", ui.Box { pad: insets(8.0, 16.0, 8.0, 0.0) }) { v => seven.words(mut v, "text", i18n.fmt(loc, .BuildCodeOn, branch), .MetaStrong, on.second) } }
+                first = false
+                change_group(mut v, s, turn.id, turn.files, wide)
+            }
+        }
+    }
+}
+
+priv fn change_group(mut v: ui.View<Msg>, s: App, id: str, files: Vec<FileChange>, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let open = s.shows_files(id)
+    let ask = s.ask_for(id)
+    let title = if ask is .Some(row) { one_line(row.text) } else { i18n.t(loc, .BuildCodeOther) }
+    let face: Option<seven.Face> = if ask is .Some(row) { .Some(s.face(row.name)) } else { .None }
+    let shown = [s.changed_file(x) for x in files]
+    let undoes = id != "other" && s.can_send(s.main)
+    v.col("change ${id}", ui.Box {}) { v =>
+        seven.change_head(mut v, look, "head", face, title, shown, seven.ChangeState { open, busy: s.build.busy == id }, .Fold("files/${id}"), if undoes { i18n.t(loc, .BuildUndoUndo) } else { "" }, if undoes && s.can_change_files() { .Some(.Build(.Undo(id.clone()))) } else { .None })
+        if !open { return }
+        let most = seven.most_lines(shown)
+        v.col("files", ui.Box { pad: insets(28.0, 0.0, 0.0, 0.0) }) { v =>
+            for i in 0..files.len() {
+                let key = lines_key(id, files[i].path)
+                let reads = !s.is_open(key)
+                seven.changed_file(mut v, look, look.page, files[i].path, shown[i], most, reads, .Some(.Fold(key)))
+                if reads { v.col("lines ${files[i].path}", ui.Box { pad: insets(0.0, 4.0, 0.0, 12.0) }) { v => file_lines(mut v, s, id, files[i].path, width - 28.0) } }
+            }
+        }
+    }
+}
+
+priv fn one_line(text: str) -> str { std.text.trim(text).split("\n")[0].clone() }
+
+priv fn file_lines(mut v: ui.View<Msg>, s: App, id: str, path: str, width: f32) {
+    let look = s.look.own
+    let at = s.build.lines.find_index({ x => x.id == id })
+    let .Some(at) = at else {
+        return v.row("wait", bar(28.0, 8.0, sides(8.0, 0.0))) { v => seven.spinner(mut v, look, "spinner", look.page.third) }
+    }
+    let read = s.build.lines[at]
+    let file = read.files.find_index({ x => x.path == path }) ?? return
+    let code = read.codes[file]
+    let all = "all/${id}/${path}"
+    let shown = if s.is_open(all) { LINES_SHOWN } else { code.rows.len() }
+    let end: seven.DiffEnd<Msg> = if code.rows.len() == 0 { .Note(i18n.t(s.locale, .BuildCodeNoLines)) } else if code.rows.len() > shown { .More(code.rows.len() - shown, .Fold(all)) } else { .None }
+    seven.diff_lines(mut v, look, "code ${id} ${path}", code, shown, width, look.hands.split, move end, { move act => .Code(move act) }) { _, _ => () }
+}
+
+priv fn output_page(mut v: ui.View<Msg>, s: App, path: str, width: f32) {
+    let look = s.look.own
+    let .Some(state) = s.build.state else { return }
+    let all = state.outputs()
+    let one = all[all.find_index({ x => x.path == path }) ?? return]
+    let name = file_basename(path)
+    let kind = kind_of_mime(mime_of_path(path), path)
+    let opens: Msg = .Attach(.Open { id: one.id(), name: name.clone(), kind: kind.clone(), url: s.output_url(path), width: 0, height: 0 })
+    v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+        v.col("in", ui.Box { pad: insets(16.0, 16.0, 16.0, 32.0) }) { v =>
+            if kind == "image" {
+                let loaded = s.media.image_of(one.id())
+                let (image, wide, high): (Option<ui.ImageId>, u64, u64) = if loaded is .Some(x) { (.Some(x.image), x.width, x.height) } else { (.None, 0, 0) }
+                seven.media_image(mut v, look, "image", name, image, wide, high, width - 32.0, 2000.0, .Some(move opens))
+            } else { seven.media_card(mut v, look, "file", icon_of_kind(kind), hue_of_kind(kind), name, kind_label(kind, s.locale), width - 32.0, .Some(move opens)) }
+        }
+    }
+}
+
+/// Where the instructions for the bots are written.
+pub fn App.told_field(s: App) -> ui.Id { s.panes.body(PANES, TOLD_TAB).child("scroll").child("in").child("content").child("box").child("in").child("text") }
+
+priv fn told_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let on = look.page
+    let loc = s.locale
+    let wide = width - 32.0
+    v.scroll("scroll", ui.Box { h: .Fill }) { v =>
+        v.col("in", ui.Box { gap: 12.0, pad: insets(16.0, 16.0, 16.0, 32.0) }) { v =>
+            seven.paragraph(mut v, "why", i18n.t(loc, .BuildInstructionsWhy), .Body, on.second)
+            let .Some(told) = s.build.told else { return seven.spinner(mut v, look, "spinner", on.third) }
+            if !s.can_send(s.main) { return answer_blocks(mut v, look, "text", seven.read_markdown(told), wide) }
+            let draft = s.build.told_draft
+            let room = wide - 18.0
+            seven.text_area(mut v, look, on, "content", "", false, std.f32.max(seven.lines_height(mut v, draft, .Body, room, 1000) + 16.0, 160.0)) { v =>
+                seven.lines_field(mut v, look, look.card, "text", i18n.t(loc, .BuildInstructionsHint), draft, .Body, room, .Some(.Build(.Tell(.Put("\n")))), { move e => .Build(.Tell(move e)) }, [], 1000, [], true)
+            }
+            if seven.lines_text(draft) != told {
+                v.row("acts", ui.Box { justify: .End }) { v => seven.button(mut v, look, on, "save", i18n.t(loc, .CommonSave), seven.Button { kind: .Solid, loading: s.build.busy == TOLD_TAB }, if s.can_change_files() { .Some(.Build(.SaveTold)) } else { .None }) }
+            }
+        }
+    }
+}

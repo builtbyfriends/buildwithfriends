@@ -1,0 +1,208 @@
+/// `bwf find-break`: which commit broke main. It runs a check on main and on commits before it, and lets Ket say where to
+/// look next, so a check that fails now and then doesn't blame the wrong one.
+namespace cli
+
+/// Ket is sure after about ten runs among a hundred commits.
+const MAX_CHECK_RUNS: u64 = 24
+const MAX_SUSPECTS: u64 = 128
+
+struct Checked {
+    passed: bool
+    /// The command isn't there, which says nothing about the code.
+    missing: bool
+    log: str
+}
+
+priv struct CheckTarget {
+    dir: str
+    setup: str
+    check: str
+}
+
+priv struct QuarantineReport {
+    culprit: str
+    by: str
+    check: str
+    error: str
+}
+
+/// Runs a check in a folder of its own, so the checkout of the person stays as it is.
+fn check_at(target: CheckTarget, sha: str) -> Checked needs { std.sys.Process, std.sys.Stdio } {
+    let subject = git_text(target.dir, ["log", "-1", "--format=%h %s", sha.clone()]).trim()
+    write_stdout("  ${subject} … ")
+    let moved = run_capture("git", ["checkout", "--quiet", "--detach", "--force", sha.clone()], target.dir)
+    if moved is .Some((0, _)) {
+        let script = if target.setup.is_empty() { target.check } else { "{ ${target.setup}\n} && { ${target.check}\n}" }
+        let done = run_capture("sh", ["-c", "( ${script}\n) 2>&1"], target.dir)
+        if done is .Some((code, log)) {
+            let missing = code == 126 || code == 127
+            write_stdout(if code == 0 { "passed\n" } else if missing { "no such command\n" } else { "failed\n" })
+            return Checked { passed: code == 0, missing, log }
+        }
+    }
+    write_stdout("failed\n")
+    Checked { passed: false, missing: false, log: "" }
+}
+
+/// The end of a log is where the error is.
+fn tail_of(log: str, lines: u64) -> str {
+    let all = log.trim_end().lines()
+    let from = if all.len() > lines { all.len() - lines } else { 0 }
+    std.text.join(all[from..all.len()].to_vec(), "\n")
+}
+
+/// The commit on main that took this one back out, if one did: the Ket host does it by itself.
+fn undone_already(root: str, sha: str) -> str needs { std.sys.Process } {
+    for line in git_text(root, ["log", "--format=%H %s", "${sha}..origin/main"]).lines() {
+        let found = try std.text.split_once(line, " revert(quarantine): ") 
+        if found is .Ok(parts) {
+            let taken = parts.after.trim()
+            if taken.len() >= 7 && sha.starts_with(taken) { return parts.before.clone() }
+        }
+    }
+    ""
+}
+
+pub fn run_find_break_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let json_mode = has_flag(args, "--json")
+    if !args.is_empty() && is_help_arg(args[0]) {
+        write_stdout(i18n.t(locale, .CliFindBreakHelp))
+        return 0
+    }
+    let root = match require_repo_root(locale, repo_root, "find-break", json_mode) {
+        .Some(r) => r
+        .None => return 2
+    }
+    let check = flag_value(args, "--check") ?? return fail_msg(2, i18n.t(locale, .CliFindBreakErrorCheckRequired), json_mode)
+    if run_passthrough(locale, "git", ["fetch", "--quiet", "origin", "main"], root) != 0 { return fail_msg(1, i18n.t(locale, .CliLandErrorGitFetchFailed), json_mode) }
+    let dir = temp_dir() ?? return fail_msg(1, i18n.t(locale, .CliFindBreakErrorFolder), json_mode)
+    let made = run_capture("git", ["worktree", "add", "--quiet", "--detach", "--force", dir.clone(), "origin/main"], root)
+    let code = if made is .Some((0, _)) { find_break(args, root, dir, check, json_mode) } else { fail_msg(1, i18n.t(locale, .CliFindBreakErrorFolder), json_mode) }
+    let _ = run_capture("git", ["worktree", "remove", "--force", dir], root)
+    code
+}
+
+fn find_break(args: [str], root: str, dir: str, check: str, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let setup = flag_value(args, "--setup") ?? ""
+    let target = CheckTarget { dir: dir.clone(), setup, check: check.clone() }
+    let head = git_text(root, ["rev-parse", "origin/main"]).trim()
+    let now = check_at(target, head)
+    if now.passed {
+        write_stdout(i18n.fmt(locale, .CliFindBreakPasses, [("sha", slice_str(head, 0, 9))]))
+        return 0
+    }
+
+    if now.missing { return fail_msg(2, i18n.fmt(locale, .CliFindBreakErrorMissing, [("sha", slice_str(head, 0, 9)), ("error", tail_of(now.log, 3))]), json_mode) }
+
+    // Newest first, and the first one is the main branch as it is.
+    let history = git_text(root, ["rev-list", "--first-parent", "--max-count=${MAX_SUSPECTS + 1}", head.clone()]).trim().lines()
+    let error = now.log
+    let good = 0u64
+    if flag_value(args, "--good") is .Some(named) {
+        let sha = git_text(root, ["rev-parse", "--verify", "--quiet", "${named}^{commit}"]).trim()
+        good = history.find_index({ item => item == sha }) ?? return fail_msg(2, i18n.fmt(locale, .CliFindBreakErrorNotOnMain, [("sha", named)]), json_mode)
+    } else {
+        // Twice as far back each time, and closer again where the check wasn't there yet.
+        let failed: u64 = 0
+        let missing = history.len()
+        while good == 0 {
+            if failed + 1 >= missing { return fail_msg(1, i18n.fmt(locale, .CliFindBreakErrorNoGood, [("count", "${failed + 1}")]), json_mode) }
+            let back = std.num.min(if failed == 0 { 1 } else { failed * 2 }, failed + (missing - failed) / 2)
+            let seen = check_at(target, history[back])
+            if seen.passed { good = back } else if seen.missing { missing = back } else { failed = back }
+        }
+    }
+    let suspects: Vec<str> = []
+    let i = good
+    while i > 0 {
+        i -= 1
+        suspects.push(history[i].clone())
+    }
+
+    let observations: Vec<str> = [json_obj([("prefixEndIndex", "${suspects.len() - 1}"), ("passed", "false")])]
+    let culprit = ""
+    let runs: u64 = 0
+    while runs < MAX_CHECK_RUNS {
+        let asked = json_obj([("bundleIds", json_str_array(suspects.view_of())), ("observations", "[${std.text.join(observations, ",")}]")])
+        let gate_url = ket_gate_url(args)
+        let answer = http_request("POST", "${gate_url}/verify/bisect", ket_gate_headers(gate_url), asked, "", 30) ?? break
+        let said = json_parse(answer.body) ?? break
+        if answer.status != 200 { break }
+        if said.get_view("readyToRevert") is .Some(sure) && (sure.as_bool() ?? false) {
+            culprit = json_text_at(said, ["topBundleId"])
+            break
+        }
+        let next = match said.get_view("nextSplitIndex") {
+            .Some(value) => value.as_u64() ?? 0
+            .None => 0
+        }
+        let at = std.num.min(next, suspects.len() - 1)
+        let seen = check_at(target, suspects[at])
+        if seen.missing { break }
+        if !seen.passed { error = seen.log }
+        observations.push(json_obj([("prefixEndIndex", "${at}"), ("passed", if seen.passed { "true" } else { "false" })]))
+        runs += 1
+    }
+    if culprit.is_empty() { return fail_msg(1, i18n.t(locale, .CliFindBreakErrorUnsure), json_mode) }
+
+    let title = git_text(root, ["log", "-1", "--format=%s", culprit.clone()]).trim()
+    let author = git_text(root, ["log", "-1", "--format=%an", culprit.clone()]).trim()
+    let undone = undone_already(root, culprit)
+    if json_mode {
+        write_stdout("${json_obj([("ok", "true"), ("sha", json_str(culprit)), ("title", json_str(title)), ("author", json_str(author)), ("undoneBy", json_str(undone)), ("error", json_str(tail_of(error, 20)))])}\n")
+    } else {
+        write_stdout(i18n.fmt(locale, .CliFindBreakFound, [("sha", slice_str(culprit, 0, 9)), ("title", title), ("author", author), ("error", tail_of(error, 12))]))
+    }
+    if !undone.is_empty() {
+        write_stdout(i18n.fmt(locale, .CliFindBreakUndone, [("sha", slice_str(undone, 0, 9))]))
+        return if has_flag(args, "--undo") {
+            tell_ket(args, QuarantineReport { culprit, by: undone, check: check.clone(), error }, json_mode)
+        } else {
+            0
+        }
+    }
+    if !has_flag(args, "--undo") {
+        write_stdout(i18n.t(locale, .CliFindBreakHowToUndo))
+        return 0
+    }
+    undo(args, root, target, culprit, error, json_mode)
+}
+
+/// Takes a commit back out of main, but only when that repairs the check and nothing else landed in the meantime.
+fn undo(args: [str], root: str, target: CheckTarget, culprit: str, error: str, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let quiet = run_capture("git", ["checkout", "--quiet", "--detach", "--force", "origin/main"], target.dir)
+    let reverted = run_capture("git", ["revert", "--no-commit", culprit.clone()], target.dir)
+    let message = "revert(quarantine): ${culprit}\n\n${target.check} failed:\n\n${tail_of(error, 12)}\n"
+    let ready = quiet is .Some((0, _)) && reverted is .Some((0, _))
+    if !ready || !(run_capture("git", ["commit", "--quiet", "--no-verify", "-m", message], target.dir) is .Some((0, _))) {
+        return fail_msg(1, i18n.t(locale, .CliFindBreakErrorRevertConflict), json_mode)
+    }
+    let sha = git_text(target.dir, ["rev-parse", "HEAD"]).trim()
+    if !check_at(target, sha).passed { return fail_msg(1, i18n.t(locale, .CliFindBreakErrorStillBroken), json_mode) }
+    // Git refuses this when main has moved, also when somebody else took the commit out first.
+    let pushed = run_passthrough_env(locale, [("KET_MIRROR_PUSH", "1")], "git", ["push", "--quiet", "origin", "${sha}:refs/heads/main"], root)
+    if pushed != 0 { return fail_msg(1, i18n.t(locale, .CliFindBreakErrorMainMoved), json_mode) }
+    write_stdout(i18n.fmt(locale, .CliFindBreakUndone, [("sha", slice_str(sha, 0, 9))]))
+    tell_ket(args, QuarantineReport { culprit: culprit.clone(), by: sha, check: target.check.clone(), error: error.clone() }, json_mode)
+}
+
+/// Ket keeps why it was taken out, and files the issue.
+fn tell_ket(args: [str], report: QuarantineReport, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let locale = cli_locale()
+    let body = json_obj([
+        ("reason", json_str(tail_of(report.error, 40)))
+        ("failingCheckName", json_str(flag_value(args, "--name") ?? report.check))
+        ("revertSha", json_str(report.by))
+    ])
+    let gate_url = ket_gate_url(args)
+    let answer = http_request("POST", "${gate_url}/landings/${report.culprit}/quarantine", ket_gate_headers(gate_url), body, "", 30)
+    if answer is .Some(said) && said.status == 200 {
+        let link = if json_parse(said.body) is .Some(parsed) { json_text_at(parsed, ["issue", "url"]) } else { "" }
+        write_stdout(if link.is_empty() { i18n.t(locale, .CliFindBreakNoted) } else { i18n.fmt(locale, .CliFindBreakIssue, [("url", link)]) })
+        return 0
+    }
+    fail_msg(1, i18n.t(locale, .CliFindBreakErrorNotNoted), json_mode)
+}

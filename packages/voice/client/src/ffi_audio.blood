@@ -1,0 +1,489 @@
+namespace voice.client.ffi
+
+// ============================================================================
+// libopus Encoder Safe Wrapper (Linear Resource)
+// ============================================================================
+
+pub linear struct OpusEncoder {
+    priv handle: u64
+    pub sample_rate: u32
+    pub channels: u8
+}
+
+pub fn OpusEncoder.create(
+    sample_rate: u32,
+    channels: u8,
+    application: i32,
+) -> OpusEncoder needs { VoiceNativeFfi } fails { FfiError } {
+    let h = VoiceNativeFfi.opus_encoder_create(
+        sample_rate.to_i32(),
+        channels.to_i32(),
+        application,
+    )
+    if h == 0u64 {
+        fail FfiError.OpusCreateFailed { sample_rate, channels }
+    }
+    OpusEncoder {
+        handle: h,
+        sample_rate,
+        channels,
+    }
+}
+
+pub fn OpusEncoder.set_bitrate(enc: OpusEncoder, bitrate_bps: i32) needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.opus_encoder_set_bitrate(enc.handle, bitrate_bps)
+    if rc < 0i32 {
+        fail FfiError.OpusCtlFailed { code: rc }
+    }
+}
+
+pub fn OpusEncoder.set_dtx(enc: OpusEncoder, enabled: bool) needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.opus_encoder_set_dtx(enc.handle, if enabled { 1i32 } else { 0i32 })
+    if rc < 0i32 {
+        fail FfiError.OpusCtlFailed { code: rc }
+    }
+}
+
+pub fn OpusEncoder.set_inband_fec(enc: OpusEncoder, enabled: bool) needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.opus_encoder_set_inband_fec(enc.handle, if enabled { 1i32 } else { 0i32 })
+    if rc < 0i32 {
+        fail FfiError.OpusCtlFailed { code: rc }
+    }
+}
+
+pub fn OpusEncoder.set_packet_loss_perc(enc: OpusEncoder, perc: i32) needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.opus_encoder_set_packet_loss_perc(enc.handle, perc)
+    if rc < 0i32 {
+        fail FfiError.OpusCtlFailed { code: rc }
+    }
+}
+
+pub fn OpusEncoder.set_dred_duration(enc: OpusEncoder, dred_frames_10ms: i32) needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.opus_encoder_set_dred_duration(enc.handle, dred_frames_10ms)
+    if rc < 0i32 {
+        fail FfiError.OpusCtlFailed { code: rc }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpusVoiceOptions {
+    pub bitrate_bps: i32
+    pub dtx: bool
+    pub inband_fec: bool
+    pub packet_loss_perc: i32
+}
+
+pub fn OpusEncoder.configure_voice(
+    enc: OpusEncoder,
+    options: OpusVoiceOptions,
+) needs { VoiceNativeFfi } fails { FfiError } {
+    OpusEncoder.set_bitrate(enc, options.bitrate_bps)?
+    OpusEncoder.set_dtx(enc, options.dtx)?
+    OpusEncoder.set_inband_fec(enc, options.inband_fec)?
+    OpusEncoder.set_packet_loss_perc(enc, options.packet_loss_perc)?
+}
+
+/// Encodes one interleaved 16-bit PCM frame (`frame_size * channels` samples) into an Opus packet.
+/// When Opus DTX is active and suppresses a frame, libopus returns a 1-2 byte TOC/comfort packet.
+pub fn OpusEncoder.encode(
+    enc: OpusEncoder,
+    pcm: [i16],
+    frame_size: u32,
+) -> Vec<u8> needs { VoiceNativeFfi } fails { FfiError } {
+    let expected = frame_size.to_u64() * enc.channels.to_u64()
+    if pcm.len() != expected {
+        fail FfiError.InvalidFrameSize { got: pcm.len(), expected }
+    }
+    let out_buf = std.bytes.Bytes.zeroed(OPUS_MAX_PACKET_BYTES)
+    let written = VoiceNativeFfi.opus_encoder_encode(
+        enc.handle,
+        pcm,
+        frame_size.to_i32(),
+        mut out_buf.slice_mut(0u64, OPUS_MAX_PACKET_BYTES),
+        OPUS_MAX_PACKET_BYTES.to_i32(),
+    )
+    if written < 0i32 {
+        fail FfiError.OpusEncodeFailed { code: written }
+    }
+    let n = written.to_u64()
+    let trimmed = std.bytes.Bytes.with_capacity(n)
+    trimmed.push_bytes(out_buf.view_range(0u64, n))
+    std.bytes.Bytes.into_vec(move trimmed)
+}
+
+pub fn OpusEncoder.destroy(move enc: OpusEncoder) needs { VoiceNativeFfi } {
+    let OpusEncoder { handle, sample_rate: _, channels: _ } = move enc
+    VoiceNativeFfi.opus_encoder_destroy(handle)
+}
+
+// ============================================================================
+// libopus Decoder Safe Wrapper (Linear Resource)
+// ============================================================================
+
+pub linear struct OpusDecoder {
+    priv handle: u64
+    pub sample_rate: u32
+    pub channels: u8
+}
+
+pub fn OpusDecoder.create(
+    sample_rate: u32,
+    channels: u8,
+) -> OpusDecoder needs { VoiceNativeFfi } fails { FfiError } {
+    let h = VoiceNativeFfi.opus_decoder_create(sample_rate.to_i32(), channels.to_i32())
+    if h == 0u64 {
+        fail FfiError.OpusCreateFailed { sample_rate, channels }
+    }
+    OpusDecoder {
+        handle: h,
+        sample_rate,
+        channels,
+    }
+}
+
+/// Decodes one Opus packet (or its embedded in-band FEC frame when `decode_fec == true`).
+pub fn OpusDecoder.decode(
+    dec: OpusDecoder,
+    packet: [u8],
+    frame_size: u32,
+    decode_fec: bool,
+) -> Vec<i16> needs { VoiceNativeFfi } fails { FfiError } {
+    let total_samples = frame_size.to_u64() * dec.channels.to_u64()
+    let pcm_out: Vec<i16> = Vec.with_capacity<i16>(total_samples)
+    for _ in 0..total_samples {
+        pcm_out.push(0i16)
+    }
+    let pkt_fallback: [u8; 1] = [0u8; 1]
+    let pkt_slice = if packet.len() == 0u64 { pkt_fallback[0..1] } else { packet }
+    let decoded_frames = VoiceNativeFfi.opus_decoder_decode(
+        dec.handle,
+        pkt_slice,
+        packet.len().to_i32(),
+        mut pcm_out.view_of_mut(),
+        frame_size.to_i32(),
+        if decode_fec { 1i32 } else { 0i32 },
+    )
+    if decoded_frames < 0i32 {
+        fail FfiError.OpusDecodeFailed { code: decoded_frames }
+    }
+    pcm_out
+}
+
+/// Generates Packet Loss Concealment (PLC) audio for a missing `frame_size` frame.
+pub fn OpusDecoder.decode_plc(
+    dec: OpusDecoder,
+    frame_size: u32,
+) -> Vec<i16> needs { VoiceNativeFfi } fails { FfiError } {
+    let total_samples = frame_size.to_u64() * dec.channels.to_u64()
+    let pcm_out: Vec<i16> = Vec.with_capacity<i16>(total_samples)
+    for _ in 0..total_samples {
+        pcm_out.push(0i16)
+    }
+    let decoded_frames = VoiceNativeFfi.opus_decoder_decode_plc(
+        dec.handle,
+        mut pcm_out.view_of_mut(),
+        frame_size.to_i32(),
+    )
+    if decoded_frames < 0i32 {
+        fail FfiError.OpusDecodeFailed { code: decoded_frames }
+    }
+    pcm_out
+}
+
+pub fn OpusDecoder.destroy(move dec: OpusDecoder) needs { VoiceNativeFfi } {
+    let OpusDecoder { handle, sample_rate: _, channels: _ } = move dec
+    VoiceNativeFfi.opus_decoder_destroy(handle)
+}
+
+// ============================================================================
+// libopus 1.5/1.6 DRED Decoder & State Wrappers (Linear Resources)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct DredParseResult {
+    pub first_sample_offset: i32
+    pub dred_end: i32
+}
+
+pub linear struct OpusDredDecoder {
+    priv handle: u64
+}
+
+pub fn OpusDredDecoder.create() -> OpusDredDecoder needs { VoiceNativeFfi } fails { FfiError } {
+    let h = VoiceNativeFfi.opus_dred_decoder_create()
+    if h == 0u64 {
+        fail FfiError.OpusDredCreateFailed
+    }
+    OpusDredDecoder { handle: h }
+}
+
+pub fn OpusDredDecoder.destroy(move ddec: OpusDredDecoder) needs { VoiceNativeFfi } {
+    let OpusDredDecoder { handle } = move ddec
+    VoiceNativeFfi.opus_dred_decoder_destroy(handle)
+}
+
+pub linear struct OpusDredState {
+    priv handle: u64
+}
+
+pub fn OpusDredState.create() -> OpusDredState needs { VoiceNativeFfi } fails { FfiError } {
+    let h = VoiceNativeFfi.opus_dred_alloc()
+    if h == 0u64 {
+        fail FfiError.OpusDredCreateFailed
+    }
+    OpusDredState { handle: h }
+}
+
+pub fn OpusDredState.destroy(move d: OpusDredState) needs { VoiceNativeFfi } {
+    let OpusDredState { handle } = move d
+    VoiceNativeFfi.opus_dred_free(handle)
+}
+
+pub fn OpusDredDecoder.parse(
+    ddec: OpusDredDecoder,
+    dred: OpusDredState,
+    packet: [u8],
+    max_dred_samples: i32,
+    sample_rate: u32,
+    defer_processing: bool,
+) -> DredParseResult needs { VoiceNativeFfi } fails { FfiError } {
+    let pkt_fallback: [u8; 1] = [0u8; 1]
+    let pkt_slice = if packet.len() == 0u64 { pkt_fallback[0..1] } else { packet }
+    let end_buf: [i32; 1] = [0i32; 1]
+    let rc = VoiceNativeFfi.opus_dred_parse(
+        ddec.handle,
+        dred.handle,
+        pkt_slice,
+        packet.len().to_i32(),
+        max_dred_samples,
+        sample_rate.to_i32(),
+        mut end_buf[0..1],
+        if defer_processing { 1i32 } else { 0i32 },
+    )
+    if rc < 0i32 {
+        fail FfiError.OpusDecodeFailed { code: rc }
+    }
+    DredParseResult {
+        first_sample_offset: rc,
+        dred_end: end_buf[0],
+    }
+}
+
+pub fn OpusDredDecoder.process(
+    ddec: OpusDredDecoder,
+    dred: OpusDredState,
+) needs { VoiceNativeFfi } fails { FfiError } {
+    let rc = VoiceNativeFfi.opus_dred_process(ddec.handle, dred.handle, dred.handle)
+    if rc < 0i32 {
+        fail FfiError.OpusDecodeFailed { code: rc }
+    }
+}
+
+pub fn OpusDecoder.dred_decode(
+    dec: OpusDecoder,
+    dred: OpusDredState,
+    dred_offset_samples: i32,
+    frame_size: u32,
+) -> Vec<i16> needs { VoiceNativeFfi } fails { FfiError } {
+    let total_samples = frame_size.to_u64() * dec.channels.to_u64()
+    let pcm_out: Vec<i16> = Vec.with_capacity<i16>(total_samples)
+    for _ in 0..total_samples {
+        pcm_out.push(0i16)
+    }
+    let decoded_frames = VoiceNativeFfi.opus_decoder_dred_decode(
+        dec.handle,
+        dred.handle,
+        dred_offset_samples,
+        mut pcm_out.view_of_mut(),
+        frame_size.to_i32(),
+    )
+    if decoded_frames < 0i32 {
+        fail FfiError.OpusDecodeFailed { code: decoded_frames }
+    }
+    pcm_out
+}
+
+// ============================================================================
+// Pure-Rust sonora AEC3 / NS / AGC2 10ms Processor Wrapper (Linear Resource)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SonoraOptions {
+    pub enable_aec3: bool = true
+    pub enable_ns: bool = true
+    pub enable_agc2: bool = true
+}
+
+pub linear struct SonoraProcessor {
+    priv handle: u64
+    pub sample_rate: u32
+    pub channels: u8
+    pub frame_samples_10ms: u32
+}
+
+pub fn SonoraProcessor.create(
+    sample_rate: u32,
+    channels: u8,
+    options: SonoraOptions,
+) -> SonoraProcessor needs { VoiceNativeFfi } fails { FfiError } {
+    let h = VoiceNativeFfi.sonora_create(
+        sample_rate,
+        channels,
+        if options.enable_aec3 { 1i32 } else { 0i32 },
+        if options.enable_ns { 1i32 } else { 0i32 },
+        if options.enable_agc2 { 1i32 } else { 0i32 },
+    )
+    if h == 0u64 {
+        fail FfiError.SonoraCreateFailed
+    }
+    SonoraProcessor {
+        handle: h,
+        sample_rate,
+        channels,
+        frame_samples_10ms: sample_rate / 100u32,
+    }
+}
+
+pub fn SonoraProcessor.process_render_10ms(
+    proc: SonoraProcessor,
+    farend_10ms: [i16],
+) needs { VoiceNativeFfi } fails { FfiError } {
+    let expected = proc.frame_samples_10ms.to_u64() * proc.channels.to_u64()
+    if farend_10ms.len() != expected {
+        fail FfiError.InvalidFrameSize { got: farend_10ms.len(), expected }
+    }
+    let rc = VoiceNativeFfi.sonora_process_render(
+        proc.handle,
+        farend_10ms,
+        expected.to_u32(),
+    )
+    if rc < 0i32 {
+        fail FfiError.SonoraProcessFailed { code: rc }
+    }
+}
+
+pub fn SonoraProcessor.process_capture_10ms(
+    proc: SonoraProcessor,
+    nearend_10ms: [i16],
+    stream_delay_ms: i32,
+) -> Vec<i16> needs { VoiceNativeFfi } fails { FfiError } {
+    let expected = proc.frame_samples_10ms.to_u64() * proc.channels.to_u64()
+    if nearend_10ms.len() != expected {
+        fail FfiError.InvalidFrameSize { got: nearend_10ms.len(), expected }
+    }
+    let out_buf: Vec<i16> = Vec.with_capacity<i16>(expected)
+    for _ in 0..expected {
+        out_buf.push(0i16)
+    }
+    let rc = VoiceNativeFfi.sonora_process_capture(
+        proc.handle,
+        nearend_10ms,
+        expected.to_u32(),
+        stream_delay_ms,
+        mut out_buf.view_of_mut(),
+    )
+    if rc < 0i32 {
+        fail FfiError.SonoraProcessFailed { code: rc }
+    }
+    out_buf
+}
+
+pub fn SonoraProcessor.destroy(move proc: SonoraProcessor) needs { VoiceNativeFfi } {
+    let SonoraProcessor { handle, sample_rate: _, channels: _, frame_samples_10ms: _ } = move proc
+    VoiceNativeFfi.sonora_destroy(handle)
+}
+
+// ============================================================================
+// Streaming GTCRN ONNX Neural Denoiser (optional, graceful fallback)
+// ============================================================================
+
+pub linear struct GtcrnDenoiser {
+    handle: u64
+}
+
+pub fn GtcrnDenoiser.create(model_path: str) -> Option<GtcrnDenoiser> needs { VoiceNativeFfi } {
+    let dummy: [u8; 1] = [0u8; 1]
+    let path_bytes = std.bytes.of_str(model_path)
+    let handle = if path_bytes.is_empty() {
+        VoiceNativeFfi.gtcrn_create(dummy[0..1], 0u64)
+    } else {
+        VoiceNativeFfi.gtcrn_create(path_bytes.view_of(), path_bytes.len())
+    }
+    if handle == 0u64 {
+        .None
+    } else {
+        .Some(GtcrnDenoiser { handle })
+    }
+}
+
+pub fn GtcrnDenoiser.process_20ms(
+    denoiser: GtcrnDenoiser,
+    in_48k: [i16],
+) -> Vec<i16> needs { VoiceNativeFfi } {
+    if in_48k.len() != 960u64 {
+        let copy: Vec<i16> = Vec.with_capacity<i16>(in_48k.len())
+        for s in in_48k {
+            copy.push(s)
+        }
+        return copy
+    }
+    let out_buf: Vec<i16> = Vec.with_capacity<i16>(960u64)
+    for _ in 0..960u64 {
+        out_buf.push(0i16)
+    }
+    let rc = VoiceNativeFfi.gtcrn_process_20ms(
+        denoiser.handle,
+        in_48k,
+        mut out_buf.view_of_mut(),
+    )
+    if rc < 0i32 {
+        let copy: Vec<i16> = Vec.with_capacity<i16>(960u64)
+        for s in in_48k {
+            copy.push(s)
+        }
+        return copy
+    }
+    out_buf
+}
+
+pub fn GtcrnDenoiser.destroy(move denoiser: GtcrnDenoiser) needs { VoiceNativeFfi } {
+    let GtcrnDenoiser { handle } = move denoiser
+    VoiceNativeFfi.gtcrn_destroy(handle)
+}
+
+// ============================================================================
+// Streaming TEN-VAD Neural Voice Activity Detector (optional dlopen fallback)
+// ============================================================================
+
+pub linear struct TenVad {
+    handle: u64
+}
+
+pub fn TenVad.create(threshold: f64) -> Option<TenVad> needs { VoiceNativeFfi } {
+    let handle = VoiceNativeFfi.ten_vad_create(threshold.to_f32())
+    if handle == 0u64 {
+        .None
+    } else {
+        .Some(TenVad { handle })
+    }
+}
+
+pub fn TenVad.process_20ms(
+    vad: TenVad,
+    in_48k: [i16],
+) -> Option<(f64, bool)> needs { VoiceNativeFfi } {
+    if in_48k.len() != 960u64 {
+        return .None
+    }
+    let prob_buf: [f32; 1] = [0.0f32; 1]
+    let rc = VoiceNativeFfi.ten_vad_process_20ms(vad.handle, in_48k, mut prob_buf[0..1])
+    if rc < 0i32 {
+        return .None
+    }
+    .Some((prob_buf[0].to_f64(), rc != 0i32))
+}
+
+pub fn TenVad.destroy(move vad: TenVad) needs { VoiceNativeFfi } {
+    let TenVad { handle } = move vad
+    VoiceNativeFfi.ten_vad_destroy(handle)
+}

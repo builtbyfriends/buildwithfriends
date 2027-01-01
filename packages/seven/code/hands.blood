@@ -1,0 +1,223 @@
+/// What people do with code: they pick words and lines, fold it, move it sideways and copy it. An app keeps one `CodeHands` in
+/// its look for all the code there is, and gives each `CodeAct` to `CodeHands.take`.
+namespace seven
+
+/// A row of the code, and a byte of its text.
+@derive(Copy, Eq, Show)
+pub struct CodePlace { row: u64, at: u64 }
+
+fn CodePlace.is_before(a: CodePlace, b: CodePlace) -> bool { a.row < b.row || a.row == b.row && a.at < b.at }
+
+/// The least that a drag picks: with one click a letter, with two a word, and with three or on a number a line.
+@derive(Copy, Eq, Show)
+pub enum CodeGrain { Letter, Word, Line }
+
+/// The lines that a column shows: all of them, or those before a change or after it when they are side by side.
+@derive(Copy, Eq, Show)
+pub enum CodeSide { Both, Before, After }
+
+/// What is picked. `from` is where the drag began, and `to` is where it is.
+@derive(Copy, Eq)
+pub struct CodePick {
+    block: ui.Id
+    /// What takes the drag. It has the keyboard after that, and only it shows the pick.
+    hand: ui.Id
+    side: CodeSide = .Both
+    grain: CodeGrain = .Letter
+    from: CodePlace
+    to: CodePlace
+    /// The button is still down.
+    held: bool = true
+}
+
+pub struct CodeAct {
+    /// The block of code that it is about.
+    block: ui.Id
+    does: CodeDoes
+}
+
+/// What is picked in prose: byte offsets into the paragraph's text.
+@derive(Copy, Eq)
+pub struct ProsePick {
+    hand: ui.Id
+    grain: CodeGrain = .Letter
+    from: u64
+    to: u64
+    held: bool = true
+}
+
+pub enum CodeDoes {
+    Pick(CodePick)
+    Reach(CodePlace)
+    Release
+    ProsePick(ProsePick)
+    ProseReach(u64)
+    ProseRelease
+    /// Nothing is picked any more.
+    Drop
+    /// Folds one part, or opens it.
+    Turn(u64)
+    /// Shows all of it, or only its types and signatures.
+    Whole(bool)
+    /// How far it is moved sideways.
+    Slide(f32)
+    /// The pointer is over words that can be picked, or no longer.
+    Over(bool)
+    /// Puts the two sides of every change next to each other, or below each other again.
+    Split(bool)
+    Copy(str)
+}
+
+/// What stays with a block of code that someone touched.
+struct CodeHold {
+    block: ui.Id
+    whole: Option<bool> = .None
+    /// The parts that aren't as the rest.
+    turned: Vec<u64> = []
+    slid: f32 = 0.0
+}
+
+pub struct CodeHands {
+    pick: Option<CodePick> = .None
+    prose: Option<ProsePick> = .None
+    holds: Vec<CodeHold> = []
+    over: ui.Id = ui.Id.none()
+    /// Changes have their two sides next to each other, where there is room.
+    split: bool = false
+}
+
+/// What was touched longest ago goes back to how it began.
+priv const MOST_HOLDS: u64 = 256
+
+/// The text to put in the clipboard, if there is one.
+pub fn CodeHands.take(mut hands: CodeHands, move act: CodeAct) -> Option<str> {
+    match move act.does {
+        .Copy(text) => return .Some(text)
+        .Pick(pick) => {
+            hands.pick = .Some(pick)
+            hands.prose = .None
+        }
+        .Reach(place) => if hands.pick is .Some(pick) { hands.pick = .Some(CodePick { to: place, ..pick }) }
+        .Release => if hands.pick is .Some(pick) { hands.pick = if pick.grain is .Letter && pick.from == pick.to { .None } else { .Some(CodePick { held: false, ..pick }) } }
+        .ProsePick(pick) => {
+            hands.prose = .Some(pick)
+            hands.pick = .None
+        }
+        .ProseReach(at) => if hands.prose is .Some(pick) { hands.prose = .Some(ProsePick { to: at, ..pick }) }
+        .ProseRelease => if hands.prose is .Some(pick) { hands.prose = if pick.grain is .Letter && pick.from == pick.to { .None } else { .Some(ProsePick { held: false, ..pick }) } }
+        .Drop => {
+            hands.pick = .None
+            hands.prose = .None
+        }
+        .Split(on) => { hands.split = on; hands.pick = .None }
+        .Over(on) => if on { hands.over = act.block } else if hands.over == act.block { hands.over = ui.Id.none() }
+        .Turn(fold) => {
+            let at = hands.hold(act.block)
+            if hands.holds[at].turned.find_index({ x => x == fold }) is .Some(i) { let _ = hands.holds[at].turned.remove(i) ?? 0 } else { hands.holds[at].turned.push(fold) }
+            hands.pick = .None
+        }
+        .Whole(on) => {
+            let at = hands.hold(act.block)
+            hands.holds[at].whole = .Some(on)
+            hands.holds[at].turned.clear()
+            hands.pick = .None
+        }
+        .Slide(to) => {
+            let at = hands.hold(act.block)
+            hands.holds[at].slid = to
+        }
+    }
+    .None
+}
+
+/// Words stay picked only while they have the keyboard, or the button that copies them. Give it `ui.Scene.focused` after each step. True when that
+/// changed something.
+pub fn CodeHands.follow(mut hands: CodeHands, focused: ui.Id, pressed: ui.Id) -> bool {
+    let changed = false
+    if hands.pick is .Some(pick) {
+        let copy = copy_id(pick.hand)
+        if !pick.held && focused != pick.hand && focused != copy && pressed != copy {
+            hands.pick = .None
+            changed = true
+        }
+    }
+    if hands.prose is .Some(pick) {
+        if !pick.held && focused != pick.hand {
+            hands.prose = .None
+            changed = true
+        }
+    }
+    changed
+}
+
+/// The pointer that belongs over code or selectable prose, for `Window.set_cursor`.
+pub fn CodeHands.cursor(hands: CodeHands) -> Option<ui.PointerCursor> {
+    if hands.over != ui.Id.none() || hands.pick is .Some(pick) && pick.held || hands.prose is .Some(pick) && pick.held { .Some(.Text) } else { .None }
+}
+
+priv fn CodeHands.hold(mut hands: CodeHands, block: ui.Id) -> u64 {
+    if hands.holds.find_index({ x => x.block == block }) is .Some(at) { return at }
+    if hands.holds.len() >= MOST_HOLDS { let _ = hands.holds.remove(0) ?? CodeHold { block } }
+    hands.holds.push(CodeHold { block })
+    hands.holds.len() - 1
+}
+
+fn CodeHands.slid(hands: CodeHands, block: ui.Id) -> f32 { if hands.holds.find_index({ x => x.block == block }) is .Some(at) { hands.holds[at].slid } else { 0.0 } }
+
+/// Which of so many folds are closed. `closed` is how they begin.
+fn CodeHands.closed(hands: CodeHands, block: ui.Id, folds: u64, closed: bool) -> Vec<bool> {
+    let .Some(at) = hands.holds.find_index({ x => x.block == block }) else { return Vec.filled(folds, closed) }
+    let hold = hands.holds[at]
+    let out: Vec<bool> = Vec.filled(folds, if hold.whole is .Some(whole) { !whole } else { closed })
+    for i in hold.turned { if i < folds { out[i] = !out[i] } }
+    out
+}
+
+/// The first and the last place of what is picked, with whole words or lines where the grain says so.
+fn CodePick.ends(pick: CodePick, rows: [CodeRow]) -> (CodePlace, CodePlace) {
+    let (first, last) = if pick.to.is_before(pick.from) { (pick.to, pick.from) } else { (pick.from, pick.to) }
+    if pick.grain is .Letter { return (first, last) }
+    let (start, end) = (text_at(rows, first.row), text_at(rows, last.row))
+    if pick.grain is .Line { return (CodePlace { at: 0, ..first }, CodePlace { at: end.len(), ..last }) }
+    let (from, to) = (first.at, last.at)
+    for word in word_parts(start) { if first.at >= word.0 && (first.at < word.1 || word.1 == start.len()) { from = word.0; break } }
+    for word in word_parts(end) { if last.at >= word.0 && (last.at < word.1 || word.1 == end.len()) { to = word.1; break } }
+    (CodePlace { at: from, ..first }, CodePlace { at: to, ..last })
+}
+
+fn text_at(rows: [CodeRow], row: u64) -> str { if row < rows.len() && rows[row] is .Line(line) { line.text.clone() } else { "" } }
+
+/// Whether a column shows this line.
+fn CodeSide.has(side: CodeSide, edit: Edit) -> bool { match side { .Both => true, .Before => !(edit is .Added), .After => !(edit is .Removed) } }
+
+/// What is picked, as it is in the file. What is folded in the middle of it comes along.
+fn CodePick.text(pick: CodePick, rows: [CodeRow]) -> str {
+    let (first, last) = pick.ends(rows)
+    let lines: Vec<str> = []
+    for i in first.row..std.num.min(last.row + 1, rows.len()) {
+        let .Line(line) = rows[i] else { continue }
+        if !pick.side.has(line.edit) { continue }
+        let from = if i == first.row { std.num.min(first.at, line.text.len()) } else { 0 }
+        let to = if i == last.row { std.num.min(last.at, line.text.len()) } else { line.text.len() }
+        lines.push(line.text[from..std.num.max(from, to)].clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The first and last byte offsets of a prose selection, expanded to word or paragraph bounds by `grain`.
+fn ProsePick.ends(pick: ProsePick, text: str) -> (u64, u64) {
+    let len = text.len()
+    let a = std.num.min(pick.from, len)
+    let b = std.num.min(pick.to, len)
+    let (first, last) = if b < a { (b, a) } else { (a, b) }
+    if pick.grain is .Letter { return (first, last) }
+    if pick.grain is .Line { return (0, len) }
+    let (from, to) = (first, last)
+    for word in word_parts(text) {
+        if first >= word.0 && (first < word.1 || word.1 == len) { from = word.0; break }
+    }
+    for word in word_parts(text) {
+        if last >= word.0 && (last < word.1 || word.1 == len) { to = word.1; break }
+    }
+    (from, std.num.max(from, to))
+}

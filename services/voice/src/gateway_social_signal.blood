@@ -1,0 +1,406 @@
+namespace voice_gateway.gateway
+
+priv fn gateway_sync_signal(
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    session_id: u64,
+    shard_idx: u64,
+    move frame: voice.proto.SignalFrame,
+    waker_reg: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sys.Waker>>>>,
+    now_ms: u64,
+)
+needs { std.sys.Net } {
+    let res = std.sync.Shared.with_mutex<Core, (Vec<u64>, Option<SocialSyncOp>, Option<voice_gateway.social_client.SocialClientConfig>)>(
+        state,
+        |mut core: Core| {
+            let cfg = gateway_social_client_cfg(core)
+            let pair = gateway_handle_signal_frame_with_sync(mut core, session_id, move frame, now_ms)
+            (pair.0, pair.1, cfg)
+        },
+    )
+    for sh in res.0 {
+        if sh != shard_idx {
+            wake_shard(waker_reg, sh)
+        }
+    }
+    let .Some(social_cfg) = res.2 else {
+        return
+    }
+    let .Some(op) = move res.1 else {
+        return
+    }
+
+    match move op {
+        .PushToAddress { tenant_id, channel_id, expected_epoch, user_id, active } => {
+            let rk = "$tenant_id:$channel_id"
+            let cur_exp = expected_epoch
+            for _attempt in 0..3u64 {
+                let outcome = voice_gateway.social_client.update_push_to_address(
+                    social_cfg,
+                    tenant_id,
+                    channel_id,
+                    cur_exp,
+                    user_id,
+                    active,
+                )
+                let retry_next = std.sync.Shared.with_mutex<Core, Option<u64>>(state, |mut core: Core| {
+                    core.social_sync_requests = core.social_sync_requests + 1u64
+                    match move outcome {
+                        .Ok { room: .Some(r), .. } => {
+                            core.hydrate_from_social_room(tenant_id, r, now_ms)
+                            .None
+                        },
+                        .Conflict { current_epoch, room: .Some(cr) } => {
+                            core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                            core.hydrate_from_social_room(tenant_id, cr, now_ms)
+                            .Some(current_epoch)
+                        },
+                        .Conflict { current_epoch: _, room: .None } => {
+                            core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                            gateway_evict_stale_room(mut core, rk)
+                            .None
+                        },
+                        .NotFound => {
+                            gateway_evict_stale_room(mut core, rk)
+                            .None
+                        },
+                        _ => .None,
+                    }
+                })
+                match retry_next {
+                    .Some(next_ep) => { cur_exp = next_ep },
+                    .None => break,
+                }
+            }
+        },
+        .FloorState { tenant_id, channel_id, expected_epoch, floor_state, holder_user_id, holder_ssrc } => {
+            let rk = "$tenant_id:$channel_id"
+            let outcome = voice_gateway.social_client.update_floor_state(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                expected_epoch,
+                floor_state,
+                holder_user_id,
+                holder_ssrc,
+            )
+            let woken = std.sync.Shared.with_mutex<Core, Vec<u64>>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+                match move outcome {
+                    .Ok { room: .Some(r), .. } => {
+                        core.hydrate_from_social_room(tenant_id, r, now_ms)
+                        []
+                    },
+                    .Conflict { current_epoch: _, room: .Some(cr) } => {
+                        core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                        core.hydrate_from_social_room(tenant_id, cr.clone(), now_ms)
+                        let seq = core.next_seq
+                        core.next_seq = core.next_seq + 1u64
+                        let auth_frame = voice.proto.new_signal_frame(
+                            seq,
+                            .FloorStateUpdate(voice.proto.FloorStateUpdatePayload {
+                                tenant_id: tenant_id.clone(),
+                                channel_id: channel_id.clone(),
+                                epoch: cr.epoch,
+                                holder_ssrc: cr.floorHolderSSRC,
+                                holder_id: cr.floorHolderUserID,
+                                state: floor_state_from_str(cr.floorState),
+                                ai_raised_hand: cr.aiRaisedHand,
+                            }),
+                        )
+                        fanout_to_room(mut core, rk, 0u64, auth_frame)
+                    },
+                    .Conflict { current_epoch: _, room: .None } | .NotFound => {
+                        core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                        gateway_evict_stale_room(mut core, rk)
+                        []
+                    },
+                    _ => [],
+                }
+            })
+            for sh in woken {
+                if sh != shard_idx {
+                    wake_shard(waker_reg, sh)
+                }
+            }
+        },
+        .DaveEpoch { tenant_id, channel_id, expected_epoch, dave_epoch } => {
+            let rk = "$tenant_id:$channel_id"
+            let cur_exp = expected_epoch
+            for _attempt in 0..3u64 {
+                let outcome = voice_gateway.social_client.update_floor_dave(
+                    social_cfg,
+                    tenant_id,
+                    channel_id,
+                    cur_exp,
+                    dave_epoch,
+                )
+                let retry_next = std.sync.Shared.with_mutex<Core, Option<u64>>(state, |mut core: Core| {
+                    core.social_sync_requests = core.social_sync_requests + 1u64
+                    match move outcome {
+                        .Ok { room: .Some(r), .. } => {
+                            core.hydrate_from_social_room(tenant_id, r, now_ms)
+                            .None
+                        },
+                        .Conflict { current_epoch, room: .Some(cr) } => {
+                            core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                            core.hydrate_from_social_room(tenant_id, cr, now_ms)
+                            .Some(current_epoch)
+                        },
+                        .Conflict { current_epoch: _, room: .None } => {
+                            core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                            gateway_evict_stale_room(mut core, rk)
+                            .None
+                        },
+                        .NotFound => {
+                            gateway_evict_stale_room(mut core, rk)
+                            .None
+                        },
+                        _ => .None,
+                    }
+                })
+                match retry_next {
+                    .Some(next_ep) => { cur_exp = next_ep },
+                    .None => break,
+                }
+            }
+        },
+        .AiThought { tenant_id, channel_id, ai_id, turn_epoch, turn_id, thought_text, confidence_permille, timestamp_ms } => {
+            let conf = confidence_permille.to_f64() / 1000.0f64
+            let _ = voice_gateway.social_client.post_ai_thought(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                ai_id,
+                turn_epoch,
+                turn_id,
+                thought_text,
+                conf,
+                timestamp_ms,
+            )
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+            })
+        },
+        .AiRaiseHand { tenant_id, channel_id, ai_id, turn_epoch, topic, confidence_permille, raised, timestamp_ms } => {
+            let conf = confidence_permille.to_f64() / 1000.0f64
+            let outcome = voice_gateway.social_client.post_ai_raise_hand(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                ai_id,
+                turn_epoch,
+                topic,
+                conf,
+                raised,
+                timestamp_ms,
+            )
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+                if move outcome is .Ok { room: .Some(r), .. } {
+                    core.hydrate_from_social_room(tenant_id, r, now_ms)
+                }
+            })
+        },
+        .AiBargeIn { tenant_id, channel_id, phase, speaker_ssrc, ai_ssrc, turn_epoch, turn_id } => {
+            let outcome = voice_gateway.social_client.post_ai_speculative_barge_in(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                phase,
+                speaker_ssrc,
+                ai_ssrc,
+                turn_epoch,
+                turn_id,
+            )
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+                if move outcome is .Ok { room: .Some(r), .. } {
+                    core.hydrate_from_social_room(tenant_id, r, now_ms)
+                }
+            })
+        },
+        .AiInterrupt { tenant_id, channel_id, speaker_ssrc, turn_epoch } => {
+            let outcome = voice_gateway.social_client.post_ai_interrupt(
+                social_cfg,
+                tenant_id,
+                channel_id,
+                speaker_ssrc,
+                turn_epoch,
+            )
+            std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                core.social_sync_requests = core.social_sync_requests + 1u64
+                if move outcome is .Ok { room: .Some(r), .. } {
+                    core.hydrate_from_social_room(tenant_id, r, now_ms)
+                }
+            })
+        },
+    }
+}
+
+priv fn gateway_sync_sfu_failover(
+    state: std.sync.Shared<std.sync.Mutex<Core>>,
+    target_sfu: str,
+    now_ms: u64,
+) -> (FailoverReport, Vec<u64>)
+needs { std.sys.Net }
+fails { GatewayError } {
+    let prep = std.sync.Shared.with_mutex<Core, Result<(Option<voice_gateway.social_client.SocialClientConfig>, str, str, Vec<(str, str, u64)>), GatewayError>>(
+        state,
+        |mut core: Core| {
+            let cfg = gateway_social_client_cfg(core)
+            if cfg.is_none() {
+                return .Ok((.None, "", "", []))
+            }
+            for s in mut core.sfus {
+                if s.sfu_id == target_sfu {
+                    s.healthy = false
+                }
+            }
+            let .Some(backup) = pick_healthy_sfu(core.sfus) else {
+                return .Err(GatewayError.NoHealthySfu)
+            }
+            let rooms_to_sync: Vec<(str, str, u64)> = []
+            for rk in core.rooms.keys_view() {
+                if core.rooms.get_view(rk) is .Some(r) {
+                    if r.sfu_id == target_sfu || target_sfu == "all" {
+                        rooms_to_sync.push((r.tenant_id.clone(), r.channel_id.clone(), r.roster_epoch))
+                    }
+                }
+            }
+            .Ok((cfg, backup.sfu_id, backup.endpoint, rooms_to_sync))
+        },
+    )
+    let ok_prep = match move prep {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+
+    let .Some(social_cfg) = ok_prep.0 else {
+        let local_pair = std.sync.Shared.with_mutex<Core, Result<(FailoverReport, Vec<u64>), GatewayError>>(
+            state,
+            |mut core: Core| {
+                let r = try {
+                    core.trigger_sfu_failover(target_sfu.clone(), (now_ms / 1000u64).to_i64())?
+                } catch {
+                    err => return .Err(err)
+                }
+                .Ok(move r)
+            },
+        )
+        return match move local_pair {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+    }
+
+    let backup_id = ok_prep.1
+    let backup_ep = ok_prep.2
+    let synced_rooms: Vec<(str, str, voice_gateway.social_client.SocialRoomSnapshot)> = []
+    for rt in move ok_prep.3 {
+        let tid = rt.0
+        let cid = rt.1
+        let exp = rt.2
+        let first = voice_gateway.social_client.update_floor_sfu(
+            social_cfg,
+            tid,
+            cid,
+            exp,
+            backup_id,
+            backup_ep,
+            true,
+        )
+        let final_res = match move first {
+            .Conflict { current_epoch, room: conf_room } => {
+                std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+                    core.social_sync_requests = core.social_sync_requests + 1u64
+                    core.social_conflicts_reconciled = core.social_conflicts_reconciled + 1u64
+                    if move conf_room is .Some(cr) {
+                        core.hydrate_from_social_room(tid, cr, now_ms)
+                    }
+                })
+                voice_gateway.social_client.update_floor_sfu(
+                    social_cfg,
+                    tid,
+                    cid,
+                    current_epoch,
+                    backup_id,
+                    backup_ep,
+                    true,
+                )
+            },
+            other => other,
+        }
+        std.sync.Shared.with_mutex<Core, ()>(state, |mut core: Core| {
+            core.social_sync_requests = core.social_sync_requests + 1u64
+        })
+        if move final_res is .Ok { room: .Some(r), .. } {
+            synced_rooms.push((tid, "$tid:$cid", move r))
+        }
+    }
+
+    std.sync.Shared.with_mutex<Core, (FailoverReport, Vec<u64>)>(
+        state,
+        |mut core: Core| {
+            let rooms_migrated: u64 = 0u64
+            let sessions_notified: u64 = 0u64
+            let woken_shards: Vec<u64> = []
+
+            for item in move synced_rooms {
+                let tid = item.0
+                let rk = item.1
+                let snap = item.2
+                core.hydrate_from_social_room(tid, snap, now_ms)
+
+                if core.rooms.get_view(rk) is .Some(room) {
+                    rooms_migrated = rooms_migrated + 1u64
+                    let mig_id = room.migration_id
+                    let targets: Vec<(u64, str)> = []
+                    for mk in room.members.keys_view() {
+                        if room.members.get_view(mk) is .Some(m) {
+                            if m.connected && m.active_session_id > 0u64 {
+                                targets.push((m.active_session_id, m.resume_token.clone()))
+                            }
+                        }
+                    }
+                    for t in move targets {
+                        let sid = t.0
+                        let rtok = t.1
+                        let seq = core.next_seq
+                        core.next_seq = core.next_seq + 1u64
+                        let mig_frame = voice.proto.new_signal_frame(
+                            seq,
+                            .SfuMigrate(voice.proto.SfuMigratePayload {
+                                migration_id: mig_id,
+                                new_sfu_endpoint: backup_ep.clone(),
+                                ice_ufrag: "ufrag_mig_${mig_id}_$sid",
+                                ice_pwd: "pwd_mig_${mig_id}_$seq",
+                                resume_token: move rtok,
+                            }),
+                        )
+                        let wire = voice.proto.encode_signal_frame(mig_frame)
+                        if enqueue_for_session(mut core, sid, .Critical, wire) is .Some(sh) {
+                            sessions_notified = sessions_notified + 1u64
+                            if !woken_shards.contains(sh) {
+                                woken_shards.push(sh)
+                            }
+                        }
+                    }
+                }
+            }
+
+            core.sfu_migrations_triggered = core.sfu_migrations_triggered + 1u64
+            core.sfu_migrate_frames_sent = core.sfu_migrate_frames_sent + sessions_notified
+
+            (
+                FailoverReport {
+                    failed_sfu_id: target_sfu.clone(),
+                    backup_sfu_id: backup_id,
+                    backup_endpoint: backup_ep,
+                    rooms_migrated,
+                    sessions_notified,
+                },
+                woken_shards,
+            )
+        },
+    )
+}

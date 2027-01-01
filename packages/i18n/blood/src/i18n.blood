@@ -1,0 +1,103 @@
+/// Runtime formatting, pluralization, and locale detection helpers for Build with Friends i18n.
+namespace i18n
+
+pub fn resolve_template(text: str, params: [(str, str)]) -> str {
+    let out = text.clone()
+    for pair in params {
+        let placeholder = "{{${pair.0}}}"
+        out = std.text.replace(out, placeholder, pair.1)
+    }
+    out
+}
+
+pub fn fmt(locale: Locale, key: Key, params: [(str, str)]) -> str {
+    resolve_template(t(locale, key), params)
+}
+
+priv fn empty_params() -> Vec<(str, str)> {
+    []
+}
+
+pub fn plural(locale: Locale, key: PluralKey, count: u64, params: [(str, str)] = empty_params()) -> str {
+    let resolved_key = if count == 1u64 {
+        plural_key_one(key)
+    } else {
+        plural_key_other(key)
+    }
+    let text = t(locale, resolved_key)
+    let with_count = std.text.replace(text, "{{count}}", std.text.show(count))
+    resolve_template(with_count, params)
+}
+
+pub fn Locale.detect(raw: str) -> Locale {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return Locale.En
+    }
+    for part in trimmed.split(",") {
+        let tag_part = before_sep(part, ";")
+        if parse_locale_tag(tag_part) is .Some(loc) {
+            return loc
+        }
+    }
+    Locale.En
+}
+
+priv fn parse_locale_tag(raw: str) -> Option<Locale> {
+    let cleaned = normalize_tag(raw)
+    if cleaned.is_empty() {
+        return .None
+    }
+    if Locale.from_id(cleaned) is .Some(loc) {
+        return .Some(loc)
+    }
+    if cleaned == "zh-tw" || cleaned == "zh-hk" || cleaned == "zh-mo" || cleaned == "zh-hant" || cleaned.starts_with("zh-tw-") || cleaned.starts_with("zh-hk-") || cleaned.starts_with("zh-hant-") {
+        return .Some(Locale.Zht)
+    }
+    if cleaned.starts_with("zh") {
+        return .Some(Locale.Zh)
+    }
+    if cleaned.starts_with("pt") {
+        return .Some(Locale.Br)
+    }
+    if cleaned == "nb" || cleaned == "nn" || cleaned.starts_with("nb-") || cleaned.starts_with("nn-") || cleaned.starts_with("no-") {
+        return .Some(Locale.No)
+    }
+    Locale.from_id(before_sep(cleaned, "-"))
+}
+
+priv fn before_sep(s: str, sep: str) -> str {
+    try {
+        let sp = std.text.split_once(s, sep)?
+        sp.before.clone()
+    } catch {
+        std.NotFound { .. } => s.clone()
+    }
+}
+
+priv fn normalize_tag(raw: str) -> str {
+    let s = std.text.trim(raw)
+    let without_dot = before_sep(s, ".")
+    let without_at = before_sep(without_dot, "@")
+    let replaced = std.text.replace(without_at, "_", "-")
+    ascii_lower(replaced)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}

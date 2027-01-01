@@ -1,0 +1,716 @@
+namespace voice.sim
+
+// ============================================================================
+// 3-Rate Turn Controller & turn_epoch-Fenced Tool Ledger DST
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TurnScenario {
+    MultiHumanOverlap
+    BackchannelResume
+    MidToolCancel
+}
+
+@derive(Copy, Eq, Show)
+pub struct ToolCallEntry {
+    pub call_id: u64
+    pub turn_epoch: u64
+    pub status: voice.effects.ToolCallStatus
+}
+
+@derive(Copy, Eq, Show)
+pub struct TurnConfig {
+    pub seed: u64 = 42u64
+    pub scenario: TurnScenario = .MultiHumanOverlap
+    pub confirm_window_ms: u64 = 220u64
+    pub vad_threshold_permille: u16 = 600u16
+    pub takeover_threshold_permille: u16 = 650u16
+    pub net: NetProfile = NetProfile {
+        base_latency_ms: 5u64,
+        jitter_ms: 10u64,
+        loss_permille: 0u32,
+        burst_loss_permille: 0u32,
+        burst_len: 0u32,
+        reorder_permille: 0u32,
+    }
+}
+
+@derive(Eq, Show)
+pub struct TurnReport {
+    pub seed: u64
+    pub scenario: TurnScenario
+    pub initial_turn_epoch: u64
+    pub final_turn_epoch: u64
+    pub final_floor_state: voice.proto.FloorState
+    pub ai_uninvited_speech_turns: u64
+    pub ai_audio_packets_sent: u64
+    pub inner_thoughts_emitted: u64
+    pub raise_hand_emitted: u64
+    pub barge_in_pause_duck_count: u64
+    pub barge_in_resume_count: u64
+    pub barge_in_confirm_count: u64
+    pub duck_latency_ms: u64
+    pub confirm_or_resume_latency_ms: u64
+    pub ai_flushes: u64
+    pub tool_calls_started: u64
+    pub tool_calls_committed: u64
+    pub tool_calls_aborted: u64
+    pub stale_tool_commits_rejected: u64
+    pub signal_frames_exchanged: u64
+    pub ai_events: Vec<voice.effects.AiEvent>
+    pub virtual_time_ms: u64
+    pub state_digest: u64
+}
+
+pub struct TurnController {
+    pub ai_id: str
+    pub ai_ssrc: u32
+    pub turn_epoch: u64
+    pub turn_id: u64
+    pub floor_state: voice.proto.FloorState
+    pub ai_invited: bool
+    pub push_to_address: bool
+    pub ai_raised_hand: bool
+    pub duck_started_ms: Option<u64>
+    pub duck_speaker_ssrc: u32
+    pub peak_turn_prob_permille: u16
+    pub last_vad_prob_permille: u16
+    pub sig_seq: u64
+    pub next_rtp_seq: u16
+    pub tool_ledger: Vec<ToolCallEntry>
+    pub ai_events: Vec<voice.effects.AiEvent>
+    pub ai_uninvited_speech_turns: u64
+    pub ai_audio_packets_sent: u64
+    pub inner_thoughts_emitted: u64
+    pub raise_hand_emitted: u64
+    pub barge_in_pause_duck_count: u64
+    pub barge_in_resume_count: u64
+    pub barge_in_confirm_count: u64
+    pub duck_latency_ms: u64
+    pub confirm_or_resume_latency_ms: u64
+    pub tool_calls_started: u64
+    pub tool_calls_committed: u64
+    pub tool_calls_aborted: u64
+    pub stale_tool_commits_rejected: u64
+    pub signal_frames_exchanged: u64
+    pub digest: u64
+}
+
+priv fn clamp_confirm_window(ms: u64) -> u64 {
+    if ms < 150u64 {
+        return 150u64
+    }
+    if ms > 400u64 {
+        return 400u64
+    }
+    ms
+}
+
+priv fn emit_turn_signal(mut ctrl: TurnController, move payload: voice.proto.SignalPayload) fails { voice.proto.ProtoError } {
+    let frame = voice.proto.new_signal_frame(ctrl.sig_seq, move payload)
+    ctrl.sig_seq = ctrl.sig_seq + 1u64
+    let encoded = voice.proto.encode_signal_frame(frame)
+    let dec = voice.proto.decode_signal_frame(encoded)?
+    ctrl.signal_frames_exchanged = ctrl.signal_frames_exchanged + 1u64
+    ctrl.digest = fnv1a_u64(ctrl.digest, dec.seq)
+}
+
+priv fn start_tool_call(mut ctrl: TurnController, call_id: u64) {
+    ctrl.tool_ledger.push(ToolCallEntry {
+        call_id,
+        turn_epoch: ctrl.turn_epoch,
+        status: .Pending,
+    })
+    ctrl.tool_calls_started = ctrl.tool_calls_started + 1u64
+    ctrl.ai_events.push(voice.effects.AiEvent.ToolCall {
+        turn_epoch: ctrl.turn_epoch,
+        call_id,
+        status: .Pending,
+    })
+    ctrl.digest = fnv1a_u64(ctrl.digest, call_id)
+}
+
+priv fn settle_tool_call(mut ctrl: TurnController, call_id: u64, result_epoch: u64) {
+    if result_epoch != ctrl.turn_epoch {
+        ctrl.stale_tool_commits_rejected = ctrl.stale_tool_commits_rejected + 1u64
+        ctrl.digest = fnv1a_u64(ctrl.digest, result_epoch ^ 0xDEADu64)
+        return
+    }
+    for entry in mut ctrl.tool_ledger {
+        if entry.call_id == call_id {
+            if entry.turn_epoch == ctrl.turn_epoch && entry.status == .Pending {
+                entry.status = .Committed
+                ctrl.tool_calls_committed = ctrl.tool_calls_committed + 1u64
+                ctrl.ai_events.push(voice.effects.AiEvent.ToolCall {
+                    turn_epoch: entry.turn_epoch,
+                    call_id,
+                    status: .Committed,
+                })
+                ctrl.digest = fnv1a_u64(ctrl.digest, call_id ^ 0xC044u64)
+                return
+            }
+            ctrl.stale_tool_commits_rejected = ctrl.stale_tool_commits_rejected + 1u64
+            return
+        }
+    }
+    ctrl.stale_tool_commits_rejected = ctrl.stale_tool_commits_rejected + 1u64
+}
+
+priv fn abort_stale_tools(mut ctrl: TurnController) {
+    for entry in mut ctrl.tool_ledger {
+        if entry.status == .Pending && entry.turn_epoch < ctrl.turn_epoch {
+            entry.status = .Aborted
+            ctrl.tool_calls_aborted = ctrl.tool_calls_aborted + 1u64
+            ctrl.ai_events.push(voice.effects.AiEvent.ToolCall {
+                turn_epoch: entry.turn_epoch,
+                call_id: entry.call_id,
+                status: .Aborted,
+            })
+            ctrl.digest = fnv1a_u64(ctrl.digest, entry.call_id ^ 0xAB07u64)
+        }
+    }
+}
+
+priv fn send_human_rtp_with_meta(
+    sfu_addr: voice.effects.NetAddr,
+    speaker_ssrc: u32,
+    seq: u16,
+    now_ms: u64,
+    turn_id: u32,
+    vad: u8,
+    addressee: u32,
+    dave_epoch: u32,
+)
+needs {
+    voice.effects.AudioSource,
+    voice.effects.UdpNet,
+    voice.effects.Crypto,
+}
+fails {
+    voice.proto.ProtoError,
+    voice.effects.VoiceAudioError,
+    voice.effects.VoiceNetError,
+    voice.effects.VoiceCryptoError,
+} {
+    let _pcm = voice.effects.AudioSource.capture_frame()?
+    let ext_data = voice.proto.encode_rtp_turn_ext(
+        voice.proto.RtpTurnMeta { turn_id, vad, addressee },
+        .Some(22u8),
+    )
+    let hdr = voice.proto.RtpHeader {
+        marker: false,
+        payload_type: 111u8,
+        seq,
+        timestamp: (now_ms * 48u64).to_u32(),
+        ssrc: speaker_ssrc,
+        ext_profile: voice.proto.RTP_EXT_ONE_BYTE_PROFILE,
+        ext_data,
+    }
+    let aad = voice.proto.encode_rtp_header(hdr)?
+    let nonce = build_nonce(speaker_ssrc, seq, dave_epoch)
+    let pt: [u8; 4] = [0xF8u8, vad, (turn_id & 0xFFu32).to_u8(), 0x01u8]
+    let sealed = voice.effects.Crypto.aead_seal(dave_epoch, nonce, aad, pt)?
+    let ct_len = sealed.len() - 16u64
+    let ct_buf = std.bytes.Bytes.with_capacity(ct_len)
+    ct_buf.push_bytes(sealed[0..ct_len])
+    let tag: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        tag[i] = sealed[ct_len + i]
+    }
+    let env = voice.proto.SrtpEnvelope {
+        header: voice.proto.RtpHeader {
+            marker: false,
+            payload_type: 111u8,
+            seq,
+            timestamp: (now_ms * 48u64).to_u32(),
+            ssrc: speaker_ssrc,
+            ext_profile: voice.proto.RTP_EXT_ONE_BYTE_PROFILE,
+            ext_data: voice.proto.encode_rtp_turn_ext(
+                voice.proto.RtpTurnMeta { turn_id, vad, addressee },
+                .Some(22u8),
+            ),
+        },
+        dave_epoch,
+        ciphertext: std.bytes.Bytes.into_vec(move ct_buf),
+        auth_tag: tag,
+    }
+    let wire = voice.proto.encode_srtp_envelope(env)?
+    voice.effects.UdpNet.send_to(sfu_addr, wire)?
+}
+
+priv fn step_turn_controller(
+    mut ctrl: TurnController,
+    config: TurnConfig,
+    ai_session_id: u64,
+    speaker_ssrc: u32,
+    addressed_to_ai: bool,
+    vad_prob_permille: u16,
+    turn_prob_permille: u16,
+    onset_at_ms: Option<u64>,
+    now_ms: u64,
+)
+needs {
+    voice.effects.AudioSink,
+    voice.effects.AiProvider,
+}
+fails {
+    voice.proto.ProtoError,
+    voice.effects.VoiceAiError,
+    voice.effects.VoiceAudioError,
+} {
+    let confirm_ms = clamp_confirm_window(config.confirm_window_ms)
+    let is_speech = vad_prob_permille >= config.vad_threshold_permille
+    ctrl.last_vad_prob_permille = vad_prob_permille
+
+    // Multi-human unaddressed speech guard: AI never speaks uninvited.
+    if ctrl.floor_state == .AiListening {
+        if is_speech && !addressed_to_ai && !ctrl.push_to_address && !ctrl.ai_invited {
+            // Emit periodic silent InnerThought / RaiseHand instead of speaking
+            if (now_ms % 120u64) == 0u64 && now_ms > 0u64 {
+                ctrl.inner_thoughts_emitted = ctrl.inner_thoughts_emitted + 1u64
+                emit_turn_signal(
+                    mut ctrl,
+                    .AiInnerThought(voice.proto.AiInnerThoughtPayload {
+                        ai_id: ctrl.ai_id.clone(),
+                        ai_ssrc: ctrl.ai_ssrc,
+                        turn_epoch: ctrl.turn_epoch,
+                        turn_id: ctrl.turn_id,
+                        thought_text: "Multi-human banter unaddressed; holding floor.",
+                        confidence_permille: 820u16,
+                        addressed_ssrc: 0u32,
+                        timestamp_ms: now_ms,
+                    }),
+                )?
+                ctrl.ai_events.push(voice.effects.AiEvent.InnerThought {
+                    turn_epoch: ctrl.turn_epoch,
+                    turn_id: ctrl.turn_id,
+                    text: "Multi-human banter unaddressed; holding floor.",
+                    confidence_permille: 820u16,
+                    addressed_ssrc: 0u32,
+                })
+            }
+            if now_ms == 240u64 {
+                ctrl.ai_raised_hand = true
+                ctrl.raise_hand_emitted = ctrl.raise_hand_emitted + 1u64
+                emit_turn_signal(
+                    mut ctrl,
+                    .AiRaiseHand(voice.proto.AiRaiseHandPayload {
+                        ai_id: ctrl.ai_id.clone(),
+                        ai_ssrc: ctrl.ai_ssrc,
+                        turn_epoch: ctrl.turn_epoch,
+                        topic: "relevant context available",
+                        confidence_permille: 740u16,
+                        raised: true,
+                        timestamp_ms: now_ms,
+                    }),
+                )?
+                ctrl.ai_events.push(voice.effects.AiEvent.RaiseHand {
+                    turn_epoch: ctrl.turn_epoch,
+                    topic: "relevant context available",
+                    confidence_permille: 740u16,
+                    raised: true,
+                })
+            }
+        }
+        return
+    }
+
+    // Speculative barge-in onset detection while AI is speaking or thinking
+    if ctrl.floor_state == .AiSpeaking || ctrl.floor_state == .AiThinking {
+        if is_speech {
+            let t_onset = if onset_at_ms is .Some(t) { t } else { now_ms }
+            ctrl.duck_latency_ms = if now_ms >= t_onset { now_ms - t_onset } else { 0u64 }
+            ctrl.duck_started_ms = .Some(now_ms)
+            ctrl.duck_speaker_ssrc = speaker_ssrc
+            ctrl.peak_turn_prob_permille = turn_prob_permille
+            ctrl.floor_state = .SpeculativeDuck
+            ctrl.barge_in_pause_duck_count = ctrl.barge_in_pause_duck_count + 1u64
+            emit_turn_signal(
+                mut ctrl,
+                .AiSpeculativeBargeIn(voice.proto.SpeculativeBargeInPayload {
+                    ai_ssrc: ctrl.ai_ssrc,
+                    speaker_ssrc,
+                    turn_epoch: ctrl.turn_epoch,
+                    turn_id: ctrl.turn_id,
+                    phase: .PauseDuck,
+                    vad_prob_permille,
+                    turn_prob_permille,
+                    timestamp_ms: now_ms,
+                }),
+            )?
+            emit_turn_signal(
+                mut ctrl,
+                .FloorStateUpdate(voice.proto.FloorStateUpdatePayload {
+                    tenant_id: "tenant_sim",
+                    channel_id: "voice_main",
+                    epoch: ctrl.turn_epoch,
+                    holder_ssrc: speaker_ssrc,
+                    holder_id: "human_speaker",
+                    state: .SpeculativeDuck,
+                    ai_raised_hand: ctrl.ai_raised_hand,
+                }),
+            )?
+            ctrl.ai_events.push(voice.effects.AiEvent.SpeculativeBargeIn {
+                turn_epoch: ctrl.turn_epoch,
+                turn_id: ctrl.turn_id,
+                phase: .PauseDuck,
+                speaker_ssrc,
+            })
+        } else {
+            // AI continues speaking uninhibited -> emit AI playout frame
+            ctrl.ai_audio_packets_sent = ctrl.ai_audio_packets_sent + 1u64
+            voice.effects.AudioSink.playout_frame(voice.effects.PcmFrame {
+                timestamp_ms: now_ms,
+                samples: [10i16, 20i16],
+            })?
+        }
+        return
+    }
+
+    // SpeculativeDuck confirmation window (150-400 ms)
+    if ctrl.floor_state == .SpeculativeDuck {
+        if is_speech && turn_prob_permille > ctrl.peak_turn_prob_permille {
+            ctrl.peak_turn_prob_permille = turn_prob_permille
+        }
+        let .Some(duck_t) = ctrl.duck_started_ms else {
+            return
+        }
+        let elapsed = now_ms - duck_t
+        if elapsed < confirm_ms {
+            return
+        }
+        ctrl.confirm_or_resume_latency_ms = elapsed
+        let sustained_takeover = is_speech || ctrl.peak_turn_prob_permille >= config.takeover_threshold_permille
+        if sustained_takeover {
+            // Confirm barge-in: cancel AI, flush audio sink, advance turn_epoch, abort pending tools
+            ctrl.barge_in_confirm_count = ctrl.barge_in_confirm_count + 1u64
+            emit_turn_signal(
+                mut ctrl,
+                .AiSpeculativeBargeIn(voice.proto.SpeculativeBargeInPayload {
+                    ai_ssrc: ctrl.ai_ssrc,
+                    speaker_ssrc: ctrl.duck_speaker_ssrc,
+                    turn_epoch: ctrl.turn_epoch,
+                    turn_id: ctrl.turn_id,
+                    phase: .Confirm,
+                    vad_prob_permille,
+                    turn_prob_permille: ctrl.peak_turn_prob_permille,
+                    timestamp_ms: now_ms,
+                }),
+            )?
+            emit_turn_signal(
+                mut ctrl,
+                .AiInterrupt(voice.proto.AiInterruptPayload {
+                    ai_ssrc: ctrl.ai_ssrc,
+                    interrupted_by_ssrc: ctrl.duck_speaker_ssrc,
+                    timestamp_ms: now_ms,
+                    reason: "speculative_barge_in_confirmed",
+                }),
+            )?
+            ctrl.ai_events.push(voice.effects.AiEvent.SpeculativeBargeIn {
+                turn_epoch: ctrl.turn_epoch,
+                turn_id: ctrl.turn_id,
+                phase: .Confirm,
+                speaker_ssrc: ctrl.duck_speaker_ssrc,
+            })
+            if ai_session_id > 0u64 {
+                voice.effects.AiProvider.cancel_response(ai_session_id)?
+            }
+            voice.effects.AudioSink.flush()
+            ctrl.turn_epoch = ctrl.turn_epoch + 1u64
+            ctrl.turn_id = ctrl.turn_id + 1u64
+            ctrl.floor_state = .HumanSpeaking
+            ctrl.duck_started_ms = .None
+            abort_stale_tools(mut ctrl)
+            emit_turn_signal(
+                mut ctrl,
+                .FloorStateUpdate(voice.proto.FloorStateUpdatePayload {
+                    tenant_id: "tenant_sim",
+                    channel_id: "voice_main",
+                    epoch: ctrl.turn_epoch,
+                    holder_ssrc: ctrl.duck_speaker_ssrc,
+                    holder_id: "human_speaker",
+                    state: .HumanSpeaking,
+                    ai_raised_hand: ctrl.ai_raised_hand,
+                }),
+            )?
+        } else {
+            // Backchannel false trigger: resume without flushing or aborting tool calls
+            ctrl.barge_in_resume_count = ctrl.barge_in_resume_count + 1u64
+            ctrl.floor_state = .AiSpeaking
+            ctrl.duck_started_ms = .None
+            emit_turn_signal(
+                mut ctrl,
+                .AiSpeculativeBargeIn(voice.proto.SpeculativeBargeInPayload {
+                    ai_ssrc: ctrl.ai_ssrc,
+                    speaker_ssrc: ctrl.duck_speaker_ssrc,
+                    turn_epoch: ctrl.turn_epoch,
+                    turn_id: ctrl.turn_id,
+                    phase: .Resume,
+                    vad_prob_permille,
+                    turn_prob_permille: ctrl.peak_turn_prob_permille,
+                    timestamp_ms: now_ms,
+                }),
+            )?
+            emit_turn_signal(
+                mut ctrl,
+                .FloorStateUpdate(voice.proto.FloorStateUpdatePayload {
+                    tenant_id: "tenant_sim",
+                    channel_id: "voice_main",
+                    epoch: ctrl.turn_epoch,
+                    holder_ssrc: ctrl.ai_ssrc,
+                    holder_id: ctrl.ai_id.clone(),
+                    state: .AiSpeaking,
+                    ai_raised_hand: ctrl.ai_raised_hand,
+                }),
+            )?
+            ctrl.ai_events.push(voice.effects.AiEvent.SpeculativeBargeIn {
+                turn_epoch: ctrl.turn_epoch,
+                turn_id: ctrl.turn_id,
+                phase: .Resume,
+                speaker_ssrc: ctrl.duck_speaker_ssrc,
+            })
+        }
+    }
+}
+
+priv fn run_turn_dst_body(
+    config: TurnConfig,
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+) -> TurnReport
+needs {
+    voice.effects.Clock,
+    voice.effects.UdpNet,
+    voice.effects.AudioSource,
+    voice.effects.AudioSink,
+    voice.effects.Crypto,
+    voice.effects.AiProvider,
+}
+fails {
+    voice.proto.ProtoError,
+    voice.effects.VoiceNetError,
+    voice.effects.VoiceAudioError,
+    voice.effects.VoiceCryptoError,
+    voice.effects.VoiceAiError,
+} {
+    let sfu_addr = voice.effects.NetAddr { ip_a: 10u8, ip_b: 0u8, ip_c: 1u8, ip_d: 10u8, port: 50000u16 }
+    let dave_epoch = voice.effects.Crypto.mls_epoch()
+    let ai_session_id = voice.effects.AiProvider.open_session("voice_main", "ai_host")?
+
+    let initial_floor: voice.proto.FloorState = match config.scenario {
+        .MultiHumanOverlap => .AiListening,
+        .BackchannelResume => .AiSpeaking,
+        .MidToolCancel => .AiSpeaking,
+    }
+
+    let ctrl = TurnController {
+        ai_id: "ai_host",
+        ai_ssrc: 999001u32,
+        turn_epoch: 1u64,
+        turn_id: 1u64,
+        floor_state: initial_floor,
+        ai_invited: false,
+        push_to_address: false,
+        ai_raised_hand: false,
+        duck_started_ms: .None,
+        duck_speaker_ssrc: 0u32,
+        peak_turn_prob_permille: 0u16,
+        last_vad_prob_permille: 0u16,
+        sig_seq: 1u64,
+        next_rtp_seq: 1u16,
+        tool_ledger: [],
+        ai_events: [],
+        ai_uninvited_speech_turns: 0u64,
+        ai_audio_packets_sent: 0u64,
+        inner_thoughts_emitted: 0u64,
+        raise_hand_emitted: 0u64,
+        barge_in_pause_duck_count: 0u64,
+        barge_in_resume_count: 0u64,
+        barge_in_confirm_count: 0u64,
+        duck_latency_ms: 0u64,
+        confirm_or_resume_latency_ms: 0u64,
+        tool_calls_started: 0u64,
+        tool_calls_committed: 0u64,
+        tool_calls_aborted: 0u64,
+        stale_tool_commits_rejected: 0u64,
+        signal_frames_exchanged: 0u64,
+        digest: 0xCBF29CE484222325u64,
+    }
+
+    let initial_turn_epoch = ctrl.turn_epoch
+    let step_ms: u64 = 10u64
+    let total_ticks: u64 = 50u64 // 500 ms virtual timeline in 10 ms Rate-1 steps
+
+    if config.scenario == .BackchannelResume || config.scenario == .MidToolCancel {
+        start_tool_call(mut ctrl, 1u64)
+    }
+
+    for tick in 0..total_ticks {
+        let now = voice.effects.Clock.now_ms()
+        let speaker_ssrc: u32 = 10001u32
+        let vad_prob: u16 = 0u16
+        let turn_prob: u16 = 0u16
+        let addressed: bool = false
+        let onset: Option<u64> = .None
+
+        match config.scenario {
+            .MultiHumanOverlap => {
+                // Two human bots speak overlapping frames (odd ticks bot 1, even ticks bot 2)
+                speaker_ssrc = if (tick % 2u64) == 0u64 { 10001u32 } else { 10002u32 }
+                vad_prob = 860u16
+                turn_prob = 710u16
+                addressed = false
+                if (tick % 2u64) == 0u64 {
+                    send_human_rtp_with_meta(
+                        sfu_addr,
+                        speaker_ssrc,
+                        ctrl.next_rtp_seq,
+                        now,
+                        ctrl.turn_id.to_u32(),
+                        1u8,
+                        0u32,
+                        dave_epoch,
+                    )?
+                    ctrl.next_rtp_seq = voice.proto.wrapping_add_u16(ctrl.next_rtp_seq, 1u16)
+                }
+            },
+            .BackchannelResume => {
+                // Brief 100 ms backchannel from t=100..200 ms, low takeover probability
+                if now >= 100u64 && now < 200u64 {
+                    vad_prob = 810u16
+                    turn_prob = 260u16
+                    onset = .Some(100u64)
+                    if (tick % 2u64) == 0u64 {
+                        send_human_rtp_with_meta(
+                            sfu_addr,
+                            speaker_ssrc,
+                            ctrl.next_rtp_seq,
+                            now,
+                            ctrl.turn_id.to_u32(),
+                            1u8,
+                            0u32,
+                            dave_epoch,
+                        )?
+                        ctrl.next_rtp_seq = voice.proto.wrapping_add_u16(ctrl.next_rtp_seq, 1u16)
+                    }
+                } else {
+                    vad_prob = 40u16
+                    turn_prob = 100u16
+                }
+            },
+            .MidToolCancel => {
+                // Sustained human barge-in from t=100..450 ms, high takeover probability
+                if now >= 100u64 && now < 450u64 {
+                    vad_prob = 920u16
+                    turn_prob = 850u16
+                    onset = .Some(100u64)
+                    if (tick % 2u64) == 0u64 {
+                        send_human_rtp_with_meta(
+                            sfu_addr,
+                            speaker_ssrc,
+                            ctrl.next_rtp_seq,
+                            now,
+                            ctrl.turn_id.to_u32(),
+                            1u8,
+                            ctrl.ai_ssrc,
+                            dave_epoch,
+                        )?
+                        ctrl.next_rtp_seq = voice.proto.wrapping_add_u16(ctrl.next_rtp_seq, 1u16)
+                    }
+                } else {
+                    vad_prob = 30u16
+                    turn_prob = 80u16
+                }
+            },
+        }
+
+        step_turn_controller(
+            mut ctrl,
+            config,
+            ai_session_id,
+            speaker_ssrc,
+            addressed,
+            vad_prob,
+            turn_prob,
+            onset,
+            now,
+        )?
+
+        // Deliver late or valid tool result at t = 400 ms
+        if now == 400u64 && (config.scenario == .BackchannelResume || config.scenario == .MidToolCancel) {
+            settle_tool_call(mut ctrl, 1u64, initial_turn_epoch)
+        }
+
+        // Drain UDP packets delivered through SimUdpNet and verify RTP turn metadata round-trips
+        while true {
+            let .Some(pkt) = voice.effects.UdpNet.recv_from()? else {
+                break
+            }
+            let dec_env = voice.proto.decode_srtp_envelope(pkt.data)?
+            let ctx = voice.proto.rtp_header_dave_context(dec_env.header)?
+            ctrl.digest = fnv1a_u64(ctrl.digest, ctx.ssrc.to_u64())
+            ctrl.digest = fnv1a_u64(ctrl.digest, ctx.turn_id.to_u64())
+        }
+
+        voice.effects.Clock.sleep_ms(step_ms)
+    }
+
+    voice.effects.AiProvider.close_session(ai_session_id)
+
+    let stats = std.sync.Shared.with_mutex<World, (u64, u64)>(
+        world,
+        |mut w: World| {
+            (w.audio_flushes, w.now_ms)
+        },
+    )
+
+    TurnReport {
+        seed: config.seed,
+        scenario: config.scenario,
+        initial_turn_epoch,
+        final_turn_epoch: ctrl.turn_epoch,
+        final_floor_state: ctrl.floor_state,
+        ai_uninvited_speech_turns: ctrl.ai_uninvited_speech_turns,
+        ai_audio_packets_sent: ctrl.ai_audio_packets_sent,
+        inner_thoughts_emitted: ctrl.inner_thoughts_emitted,
+        raise_hand_emitted: ctrl.raise_hand_emitted,
+        barge_in_pause_duck_count: ctrl.barge_in_pause_duck_count,
+        barge_in_resume_count: ctrl.barge_in_resume_count,
+        barge_in_confirm_count: ctrl.barge_in_confirm_count,
+        duck_latency_ms: ctrl.duck_latency_ms,
+        confirm_or_resume_latency_ms: ctrl.confirm_or_resume_latency_ms,
+        ai_flushes: stats.0,
+        tool_calls_started: ctrl.tool_calls_started,
+        tool_calls_committed: ctrl.tool_calls_committed,
+        tool_calls_aborted: ctrl.tool_calls_aborted,
+        stale_tool_commits_rejected: ctrl.stale_tool_commits_rejected,
+        signal_frames_exchanged: ctrl.signal_frames_exchanged,
+        ai_events: move ctrl.ai_events,
+        virtual_time_ms: stats.1,
+        state_digest: ctrl.digest,
+    }
+}
+
+/// Runs deterministic virtual-clock turn-controller DST scenarios over `voice.proto`
+/// and `voice.effects` (multi-human overlap, backchannel resume, mid-tool-cancel).
+pub fn run_turn_dst(config: TurnConfig) -> TurnReport
+fails {
+    voice.proto.ProtoError,
+    voice.effects.VoiceNetError,
+    voice.effects.VoiceAudioError,
+    voice.effects.VoiceCryptoError,
+    voice.effects.VoiceAiError,
+} {
+    let initial_addr = voice.effects.NetAddr { ip_a: 192u8, ip_b: 168u8, ip_c: 1u8, ip_d: 10u8, port: 40000u16 }
+    let world = std.sync.Shared.new_mutex<World>(World.new(config.seed, config.net, initial_addr))
+    defer std.sync.Shared.release_mutex<World>(move world)
+    provide {
+        SimClock(world),
+        SimUdpNet(world),
+        SimAudioSource(world),
+        SimAudioSink(world),
+        SimCrypto(world),
+        SimAiProvider(world),
+    } {
+        run_turn_dst_body(config, world)?
+    }
+}

@@ -108,15 +108,15 @@ fi
 
 chmod +x "$TMP_DIR/bwf"
 mv "$TMP_DIR/bwf" "$INSTALL_DIR/bwf"
-cat > "$TMP_DIR/ket" <<'EOF'
+cat > "$TMP_DIR/braid" <<'EOF'
 #!/bin/sh
-exec "$(CDPATH='' cd -- "$(dirname "$0")" && pwd)/bwf" ket "$@"
+exec "$(CDPATH='' cd -- "$(dirname "$0")" && pwd)/bwf" braid "$@"
 EOF
-chmod +x "$TMP_DIR/ket"
-mv "$TMP_DIR/ket" "$INSTALL_DIR/ket"
+chmod +x "$TMP_DIR/braid"
+mv "$TMP_DIR/braid" "$INSTALL_DIR/braid"
 
 echo "==> Installed $("${INSTALL_DIR}/bwf" --version) to ${INSTALL_DIR}/bwf"
-echo "==> Installed $("${INSTALL_DIR}/ket" --version) to ${INSTALL_DIR}/ket"
+echo "==> Installed $("${INSTALL_DIR}/braid" --version) to ${INSTALL_DIR}/braid"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "Note: add ${INSTALL_DIR} to your PATH to run \`bwf\` directly." ;;

@@ -5,7 +5,7 @@ export const PROVIDER_DIRECTORY: ReadonlyArray<ProviderMetadata> = [
     id: "cloudflare-access",
     displayName: "Cloudflare Access (Zero Trust)",
     automationTier: "guided_browser",
-    envPattern: /(?:(?:CF|CLOUDFLARE)_ACCESS_|KET_ACCESS_CLIENT_(?:ID|SECRET))/iu,
+    envPattern: /(?:(?:CF|CLOUDFLARE)_ACCESS_|BRAID_ACCESS_CLIENT_(?:ID|SECRET))/iu,
     commonEnvVars: ["CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET", "CF_ACCESS_AUD", "CF_ACCESS_TEAM_DOMAIN"],
     kind: "api_key",
     allowedHosts: ["api.cloudflare.com"],

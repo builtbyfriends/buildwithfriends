@@ -1,5 +1,5 @@
 import { AttentionMcp } from "@bwf/core/attention/mcp"
-import type { Ket } from "@bwf/core/changes/ket"
+import type { Braid } from "@bwf/core/changes/braid"
 import type { AgentApiTokenRecord, ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import type { GitHubApp } from "@bwf/core/github/app"
 import { Rbac } from "@bwf/core/policy/rbac"
@@ -24,7 +24,7 @@ export interface McpContext {
   readonly tokenRecord: AgentApiTokenRecord
   readonly store: ControlPlaneStore.Interface
   readonly github: GitHubApp.Interface
-  readonly ket: Ket.Interface
+  readonly braid: Braid.Interface
   readonly targets: UpstreamTargets
   readonly triage?: TriageOptions
   readonly sendLinkCodeEmail?: SendLinkCodeEmail

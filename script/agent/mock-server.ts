@@ -14,7 +14,7 @@ const STATE_DIR = process.env.BWF_STATE_DIR || path.resolve(".cloudflare/agent/d
 const GATEWAY_URL = process.env.BWF_GATEWAY_URL || "https://localhost:8787"
 const GITHUB_WEBHOOK_SECRET = process.env.GITHUB_APP_WEBHOOK_SECRET || "agent-mock-webhook-secret"
 
-export type ProviderName = "email" | "linear" | "github" | "triage" | "stt" | "ket" | "google"
+export type ProviderName = "email" | "linear" | "github" | "triage" | "stt" | "braid" | "google"
 export type OutcomeMode =
   | "ok"
   | "refuse"
@@ -27,7 +27,7 @@ export type OutcomeMode =
   | "lost_response"
   | "malformed_json"
 
-const PROVIDERS: ReadonlySet<string> = new Set(["email", "linear", "github", "triage", "stt", "ket", "google"])
+const PROVIDERS: ReadonlySet<string> = new Set(["email", "linear", "github", "triage", "stt", "braid", "google"])
 const OUTCOMES: ReadonlySet<string> = new Set([
   "ok",
   "refuse",
@@ -89,7 +89,7 @@ const providerOutcomes: Record<ProviderName, OutcomeMode> = {
   github: "ok",
   triage: "ok",
   stt: "ok",
-  ket: "ok",
+  braid: "ok",
   google: "ok",
 }
 
@@ -99,7 +99,7 @@ const providerModes: Record<ProviderName, "fake" | "test"> = {
   github: "fake",
   triage: "fake",
   stt: "fake",
-  ket: "fake",
+  braid: "fake",
   google: "fake",
 }
 
@@ -499,10 +499,10 @@ const server = Bun.serve({
       return Response.json({ data: { viewer: { id: "lin_mock", name: "Mock Linear" }, issues: { nodes: [] } } })
     }
 
-    if (p.startsWith("/ket/")) {
-      const fault = await applyFault("ket", req)
+    if (p.startsWith("/braid/")) {
+      const fault = await applyFault("braid", req)
       if (fault) return fault
-      recordCall("ket", req, "ok", 200)
+      recordCall("braid", req, "ok", 200)
       return Response.json({ runs: [], changes: [], locks: [] })
     }
 

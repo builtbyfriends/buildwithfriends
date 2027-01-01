@@ -3,9 +3,9 @@ name: merge-to-main
 description: Use when preparing to merge or push a change to main in this repository. Covers size, verification with evidence, checks, and commit messages.
 ---
 
-# Landing Code via Ket + Cloudflare Artifacts
+# Landing Code via Braid + Cloudflare Artifacts
 
-This repository has **no pull requests** and **no direct GitHub workflows**. Never run `gh pr create`, never open a PR, and never push directly to GitHub `main`. All code lands through **Ket + Cloudflare Artifacts** (local Tier-1 CI receipt + uploaded `Proof:` evidence → `shadow-main` merge queue → `main`, shadowed one-way to GitHub with identical SHAs). See `docs/ket.md`.
+This repository has **no pull requests** and **no direct GitHub workflows**. Never run `gh pr create`, never open a PR, and never push directly to GitHub `main`. All code lands through **Braid + Cloudflare Artifacts** (local Tier-1 CI receipt + uploaded `Proof:` evidence → `shadow-main` merge queue → `main`, shadowed one-way to GitHub with identical SHAs). See `docs/braid.md`.
 
 ## 1. Size and Scope
 
@@ -25,14 +25,14 @@ Write the changelog entry (section 5) now. Show the user that entry rendered dir
 
 ## 3. Proof
 
-Upload captured screenshots, videos, and live logs so reviewers and Ket can render them directly on the change:
+Upload captured screenshots, videos, and live logs so reviewers and Braid can render them directly on the change:
 
 ```bash
 bun script/proof.ts <file1> [file2 ...] --label "<description>"
 ```
 
-- **Transports (`--via auto`)**: uses Ket Hub when `KET_URL` (or `--ket`) and `KET_AUTH` are set (pass `--change <id>` to attach directly to a Ket change), or falls back to the Cloudflare `cf` CLI (`cf auth login`). Pass `--dry-run` to preview keys and tags without uploading.
-- **Commit trailers**: paste the printed `Proof:` lines at the end of your commit message so Ket automatically discovers and renders them:
+- **Transports (`--via auto`)**: uses Braid Hub when `BRAID_URL` (or `--braid`) and `BRAID_AUTH` are set (pass `--change <id>` to attach directly to a Braid change), or falls back to the Cloudflare `cf` CLI (`cf auth login`). Pass `--dry-run` to preview keys and tags without uploading.
+- **Commit trailers**: paste the printed `Proof:` lines at the end of your commit message so Braid automatically discovers and renders them:
   ```text
   Proof: <label> | <url>
   ```
@@ -49,7 +49,7 @@ bun script/proof.ts <file1> [file2 ...] --label "<description>"
 
 Use `type(scope): summary`, where type is `feat`, `fix`, `docs`, `chore`, `refactor`, or `test`. The scope is optional and must be a single `[a-zA-Z0-9-]+` package or area name. Append `Proof: <label> | <url>` trailers for logs and other evidence that isn't in the entry.
 
-The message also holds the **changelog entry**. `bwf land` and Ket's gate both refuse a landing without a complete one. `bwf land --template` prints it with its rules:
+The message also holds the **changelog entry**. `bwf land` and Braid's gate both refuse a landing without a complete one. `bwf land --template` prints it with its rules:
 
 ```text
 feat(desktop): show the state of each model source
@@ -71,6 +71,6 @@ Tried: Broke a sign-in, asked a bot, fixed it from the chat, and the bot went on
 - Worth showing? Add up to 5 `Spotlight: <what they can do> | <what to press, and what happens> | <.film or picture>` lines, and Changes shows it large. Before and now is its first step by itself. Cut each film with the `spotlight` skill and `--large`.
 - If one change takes several landings, add `Part-of: <first commit>` to the later ones.
 
-## 6. Land via Ket + Cloudflare Artifacts
+## 6. Land via Braid + Cloudflare Artifacts
 
-Do not push directly to GitHub or open a PR. Land your verified commit with local Tier-1 CI receipts and `Proof:` trailers through Ket (`bwf land`), which admits it to `shadow-main` on Cloudflare Artifacts and shadows every commit one-way to GitHub. Never force-push `main`.
+Do not push directly to GitHub or open a PR. Land your verified commit with local Tier-1 CI receipts and `Proof:` trailers through Braid (`bwf land`), which admits it to `shadow-main` on Cloudflare Artifacts and shadows every commit one-way to GitHub. Never force-push `main`.

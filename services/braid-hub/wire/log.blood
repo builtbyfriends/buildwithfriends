@@ -1,0 +1,228 @@
+/// Reads the log of a workflow: which job and step each line belongs to, and which lines fold.
+namespace braid_hub.wire
+
+@derive(Copy, Eq, Show)
+pub enum LineTone { Plain, Danger, Warning }
+
+@derive(Eq)
+pub struct LogLine {
+    pub text: str
+    pub tone: LineTone
+}
+
+/// Lines that fold under a title. The ones without a title always show.
+@derive(Eq)
+pub struct LogBlock {
+    pub title: str
+    pub lines: Vec<LogLine>
+}
+
+pub struct LogStep {
+    pub step: Step
+    pub blocks: Vec<LogBlock>
+}
+
+pub struct LogJob {
+    pub name: str
+    pub status: Status
+    pub duration_ms: u64
+    pub error: str
+    pub steps: Vec<LogStep>
+}
+
+pub struct Log {
+    /// What the runner wrote before its first job.
+    pub before: Vec<LogLine>
+    pub jobs: Vec<LogJob>
+}
+
+@derive(Copy, Eq)
+priv enum StepKind { Runs, Composite, Skip, Fail }
+
+priv struct StepLine {
+    kind: StepKind
+    rest: str
+}
+
+priv fn job_of(line: str) -> Option<str> {
+    if !line.starts_with("=== [") || !line.ends_with(" ===") { return .None }
+    let at = std.text.find(line, "] job: ") ?? return .None
+    let from = at + 7
+    let to = line.len() - 4
+    if from > to { return .None }
+    .Some(line[from..to].clone())
+}
+
+priv fn step_of(line: str) -> Option<StepLine> {
+    if !line.starts_with("  [") { return .None }
+    let end = std.text.find(line, "] ") ?? return .None
+    let tag: view str = line[3..end]
+    let kind: StepKind = if tag == "composite" {
+        .Composite
+    } else if tag == "skip" {
+        .Skip
+    } else if tag == "FAIL" {
+        .Fail
+    } else if (tag.starts_with("run:") && tag.len() > 4) || (tag.starts_with("shim:") && tag.len() > 5) {
+        .Runs
+    } else {
+        return .None
+    }
+    .Some(StepLine { kind, rest: line[end + 2..].clone() })
+}
+
+/// The line without the runner's indent and its mark for the error stream.
+priv fn body_of(line: str) -> str {
+    let text = std.text.strip_prefix(line, "    ") ?? line.clone()
+    if text.starts_with("[err] ") { return text[6..].clone() }
+    std.text.strip_prefix(text, "[err]") ?? text
+}
+
+priv fn line_of(line: str) -> LogLine {
+    let text = body_of(line)
+    let tone: LineTone = if text.starts_with("::error") {
+        .Danger
+    } else if text.starts_with("::warning") {
+        .Warning
+    } else if text.starts_with("::notice") {
+        .Plain
+    } else {
+        return LogLine { text, tone: .Plain }
+    }
+    let at = std.text.find_from(text, "::", 2) ?? return LogLine { text, tone: .Plain }
+    LogLine { text: text[at + 2..].clone(), tone }
+}
+
+/// Without the last part in brackets that starts with `open`, such as where a command ran.
+priv fn without_tail(name: str, open: str) -> str {
+    if !name.ends_with(")") { return name.clone() }
+    let at = std.text.rfind(name, open) ?? return name.clone()
+    name[..at].clone()
+}
+
+priv fn add(mut log: Log, at_job: Option<u64>, at_step: Option<u64>, move line: LogLine) {
+    if at_job is .Some(j) && at_step is .Some(s) {
+        if log.jobs[j].steps[s].blocks.is_empty() { log.jobs[j].steps[s].blocks.push(LogBlock { title: "", lines: [] }) }
+        let last = log.jobs[j].steps[s].blocks.len() - 1
+        log.jobs[j].steps[s].blocks[last].lines.push(move line)
+        return
+    }
+    log.before.push(move line)
+}
+
+/// `known` is what the runner said about each job when it was done. Until then, the log is all there is.
+pub fn read_log(text: str, known: Vec<Job>, live: bool) -> Log {
+    let log = Log {
+        before: []
+        jobs: [LogJob {
+            name: job.name.clone()
+            status: job.status
+            duration_ms: job.duration_ms
+            error: job.error.clone()
+            steps: [LogStep { step: step.clone(), blocks: [] } for step in job.steps]
+        } for job in known]
+    }
+    let learns = known.is_empty()
+    let at_job: Option<u64> = .None
+    let at_step: Option<u64> = .None
+    let begun = false
+    for line in std.text.split(text, "\n") {
+        if job_of(line) is .Some(name) {
+            let next: Option<u64> = .None
+            let from = if at_job is .Some(j) { j + 1 } else { 0 }
+            for i in from..std.num.max(from, log.jobs.len()) {
+                if next is .None && log.jobs[i].name == name { next = .Some(i) }
+            }
+            if next is .None {
+                log.jobs.push(LogJob { name, status: .Finished, duration_ms: 0, error: "", steps: [] })
+                next = .Some(log.jobs.len() - 1)
+            }
+            at_job = next
+            at_step = .None
+            begun = true
+            continue
+        }
+        let found = step_of(line)
+        let .Some(said) = found else {
+            let body = body_of(line)
+            let in_step = at_job is .Some(_) && at_step is .Some(_)
+            if in_step && line.starts_with("    ") && (body.starts_with("::group::") || body.starts_with("::endgroup::")) {
+                let title = std.text.strip_prefix(body, "::group::") ?? ""
+                if at_job is .Some(j) && at_step is .Some(s) { log.jobs[j].steps[s].blocks.push(LogBlock { title, lines: [] }) }
+            } else if in_step || !std.text.trim_view(line).is_empty() {
+                add(mut log, at_job, at_step, line_of(line))
+            }
+            continue
+        }
+        // The start of a long log is gone, and the name of its job with it.
+        if !begun && log.jobs.len() > 0 { at_job = .Some(0) }
+        begun = true
+        let .Some(j) = at_job else { continue }
+        if said.kind == .Fail && at_step is .Some(s) {
+            let prefix = "${log.jobs[j].steps[s].step.name}: "
+            if said.rest.starts_with(prefix) {
+                add(mut log, at_job, at_step, LogLine { text: said.rest[prefix.len()..].clone(), tone: .Danger })
+                if learns { log.jobs[j].steps[s].step.status = .Failure }
+                continue
+            }
+        }
+        let name = match said.kind {
+            .Composite => without_tail(said.rest, " (")
+            .Runs => without_tail(said.rest, " (cwd: ")
+            .Skip => said.rest.clone()
+            .Fail => if std.text.find_sub_in(said.rest, 0, said.rest.len(), ": ") is .Some(at) { said.rest[..at].clone() } else { said.rest.clone() }
+        }
+        if learns {
+            let status: Status = match said.kind { .Skip => .Skipped, .Fail => .Failure, _ => .Finished }
+            log.jobs[j].steps.push(LogStep { step: Step { name, status }, blocks: [] })
+            at_step = .Some(log.jobs[j].steps.len() - 1)
+            continue
+        }
+        let next: Option<u64> = match at_step {
+            .None => log.jobs[j].steps.find_index({ one => one.step.name == name })
+            .Some(s) => if s + 1 < log.jobs[j].steps.len() && log.jobs[j].steps[s + 1].step.name == name { .Some(s + 1) } else { .None }
+        }
+        if next is .Some(_) {
+            at_step = next
+        } else if at_step is .Some(s) {
+            // A step can be made of other steps, which the runner only names in its log.
+            log.jobs[j].steps[s].blocks.push(LogBlock { title: name, lines: [] })
+        }
+    }
+    if live && log.jobs.len() > 0 {
+        let j = log.jobs.len() - 1
+        log.jobs[j].status = .Running
+        if log.jobs[j].steps.len() > 0 {
+            let s = log.jobs[j].steps.len() - 1
+            if log.jobs[j].steps[s].step.status == .Finished { log.jobs[j].steps[s].step.status = .Running }
+        }
+    }
+    for job in mut log.jobs {
+        for step in mut job.steps {
+            for block in mut step.blocks { trim_lines(mut block.lines) }
+            step.blocks.retain({ block => !block.title.is_empty() || !block.lines.is_empty() })
+        }
+    }
+    log
+}
+
+/// Drops the empty lines around the others.
+priv fn trim_lines(mut lines: Vec<LogLine>) {
+    while lines.len() > 0 && std.text.trim_view(lines[lines.len() - 1].text).is_empty() { lines.truncate(lines.len() - 1) }
+    let first: u64 = 0
+    while first < lines.len() && std.text.trim_view(lines[first].text).is_empty() { first += 1 }
+    if first > 0 { lines.drop_front(first) }
+}
+
+/// The last lines that say something, for a run that goes on.
+pub fn tail_of(text: str, many: u64) -> str {
+    let lines: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        if job_of(line) is .Some(_) || step_of(line) is .Some(_) { continue }
+        let one = std.text.trim_end(line_of(line).text)
+        if one.is_empty() || one.starts_with("::group::") || one.starts_with("::endgroup::") { continue }
+        lines.push(one)
+    }
+    if lines.len() > many { lines.drop_front(lines.len() - many) }
+    std.text.join(lines, "\n")
+}

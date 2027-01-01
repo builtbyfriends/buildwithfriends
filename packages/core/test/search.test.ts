@@ -79,7 +79,7 @@ test("indexes board cards and MCP decisions", () => {
     "prj_1",
     "BWF-9",
     "Add commit search",
-    "Wire Ket changes and GitHub commit history into unified search",
+    "Wire Braid changes and GitHub commit history into unified search",
     "in_progress",
     "feat/commit-search",
     1_000,

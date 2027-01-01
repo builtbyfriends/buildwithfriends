@@ -18,13 +18,13 @@ import type { Hub } from "@bwf/schema/hub"
 import type { Project } from "@bwf/schema/project"
 import { Tenant } from "@bwf/schema/tenant"
 import { User } from "@bwf/schema/user"
-import { Ket } from "@bwf/schema/ket"
+import { Braid } from "@bwf/schema/braid"
 import type { Voice } from "@bwf/schema/voice"
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect"
 import { HttpServerRequest } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { invalidateMembership } from "./membership-cache.js"
-import { KetAiSync, KetUrlPolicy, normalizeKetUrl, resolveTenantKet, tenantKetClient } from "./ket-repos.js"
+import { BraidAiSync, BraidUrlPolicy, normalizeBraidUrl, resolveTenantBraid, tenantBraidClient } from "./braid-repos.js"
 
 const USER_UPSERT_TTL_MS = 5 * 60 * 1000
 const MAX_UPSERT_CACHE_ENTRIES = 1024
@@ -129,11 +129,11 @@ export interface SandboxGitInterface {
 export class SandboxGit extends Context.Service<SandboxGit, SandboxGitInterface>()("@bwf/SandboxGit") {}
 
 function artifactsRepoForChannel(
-  ketSource: ControlPlaneStore.KetSourceRecord | undefined,
+  braidSource: ControlPlaneStore.BraidSourceRecord | undefined,
   repo: GitHub.RepositoryName | null,
 ): string | undefined {
-  if (!ketSource) return undefined
-  const canonicalFullName = ketSource.gateRepo ?? "builtbyfriends/buildwithfriends"
+  if (!braidSource) return undefined
+  const canonicalFullName = braidSource.gateRepo ?? "builtbyfriends/buildwithfriends"
   if (!repo || repo.toLowerCase() === canonicalFullName.toLowerCase()) return "bwf"
   return undefined
 }
@@ -146,13 +146,13 @@ export const syncTenantGit = Effect.fn("EdgeGateway.syncTenantGit")(function* (t
   const store = yield* ControlPlaneStore.Service
   const sandboxGit = yield* SandboxGit
   const installations = (yield* store.listGitHubInstallations(tenantID)).map((installation) => installation.id)
-  const ketSource = yield* store.getKetSource(tenantID)
+  const braidSource = yield* store.getBraidSource(tenantID)
   const channels = (yield* store.listChannels(tenantID)).filter((channel) => channel.kind === "build")
   yield* Effect.forEach(
     channels,
     (channel) => {
       const repo = channel.repo ?? null
-      const artifactsRepo = artifactsRepoForChannel(ketSource, repo)
+      const artifactsRepo = artifactsRepoForChannel(braidSource, repo)
       return sandboxGit
         .configure(tenantID, channel.id, {
           installations,
@@ -802,9 +802,9 @@ const configureChannelGit = Effect.fn("EdgeGateway.configureChannelGit")(functio
   const store = yield* ControlPlaneStore.Service
   const sandboxGit = yield* SandboxGit
   const installations = (yield* store.listGitHubInstallations(channel.tenantID)).map((installation) => installation.id)
-  const ketSource = yield* store.getKetSource(channel.tenantID)
+  const braidSource = yield* store.getBraidSource(channel.tenantID)
   const repo = channel.repo ?? null
-  const artifactsRepo = artifactsRepoForChannel(ketSource, repo)
+  const artifactsRepo = artifactsRepoForChannel(braidSource, repo)
   yield* sandboxGit.configure(channel.tenantID, channel.id, {
     installations,
     repo,
@@ -817,20 +817,20 @@ const verifyTenantGitHubRepo = Effect.fn("EdgeGateway.verifyTenantGitHubRepo")(f
   repo: GitHub.RepositoryName,
 ) {
   const store = yield* ControlPlaneStore.Service
-  const ketSource = yield* store.getKetSource(tenantID)
-  if (ketSource) {
-    const inKet = yield* tenantKetClient(ketSource).repos.pipe(
+  const braidSource = yield* store.getBraidSource(tenantID)
+  if (braidSource) {
+    const inBraid = yield* tenantBraidClient(braidSource).repos.pipe(
       Effect.map((list) => list.some((item) => item.fullName === repo)),
       Effect.orElseSucceed(() => false),
     )
-    if (inKet) return
+    if (inBraid) return
   }
   const github = yield* GitHubApp.Service
   const installation = yield* github.repositoryInstallation(repo)
   const linked = (yield* store.listGitHubInstallations(tenantID)).some((item) => item.id === installation)
   if (installation === undefined || !linked) {
     return yield* new BwfError.InvalidRequestError({
-      message: `This space's Ket or GitHub connection can't reach ${repo}. Connect Ket or install the GitHub App on its account.`,
+      message: `This space's Braid or GitHub connection can't reach ${repo}. Connect Braid or install the GitHub App on its account.`,
     })
   }
 })
@@ -993,23 +993,23 @@ const GitHubHandlers = HttpApiBuilder.group(BwfApi, "bwf.github", (handlers) =>
     ),
 )
 
-const KetHandlers = HttpApiBuilder.group(BwfApi, "bwf.ket", (handlers) =>
+const BraidHandlers = HttpApiBuilder.group(BwfApi, "bwf.braid", (handlers) =>
   handlers
-    .handle("ket.status", (ctx) =>
+    .handle("braid.status", (ctx) =>
       Effect.gen(function* () {
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         const store = yield* ControlPlaneStore.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.read")
-        const record = yield* store.getKetSource(ctx.params.tenantID)
-        if (!record) return new Ket.Connection({ repos: [] })
+        const record = yield* store.getBraidSource(ctx.params.tenantID)
+        if (!record) return new Braid.Connection({ repos: [] })
         const emptyRepos: ReadonlyArray<GitHub.RepositoryName> = []
-        const repos = yield* tenantKetClient(record).repos.pipe(
+        const repos = yield* tenantBraidClient(record).repos.pipe(
           Effect.map((list) => list.map((repo) => repo.fullName)),
           Effect.orElseSucceed(() => emptyRepos),
         )
-        return new Ket.Connection({
-          source: new Ket.Source({
+        return new Braid.Connection({
+          source: new Braid.Source({
             url: record.url,
             gateUrl: record.gateUrl,
             gateRepo: record.gateRepo,
@@ -1020,34 +1020,34 @@ const KetHandlers = HttpApiBuilder.group(BwfApi, "bwf.ket", (handlers) =>
         })
       }),
     )
-    .handle("ket.connect", (ctx) =>
+    .handle("braid.connect", (ctx) =>
       Effect.gen(function* () {
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         const store = yield* ControlPlaneStore.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.manage")
-        const urlPolicy = yield* Effect.serviceOption(KetUrlPolicy)
+        const urlPolicy = yield* Effect.serviceOption(BraidUrlPolicy)
         const urlOpts = Option.isSome(urlPolicy) ? { allowLoopback: urlPolicy.value.allowLoopback } : undefined
-        const url = yield* normalizeKetUrl(ctx.payload.url, urlOpts)
+        const url = yield* normalizeBraidUrl(ctx.payload.url, urlOpts)
         const apiKey = ctx.payload.key.trim()
         if (!apiKey) {
           return yield* new BwfError.InvalidRequestError({ message: "API key is required." })
         }
         const rawGateUrl = ctx.payload.gateUrl?.trim()
-        const gateUrl = rawGateUrl ? yield* normalizeKetUrl(rawGateUrl, urlOpts) : undefined
+        const gateUrl = rawGateUrl ? yield* normalizeBraidUrl(rawGateUrl, urlOpts) : undefined
         const gateKey = ctx.payload.gateKey?.trim() || undefined
-        const discovered = yield* tenantKetClient({ url, apiKey }).repos.pipe(
+        const discovered = yield* tenantBraidClient({ url, apiKey }).repos.pipe(
           Effect.mapError(
             () =>
               new BwfError.InvalidRequestError({
-                message: "Couldn’t connect to Ket. Check the URL and API key.",
+                message: "Couldn’t connect to Braid. Check the URL and API key.",
               }),
           ),
         )
         const gateRepo =
           ctx.payload.gateRepo ?? (gateUrl && gateKey && discovered.length === 1 ? discovered[0].fullName : undefined)
         const now = yield* Clock.currentTimeMillis
-        const saved = yield* store.setKetSource({
+        const saved = yield* store.setBraidSource({
           tenantID: ctx.params.tenantID,
           url,
           apiKey,
@@ -1057,9 +1057,9 @@ const KetHandlers = HttpApiBuilder.group(BwfApi, "bwf.ket", (handlers) =>
           addedBy: user.id,
           now,
         })
-        const ketAiSync = yield* Effect.serviceOption(KetAiSync)
-        if (Option.isSome(ketAiSync)) {
-          yield* ketAiSync.value.configure(ctx.params.tenantID, {
+        const braidAiSync = yield* Effect.serviceOption(BraidAiSync)
+        if (Option.isSome(braidAiSync)) {
+          yield* braidAiSync.value.configure(ctx.params.tenantID, {
             url: saved.url,
             apiKey: saved.apiKey,
             gateUrl: saved.gateUrl,
@@ -1068,8 +1068,8 @@ const KetHandlers = HttpApiBuilder.group(BwfApi, "bwf.ket", (handlers) =>
           })
         }
         yield* syncTenantGit(ctx.params.tenantID)
-        return new Ket.Connection({
-          source: new Ket.Source({
+        return new Braid.Connection({
+          source: new Braid.Source({
             url: saved.url,
             gateUrl: saved.gateUrl,
             gateRepo: saved.gateRepo,
@@ -1080,17 +1080,17 @@ const KetHandlers = HttpApiBuilder.group(BwfApi, "bwf.ket", (handlers) =>
         })
       }),
     )
-    .handle("ket.disconnect", (ctx) =>
+    .handle("braid.disconnect", (ctx) =>
       Effect.gen(function* () {
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         const store = yield* ControlPlaneStore.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.manage")
-        const removed = yield* store.removeKetSource(ctx.params.tenantID)
+        const removed = yield* store.removeBraidSource(ctx.params.tenantID)
         if (removed) {
-          const ketAiSync = yield* Effect.serviceOption(KetAiSync)
-          if (Option.isSome(ketAiSync)) {
-            yield* ketAiSync.value.configure(ctx.params.tenantID, null)
+          const braidAiSync = yield* Effect.serviceOption(BraidAiSync)
+          if (Option.isSome(braidAiSync)) {
+            yield* braidAiSync.value.configure(ctx.params.tenantID, null)
           }
           yield* syncTenantGit(ctx.params.tenantID)
         }
@@ -1106,7 +1106,7 @@ const ChangeHandlers = HttpApiBuilder.group(BwfApi, "bwf.change", (handlers) =>
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.read")
-        const resolved = yield* resolveTenantKet(ctx.params.tenantID)
+        const resolved = yield* resolveTenantBraid(ctx.params.tenantID)
         const found = yield* Effect.forEach(resolved.repos, (entry) => entry.client.changes(entry.repo), {
           concurrency: 4,
         })
@@ -1123,7 +1123,7 @@ const ChangeHandlers = HttpApiBuilder.group(BwfApi, "bwf.change", (handlers) =>
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.read")
-        const resolved = yield* resolveTenantKet(ctx.params.tenantID)
+        const resolved = yield* resolveTenantBraid(ctx.params.tenantID)
         const change = resolved.repos.length > 0 ? yield* resolved.change(ctx.params.changeID) : undefined
         if (!change) {
           return yield* new BwfError.NotFoundError({
@@ -1137,12 +1137,12 @@ const ChangeHandlers = HttpApiBuilder.group(BwfApi, "bwf.change", (handlers) =>
     ),
 )
 
-/** The Ket sources whose runs this person may see in a tenant. */
+/** The Braid sources whose runs this person may see in a tenant. */
 const runSource = Effect.fn("EdgeGateway.runSource")(function* (tenantID: Tenant.ID) {
   const user = yield* CurrentUser
   const control = yield* ControlPlane.Service
   yield* control.authorize(user.id, tenantID, "tenant.read")
-  return yield* resolveTenantKet(tenantID)
+  return yield* resolveTenantBraid(tenantID)
 })
 
 const noRun = (id: Run.ID) =>
@@ -1370,7 +1370,7 @@ export const controlPlaneHandlers = Layer.mergeAll(
   ProjectHandlers,
   VoiceHandlers,
   GitHubHandlers,
-  KetHandlers,
+  BraidHandlers,
   ChangeHandlers,
   RunHandlers,
   AttentionHandlers,

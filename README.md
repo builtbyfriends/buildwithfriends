@@ -45,15 +45,15 @@ Build with Friends is **multiplayer by default**. Every space (tenant) has share
 
 See [`docs/topology.html`](./docs/topology.html) for the full system diagram.
 
-| Area                    | Path                                                                                 | Purpose                                                                                                  |
-| ----------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| **Desktop client**      | [`packages/desktop`](./packages/desktop)                                             | Native Blood (`v0.0.28`) desktop app using Seven Years                                                   |
-| **Design system**       | [`packages/seven`](./packages/seven)                                                 | Seven Years components, fonts, gallery and phone example in Blood                                        |
-| **Voice stack**         | [`packages/voice`](./packages/voice)                                                 | Shared Blood voice wire codecs, effect interfaces, and deterministic simulator                           |
-| **CLI, daemon & Ket**   | `packages/{cli,daemon,ket,ket-mcp}`                                                  | `bwf` CLI (with `bwf plugin` registry + built-in `ket`), local sync daemon, Ket core, and Ket MCP plugin |
-| **Shared TS packages**  | `packages/{schema,protocol,core,db,client,i18n}`                                     | `@bwf/*` schemas, HTTP contracts, stateless engines, Postgres/OpenAuth layer, client, and i18n           |
-| **Cloudflare services** | `services/{api,auth,chat,ai,users,app-sandbox,agent-cli-runner,ket-gate,qa-mailbox}` | Edge gateway, email sign-in, tenant DOs, sandboxes, CLI runner, Ket merge gate, and QA mailbox           |
-| **Native services**     | `services/{voice,ket-hub}`                                                           | Fly.io Blood voice signaling/SFU gateway and Ket Hub dashboard/API                                       |
+| Area                    | Path                                                                                   | Purpose                                                                                                        |
+| ----------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| **Desktop client**      | [`packages/desktop`](./packages/desktop)                                               | Native Blood (`v0.0.28`) desktop app using Seven Years                                                         |
+| **Design system**       | [`packages/seven`](./packages/seven)                                                   | Seven Years components, fonts, gallery and phone example in Blood                                              |
+| **Voice stack**         | [`packages/voice`](./packages/voice)                                                   | Shared Blood voice wire codecs, effect interfaces, and deterministic simulator                                 |
+| **CLI, daemon & Braid** | `packages/{cli,daemon,braid,braid-mcp}`                                                | `bwf` CLI (with `bwf plugin` registry + built-in `braid`), local sync daemon, Braid core, and Braid MCP plugin |
+| **Shared TS packages**  | `packages/{schema,protocol,core,db,client,i18n}`                                       | `@bwf/*` schemas, HTTP contracts, stateless engines, Postgres/OpenAuth layer, client, and i18n                 |
+| **Cloudflare services** | `services/{api,auth,chat,ai,users,app-sandbox,agent-cli-runner,braid-gate,qa-mailbox}` | Edge gateway, email sign-in, tenant DOs, sandboxes, CLI runner, Braid merge gate, and QA mailbox               |
+| **Native services**     | `services/{voice,braid-hub}`                                                           | Fly.io Blood voice signaling/SFU gateway and Braid Hub dashboard/API                                           |
 
 ### Development
 
@@ -74,8 +74,8 @@ Linting, typechecking, and unit tests are compile hygiene only. For desktop UI c
 
 ### Documentation
 
-- [`packages/cli/README.md`](./packages/cli/README.md) — `bwf` CLI, built-in `ket` commands, and CLI plugin registration (`bwf plugin`)
-- [`docs/ket.md`](./docs/ket.md) — Ket landing workflow, standalone usage, and MCP/CLI plugins
+- [`packages/cli/README.md`](./packages/cli/README.md) — `bwf` CLI, built-in `braid` commands, and CLI plugin registration (`bwf plugin`)
+- [`docs/braid.md`](./docs/braid.md) — Braid landing workflow, standalone usage, and MCP/CLI plugins
 - [`docs/topology.html`](./docs/topology.html) — end-to-end system topology diagram
 - [`docs/plans/tenant-architecture.md`](./docs/plans/tenant-architecture.md) — living tenant and service architecture outline
 - [`docs/agent-cli-runner-proxy.md`](./docs/agent-cli-runner-proxy.md) — CLI runner wire contract

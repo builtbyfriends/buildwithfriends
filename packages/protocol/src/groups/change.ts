@@ -35,6 +35,6 @@ export const ChangeGroup = HttpApiGroup.make("bwf.change")
   .annotateMerge(
     OpenApi.annotations({
       title: "changes",
-      description: "What landed in a tenant's repositories, what is open, and what the checks say. Ket provides it.",
+      description: "What landed in a tenant's repositories, what is open, and what the checks say. Braid provides it.",
     }),
   )

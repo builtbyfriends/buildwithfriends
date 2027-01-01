@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { OpenAuth } from "@bwf/db/auth/openauth"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlane } from "@bwf/db/control-plane/service"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { AgentSandbox } from "@bwf/core/sandbox/provider"
 import { Channel } from "@bwf/schema/channel"
@@ -67,7 +67,7 @@ describe("GitHub for Build channel sandboxes", () => {
       storeLayer,
       ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(storeLayer)),
       githubLayer,
-      Ket.unconfiguredLayer,
+      Braid.unconfiguredLayer,
     )
     const scope = Scope.makeUnsafe()
     const gateway = await Effect.runPromise(

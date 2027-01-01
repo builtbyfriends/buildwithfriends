@@ -1,4 +1,4 @@
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { GitHubApp } from "@bwf/core/github/app"
 import { SearchEngine } from "@bwf/core/search/engine"
@@ -7,8 +7,8 @@ import type { Tenant } from "@bwf/schema/tenant"
 import type { User } from "@bwf/schema/user"
 import { Effect, Layer, Option, Predicate, Schema } from "effect"
 import type { UpstreamTargets } from "./gateway.js"
-import { resolveTenantKet } from "./ket-repos.js"
-import type { TenantKetRepo } from "./ket-repos.js"
+import { resolveTenantBraid } from "./braid-repos.js"
+import type { TenantBraidRepo } from "./braid-repos.js"
 
 const SOCIAL_KINDS = new Set<SearchEngine.SearchKind>([
   "issue",
@@ -25,7 +25,7 @@ const SOCIAL_KINDS = new Set<SearchEngine.SearchKind>([
 ])
 const HUB_KINDS = new Set<SearchEngine.SearchKind>(["attention", "memory", "decision"])
 
-const KET_TIMEOUT_MS = 1_500
+const BRAID_TIMEOUT_MS = 1_500
 const MAX_SEARCH_REPOS = 4
 const CACHE_LIMIT = 64
 const CODE_CACHE_LIMIT = 128
@@ -40,9 +40,9 @@ interface CacheEntry<T> {
 }
 
 const changeCache = new Map<string, CacheEntry<ReadonlyArray<Change.Summary>>>()
-const treeCache = new Map<string, CacheEntry<Ket.FileTree>>()
-const commitCache = new Map<string, CacheEntry<ReadonlyArray<Ket.Commit>>>()
-const codeSearchCache = new Map<string, CacheEntry<ReadonlyArray<Ket.CodeHit>>>()
+const treeCache = new Map<string, CacheEntry<Braid.FileTree>>()
+const commitCache = new Map<string, CacheEntry<ReadonlyArray<Braid.Commit>>>()
+const codeSearchCache = new Map<string, CacheEntry<ReadonlyArray<Braid.CodeHit>>>()
 
 function readCache<K, V>(map: Map<K, CacheEntry<V>>, key: K, now: number): V | undefined {
   const hit = map.get(key)
@@ -73,7 +73,7 @@ function withTimeout<T>(promise: Promise<T>, fallback: T): Promise<T> {
   return Promise.race([
     promise.catch(() => fallback),
     new Promise<T>((resolve) => {
-      setTimeout(() => resolve(fallback), KET_TIMEOUT_MS)
+      setTimeout(() => resolve(fallback), BRAID_TIMEOUT_MS)
     }),
   ])
 }
@@ -114,7 +114,7 @@ export interface UnifiedSearchInput {
   readonly includePersonal?: boolean
   readonly store: ControlPlaneStore.Interface
   readonly targets: UpstreamTargets
-  readonly ket?: Ket.Interface
+  readonly braid?: Braid.Interface
   readonly github?: GitHubApp.Interface
 }
 
@@ -151,31 +151,31 @@ async function fetchDoSearch(fetcher: () => Promise<Response>): Promise<SearchEn
   return Option.getOrNull(decodeSearchResponse(raw))
 }
 
-async function resolveVisibleKetRepos(
+async function resolveVisibleBraidRepos(
   tenantID: Tenant.ID,
   store: ControlPlaneStore.Interface,
-  ket: Ket.Interface,
+  braid: Braid.Interface,
   github: GitHubApp.Interface,
-): Promise<ReadonlyArray<TenantKetRepo>> {
+): Promise<ReadonlyArray<TenantBraidRepo>> {
   const layer = Layer.mergeAll(
     Layer.succeed(ControlPlaneStore.Service, store),
-    Layer.succeed(Ket.Service, ket),
+    Layer.succeed(Braid.Service, braid),
     Layer.succeed(GitHubApp.Service, github),
   )
   const resolved = await withTimeout(
-    Effect.runPromise(resolveTenantKet(tenantID).pipe(Effect.provide(layer))),
+    Effect.runPromise(resolveTenantBraid(tenantID).pipe(Effect.provide(layer))),
     undefined,
   )
   return (resolved?.repos ?? []).slice(0, MAX_SEARCH_REPOS)
 }
 
 const EMPTY_CHANGES: ReadonlyArray<Change.Summary> = []
-const EMPTY_COMMITS: ReadonlyArray<Ket.Commit> = []
-const EMPTY_CODE_HITS: ReadonlyArray<Ket.CodeHit> = []
+const EMPTY_COMMITS: ReadonlyArray<Braid.Commit> = []
+const EMPTY_CODE_HITS: ReadonlyArray<Braid.CodeHit> = []
 
-async function loadKetChanges(
+async function loadBraidChanges(
   tenantID: Tenant.ID,
-  repos: ReadonlyArray<TenantKetRepo>,
+  repos: ReadonlyArray<TenantBraidRepo>,
   now: number,
 ): Promise<ReadonlyArray<Change.Summary>> {
   const cached = readCache(changeCache, tenantID, now)
@@ -193,7 +193,7 @@ async function loadKetChanges(
   return flat
 }
 
-async function loadKetTree(entry: TenantKetRepo, now: number): Promise<Ket.FileTree | undefined> {
+async function loadBraidTree(entry: TenantBraidRepo, now: number): Promise<Braid.FileTree | undefined> {
   const cached = readCache(treeCache, entry.repo.fullName, now)
   if (cached) return cached
   const tree = await withTimeout(Effect.runPromise(entry.client.files(entry.repo)), undefined)
@@ -201,7 +201,7 @@ async function loadKetTree(entry: TenantKetRepo, now: number): Promise<Ket.FileT
   return tree
 }
 
-async function loadKetCommits(entry: TenantKetRepo, now: number): Promise<ReadonlyArray<Ket.Commit>> {
+async function loadBraidCommits(entry: TenantBraidRepo, now: number): Promise<ReadonlyArray<Braid.Commit>> {
   const cached = readCache(commitCache, entry.repo.fullName, now)
   if (cached) return cached
   const commits = await withTimeout(Effect.runPromise(entry.client.commits(entry.repo, 100)), EMPTY_COMMITS)
@@ -209,7 +209,11 @@ async function loadKetCommits(entry: TenantKetRepo, now: number): Promise<Readon
   return commits
 }
 
-async function searchKetCode(entry: TenantKetRepo, query: string, now: number): Promise<ReadonlyArray<Ket.CodeHit>> {
+async function searchBraidCode(
+  entry: TenantBraidRepo,
+  query: string,
+  now: number,
+): Promise<ReadonlyArray<Braid.CodeHit>> {
   const key = `${entry.repo.fullName}\0${query.toLowerCase()}`
   const cached = readCache(codeSearchCache, key, now)
   if (cached) return cached
@@ -229,7 +233,7 @@ function matchesQuery(haystack: string, lowerQuery: string, tokens: ReadonlyArra
  * Scatter-gathers full-text search across TenantSocialDO (messages, issues, comments,
  * board cards, Linear documents, project rooms, memory, decisions, media, members),
  * UserHubDO (attention, personal memory), ControlPlaneStore (channels, projects),
- * and Ket (changes, repo files, code grep, and git commits), merging with
+ * and Braid (changes, repo files, code grep, and git commits), merging with
  * deterministic integer ranking.
  */
 export async function executeUnifiedSearch(input: UnifiedSearchInput): Promise<SearchEngine.SearchResponse> {
@@ -269,13 +273,13 @@ export async function executeUnifiedSearch(input: UnifiedSearchInput): Promise<S
   const shouldSearchHub = input.includePersonal !== false && (!input.kinds || input.kinds.some((k) => HUB_KINDS.has(k)))
   const shouldSearchChannels = !input.searchID && (!input.kinds || input.kinds.includes("channel"))
   const shouldSearchProjects = !input.searchID && (!input.kinds || input.kinds.includes("project"))
-  const hasKet = !input.searchID && !!input.ket && !!input.github
-  const shouldSearchChanges = hasKet && (!input.kinds || input.kinds.includes("change"))
-  const shouldSearchFiles = hasKet && (!input.kinds || input.kinds.includes("file"))
-  const shouldSearchCommits = hasKet && (!input.kinds || input.kinds.includes("commit"))
-  const needsKetRepos = shouldSearchChanges || shouldSearchFiles || shouldSearchCommits
+  const hasBraid = !input.searchID && !!input.braid && !!input.github
+  const shouldSearchChanges = hasBraid && (!input.kinds || input.kinds.includes("change"))
+  const shouldSearchFiles = hasBraid && (!input.kinds || input.kinds.includes("file"))
+  const shouldSearchCommits = hasBraid && (!input.kinds || input.kinds.includes("commit"))
+  const needsBraidRepos = shouldSearchChanges || shouldSearchFiles || shouldSearchCommits
 
-  const [socialRes, hubRes, channels, projects, ketRepos] = await Promise.all([
+  const [socialRes, hubRes, channels, projects, braidRepos] = await Promise.all([
     shouldSearchSocial
       ? fetchDoSearch(() =>
           input.targets.forwardSocial(
@@ -314,8 +318,8 @@ export async function executeUnifiedSearch(input: UnifiedSearchInput): Promise<S
     shouldSearchProjects
       ? Effect.runPromise(input.store.listProjects(input.tenantID)).catch(() => [])
       : Promise.resolve([]),
-    needsKetRepos && input.ket && input.github
-      ? resolveVisibleKetRepos(input.tenantID, input.store, input.ket, input.github)
+    needsBraidRepos && input.braid && input.github
+      ? resolveVisibleBraidRepos(input.tenantID, input.store, input.braid, input.github)
       : Promise.resolve([]),
   ])
 
@@ -403,16 +407,16 @@ export async function executeUnifiedSearch(input: UnifiedSearchInput): Promise<S
       }
     }
 
-    const scopedRepos = input.scopeID ? ketRepos.filter((r) => r.repo.fullName === input.scopeID) : ketRepos
+    const scopedRepos = input.scopeID ? braidRepos.filter((r) => r.repo.fullName === input.scopeID) : braidRepos
     if (scopedRepos.length > 0) {
       const [changes, fileResults, commitResults] = await Promise.all([
-        shouldSearchChanges ? loadKetChanges(input.tenantID, scopedRepos, now) : Promise.resolve([]),
+        shouldSearchChanges ? loadBraidChanges(input.tenantID, scopedRepos, now) : Promise.resolve([]),
         shouldSearchFiles
           ? Promise.all(
               scopedRepos.map(async (entry) => {
                 const [tree, codeHits] = await Promise.all([
-                  loadKetTree(entry, now),
-                  query.length >= 2 ? searchKetCode(entry, query, now) : Promise.resolve([]),
+                  loadBraidTree(entry, now),
+                  query.length >= 2 ? searchBraidCode(entry, query, now) : Promise.resolve([]),
                 ])
                 const pathHits: Array<{ readonly path: string; readonly filenameMatch: boolean }> = []
                 for (const path of tree?.paths ?? []) {
@@ -430,7 +434,7 @@ export async function executeUnifiedSearch(input: UnifiedSearchInput): Promise<S
           ? Promise.all(
               scopedRepos.map(async (entry) => ({
                 repo: entry.repo.fullName,
-                commits: await loadKetCommits(entry, now),
+                commits: await loadBraidCommits(entry, now),
               })),
             )
           : Promise.resolve([]),

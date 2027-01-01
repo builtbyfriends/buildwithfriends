@@ -7,7 +7,7 @@ import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { ControlPlane } from "@bwf/db/control-plane/service"
 import { PromptAuthor } from "@bwf/core/gateway/author"
 import { MemberGate } from "@bwf/core/gateway/member-gate"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { GatewayRouting } from "@bwf/db/gateway/routing"
 import { HubEngine } from "@bwf/core/hub/engine"
@@ -260,7 +260,7 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
   const store = yield* ControlPlaneStore.Service
   const control = yield* ControlPlane.Service
   const github = yield* GitHubApp.Service
-  const ket = yield* Ket.Service
+  const braid = yield* Braid.Service
 
   const socialSync = SocialSync.of({
     inventoryChanged: (tenantID) =>
@@ -1037,7 +1037,7 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
     Layer.succeed(TriageBridge, triageBridge),
     Layer.succeed(SandboxGit, sandboxGit),
     Layer.succeed(GitHubApp.Service, github),
-    Layer.succeed(Ket.Service, ket),
+    Layer.succeed(Braid.Service, braid),
   )
 
   const apiLayer = HttpApiBuilder.layer(BwfApi, { openapiPath: "/api/openapi.json" }).pipe(
@@ -1502,7 +1502,7 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
         request,
         store,
         github,
-        ket,
+        braid,
         targets: options.targets,
         triage: options.triage,
         sendLinkCodeEmail: options.sendLinkCodeEmail,
@@ -1902,7 +1902,7 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
                   searchID,
                   store,
                   targets: options.targets,
-                  ket,
+                  braid,
                   github,
                 }),
               catch: () => new BwfError.ServiceUnavailableError({ message: "Search failed." }),

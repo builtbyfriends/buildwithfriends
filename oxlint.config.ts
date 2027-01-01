@@ -58,7 +58,7 @@ export default defineConfig({
                   "@bwf/users",
                   "@bwf/app-sandbox",
                   "@bwf/agent-cli-runner",
-                  "@bwf/ket-gate",
+                  "@bwf/braid-gate",
                   "@bwf/qa-mailbox",
                 ],
                 message: "packages/* must never import from services/*.",
@@ -211,7 +211,7 @@ export default defineConfig({
                   "@bwf/users",
                   "@bwf/app-sandbox",
                   "@bwf/agent-cli-runner",
-                  "@bwf/ket-gate",
+                  "@bwf/braid-gate",
                   "@bwf/qa-mailbox",
                 ],
                 message:
@@ -229,6 +229,6 @@ export default defineConfig({
     "**/*.d.ts",
     ".agents/**",
     ".opencode/**",
-    "services/ket-hub/web/*.min.js",
+    "services/braid-hub/web/*.min.js",
   ],
 })

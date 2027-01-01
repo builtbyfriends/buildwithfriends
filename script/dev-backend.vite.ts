@@ -81,7 +81,7 @@ export default {
   ],
 }
 
-// Set these before starting to try what needs GitHub or Ket.
+// Set these before starting to try what needs GitHub or Braid.
 const given = [
   "GITHUB_APP_ID",
   "GITHUB_APP_SLUG",
@@ -89,13 +89,13 @@ const given = [
   "GITHUB_APP_PRIVATE_KEY",
   "GITHUB_APP_CLIENT_SECRET",
   "GITHUB_APP_WEBHOOK_SECRET",
-  "KET_URL",
-  "KET_KEY",
-  "KET_RUNS_URL",
-  "KET_RUNS_KEY",
-  "KET_GATE_URL",
-  "KET_GATE_KEY",
-  "KET_GATE_REPO",
+  "BRAID_URL",
+  "BRAID_KEY",
+  "BRAID_RUNS_URL",
+  "BRAID_RUNS_KEY",
+  "BRAID_GATE_URL",
+  "BRAID_GATE_KEY",
+  "BRAID_GATE_REPO",
   "TRIAGE_API_BASE_URL",
   "TRIAGE_API_KEY",
   "TRIAGE_MODEL",

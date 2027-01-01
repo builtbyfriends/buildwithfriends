@@ -8,7 +8,7 @@ import { ProjectGroup } from "./groups/project.js"
 import { RunGroup } from "./groups/run.js"
 import { TenantGroup } from "./groups/tenant.js"
 import { TriageGroup } from "./groups/triage.js"
-import { KetGroup } from "./groups/ket.js"
+import { BraidGroup } from "./groups/braid.js"
 import { VoiceGroup } from "./groups/voice.js"
 import { AuthMiddleware } from "./middleware/auth.js"
 
@@ -19,7 +19,7 @@ export const BwfApi = HttpApi.make("bwf")
   .add(ProjectGroup)
   .add(VoiceGroup)
   .add(GitHubGroup)
-  .add(KetGroup)
+  .add(BraidGroup)
   .add(ChangeGroup)
   .add(RunGroup)
   .add(AttentionGroup)

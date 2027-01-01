@@ -122,7 +122,7 @@ export const layer = () =>
       string,
       { readonly tenantID: Tenant.ID; readonly installation: GitHub.Installation }
     >()
-    const ketSources = new Map<Tenant.ID, ControlPlaneStore.KetSourceRecord>()
+    const braidSources = new Map<Tenant.ID, ControlPlaneStore.BraidSourceRecord>()
     const agentTokens = new Map<string, ControlPlaneStore.AgentApiTokenRecord>()
     const userEmails = new Map<
       string,
@@ -867,12 +867,12 @@ export const layer = () =>
       removeGitHubInstallation: (tenantID, installationID) =>
         Effect.sync(() => installations.delete(`${tenantID}:${installationID}`)),
 
-      getKetSource: (tenantID) => Effect.sync(() => ketSources.get(tenantID)),
+      getBraidSource: (tenantID) => Effect.sync(() => braidSources.get(tenantID)),
 
-      setKetSource: (input) =>
+      setBraidSource: (input) =>
         Effect.sync(() => {
-          const existing = ketSources.get(input.tenantID)
-          const record: ControlPlaneStore.KetSourceRecord = {
+          const existing = braidSources.get(input.tenantID)
+          const record: ControlPlaneStore.BraidSourceRecord = {
             tenantID: input.tenantID,
             url: input.url,
             apiKey: input.apiKey,
@@ -883,11 +883,11 @@ export const layer = () =>
             createdAt: existing?.createdAt ?? input.now,
             updatedAt: input.now,
           }
-          ketSources.set(input.tenantID, record)
+          braidSources.set(input.tenantID, record)
           return record
         }),
 
-      removeKetSource: (tenantID) => Effect.sync(() => ketSources.delete(tenantID)),
+      removeBraidSource: (tenantID) => Effect.sync(() => braidSources.delete(tenantID)),
 
       listProjects: (tenantID) =>
         Effect.sync(() => Array.from(projects.values()).filter((project) => project.tenantID === tenantID)),

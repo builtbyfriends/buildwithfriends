@@ -1,0 +1,210 @@
+/// hub.json: which repos the hub shows, and where everything is.
+namespace braid_hub
+
+@derive(std.Json)
+pub struct RepoFile {
+    pub name: str
+    pub description: str = ""
+    pub git: str
+    pub train: str
+    pub shared: str = ""
+}
+
+/// Cloudflare Access in front of the hub.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AccessFile {
+    /// Such as "https://example.cloudflareaccess.com".
+    pub team: str
+    pub audience: str
+    /// Who is the person. Cloudflare checks this too, but a rule there is easily made too wide.
+    pub emails: Vec<str>
+    /// Explicit opt-in to also allow local person-key /ui/signin and hub_session cookie fallback.
+    pub allow_key_signin: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SharedFile {
+    pub url: str
+    pub token_env: str = "BRAID_API_TOKEN"
+    pub every: u64 = 60
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DisciFile {
+    pub url: str
+    pub token_env: str = "DISCI_TOKEN"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunnerFile {
+    pub runtime: str
+    pub command: str = ""
+    pub path: str = ""
+    pub pass_env: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HubFile {
+    person: str = "Owner"
+    url: str = ""
+    port: u16 = 4300
+    data: str = ".braid-hub"
+    repos: Vec<RepoFile> = []
+    access: Option<AccessFile>
+    shared_server: Option<SharedFile>
+    runner: Option<RunnerFile>
+    disci: Option<DisciFile>
+}
+
+pub struct Config {
+    pub person: str
+    /// The address that people and agents use.
+    pub url: str
+    pub port: u16
+    /// Where the hub keeps its keys.
+    pub data: str
+    /// The folder with the built pages.
+    pub web: str
+    pub repos: Vec<RepoFile>
+    pub access: Option<AccessFile>
+    pub shared: Option<SharedFile>
+    pub shared_token: str
+    pub runner: Option<RunnerFile>
+    pub disci: Option<DisciFile>
+    pub disci_token: str
+    pub path: str
+    /// The environment that a runner gets, which leaves out the token of braid-server.
+    pub env: Vec<str>
+}
+
+@derive(std.Json)
+priv struct TrainFile { trunk: str }
+
+@derive(Eq)
+pub struct Wrong { pub why: str }
+
+priv fn beside(file: str, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    let at = std.text.rfind(file, "/") ?? return "./$path"
+    "${file[..at]}/$path"
+}
+
+priv fn canonical_beside(file: str, path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let abs_file = std.path.resolve(file) ?? file.clone()
+    let joined = beside(abs_file, path)
+    std.path.resolve(joined) ?? std.path.normalize(joined)
+}
+
+priv fn without_slash(url: str) -> str { std.text.trim_bytes(url, |b| b == '/') }
+
+priv fn is_local_http_prefix(url: str, prefix: str) -> bool {
+    if !url.starts_with(prefix) { return false }
+    if url.len() == prefix.len() { return true }
+    let next = url.byte(prefix.len())
+    next == ':' || next == '/'
+}
+
+pub fn is_local_http_url(url: str) -> bool {
+    let clean = without_slash(url)
+    is_local_http_prefix(clean, "http://localhost")
+        || is_local_http_prefix(clean, "http://127.0.0.1")
+        || is_local_http_prefix(clean, "http://[::1]")
+}
+
+pub fn is_allowed_server_url(url: str) -> bool {
+    let clean = without_slash(url)
+    clean.starts_with("https://") || is_local_http_url(clean)
+}
+
+priv const SAFE_RUNNER_ENV: [str; 6] = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR"]
+
+priv fn is_safe_runner_env(name: str) -> bool {
+    for allowed in SAFE_RUNNER_ENV { if name == allowed { return true } }
+    false
+}
+
+pub fn filtered_runner_env(vars: Vec<(str, str)>, pass_env: Vec<str>, hidden: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in vars {
+        if hidden.contains(name) { continue }
+        if is_safe_runner_env(name) || pass_env.contains(name) { out.push("$name=$value") }
+    }
+    out
+}
+
+priv fn is_repo_name(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".git") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b)
+        if !plain && (i == 0 || (b != '.' && b != '_' && b != '-')) { return false }
+    }
+    true
+}
+
+pub fn load_config(file: str, web: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Wrong } {
+    let text = std.sys.Fs.read_text(file) ?? fail Wrong { why: "Can't read $file" }
+    let raw = try { std.json.decode<HubFile>(text)? } catch {
+        std.json.Bad { field, .. } => {
+            let where = if field is .Some(name) { ": check \"$name\"" } else { "" }
+            fail Wrong { why: "$file isn't right$where" }
+        }
+    }
+    let HubFile { person, url, port, data, repos, access, shared_server, runner, disci } = move raw
+    for repo in mut repos {
+        if !is_repo_name(repo.name) { fail Wrong { why: "\"${repo.name}\" can't be a repo's name. Use lowercase letters, numbers, dots, and dashes" } }
+        repo.git = beside(file, repo.git)
+        repo.train = beside(file, repo.train)
+    }
+    if access is .Some(a) {
+        if !a.team.starts_with("https://") { fail Wrong { why: "\"team\" in \"access\" must be an address such as https://example.cloudflareaccess.com" } }
+        if a.audience.is_empty() || a.emails.is_empty() { fail Wrong { why: "\"access\" needs an \"audience\" and \"emails\"" } }
+        if url.is_empty() { fail Wrong { why: "Set \"url\" to the address that Cloudflare Access protects" } }
+    }
+    if shared_server is .Some(s) {
+        if !is_allowed_server_url(s.url) { fail Wrong { why: "\"url\" in \"sharedServer\" must use https:// (or http://localhost for local dev)" } }
+    }
+    if disci is .Some(d) {
+        if !is_allowed_server_url(d.url) { fail Wrong { why: "\"url\" in \"disci\" must use https:// (or http://localhost for local dev)" } }
+    }
+    let shared_token = if shared_server is .Some(s) { std.sys.Env.var(s.token_env) ?? "" } else { "" }
+    let disci_token = if disci is .Some(d) { std.sys.Env.var(d.token_env) ?? "" } else { "" }
+    let hidden: Vec<str> = []
+    if shared_server is .Some(s) { hidden.push(s.token_env.clone()) }
+    if disci is .Some(d) { hidden.push(d.token_env.clone()) }
+    let pass_env: Vec<str> = if runner is .Some(r) { r.pass_env.clone() } else { [] }
+    let raw_vars: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        raw_vars.push((std.text.from_utf8_lossy(entry.key.view_of()), std.text.from_utf8_lossy(entry.value.view_of())))
+    }
+    let env = filtered_runner_env(raw_vars, pass_env, hidden)
+    Config {
+        env
+        person
+        url: if url.is_empty() { "http://127.0.0.1:$port" } else { without_slash(url) }
+        port
+        data: beside(file, data)
+        web: web.clone()
+        repos
+        access: if access is .Some(a) { .Some(AccessFile { team: without_slash(a.team), audience: a.audience.clone(), emails: [std.text.lower(e) for e in a.emails], allow_key_signin: a.allow_key_signin }) } else { .None }
+        shared: if shared_server is .Some(s) { .Some(SharedFile { url: without_slash(s.url), token_env: s.token_env.clone(), every: s.every }) } else { .None }
+        shared_token
+        runner: if runner is .Some(r) { .Some(RunnerFile { runtime: canonical_beside(file, r.runtime), command: if r.command.is_empty() { "" } else { beside(file, r.command) }, path: r.path.clone(), pass_env: r.pass_env.clone() }) } else { .None }
+        disci: if disci is .Some(d) { .Some(DisciFile { url: without_slash(d.url), token_env: d.token_env.clone() }) } else { .None }
+        disci_token
+        path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    }
+}
+
+pub fn Config.git(c: Config, repo: RepoFile) -> Git { Git { repo: repo.git.clone(), path: c.path.clone() } }
+
+/// What braid-server calls the repo.
+pub fn RepoFile.shared_name(r: RepoFile) -> str { if r.shared.is_empty() { r.name.clone() } else { r.shared.clone() } }
+
+pub fn trunk_of(repo: RepoFile) -> str needs { std.sys.Fs } { if read_json<TrainFile>(repo.train) is .Some(t) { t.trunk.clone() } else { "" } }

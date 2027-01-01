@@ -1,0 +1,273 @@
+/// The address of the hub: the page, what the page asks for, and what agents ask for.
+namespace braid_hub
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_ASSET: u32 = 3
+priv const ROUTE_STATE: u32 = 5
+priv const ROUTE_RUN: u32 = 6
+priv const ROUTE_LOG: u32 = 7
+priv const ROUTE_CHANGES: u32 = 8
+priv const ROUTE_CHANGE: u32 = 9
+priv const ROUTE_TREE: u32 = 10
+priv const ROUTE_FILE: u32 = 11
+priv const ROUTE_AGENTS: u32 = 12
+priv const ROUTE_NEW_AGENT: u32 = 13
+priv const ROUTE_REVOKE: u32 = 14
+priv const ROUTE_START: u32 = 15
+priv const ROUTE_SIGN_IN: u32 = 16
+priv const ROUTE_SIGN_OUT: u32 = 17
+
+/// Each pattern needs an id of its own, so these count up from here.
+priv const ROUTE_PAGE: u32 = 100
+priv const ROUTE_AGENT: u32 = 200
+
+priv const PAGES: [str; 8] = ["/", "/runs", "/runs/{id}", "/changes", "/changes/{id}", "/code", "/code/{repo}", "/agents"]
+
+priv const MOST_BODY: u64 = 65_536
+priv const LOG_PART: u64 = 500_000
+priv const COOKIE: str = "hub_session"
+priv const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+pub struct Asset {
+    pub name: str
+    pub kind: str
+    pub bytes: Vec<u8>
+}
+
+/// What the browser loads. The page names it with `version`, so that it can be kept for good.
+pub struct Site {
+    pub assets: Vec<Asset>
+    pub page: str
+}
+
+pub fn load_site(folder: str) -> Site needs { std.sys.Fs } fails { Wrong } {
+    let assets: Vec<Asset> = []
+    let sum = ""
+    for name in names_in(folder, .File, "") {
+        let bytes = std.sys.Fs.read(std.path.join(folder, name)) ?? fail Wrong { why: "Can't read $name in $folder" }
+        let kind = if name.ends_with(".wasm") { "application/wasm" } else if name.ends_with(".js") { "text/javascript; charset=utf-8" } else if name.ends_with(".css") { "text/css; charset=utf-8" } else if name.ends_with(".svg") { "image/svg+xml" } else if name.ends_with(".ttf") { "font/ttf" } else { continue }
+        sum.push(std.enc.base64_str(std.crypto.sha256(bytes), .UrlNoPad))
+        assets.push(Asset { name: name.clone(), kind, bytes })
+    }
+    for needed in ["hub.wasm", "hub.css", "blood-boot.min.js", "blood-net.min.js", "blood-tap.min.js"] { if assets.find_index({ one => one.name == needed }) is .None { fail Wrong { why: "There is no $needed in $folder. Build the pages with tools/build.sh" } } }
+    let version = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(sum)), .UrlNoPad)[..12].clone()
+    let head = web.Head {
+        title: "Braid Hub"
+        color_scheme: "light dark"
+        styles: ["/assets/$version/hub.css"]
+        more: [
+            web.Head.Tag.meta("referrer", "no-referrer")
+            web.Head.Tag.script("/assets/$version/blood-boot.min.js", true)
+            web.Head.Tag.script("/assets/$version/blood-tap.min.js", true)
+        ]
+    }
+    let page = web.page(head) { v =>
+        v.div { v =>
+            v.attr("data-bw-island", "hub")
+            v.attr("data-bw-src", "/assets/$version/hub.wasm")
+            v.attr("data-bw-boot", "eager")
+            v.attr("data-bw-feat", "net")
+            v.attr("data-bw-build", version)
+        }
+    }
+    Site { assets, page }
+}
+
+priv fn guarded(move r: http.Response) -> http.Response {
+    let out = http.Response.with_header(move r, "X-Frame-Options", "DENY")
+    out = http.Response.with_header(move out, "Referrer-Policy", "no-referrer")
+    http.Response.with_header(move out, "X-Content-Type-Options", "nosniff")
+}
+
+priv fn json_answer(status: u16, text: str) -> http.Response {
+    let out = http.Response.with_header(http.Response.text(status, text.clone()), "Content-Type", "application/json; charset=utf-8")
+    guarded(http.Response.with_header(move out, "Cache-Control", "no-store"))
+}
+
+priv fn problem(why: Refused) -> http.Response { json_answer(why.status, std.json.encode(braid_hub.wire.Problem { error: why.why.clone() })) }
+
+pub layer HubApp(site: Site): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+        for i in 0..PAGES.len() { b.add(.Get, PAGES[i], ROUTE_PAGE + i.to_u32())? }
+        b.add(.Get, "/assets/{version}/{name}", ROUTE_ASSET)?
+        let work = http.BodyPlan.Worker { max_bytes: .Some(MOST_BODY) }
+        let methods = [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Delete]
+        for i in 0..methods.len() { b.add_with_plan(methods[i], "/api/{name}", ROUTE_AGENT + i.to_u32(), work)? }
+        b.add_with_plan(.Get, "/ui/state", ROUTE_STATE, work)?
+        b.add_with_plan(.Get, "/ui/run", ROUTE_RUN, work)?
+        b.add_with_plan(.Get, "/ui/log", ROUTE_LOG, work)?
+        b.add_with_plan(.Get, "/ui/changes", ROUTE_CHANGES, work)?
+        b.add_with_plan(.Get, "/ui/change", ROUTE_CHANGE, work)?
+        b.add_with_plan(.Get, "/ui/tree", ROUTE_TREE, work)?
+        b.add_with_plan(.Get, "/ui/file", ROUTE_FILE, work)?
+        b.add_with_plan(.Get, "/ui/agents", ROUTE_AGENTS, work)?
+        b.add_with_plan(.Post, "/ui/agents", ROUTE_NEW_AGENT, work)?
+        b.add_with_plan(.Post, "/ui/agents/revoke", ROUTE_REVOKE, work)?
+        b.add_with_plan(.Post, "/ui/start", ROUTE_START, work)?
+        b.add_with_plan(.Post, "/ui/signin", ROUTE_SIGN_IN, work)?
+        b.add_with_plan(.Post, "/ui/signout", ROUTE_SIGN_OUT, work)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(unmatched) { return unmatched }
+        match req.route_id() {
+            ROUTE_HEALTH => json_answer(200, "{\"status\":\"ok\"}")
+            id if id >= ROUTE_PAGE => {
+                let out = http.Response.with_header(http.Response.text(200, site.page.clone()), "Content-Type", "text/html; charset=utf-8")
+                out = http.Response.with_header(move out, "Content-Security-Policy", POLICY)
+                guarded(http.Response.with_header(move out, "Cache-Control", "no-cache"))
+            }
+            ROUTE_ASSET => {
+                let name = req.param(1) ?? ""
+                let .Some(at) = site.assets.find_index({ one => one.name == name }) else { return http.Response.status(404) }
+                let out = http.Response.with_header(http.Response.bytes(200, site.assets[at].bytes.clone()), "Content-Type", site.assets[at].kind)
+                guarded(http.Response.with_header(move out, "Cache-Control", "public, max-age=31536000, immutable"))
+            }
+            _ => http.Response.status(404)
+        }
+    }
+}
+
+pub layer HubWorker(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, signing: std.sync.Shared<std.sync.Mutex<SigningKeys>>): http.WorkerHandler needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let _ = body
+        let sent = std.text.from_utf8_lossy(req.body_bytes())
+        let out = try {
+            if meta.route_id >= ROUTE_AGENT {
+                if !(req.method() is .Post) { fail Refused { status: 405, why: "Use POST" } }
+                let caller = agent_with(config.data, req.bearer() ?? "") ?? fail Refused { status: 503, why: "The hub is busy. Ask again" }
+                json_answer(200, answer_agent(config, board, caller, req.param(0) ?? "", sent)?)
+            } else {
+                answer_page(config, board, signing, meta.route_id, req, sent)?
+            }
+        } catch { Refused { status, why } => problem(Refused { status, why }) }
+        .Reply(out)
+    }
+}
+
+/// A page that isn't from here can't send anything with the person's cookie.
+pub fn is_from_here_origin(config_url: str, port: u16, origin: Option<str>) -> bool {
+    let .Some(o) = origin else { return true }
+    if o == config_url { return true }
+    is_local_http_url(config_url) && (o == "http://localhost:$port" || o == "http://127.0.0.1:$port")
+}
+
+pub fn is_from_here_request(config_url: str, port: u16, is_post: bool, origin: Option<str>, sec_fetch_site: Option<str>) -> bool {
+    if origin is .Some(_) { return is_from_here_origin(config_url, port, origin) }
+    if !is_post { return true }
+    if sec_fetch_site is .Some(site) { return std.text.eq_ignore_ascii_case(std.text.trim(site), "same-origin") }
+    false
+}
+
+priv fn is_from_here(config: Config, req: http.Request) -> bool {
+    is_from_here_request(config.url, config.port, req.method() is .Post, req.header("origin"), req.header("sec-fetch-site"))
+}
+
+pub fn allows_cookie_signin(config: Config) -> bool {
+    if config.access is .Some(a) { a.allow_key_signin } else { true }
+}
+
+priv fn cookie_in(req: http.Request) -> str {
+    for part in std.text.split(req.header("cookie") ?? "", ";") {
+        let pair = std.text.trim(part)
+        if pair.starts_with("$COOKIE=") { return pair[COOKIE.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// How the person got in: "" when they didn't.
+priv fn way_in(config: Config, signing: std.sync.Shared<std.sync.Mutex<SigningKeys>>, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if config.access is .Some(access) && req.header("cf-access-jwt-assertion") is .Some(token) && is_let_in(config, access, signing, token) { return "access" }
+    if !allows_cookie_signin(config) { return "" }
+    if is_valid_session(config.data, cookie_in(req), now_ms()) { "cookie" } else { "" }
+}
+
+priv fn sent_as<T: std.Json>(sent: str) -> T fails { Refused } { std.json.decode<T>(sent) ?? fail Refused { status: 400, why: "This isn't what it takes" } }
+
+priv fn answer_page(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, signing: std.sync.Shared<std.sync.Mutex<SigningKeys>>, route: u32, req: http.Request, sent: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refused } {
+    if !is_from_here(config, req) { fail Refused { status: 403, why: "This page can't ask that" } }
+    if route == ROUTE_SIGN_IN {
+        if !allows_cookie_signin(config) { fail Refused { status: 403, why: "Sign in with Cloudflare Access." } }
+        let ask: braid_hub.wire.SignIn = sent_as(sent)?
+        if !is_person_key(config.data, std.text.trim(ask.key)) { fail Refused { status: 401, why: "That isn't the key." } }
+        let token = try { create_session(config.data, now_ms(), SESSION_TTL_MS)? } catch { Wrong { why } => fail Refused { status: 500, why: "$why." } }
+        let safe = if config.url.starts_with("https:") { "; Secure" } else { "" }
+        return http.Response.with_header(json_answer(200, "{}"), "Set-Cookie", "$COOKIE=$token; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000$safe")
+    }
+    if route == ROUTE_SIGN_OUT {
+        try { revoke_session(config.data, cookie_in(req))? } catch { Wrong { why } => say(why) }
+        let safe = if config.url.starts_with("https:") { "; Secure" } else { "" }
+        return http.Response.with_header(json_answer(200, "{}"), "Set-Cookie", "$COOKIE=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0$safe")
+    }
+    let way = way_in(config, signing, req)
+    if way.is_empty() { fail Refused { status: 401, why: "Sign in first." } }
+    let query = web.Form.from_urlencoded(std.text.from_utf8_lossy(req.query()))
+    match route {
+        ROUTE_STATE => {
+            let seen = std.text.parse_u64(query.get("seen") ?? "") ?? 0
+            let runs_seen = std.text.parse_u64(query.get("runs") ?? "") ?? 0
+            let world: Option<braid_hub.wire.World> = board.with_mutex(|mut b| if b.version == seen { Option<braid_hub.wire.World>.None } else {
+                Option<braid_hub.wire.World>.Some(braid_hub.wire.World {
+                    version: b.version
+                    runs_version: b.runs_version
+                    changes_version: b.changes_version
+                    person: ""
+                    repos: b.repos.clone()
+                    runs: if b.runs_version == runs_seen { [] } else { [run.brief() for run in b.runs] }
+                    live: b.live.clone()
+                    locks: b.locks.clone()
+                    runners: b.runners.clone()
+                    starts: b.starts.clone()
+                })
+            })
+            let .Some(now) = world else { return guarded(http.Response.no_content()) }
+            now.person = config.person.clone()
+            now.sign_out = if way == "access" { "${config.url}/cdn-cgi/access/logout" } else { "" }
+            json_answer(200, std.json.encode(now))
+        }
+        ROUTE_RUN => json_answer(200, std.json.encode(run_named(board, query.get("id") ?? "")?))
+        ROUTE_LOG => {
+            let run = run_named(board, query.get("run") ?? "")?
+            json_answer(200, std.json.encode(log_of(config, run, query.get("file") ?? "", std.text.parse_u64(query.get("from") ?? "") ?? 0, LOG_PART, MOST_LOG)?))
+        }
+        ROUTE_CHANGES => json_answer(200, board.with_mutex(|mut b| std.json.encode(braid_hub.wire.ChangeList { version: b.changes_version, changes: [c.brief() for c in b.changes] })))
+        ROUTE_CHANGE => {
+            let (change, diff) = change_named(config, board, query.get("id") ?? "")?
+            json_answer(200, std.json.encode(braid_hub.wire.ChangeCode { change, diff }))
+        }
+        ROUTE_TREE => {
+            let (git, sha) = head_of(config, board, query.get("repo") ?? "")?
+            json_answer(200, std.json.encode(tree_of(git, query.get("repo") ?? "", sha)))
+        }
+        ROUTE_FILE => {
+            let (git, sha) = head_of(config, board, query.get("repo") ?? "")?
+            json_answer(200, std.json.encode(file_of(git, sha, query.get("path") ?? "")))
+        }
+        ROUTE_AGENTS => json_answer(200, std.json.encode(braid_hub.wire.AgentList { agents: agents_in(config.data) ?? [] }))
+        ROUTE_NEW_AGENT => {
+            let ask: braid_hub.wire.NewAgent = sent_as(sent)?
+            // Enforced atomically in SQL so concurrent creation cannot overwrite an active key.
+            let created = try { add_agent_if_absent(config, ask.name, ask.reads_only)? } catch { Wrong { why } => fail Refused { status: 400, why: "$why." } }
+            let .Some(key) = created else { fail Refused { status: 409, why: "${ask.name} has a key already. Revoke that one first." } }
+            json_answer(200, std.json.encode(braid_hub.wire.NewKey { name: ask.name.clone(), key }))
+        }
+        ROUTE_REVOKE => {
+            let ask: braid_hub.wire.NewAgent = sent_as(sent)?
+            try { revoke_agent(config.data, ask.name)? } catch { Wrong { why } => fail Refused { status: 500, why: "$why." } }
+            json_answer(200, "{}")
+        }
+        ROUTE_START => {
+            let order = check_start(config, board, sent_as(sent)?)?
+            json_answer(200, std.json.encode(braid_hub.wire.Started { id: put_in_line(config, board, config.person, order)? }))
+        }
+        _ => fail Refused { status: 404, why: "There is nothing here" }
+    }
+}
+
+fn head_of(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, name: str) -> (Git, str) fails { Refused } {
+    let .Some(at) = config.repos.find_index({ one => one.name == name }) else { fail Refused { status: 404, why: "There is no such repo." } }
+    let sha = board.with_mutex(|mut b| b.head(name))
+    if sha.is_empty() { fail Refused { status: 404, why: "This repo has no commits yet." } }
+    (config.git(config.repos[at]), sha)
+}

@@ -101,9 +101,9 @@ export const storeLayer = (connectionString: string) =>
         addGitHubInstallations: (input) => Effect.flatMap(ensureStore(), (s) => s.addGitHubInstallations(input)),
         removeGitHubInstallation: (tenantID, installationID) =>
           Effect.flatMap(ensureStore(), (s) => s.removeGitHubInstallation(tenantID, installationID)),
-        getKetSource: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.getKetSource(tenantID)),
-        setKetSource: (input) => Effect.flatMap(ensureStore(), (s) => s.setKetSource(input)),
-        removeKetSource: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.removeKetSource(tenantID)),
+        getBraidSource: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.getBraidSource(tenantID)),
+        setBraidSource: (input) => Effect.flatMap(ensureStore(), (s) => s.setBraidSource(input)),
+        removeBraidSource: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.removeBraidSource(tenantID)),
         listProjects: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.listProjects(tenantID)),
         findProjectsByRepo: (repo) => Effect.flatMap(ensureStore(), (s) => s.findProjectsByRepo(repo)),
         getProject: (tenantID, projectID) => Effect.flatMap(ensureStore(), (s) => s.getProject(tenantID, projectID)),

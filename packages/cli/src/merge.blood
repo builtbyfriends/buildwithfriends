@@ -1,4 +1,4 @@
-/// Brings a branch up to date with main. Git merges what it can, Ket merges the rest by function, and an agent of the
+/// Brings a branch up to date with main. Git merges what it can, Braid merges the rest by function, and an agent of the
 /// person who lands answers for a function that both sides changed.
 namespace cli
 
@@ -54,7 +54,7 @@ enum Synced {
 
 struct SyncMainRequest {
     root: str
-    ket_url: str
+    braid_url: str
     reason: str
     log: str
 }
@@ -122,7 +122,7 @@ fn sync_with_main(req: SyncMainRequest) -> Synced needs { std.sys.Env, std.sys.F
             "-c"
             "core.attributesFile=${attributes}"
             "-c"
-            "merge.bwf.name=Ket merges by function"
+            "merge.bwf.name=Braid merges by function"
             "-c"
             "merge.bwf.driver='${own.replace("'", "'\\''")}' merge-file '%O' '%A' '%B' '%P'"
         ] { argv.push(a.clone()) }
@@ -131,7 +131,7 @@ fn sync_with_main(req: SyncMainRequest) -> Synced needs { std.sys.Env, std.sys.F
     argv.push("origin/main")
     let code = run_passthrough_env(
         locale,
-        [("GIT_ADVICE", "0"), ("BWF_MERGE_NOTES", notes.clone()), ("BWF_MERGE_SINCE", since), ("BWF_MERGE_REASON", req.reason.clone()), ("KET_URL", req.ket_url.clone())],
+        [("GIT_ADVICE", "0"), ("BWF_MERGE_NOTES", notes.clone()), ("BWF_MERGE_SINCE", since), ("BWF_MERGE_REASON", req.reason.clone()), ("BRAID_URL", req.braid_url.clone())],
         argv[0],
         argv[1..argv.len()],
         req.root,
@@ -163,7 +163,7 @@ pub fn run_sync_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.E
     if !git_text(root, ["status", "--porcelain"]).trim().is_empty() { return fail_msg(2, i18n.t(locale, .CliLandErrorDirtyTree), json_mode) }
     if run_passthrough(locale, "git", ["fetch", "origin", "main"], root) != 0 { return fail_msg(1, i18n.t(locale, .CliLandErrorGitFetchFailed), json_mode) }
     let reason = flag_value(args, "--intent") ?? git_text(root, ["log", "-1", "--pretty=%B"]).trim()
-    match sync_with_main(SyncMainRequest { root: root.clone(), ket_url: ket_gate_url(args), reason, log: "" }) {
+    match sync_with_main(SyncMainRequest { root: root.clone(), braid_url: braid_gate_url(args), reason, log: "" }) {
         .Failed { files } => fail_msg(1, i18n.fmt(locale, .CliSyncErrorConflict, [("files", files)]), json_mode)
         .Done { by_agent } => {
             if by_agent { write_stdout(i18n.t(locale, .CliSyncByAgent)) }
@@ -185,7 +185,7 @@ pub fn run_merge_file_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         .Some((code, text)) => if code < 128 { text } else { return 1 }
         .None => return 1
     }
-    let input = ket.MergeInput {
+    let input = braid.MergeInput {
         path: path.clone()
         base: read_or_empty(args[0])
         ours: read_or_empty(args[1])
@@ -193,7 +193,7 @@ pub fn run_merge_file_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
     let answers = Map.new<str, str>()
     let notes: Vec<str> = []
-    for conflict in ket.merge_entities(input).conflicts {
+    for conflict in braid.merge_entities(input).conflicts {
         if merge_lines(conflict) is .Some(text) {
             answers.insert(conflict.key.clone(), text)
         } else if ask_agent(input, conflict) is .Some(text) {
@@ -206,7 +206,7 @@ pub fn run_merge_file_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
             return 1
         }
     }
-    let result = ket.merge_entities_with(input, answers)
+    let result = braid.merge_entities_with(input, answers)
     if result.status != .Clean {
         let _ = write_or_not(args[1], marked)
         return 1
@@ -223,7 +223,7 @@ pub fn run_merge_file_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
 }
 
 /// Within one function, two edits at different lines still go together.
-fn merge_lines(conflict: ket.EntityConflict) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+fn merge_lines(conflict: braid.EntityConflict) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if conflict.base_body.is_empty() || conflict.ours_body.is_empty() || conflict.theirs_body.is_empty() { return .None }
     let dir = temp_dir()?
     let wrote = write_or_not("${dir}/base", "${conflict.base_body}\n")
@@ -239,14 +239,14 @@ fn merge_lines(conflict: ket.EntityConflict) -> Option<str> needs { std.sys.Fs, 
 
 /// The answer of an agent to one function that both sides changed. It has no tools and sees no files, so it can only
 /// answer with code, and that has to declare the same thing again.
-fn ask_agent(input: ket.MergeInput, conflict: ket.EntityConflict) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn ask_agent(input: braid.MergeInput, conflict: braid.EntityConflict) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let command = merge_agent()?
     let since = std.sys.Env.var_non_empty("BWF_MERGE_SINCE") ?? ""
     let commits: Vec<str> = []
     if !since.is_empty() {
         for line in git_text("", ["log", "--format=%H", "${since}..origin/main", "--", input.path.clone()]).lines() { commits.push(line.clone()) }
     }
-    let slice = ket.build_context([ket.ContextFile { path: input.path.clone(), source: input.ours.clone() }], conflict.entity_name, 3000)
+    let slice = braid.build_context([braid.ContextFile { path: input.path.clone(), source: input.ours.clone() }], conflict.entity_name, 3000)
     let around: Vec<str> = []
     for entity in slice.dependencies { around.push(entity.body.clone()) }
     for entity in slice.dependents { around.push(entity.body.clone()) }
@@ -262,8 +262,8 @@ fn ask_agent(input: ket.MergeInput, conflict: ket.EntityConflict) -> Option<str>
             ("changeBody", json_str(conflict.theirs_body))
         ])}]")
     ])
-    let gate_url = ket_gate_url([])
-    let plan = http_request("POST", "${gate_url}/merge/plan", ket_gate_headers(gate_url), asked, "", 30)?
+    let gate_url = braid_gate_url([])
+    let plan = http_request("POST", "${gate_url}/merge/plan", braid_gate_headers(gate_url), asked, "", 30)?
     if plan.status != 200 { return .None }
     let prompt = json_text_at(json_parse(plan.body)?, ["prompt"])
     if prompt.is_empty() { return .None }
@@ -291,7 +291,7 @@ fn ask_agent(input: ket.MergeInput, conflict: ket.EntityConflict) -> Option<str>
 /// and no extra imports, statements, or declarations outside that entity's line span.
 pub fn is_valid_agent_resolution(path: str, expected_entity: str, code: str) -> bool {
     if code.contains("<<<<<<<") || code.contains(">>>>>>>") { return false }
-    let entities = ket.extract_entities(path, code)
+    let entities = braid.extract_entities(path, code)
     if entities.len() != 1 { return false }
     let entity = entities[0]
     if entity.name != expected_entity && !expected_entity.ends_with(".${entity.name}") {
@@ -361,21 +361,21 @@ fn fenced_code(answer: str) -> Option<str> {
     if closed && !out.is_empty() { .Some(std.text.join(out, "\n")) } else { .None }
 }
 
-fn direct_ket_token() -> str needs { std.sys.Env, std.sys.Fs } {
-    std.sys.Env.var_non_empty("KET_AUTH_TOKEN")
-        ?? std.sys.Env.var_non_empty("KET_AUTH")
-        ?? load_ket_token()
+fn direct_braid_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Env.var_non_empty("BRAID_AUTH_TOKEN")
+        ?? std.sys.Env.var_non_empty("BRAID_AUTH")
+        ?? load_braid_token()
         ?? ""
 }
 
-fn ket_gate_url(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
-    if flag_value(args, "--ket-url") is .Some(u) { return trim_trailing_slash(u) }
-    if std.sys.Env.var_non_empty("KET_URL") is .Some(u) { return trim_trailing_slash(u) }
-    if !direct_ket_token().is_empty() { return DEFAULT_KET_GATE_URL }
+fn braid_gate_url(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    if flag_value(args, "--braid-url") is .Some(u) { return trim_trailing_slash(u) }
+    if std.sys.Env.var_non_empty("BRAID_URL") is .Some(u) { return trim_trailing_slash(u) }
+    if !direct_braid_token().is_empty() { return DEFAULT_BRAID_GATE_URL }
     if load_saved_credentials() is .Some(creds) && !creds.host.is_empty() && !creds.token.is_empty() {
-        return "${trim_trailing_slash(creds.host)}/api/secrets/proxy/KET_AUTH_TOKEN"
+        return "${trim_trailing_slash(creds.host)}/api/secrets/proxy/BRAID_AUTH_TOKEN"
     }
-    DEFAULT_KET_GATE_URL
+    DEFAULT_BRAID_GATE_URL
 }
 
 /// Extracts the URL authority (between `scheme://` and the first `/`, `?`, or `#`).
@@ -391,7 +391,7 @@ priv fn url_authority(url: str, start: u64) -> str {
 }
 
 /// Only `https://` URLs (plus loopback `http://localhost` / `http://127.0.0.1` for local dev) may receive bearer tokens.
-pub fn is_safe_ket_url(url: str) -> bool {
+pub fn is_safe_braid_url(url: str) -> bool {
     let bytes: [u8] = url
     for b in bytes {
         if b <= 32u8 || b == 127u8 { return false }
@@ -417,10 +417,10 @@ pub fn is_safe_ket_url(url: str) -> bool {
     }
 }
 
-fn ket_gate_headers(url: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+fn braid_gate_headers(url: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<(str, str)> = [("Content-Type", "application/json")]
-    if !is_safe_ket_url(url) { return out }
-    let direct = direct_ket_token()
+    if !is_safe_braid_url(url) { return out }
+    let direct = direct_braid_token()
     let token = if !direct.is_empty() {
         direct
     } else if load_saved_credentials() is .Some(creds) && !creds.host.is_empty() && !creds.token.is_empty() {

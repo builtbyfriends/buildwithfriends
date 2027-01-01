@@ -67,7 +67,7 @@ export async function handleSearchTool(
     searchID,
     store: ctx.store,
     targets: ctx.targets,
-    ket: ctx.ket,
+    braid: ctx.braid,
     github: ctx.github,
   })
   return mcpOk(ctx.rpcID, result)

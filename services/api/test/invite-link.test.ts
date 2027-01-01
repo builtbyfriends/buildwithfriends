@@ -2,7 +2,7 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
 import { OpenAuth } from "@bwf/db/auth/openauth"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlane } from "@bwf/db/control-plane/service"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { BwfError } from "@bwf/schema/error"
 import { Hub } from "@bwf/schema/hub"
@@ -100,7 +100,7 @@ async function setup(slug: string) {
       },
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(authLayer, storeLayer, controlLayer, GitHubApp.unconfiguredLayer, Ket.unconfiguredLayer),
+        Layer.mergeAll(authLayer, storeLayer, controlLayer, GitHubApp.unconfiguredLayer, Braid.unconfiguredLayer),
       ),
       Effect.provideService(Scope.Scope, Scope.makeUnsafe()),
     ),

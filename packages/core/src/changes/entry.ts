@@ -276,7 +276,7 @@ export const entryFiles = (entry: Entry): ReadonlyArray<string> =>
     ...entry.spotlight.map((step) => step.media),
   ].filter((file) => file !== undefined)
 
-/** Where `bwf land` puts them. Ket can only tell that a file exists if it's there. */
+/** Where `bwf land` puts them. Braid can only tell that a file exists if it's there. */
 const UPLOADS = "https://proof.buildwithfriends.dev/"
 
 /** What is wrong with a landed entry's picture, film or log. */

@@ -1,6 +1,6 @@
 # Verification & Landing Process
 
-Process rules for agents working in `buildwithfriends`. See [`AGENTS.md`](../AGENTS.md) for repo rules, [`docs/testing.md`](testing.md) for test layers, and [`docs/ket.md`](ket.md) for landing via Ket.
+Process rules for agents working in `buildwithfriends`. See [`AGENTS.md`](../AGENTS.md) for repo rules, [`docs/testing.md`](testing.md) for test layers, and [`docs/braid.md`](braid.md) for landing via Braid.
 
 ## Core principles
 
@@ -8,7 +8,7 @@ Process rules for agents working in `buildwithfriends`. See [`AGENTS.md`](../AGE
 - **Application code is truth:** Never fake missing routes, stub handlers, or add unit-style UI tests to `packages/desktop/src/checks.blood`.
 - **Multiplayer by default:** Back every feature with real server/sync/SFU state visible to space members; no single-player shortcuts.
 - **Living docs:** Update specs, [`docs/plans/tenant-architecture.md`](plans/tenant-architecture.md), and [`docs/topology.html`](topology.html) whenever implementation reveals a better design.
-- **No PRs / no direct GitHub pushes:** Land via `bwf land` (Ket + Cloudflare Artifacts) with local Tier-1 receipts and `Proof:` evidence.
+- **No PRs / no direct GitHub pushes:** Land via `bwf land` (Braid + Cloudflare Artifacts) with local Tier-1 receipts and `Proof:` evidence.
 
 ## Workflow
 

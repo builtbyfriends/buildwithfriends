@@ -1,6 +1,6 @@
 # Reference album
 
-Pictures to look at while designing: <https://reference.buildwithfriends.dev/index.html>. The page asks for the same Cloudflare sign-in as Ket.
+Pictures to look at while designing: <https://reference.buildwithfriends.dev/index.html>. The page asks for the same Cloudflare sign-in as Braid.
 
 | Album              | What is in it                                                                                                                                                    |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |

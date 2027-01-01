@@ -251,9 +251,9 @@ export interface Interface {
     installationID: GitHub.InstallationID,
   ) => Effect.Effect<boolean>
 
-  readonly getKetSource: (tenantID: Tenant.ID) => Effect.Effect<KetSourceRecord | undefined>
+  readonly getBraidSource: (tenantID: Tenant.ID) => Effect.Effect<BraidSourceRecord | undefined>
 
-  readonly setKetSource: (input: {
+  readonly setBraidSource: (input: {
     readonly tenantID: Tenant.ID
     readonly url: string
     readonly apiKey: string
@@ -262,9 +262,9 @@ export interface Interface {
     readonly gateRepo?: GitHub.RepositoryName
     readonly addedBy: User.ID
     readonly now: number
-  }) => Effect.Effect<KetSourceRecord>
+  }) => Effect.Effect<BraidSourceRecord>
 
-  readonly removeKetSource: (tenantID: Tenant.ID) => Effect.Effect<boolean>
+  readonly removeBraidSource: (tenantID: Tenant.ID) => Effect.Effect<boolean>
 
   readonly listProjects: (tenantID: Tenant.ID) => Effect.Effect<ReadonlyArray<Project.Info>>
 
@@ -373,7 +373,7 @@ export interface AgentApiTokenRecord {
   readonly revokedAt: number | null
 }
 
-export interface KetSourceRecord {
+export interface BraidSourceRecord {
   readonly tenantID: Tenant.ID
   readonly url: string
   readonly apiKey: string

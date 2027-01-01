@@ -89,7 +89,8 @@ describe("GitHubRepoRead", () => {
             {
               path: "services/tenant-opencode/src/index.ts",
               sha: "deadbeef",
-              html_url: "https://github.com/builtbyfriends/buildwithfriends/blob/dev/services/tenant-opencode/src/index.ts",
+              html_url:
+                "https://github.com/builtbyfriends/buildwithfriends/blob/dev/services/tenant-opencode/src/index.ts",
             },
           ],
         },

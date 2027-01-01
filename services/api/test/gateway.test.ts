@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { OpenAuth } from "@bwf/db/auth/openauth"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlane } from "@bwf/db/control-plane/service"
@@ -141,7 +141,7 @@ describe("@bwf/api", () => {
       storeLayer,
       controlLayer,
       GitHubApp.unconfiguredLayer,
-      Ket.unconfiguredLayer,
+      Braid.unconfiguredLayer,
     )
 
     const sentInviteEmails: Array<{ to: string; tenantName: string; inviterName: string; role: string }> = []

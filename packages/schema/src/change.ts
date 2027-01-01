@@ -5,7 +5,7 @@ import { GitHub } from "./github.js"
 import { Run } from "./run.js"
 import { NonNegativeInt, optional } from "./schema.js"
 
-/** Ket's ID of a change: one of its bundles, or a repository and a commit for what only Git knows. */
+/** Braid's ID of a change: one of its bundles, or a repository and a commit for what only Git knows. */
 export const ID = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(400)).pipe(
   Schema.brand("Bwf.Change.ID"),
   Schema.annotate({ identifier: "Bwf.Change.ID" }),
@@ -16,7 +16,7 @@ export type ID = typeof ID.Type
  * How a change is doing.
  * - `open`: on a branch, or proposed. `ready`: approved, and not merged yet.
  * - `merged`: on the main branch without checks. `checking`, `passed`, `failed`: merged, and what the checks say.
- *   Ket takes one that failed back out of the main branch.
+ *   Braid takes one that failed back out of the main branch.
  * - `fixing`: an agent repairs it. `blocked`: agents couldn't, so a person has to.
  * - `parked`: nobody works on it for now. `closed`: it is over, and isn't part of the main branch.
  */
@@ -89,7 +89,7 @@ const summary = {
   added: NonNegativeInt,
   removed: NonNegativeInt,
   files: NonNegativeInt,
-  /** What Ket ran once it was on the main branch. */
+  /** What Braid ran once it was on the main branch. */
   run: optional(Run.ID),
   /** The change that took it back out of the main branch. */
   undoneBy: optional(ID),

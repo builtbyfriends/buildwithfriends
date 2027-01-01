@@ -11,7 +11,7 @@ Choose the lightest layer that directly exercises the behavior at risk. Unit tes
 | Stateful service, sync engine, client socket, Effect fiber race, restart recovery                                 | **Model test** (`*.tear.ts`, `@anomaly/tear/mbt` + `@anomaly/tear/host/effect`)   | `bunx --bun tear test <file>`                         |
 | Cloudflare Worker + Durable Objects (gates, SQLite, alarms, hibernating WebSockets, eviction) + external HTTP/SSE | **Deterministic system** (`*.system.ts`, `@anomaly/tear-cloudflare`)              | `bunx --bun tear test <file>`                         |
 | Real third-party wire formats (Linear, GitHub, email/browser brokers)                                             | **HTTP cassette** (`RECORD=true` locally, replay-only in CI)                      | `bun test`                                            |
-| Blood libraries, state machines (`daemon`, `ket`), voice network sim                                              | **`blood test` / `pkg/verify` / voice sim**                                       | `blood test` / `packages/voice/tools/check.sh`        |
+| Blood libraries, state machines (`daemon`, `braid`), voice network sim                                            | **`blood test` / `pkg/verify` / voice sim**                                       | `blood test` / `packages/voice/tools/check.sh`        |
 | Desktop UI (`packages/desktop`)                                                                                   | **No automated UI tests** — offscreen real-app run + dark-mode `.mp4` / PNG proof | `bun script/film.ts` / `bwf-local` / `--motion-trace` |
 
 ## Operating cadence
@@ -25,7 +25,7 @@ Choose the lightest layer that directly exercises the behavior at risk. Unit tes
 
 ## TypeScript & Cloudflare services
 
-Workspace TS packages (`packages/{schema,protocol,core,db,client,i18n,terces}`) and Workers (`services/{api,auth,chat,users,ai,app-sandbox,agent-cli-runner,ket-gate,qa-mailbox}`) run under Bun.
+Workspace TS packages (`packages/{schema,protocol,core,db,client,i18n,terces}`) and Workers (`services/{api,auth,chat,users,ai,app-sandbox,agent-cli-runner,braid-gate,qa-mailbox}`) run under Bun.
 
 - **Opt-in unit tests:** Skip permanent unit tests for routine changes unless asked or clearly warranted (security/auth boundary, durable state, public contract). Verify day-to-day edits by running the code or throwaway `bun -e` scripts.
 - **Never run from repo root:** Root `bun test` exits non-zero by design. Run from the package or service directory (for example, `cd services/api && bun test`).
@@ -41,7 +41,7 @@ Prefer `@anomaly/tear` over large unit tests for stateful concurrency, restart r
 
 - **Start small (Pass 1):** One target, 2–4 actions, 1–2 named invariants, `maxSteps` ~10. Plant a bug, confirm the failure shrinks and replays with its `tpbt1_` token, revert, then expand only if needed.
 - **Composable models:** For complex domains, follow `opencode`'s pattern: keep a shared `harness.ts` (persistent migrated SQLite surviving simulated restarts, deterministic clock, isolated tmpdir) and layer `<domain>.simple.tear.ts` → `<domain>.detailed.tear.ts`.
-- **Cloudflare Workers & DOs (`@anomaly/tear-cloudflare`):** BWF uses `cloudflare.config.ts` instead of `wrangler.toml`, so configure `cloudflare({ main: new URL(...), bindings: [{ name, className }] })` directly (see `services/{auth,users,ket-gate,chat}/test/*.system.ts`). `@anomaly/tear-cloudflare` emulates Workers, Durable Objects (SQLite & KV storage, `blockConcurrencyWhile` input gates, output gates, alarms, hibernating WebSockets, eviction/`ctx.abort`), D1, KV, Queues, and `waitUntil`. Bindings not yet emulated (**R2**, **Hyperdrive/Postgres**, **Cloudflare Containers**, **Workers AI**, **Artifacts**) stay behind thin injected interfaces or fake HTTP services.
+- **Cloudflare Workers & DOs (`@anomaly/tear-cloudflare`):** BWF uses `cloudflare.config.ts` instead of `wrangler.toml`, so configure `cloudflare({ main: new URL(...), bindings: [{ name, className }] })` directly (see `services/{auth,users,braid-gate,chat}/test/*.system.ts`). `@anomaly/tear-cloudflare` emulates Workers, Durable Objects (SQLite & KV storage, `blockConcurrencyWhile` input gates, output gates, alarms, hibernating WebSockets, eviction/`ctx.abort`), D1, KV, Queues, and `waitUntil`. Bindings not yet emulated (**R2**, **Hyperdrive/Postgres**, **Cloudflare Containers**, **Workers AI**, **Artifacts**) stay behind thin injected interfaces or fake HTTP services.
 - **Concurrency:** Use `concurrency: 2` on local `*.tear.ts` hosts. Multi-node `*.system.ts` tests run one action per step and explore gate/message interleavings with `--schedule random`.
 - **Scripts & replay:** Wire model suites as `test:tear` (fixed seed, fast CI budget, e.g. `--runs 25 --seed 1 --schedule random`) and `test:tear:long` (extended fuzzing, e.g. `--time 10m --runs 1000000 --schedule random --progress`). Pin and export shrunk failures into permanent `bun test` regressions with `tear pin` and `tear export --pins --runner bun`.
 
@@ -63,10 +63,10 @@ Use `openCassette(...)` from `packages/core/test/lib/cassette.ts` with JSON fixt
 
 ## Blood packages
 
-Blood packages (`packages/{desktop,seven,voice,daemon,ket,cli,i18n/blood}`, `services/{ket-hub,voice}`) follow `.agents/skills/blood/SKILL.md`:
+Blood packages (`packages/{desktop,seven,voice,daemon,braid,cli,i18n/blood}`, `services/{braid-hub,voice}`) follow `.agents/skills/blood/SKILL.md`:
 
 - **Inner loop:** Edit and run `blood test` in the package directory.
-- **Exhaustive state-machine models (`pkg/verify`):** `packages/daemon/src/model_tests.blood` (sync, access-epoch revocation, restart, voice-socket pinning) and `packages/ket/src/model_tests.blood` (release train, `lkgr` monotonicity, quarantine/HIL).
+- **Exhaustive state-machine models (`pkg/verify`):** `packages/daemon/src/model_tests.blood` (sync, access-epoch revocation, restart, voice-socket pinning) and `packages/braid/src/model_tests.blood` (release train, `lkgr` monotonicity, quarantine/HIL).
 - **Deterministic voice simulation:** `packages/voice/src/sim_tests.blood` (50-bot loss/jitter/reordering/NAT-rebind/SFU-migration sim); check via `packages/voice/tools/check.sh`.
 - **Desktop (`packages/desktop`):** Matches `opencode`'s **No tests** rule — do not add automated UI tests or checks in `packages/desktop/src/checks.blood`. Verify by building `./app` (`CWD=packages/desktop`), driving it offscreen against `script/dev-backend.sh`, inspecting `./app --motion-trace`, and capturing dark-mode `.mp4` / PNG proof via `bun script/film.ts`, which fails on any error in the app’s log. `./app --check-storage` checks the app’s database; `bwf land` and the Mac release run it.
 
@@ -84,4 +84,4 @@ Iterate fast; run the full gate once before landing via `bwf land`:
 | `blood check` / `blood lint` / `blood build desktop.main -o app` | Blood type/ownership, dead-code/lexicon lints, desktop binary build                             |
 | `packages/voice/tools/check.sh`                                  | Pure Blood (`caps: []`) voice check and deterministic sim                                       |
 
-CI (`.github/workflows/check.yml` and `.github/workflows/check-test.yml`) runs lint, `typecheck:tsc`, Effect simplification rule tests, `bun turbo test --affected --concurrency=3`, and `bun turbo test:tear --affected --concurrency=2` on 4-vCPU Linux runners. Every change lands through **Ket** (`bwf land`) with local Tier-1 CI receipts and `Proof:` evidence.
+CI (`.github/workflows/check.yml` and `.github/workflows/check-test.yml`) runs lint, `typecheck:tsc`, Effect simplification rule tests, `bun turbo test --affected --concurrency=3`, and `bun turbo test:tear --affected --concurrency=2` on 4-vCPU Linux runners. Every change lands through **Braid** (`bwf land`) with local Tier-1 CI receipts and `Proof:` evidence.

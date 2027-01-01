@@ -1,8 +1,8 @@
-/// `bwf find-break`: which commit broke main. It runs a check on main and on commits before it, and lets Ket say where to
+/// `bwf find-break`: which commit broke main. It runs a check on main and on commits before it, and lets Braid say where to
 /// look next, so a check that fails now and then doesn't blame the wrong one.
 namespace cli
 
-/// Ket is sure after about ten runs among a hundred commits.
+/// Braid is sure after about ten runs among a hundred commits.
 const MAX_CHECK_RUNS: u64 = 24
 const MAX_SUSPECTS: u64 = 128
 
@@ -51,7 +51,7 @@ fn tail_of(log: str, lines: u64) -> str {
     std.text.join(all[from..all.len()].to_vec(), "\n")
 }
 
-/// The commit on main that took this one back out, if one did: the Ket host does it by itself.
+/// The commit on main that took this one back out, if one did: the Braid host does it by itself.
 fn undone_already(root: str, sha: str) -> str needs { std.sys.Process } {
     for line in git_text(root, ["log", "--format=%H %s", "${sha}..origin/main"]).lines() {
         let found = try std.text.split_once(line, " revert(quarantine): ") 
@@ -126,8 +126,8 @@ fn find_break(args: [str], root: str, dir: str, check: str, json_mode: bool) -> 
     let runs: u64 = 0
     while runs < MAX_CHECK_RUNS {
         let asked = json_obj([("bundleIds", json_str_array(suspects.view_of())), ("observations", "[${std.text.join(observations, ",")}]")])
-        let gate_url = ket_gate_url(args)
-        let answer = http_request("POST", "${gate_url}/verify/bisect", ket_gate_headers(gate_url), asked, "", 30) ?? break
+        let gate_url = braid_gate_url(args)
+        let answer = http_request("POST", "${gate_url}/verify/bisect", braid_gate_headers(gate_url), asked, "", 30) ?? break
         let said = json_parse(answer.body) ?? break
         if answer.status != 200 { break }
         if said.get_view("readyToRevert") is .Some(sure) && (sure.as_bool() ?? false) {
@@ -158,7 +158,7 @@ fn find_break(args: [str], root: str, dir: str, check: str, json_mode: bool) -> 
     if !undone.is_empty() {
         write_stdout(i18n.fmt(locale, .CliFindBreakUndone, [("sha", slice_str(undone, 0, 9))]))
         return if has_flag(args, "--undo") {
-            tell_ket(args, QuarantineReport { culprit, by: undone, check: check.clone(), error }, json_mode)
+            tell_braid(args, QuarantineReport { culprit, by: undone, check: check.clone(), error }, json_mode)
         } else {
             0
         }
@@ -183,22 +183,22 @@ fn undo(args: [str], root: str, target: CheckTarget, culprit: str, error: str, j
     let sha = git_text(target.dir, ["rev-parse", "HEAD"]).trim()
     if !check_at(target, sha).passed { return fail_msg(1, i18n.t(locale, .CliFindBreakErrorStillBroken), json_mode) }
     // Git refuses this when main has moved, also when somebody else took the commit out first.
-    let pushed = run_passthrough_env(locale, [("KET_MIRROR_PUSH", "1")], "git", ["push", "--quiet", "origin", "${sha}:refs/heads/main"], root)
+    let pushed = run_passthrough_env(locale, [("BRAID_MIRROR_PUSH", "1")], "git", ["push", "--quiet", "origin", "${sha}:refs/heads/main"], root)
     if pushed != 0 { return fail_msg(1, i18n.t(locale, .CliFindBreakErrorMainMoved), json_mode) }
     write_stdout(i18n.fmt(locale, .CliFindBreakUndone, [("sha", slice_str(sha, 0, 9))]))
-    tell_ket(args, QuarantineReport { culprit: culprit.clone(), by: sha, check: target.check.clone(), error: error.clone() }, json_mode)
+    tell_braid(args, QuarantineReport { culprit: culprit.clone(), by: sha, check: target.check.clone(), error: error.clone() }, json_mode)
 }
 
-/// Ket keeps why it was taken out, and files the issue.
-fn tell_ket(args: [str], report: QuarantineReport, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Braid keeps why it was taken out, and files the issue.
+fn tell_braid(args: [str], report: QuarantineReport, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let locale = cli_locale()
     let body = json_obj([
         ("reason", json_str(tail_of(report.error, 40)))
         ("failingCheckName", json_str(flag_value(args, "--name") ?? report.check))
         ("revertSha", json_str(report.by))
     ])
-    let gate_url = ket_gate_url(args)
-    let answer = http_request("POST", "${gate_url}/landings/${report.culprit}/quarantine", ket_gate_headers(gate_url), body, "", 30)
+    let gate_url = braid_gate_url(args)
+    let answer = http_request("POST", "${gate_url}/landings/${report.culprit}/quarantine", braid_gate_headers(gate_url), body, "", 30)
     if answer is .Some(said) && said.status == 200 {
         let link = if json_parse(said.body) is .Some(parsed) { json_text_at(parsed, ["issue", "url"]) } else { "" }
         write_stdout(if link.is_empty() { i18n.t(locale, .CliFindBreakNoted) } else { i18n.fmt(locale, .CliFindBreakIssue, [("url", link)]) })

@@ -18,7 +18,7 @@ import {
   ProjectTable,
   TenantBlockTable,
   TenantGitHubInstallationTable,
-  TenantKetSourceTable,
+  TenantBraidSourceTable,
   TenantInviteLinkTable,
   TenantInviteTable,
   TenantMemberTable,
@@ -1171,20 +1171,20 @@ export const layer = (db: PostgresDb) =>
           return rows.length > 0
         }),
 
-      getKetSource: (tenantID) =>
+      getBraidSource: (tenantID) =>
         Effect.promise(async () => {
           const [row] = await db
             .select()
-            .from(TenantKetSourceTable)
-            .where(eq(TenantKetSourceTable.tenant_id, tenantID))
+            .from(TenantBraidSourceTable)
+            .where(eq(TenantBraidSourceTable.tenant_id, tenantID))
             .limit(1)
-          return row ? toKetSource(row) : undefined
+          return row ? toBraidSource(row) : undefined
         }),
 
-      setKetSource: (input) =>
+      setBraidSource: (input) =>
         Effect.promise(async () => {
           const [row] = await db
-            .insert(TenantKetSourceTable)
+            .insert(TenantBraidSourceTable)
             .values({
               tenant_id: input.tenantID,
               url: input.url,
@@ -1197,7 +1197,7 @@ export const layer = (db: PostgresDb) =>
               updated_at: input.now,
             })
             .onConflictDoUpdate({
-              target: TenantKetSourceTable.tenant_id,
+              target: TenantBraidSourceTable.tenant_id,
               set: {
                 url: input.url,
                 api_key: input.apiKey,
@@ -1209,14 +1209,14 @@ export const layer = (db: PostgresDb) =>
               },
             })
             .returning()
-          return toKetSource(row)
+          return toBraidSource(row)
         }),
 
-      removeKetSource: (tenantID) =>
+      removeBraidSource: (tenantID) =>
         Effect.promise(async () => {
           const rows = await db
-            .delete(TenantKetSourceTable)
-            .where(eq(TenantKetSourceTable.tenant_id, tenantID))
+            .delete(TenantBraidSourceTable)
+            .where(eq(TenantBraidSourceTable.tenant_id, tenantID))
             .returning()
           return rows.length > 0
         }),
@@ -1530,9 +1530,9 @@ export const layer = (db: PostgresDb) =>
                   .set({ added_by: input.userID })
                   .where(eq(TenantGitHubInstallationTable.added_by, existingOwner))
                 await tx
-                  .update(TenantKetSourceTable)
+                  .update(TenantBraidSourceTable)
                   .set({ added_by: input.userID })
-                  .where(eq(TenantKetSourceTable.added_by, existingOwner))
+                  .where(eq(TenantBraidSourceTable.added_by, existingOwner))
                 await tx
                   .update(TenantBlockTable)
                   .set({ blocked_by: input.userID })
@@ -1756,7 +1756,7 @@ function toInstallation(row: typeof TenantGitHubInstallationTable.$inferSelect) 
   })
 }
 
-function toKetSource(row: typeof TenantKetSourceTable.$inferSelect): ControlPlaneStore.KetSourceRecord {
+function toBraidSource(row: typeof TenantBraidSourceTable.$inferSelect): ControlPlaneStore.BraidSourceRecord {
   return {
     tenantID: row.tenant_id,
     url: row.url,

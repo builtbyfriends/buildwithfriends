@@ -41,16 +41,16 @@ export interface GatewayEnv extends FeatureFlags.EnvLike {
   readonly GITHUB_APP_PRIVATE_KEY?: string
   readonly GITHUB_APP_CLIENT_SECRET?: string
   readonly GITHUB_APP_WEBHOOK_SECRET?: string
-  /** Ket, which knows the changes in repositories. The key and both halves of its Cloudflare Access service token are Worker secrets. */
-  readonly KET_URL?: string
-  readonly KET_KEY?: string
-  readonly KET_ACCESS_CLIENT_ID?: string
-  readonly KET_ACCESS_CLIENT_SECRET?: string
-  readonly KET_RUNS_URL?: string
-  readonly KET_RUNS_KEY?: string
-  readonly KET_GATE_URL?: string
-  readonly KET_GATE_KEY?: string
-  readonly KET_GATE_REPO?: string
+  /** Braid, which knows the changes in repositories. The key and both halves of its Cloudflare Access service token are Worker secrets. */
+  readonly BRAID_URL?: string
+  readonly BRAID_KEY?: string
+  readonly BRAID_ACCESS_CLIENT_ID?: string
+  readonly BRAID_ACCESS_CLIENT_SECRET?: string
+  readonly BRAID_RUNS_URL?: string
+  readonly BRAID_RUNS_KEY?: string
+  readonly BRAID_GATE_URL?: string
+  readonly BRAID_GATE_KEY?: string
+  readonly BRAID_GATE_REPO?: string
   readonly MCP_SIGNING_SECRET?: string
   readonly SECRET_MASTER_KEY?: string
   readonly SECRET_INBOX_WEBHOOK_SECRET?: string

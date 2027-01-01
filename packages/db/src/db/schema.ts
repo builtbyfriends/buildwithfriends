@@ -216,8 +216,8 @@ export const TenantGitHubInstallationTable = bwfTenantSchema.table(
   ],
 )
 
-/** Per-space Ket Hub source connection for Changes and Runs. */
-export const TenantKetSourceTable = bwfTenantSchema.table("tenant_ket_source", {
+/** Per-space Braid Hub source connection for Changes and Runs. */
+export const TenantBraidSourceTable = bwfTenantSchema.table("tenant_ket_source", {
   tenant_id: text()
     .$type<Tenant.ID>()
     .primaryKey()

@@ -17,7 +17,7 @@ export const RunGroup = HttpApiGroup.make("bwf.run")
       OpenApi.annotations({
         identifier: "run.list",
         summary: "List runs",
-        description: "List what Ket runs now and what it ran, in the repositories that a tenant can see.",
+        description: "List what Braid runs now and what it ran, in the repositories that a tenant can see.",
       }),
     ),
   )
@@ -54,6 +54,6 @@ export const RunGroup = HttpApiGroup.make("bwf.run")
   .annotateMerge(
     OpenApi.annotations({
       title: "runs",
-      description: "The workflows that Ket runs for what lands in a tenant's repositories. Nothing here starts one.",
+      description: "The workflows that Braid runs for what lands in a tenant's repositories. Nothing here starts one.",
     }),
   )

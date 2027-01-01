@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { OpenAuth } from "@bwf/db/auth/openauth"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlane } from "@bwf/db/control-plane/service"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { Channel } from "@bwf/schema/channel"
 import { BwfError } from "@bwf/schema/error"
@@ -66,7 +66,7 @@ function makeTestGateway(voice?: VoiceOptions) {
     storeLayer,
     controlLayer,
     GitHubApp.unconfiguredLayer,
-    Ket.unconfiguredLayer,
+    Braid.unconfiguredLayer,
   )
   const scope = Scope.makeUnsafe()
 

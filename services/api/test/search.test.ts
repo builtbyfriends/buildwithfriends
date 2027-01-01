@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import type { Ket } from "@bwf/core/changes/ket"
+import type { Braid } from "@bwf/core/changes/braid"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import type { GitHubApp } from "@bwf/core/github/app"
@@ -106,7 +106,7 @@ const fakeGithub: GitHubApp.Interface = {
     Effect.succeed([new GitHub.Repository({ fullName: repoName, installationID: instID, private: true })]),
 }
 
-function makeFakeKet(calls: { files: number; commits: number; code: number; changes: number }): Ket.Interface {
+function makeFakeBraid(calls: { files: number; commits: number; code: number; changes: number }): Braid.Interface {
   return {
     gateOf: () => undefined,
     repos: Effect.succeed([{ name: "app", fullName: repoName }]),
@@ -173,11 +173,11 @@ function makeFakeKet(calls: { files: number; commits: number; code: number; chan
 }
 
 describe("executeUnifiedSearch", () => {
-  test("searches Ket files, code grep, commits, and changes and caches lookups", async () => {
+  test("searches Braid files, code grep, commits, and changes and caches lookups", async () => {
     const { store, tenantID } = await setupFixture()
     const counters = { social: 0, hub: 0 }
-    const ketCalls = { files: 0, commits: 0, code: 0, changes: 0 }
-    const ket = makeFakeKet(ketCalls)
+    const braidCalls = { files: 0, commits: 0, code: 0, changes: 0 }
+    const braid = makeFakeBraid(braidCalls)
 
     const res = await executeUnifiedSearch({
       tenantID,
@@ -185,7 +185,7 @@ describe("executeUnifiedSearch", () => {
       query: "search",
       store,
       targets: makeTargets(counters),
-      ket,
+      braid,
       github: fakeGithub,
     })
 
@@ -198,9 +198,9 @@ describe("executeUnifiedSearch", () => {
     )
     expect(res.hits.find((h) => h.kind === "commit" && h.id.includes("abc1234"))).toBeDefined()
     expect(res.hits.find((h) => h.kind === "change" && h.id === "chg_fts_1")).toBeDefined()
-    expect(ketCalls).toEqual({ files: 1, commits: 1, code: 1, changes: 1 })
+    expect(braidCalls).toEqual({ files: 1, commits: 1, code: 1, changes: 1 })
 
-    // Repeat query reuses cached Ket tree and commits without re-fetching
+    // Repeat query reuses cached Braid tree and commits without re-fetching
     const res2 = await executeUnifiedSearch({
       tenantID,
       userID: alice,
@@ -208,19 +208,19 @@ describe("executeUnifiedSearch", () => {
       kinds: ["commit", "file"],
       store,
       targets: makeTargets(counters),
-      ket,
+      braid,
       github: fakeGithub,
     })
     expect(res2.hits.some((h) => h.kind === "commit" && h.title.startsWith("abc1234"))).toBe(true)
-    expect(ketCalls.files).toBe(1)
-    expect(ketCalls.commits).toBe(1)
-    expect(ketCalls.changes).toBe(1)
+    expect(braidCalls.files).toBe(1)
+    expect(braidCalls.commits).toBe(1)
+    expect(braidCalls.changes).toBe(1)
   })
 
   test("skips TenantSocialDO and UserHubDO when kinds only request files or commits", async () => {
     const { store, tenantID } = await setupFixture()
     const counters = { social: 0, hub: 0 }
-    const ketCalls = { files: 0, commits: 0, code: 0, changes: 0 }
+    const braidCalls = { files: 0, commits: 0, code: 0, changes: 0 }
 
     const res = await executeUnifiedSearch({
       tenantID,
@@ -229,14 +229,14 @@ describe("executeUnifiedSearch", () => {
       kinds: ["file"],
       store,
       targets: makeTargets(counters),
-      ket: makeFakeKet(ketCalls),
+      braid: makeFakeBraid(braidCalls),
       github: fakeGithub,
     })
 
     expect(res.hits.map((h) => h.title)).toContain("packages/core/src/search/engine.ts")
     expect(counters.social).toBe(0)
     expect(counters.hub).toBe(0)
-    expect(ketCalls.commits).toBe(0)
-    expect(ketCalls.changes).toBe(0)
+    expect(braidCalls.commits).toBe(0)
+    expect(braidCalls.changes).toBe(0)
   })
 })

@@ -1,0 +1,63 @@
+/// hub.sqlite. Each call opens it, because requests come in on many threads.
+namespace braid_hub
+
+pub fn sql_text(value: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(value).clone()) }
+
+pub fn text_in(row: bsqlite.OutRow, at: u64) -> str { if row.vals[at] is .Text(bytes) { std.text.from_utf8_lossy(bytes) } else { "" } }
+
+pub fn flag_in(row: bsqlite.OutRow, at: u64) -> bool { if row.vals[at] is .Int(n) { n != 0 } else { false } }
+
+/// How often to try while another thread or program holds the file, 10 ms apart.
+priv const MOST_TRIES: u64 = 500
+
+pub fn change_store(data: str, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let _ = change_store_count(data, sql, params)?
+}
+
+pub fn change_store_count(data: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let (_, changed) = asked(data, sql, params, true)?
+    changed
+}
+
+pub fn rows_in(data: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<bsqlite.OutRow> needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let (rows, _) = asked(data, sql, params, false)?
+    rows
+}
+
+pub fn init_store(data: str) needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    for tried in 0..MOST_TRIES {
+        try {
+            let db = bsqlite.Database.open_rw("$data/hub.sqlite")?
+            defer bsqlite.Database.close(move db)
+            db.set_busy_timeout(std.time.millis(5000))
+            let _ = db.exec_params("PRAGMA journal_mode=WAL", [])?
+            let _ = db.exec_params("PRAGMA busy_timeout=5000", [])?
+            return
+        } catch {
+            bsqlite.Error.Busy if tried + 1 < MOST_TRIES => std.time.sleep(std.time.millis(10))
+            e => fail Wrong { why: "Can't use hub.sqlite: ${bsqlite.error_text(e)}" }
+        }
+    }
+}
+
+priv fn asked(data: str, sql: str, params: Vec<bsqlite.OwnedVal>, changes: bool) -> (Vec<bsqlite.OutRow>, i64) needs { std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    for tried in 0..MOST_TRIES {
+        try { return ask_once("$data/hub.sqlite", sql, params, changes)? } catch {
+            bsqlite.Error.Busy if tried + 1 < MOST_TRIES => std.time.sleep(std.time.millis(10))
+            e => fail Wrong { why: "Can't use hub.sqlite: ${bsqlite.error_text(e)}" }
+        }
+    }
+    ([], 0)
+}
+
+priv fn ask_once(file: str, sql: str, params: Vec<bsqlite.OwnedVal>, changes: bool) -> (Vec<bsqlite.OutRow>, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = if changes { bsqlite.Database.open_rw(file)? } else { bsqlite.Database.open(file)? }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000))
+    if changes {
+        let count = db.exec_params(sql, params.view_of())?
+        return ([], count)
+    }
+    let bsqlite.RowSet { rows, .. } = move db.query_params(sql, params.view_of())?
+    (rows, 0)
+}

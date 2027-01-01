@@ -312,7 +312,7 @@ export function attachCoordinatorPlugin(deps: CoordinatorPluginDeps, ctx: Coordi
     const active = deps.getRepoReader?.() ?? reader
     if (active) return Effect.succeed(active)
     return Effect.fail(
-      new Tool.Error({ message: "Neither a Ket source nor GitHub App credentials are configured for this space." }),
+      new Tool.Error({ message: "Neither a Braid source nor GitHub App credentials are configured for this space." }),
     )
   }
 

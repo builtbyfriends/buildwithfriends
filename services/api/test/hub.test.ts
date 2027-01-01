@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
 import { OpenAuth } from "@bwf/db/auth/openauth"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlane } from "@bwf/db/control-plane/service"
@@ -151,7 +151,7 @@ describe("@bwf/api user hub", () => {
         },
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(authLayer, storeLayer, controlLayer, GitHubApp.unconfiguredLayer, Ket.unconfiguredLayer),
+          Layer.mergeAll(authLayer, storeLayer, controlLayer, GitHubApp.unconfiguredLayer, Braid.unconfiguredLayer),
         ),
         Effect.provideService(Scope.Scope, scope),
       ),

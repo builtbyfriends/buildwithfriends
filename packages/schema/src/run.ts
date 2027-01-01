@@ -4,7 +4,7 @@ import { Schema } from "effect"
 import { GitHub } from "./github.js"
 import { NonNegativeInt, optional } from "./schema.js"
 
-/** Ket's ID of one time that it ran workflows. */
+/** Braid's ID of one time that it ran workflows. */
 export const ID = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)).pipe(
   Schema.brand("Bwf.Run.ID"),
   Schema.annotate({ identifier: "Bwf.Run.ID" }),
@@ -42,7 +42,7 @@ const summary = {
   /** The commits that it is about: after `from`, up to and with `to`. */
   from: Schema.String,
   to: Schema.String,
-  /** Of the newest commit. Empty when Ket doesn't know it. */
+  /** Of the newest commit. Empty when Braid doesn't know it. */
   title: Schema.String,
   /** In milliseconds since 1970. */
   startedAt: Schema.Number,
@@ -104,7 +104,7 @@ export class Detail extends Schema.Class<Detail>("Bwf.Run.Detail")({
   annotations: Schema.Array(Annotation),
 }) {}
 
-/** A part of what a workflow printed. Ket takes the secrets out. */
+/** A part of what a workflow printed. Braid takes the secrets out. */
 export class Log extends Schema.Class<Log>("Bwf.Run.Log")({
   /** A line with `::group::` and a name begins a group of lines, and `::endgroup::` ends it. */
   text: Schema.String,

@@ -1,6 +1,6 @@
 ---
 name: unit-tests
-description: Use when writing, reviewing, speeding up, or fixing a flaky `bun test` unit test in any BWF TypeScript package (`packages/{schema,protocol,core,client}`) or Cloudflare Worker service (`services/{api,auth,chat,users,ai,app-sandbox,agent-cli-runner,ket-gate}`). Also use when a test times out, flakes under load, adds HTTP cassettes for third-party APIs, or adds a new package's test task to `turbo.json`. For stateful concurrency, Durable Object ordering, restart recovery, or property-based tests, use the `tear` skill instead.
+description: Use when writing, reviewing, speeding up, or fixing a flaky `bun test` unit test in any BWF TypeScript package (`packages/{schema,protocol,core,client}`) or Cloudflare Worker service (`services/{api,auth,chat,users,ai,app-sandbox,agent-cli-runner,braid-gate}`). Also use when a test times out, flakes under load, adds HTTP cassettes for third-party APIs, or adds a new package's test task to `turbo.json`. For stateful concurrency, Durable Object ordering, restart recovery, or property-based tests, use the `tear` skill instead.
 ---
 
 # Fast, Reliable Unit Tests

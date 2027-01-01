@@ -4,7 +4,7 @@
 
 ## Boundaries
 
-- **DB-backed consumers only:** Only `services/api`, `services/auth`, and `services/chat` may depend on `@bwf/db`. Stateless/DO-only Workers (`ai`, `users`, `app-sandbox`, `agent-cli-runner`, `ket-gate`, `qa-mailbox`) and `@bwf/core` must never import `@bwf/db` (enforced by `oxlint.config.ts`).
+- **DB-backed consumers only:** Only `services/api`, `services/auth`, and `services/chat` may depend on `@bwf/db`. Stateless/DO-only Workers (`ai`, `users`, `app-sandbox`, `agent-cli-runner`, `braid-gate`, `qa-mailbox`) and `@bwf/core` must never import `@bwf/db` (enforced by `oxlint.config.ts`).
 - **DAG direction:** May depend only on `@bwf/schema` and `@bwf/core`, never `@bwf/client`, `@bwf/protocol`, or `services/*`.
 
 ## Migrations & deploys

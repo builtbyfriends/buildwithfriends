@@ -1,5 +1,5 @@
 /// Remote HTTP coordinator (`disci hub`) for distributed job scheduling, log streaming,
-/// source bundles, cross-machine artifacts, self-served installers/binaries, and Ket Hub reporting.
+/// source bundles, cross-machine artifacts, self-served installers/binaries, and Braid Hub reporting.
 namespace disci
 
 priv const R_HEALTH: u32 = 1
@@ -23,7 +23,7 @@ priv const R_BUNDLE_GET: u32 = 41
 priv const R_ARTIFACT_PUT: u32 = 50
 priv const R_ARTIFACT_GET: u32 = 51
 priv const R_WEBHOOK_GH: u32 = 60
-priv const R_WEBHOOK_KET: u32 = 62
+priv const R_WEBHOOK_BRAID: u32 = 62
 
 pub struct HubConfig {
     pub port: u16
@@ -34,8 +34,8 @@ pub struct HubConfig {
     pub worker_token: str = ""
     pub webhook_secret: str = ""
     pub public_url: str
-    pub ket_hub_url: str
-    pub ket_hub_token: str
+    pub braid_hub_url: str
+    pub braid_hub_token: str
 }
 
 priv fn json_resp(status: u16, body: str) -> http.Response {
@@ -164,14 +164,14 @@ Write-Host \"Installed disci to $$exe\"
 "
 }
 
-priv fn notify_ket_hub(config: HubConfig, run: RunRecord) needs { std.sys.Process, std.sys.Stdio } {
-    if config.ket_hub_url.is_empty() { return }
-    let url = "${config.ket_hub_url}/api/disci_run_event"
+priv fn notify_braid_hub(config: HubConfig, run: RunRecord) needs { std.sys.Process, std.sys.Stdio } {
+    if config.braid_hub_url.is_empty() { return }
+    let url = "${config.braid_hub_url}/api/disci_run_event"
     let _ = try {
-        http_json(HttpJsonRequest { method: "POST", url, token: config.ket_hub_token.clone(), body: std.json.encode(run), max_time_secs: 5 })?
+        http_json(HttpJsonRequest { method: "POST", url, token: config.braid_hub_token.clone(), body: std.json.encode(run), max_time_secs: 5 })?
     } catch {
         Wrong { why } => {
-            std.sys.Stdio.eprintln("disci hub: ket-hub notify failed: $why")
+            std.sys.Stdio.eprintln("disci hub: braid-hub notify failed: $why")
             HttpAnswer { status: 0, body: "" }
         }
     }
@@ -202,7 +202,7 @@ priv layer DisciHubApp: http.App {
         b.add_with_plan(.Post, "/api/artifacts/{run_id}/{name}", R_ARTIFACT_PUT, big)?
         b.add_with_plan(.Get, "/api/artifacts/{run_id}/{name}", R_ARTIFACT_GET, small)?
         b.add_with_plan(.Post, "/api/webhooks/github", R_WEBHOOK_GH, small)?
-        b.add_with_plan(.Post, "/api/webhooks/ket", R_WEBHOOK_KET, small)?
+        b.add_with_plan(.Post, "/api/webhooks/braid", R_WEBHOOK_BRAID, small)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -324,7 +324,7 @@ priv fn handle_hub_route(cfg: HubConfig, route: u32, req: http.Request, body: Ve
             let run_id = make_run_id()?
             let jobs = store_create_run(cfg.data_dir, run_id, parsed)?
             if store_get_run(cfg.data_dir, run_id)? is .Some(run) {
-                notify_ket_hub(cfg, run)
+                notify_braid_hub(cfg, run)
             }
             json_resp(200, std.json.encode(CreateRunResp { run_id, jobs }))
         }
@@ -349,7 +349,7 @@ priv fn handle_hub_route(cfg: HubConfig, route: u32, req: http.Request, body: Ve
             let parsed = std.json.decode<UpdateJobReq>(text_body) catch { std.json.Bad { .. } => return err_resp(400, "Invalid UpdateJobReq") }
             let updated_run = store_update_job(cfg.data_dir, id, parsed)?
             if updated_run is .Some(run) {
-                notify_ket_hub(cfg, run)
+                notify_braid_hub(cfg, run)
             }
             json_resp(200, "{\"ok\":true}")
         }
@@ -406,7 +406,7 @@ priv fn handle_hub_route(cfg: HubConfig, route: u32, req: http.Request, body: Ve
             let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return err_resp(404, "Artifact not found") }
             http.Response.with_header(http.Response.bytes(200, bytes), "Content-Type", "application/octet-stream")
         }
-        R_WEBHOOK_GH | R_WEBHOOK_KET => {
+        R_WEBHOOK_GH | R_WEBHOOK_BRAID => {
             let wh = std.json.decode<WebhookReq>(text_body) catch { std.json.Bad { .. } => return err_resp(400, "Invalid webhook payload") }
             let wf = parse_workflow(wh.workflow_file, wh.workflow_yaml)?
             let decision = evaluate_trigger(wf, wh.event, wh.branch, wh.tag, wh.changed_paths)

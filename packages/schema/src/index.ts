@@ -15,5 +15,5 @@ export { NonNegativeInt, optional, PositiveInt, Slug, statics, withStatics } fro
 export { Telemetry } from "./telemetry.js"
 export { Tenant } from "./tenant.js"
 export { User } from "./user.js"
-export { Ket } from "./ket.js"
+export { Braid } from "./braid.js"
 export { Voice } from "./voice.js"

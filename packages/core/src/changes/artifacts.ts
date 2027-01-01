@@ -219,7 +219,7 @@ async function resolveTreeEntries(
 
 /**
  * Creates a zero-container, in-network `GitHubRepoRead.Reader` backed directly by Cloudflare
- * `env.ARTIFACTS`. Falls back to `fallback` (e.g. Ket Hub or GitHub) for repositories outside
+ * `env.ARTIFACTS`. Falls back to `fallback` (e.g. Braid Hub or GitHub) for repositories outside
  * `repoMap` or full-text search when a fallback is available.
  */
 export function createRepoReader(options: {
@@ -229,7 +229,7 @@ export function createRepoReader(options: {
   readonly hubUrl?: string
   readonly fallback?: GitHubRepoRead.Reader
 }): GitHubRepoRead.Reader {
-  const baseUrl = (options.hubUrl ?? "https://ket.buildwithfriends.dev").replace(/\/+$/u, "")
+  const baseUrl = (options.hubUrl ?? "https://braid.buildwithfriends.dev").replace(/\/+$/u, "")
 
   const resolveName = (repo: GitHub.RepositoryName): string | undefined =>
     options.repoMap.get(repo) ?? options.repoMap.get(repo.toLowerCase())

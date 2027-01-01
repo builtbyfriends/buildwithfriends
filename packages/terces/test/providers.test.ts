@@ -30,7 +30,7 @@ describe("Provider metadata directory", () => {
     expect(findProvider("APPLE_SIGN_CERT_P12_BASE64")?.id).toBe("apple")
     expect(findProvider("FLY_API_TOKEN")?.id).toBe("fly")
     expect(findProvider("GOOGLE_CLIENT_SECRET")?.id).toBe("google-oauth")
-    expect(findProvider("KET_ACCESS_CLIENT_SECRET")?.id).toBe("cloudflare-access")
+    expect(findProvider("BRAID_ACCESS_CLIENT_SECRET")?.id).toBe("cloudflare-access")
     expect(findProvider("CF_ACCESS_AUD")?.id).toBe("cloudflare-access")
     expect(findProvider("CLOUDFLARE_R2_SECRET_ACCESS_KEY")?.id).toBe("cloudflare-r2")
     expect(findProvider("R2_SECRET_ACCESS_KEY")?.id).toBe("cloudflare-r2")

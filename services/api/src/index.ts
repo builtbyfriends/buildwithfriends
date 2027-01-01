@@ -1,14 +1,14 @@
 import { OpenAuth } from "@bwf/db/auth/openauth"
 import type {
-  KetGitHubTokenRpc,
-  KetQuarantineIssueInput,
-  KetQuarantineIssueResult,
-} from "@bwf/protocol/internal/ket-github-token"
+  BraidGitHubTokenRpc,
+  BraidQuarantineIssueInput,
+  BraidQuarantineIssueResult,
+} from "@bwf/protocol/internal/braid-github-token"
 import { WorkerEntrypoint } from "cloudflare:workers"
 import { ControlPlane } from "@bwf/db/control-plane/service"
 import { HyperdrivePostgres } from "@bwf/db/db/hyperdrive"
 import { FeatureFlags } from "@bwf/core/flag/flags"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { makeDurableObjectSecretStoreClient, SecretVaultDO } from "./secret/vault-do.js"
 
@@ -21,7 +21,7 @@ import type { LinkCodeEmailInput } from "./account-routes.js"
 import type { GatewayEnv } from "./env.js"
 import { makeGateway } from "./gateway.js"
 import type { UpstreamTargets } from "./gateway.js"
-import { ketAiSyncLayer, resolveQuarantineTenant } from "./ket-repos.js"
+import { braidAiSyncLayer, resolveQuarantineTenant } from "./braid-repos.js"
 import type { InviteEmailInput } from "./handlers.js"
 import { escapeHtml } from "./html.js"
 import type { DesktopDownloads } from "./invite-page.js"
@@ -142,7 +142,7 @@ function githubLayer(env: GatewayEnv) {
 
 const LIST_STAYS_SECONDS = 300
 /** Next to this Worker, for all its instances. The address is no real one, so nobody can ask for it from outside. */
-const keptChanges: Ket.Kept = {
+const keptChanges: Braid.Kept = {
   get: async (name) => (await changesCache()?.match(changesKey(name)))?.json(),
   set: async (name, value) =>
     changesCache()?.put(
@@ -156,18 +156,18 @@ const changesCache = () => {
   return (globalThis.caches as (CacheStorage & { readonly default?: Cache }) | undefined)?.default
 }
 
-function ketLayer(env: GatewayEnv) {
-  const url = env.KET_URL
-  const key = env.KET_KEY
-  if (!url || !key) return Ket.unconfiguredLayer
-  const accessClientID = env.KET_ACCESS_CLIENT_ID
-  const accessClientSecret = env.KET_ACCESS_CLIENT_SECRET
-  const gateUrl = env.KET_GATE_URL
-  const gateKey = env.KET_GATE_KEY
-  const gateRepo = env.KET_GATE_REPO
-  const runsUrl = env.KET_RUNS_URL
-  const runsKey = env.KET_RUNS_KEY
-  return Ket.layer({
+function braidLayer(env: GatewayEnv) {
+  const url = env.BRAID_URL
+  const key = env.BRAID_KEY
+  if (!url || !key) return Braid.unconfiguredLayer
+  const accessClientID = env.BRAID_ACCESS_CLIENT_ID
+  const accessClientSecret = env.BRAID_ACCESS_CLIENT_SECRET
+  const gateUrl = env.BRAID_GATE_URL
+  const gateKey = env.BRAID_GATE_KEY
+  const gateRepo = env.BRAID_GATE_REPO
+  const runsUrl = env.BRAID_RUNS_URL
+  const runsKey = env.BRAID_RUNS_KEY
+  return Braid.layer({
     url,
     key,
     access:
@@ -179,7 +179,7 @@ function ketLayer(env: GatewayEnv) {
             url: gateUrl,
             key: gateKey,
             repo: GitHub.RepositoryName.make(gateRepo),
-            showsChats: FeatureFlags.isEnabled("ket-gate-chats", env),
+            showsChats: FeatureFlags.isEnabled("braid-gate-chats", env),
           }
         : undefined,
     runs: runsUrl && runsKey ? { url: runsUrl, key: runsKey } : undefined,
@@ -222,8 +222,8 @@ export default {
       storeLayer,
       controlLayer,
       githubLayer(env),
-      ketLayer(env),
-      ketAiSyncLayer(targets.forwardOpenCode),
+      braidLayer(env),
+      braidAiSyncLayer(targets.forwardOpenCode),
       loggerLayer,
     )
     return Effect.runPromise(
@@ -322,9 +322,9 @@ export default {
 
 const isRepositoryName = Schema.is(GitHub.RepositoryName)
 
-export type { KetQuarantineIssueInput, KetQuarantineIssueResult }
+export type { BraidQuarantineIssueInput, BraidQuarantineIssueResult }
 
-export class KetGitHubTokenService extends WorkerEntrypoint<GatewayEnv> implements KetGitHubTokenRpc {
+export class BraidGitHubTokenService extends WorkerEntrypoint<GatewayEnv> implements BraidGitHubTokenRpc {
   async mintRepoInstallationToken(repo: string): Promise<string> {
     if (!isRepositoryName(repo)) {
       throw new Error(`Invalid GitHub repository name: ${repo}`)
@@ -348,7 +348,7 @@ export class KetGitHubTokenService extends WorkerEntrypoint<GatewayEnv> implemen
     return minted.token
   }
 
-  async fileQuarantineIssue(input: KetQuarantineIssueInput): Promise<KetQuarantineIssueResult> {
+  async fileQuarantineIssue(input: BraidQuarantineIssueInput): Promise<BraidQuarantineIssueResult> {
     if (!isRepositoryName(input.repo)) {
       return { filed: false, reason: `Invalid GitHub repository name: ${input.repo}` }
     }
@@ -391,7 +391,7 @@ export class KetGitHubTokenService extends WorkerEntrypoint<GatewayEnv> implemen
           description: input.description,
           status: "queued",
           priority: "high",
-          labels: input.labels ?? ["ket-quarantine"],
+          labels: input.labels ?? ["braid-quarantine"],
           prURL: `https://github.com/${input.repo}/commit/${input.commitSha}`,
         }),
       }),

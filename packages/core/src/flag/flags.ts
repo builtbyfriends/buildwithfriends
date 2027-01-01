@@ -10,7 +10,7 @@ export const wildcard = "all"
  */
 export const registry = {
   "email-sign-in": "Sign in to BWF with a six-digit code sent by email, next to Google.",
-  "ket-gate-chats": "Show scrubbed agent conversations from Ket Gate on the Changes page.",
+  "braid-gate-chats": "Show scrubbed agent conversations from Braid Gate on the Changes page.",
 } as const satisfies Record<string, string>
 
 export type Key = keyof typeof registry
@@ -85,7 +85,7 @@ export function resolve(input: EnvLike | EvalOptions = {}): Record<Key, State> {
 
   return {
     "email-sign-in": resolveKey("email-sign-in"),
-    "ket-gate-chats": resolveKey("ket-gate-chats"),
+    "braid-gate-chats": resolveKey("braid-gate-chats"),
   }
 }
 

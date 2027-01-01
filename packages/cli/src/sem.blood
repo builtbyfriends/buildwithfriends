@@ -9,9 +9,9 @@ fn git_text(root: str, argv: [str]) -> str needs { std.sys.Process } {
     if run_capture("git", argv, root) is .Some((0, out)) { out } else { "" }
 }
 
-/// Every file that differs between two commits, with its source on both sides. Only code in a language that Ket reads.
-fn changed_files(root: str, from: str, to: str) -> Vec<ket.FileChange> needs { std.sys.Process } {
-    let out: Vec<ket.FileChange> = []
+/// Every file that differs between two commits, with its source on both sides. Only code in a language that Braid reads.
+fn changed_files(root: str, from: str, to: str) -> Vec<braid.FileChange> needs { std.sys.Process } {
+    let out: Vec<braid.FileChange> = []
     let listed = git_text(root, ["diff", "--name-status", "-M", "-z", from.clone(), to.clone()]).split("\0")
     let i: u64 = 0
     while i + 1 < listed.len() {
@@ -21,8 +21,8 @@ fn changed_files(root: str, from: str, to: str) -> Vec<ket.FileChange> needs { s
         let renamed = state.starts_with("R") || state.starts_with("C")
         let path = if renamed && i + 2 < listed.len() { listed[i + 2].clone() } else { previous.clone() }
         i += if renamed { 3 } else { 2 }
-        if ket.detect_lang(path) == .Unknown || written_by_tool(path) { continue }
-        out.push(ket.FileChange {
+        if braid.detect_lang(path) == .Unknown || written_by_tool(path) { continue }
+        out.push(braid.FileChange {
             before: if state == "A" { "" } else { git_text(root, ["show", "${from}:${previous}"]) }
             after: if state == "D" { "" } else { git_text(root, ["show", "${to}:${path}"]) }
             path: move path
@@ -37,7 +37,7 @@ fn written_by_tool(path: str) -> bool {
     path.contains("/generated") || path.contains(".gen.") || path.contains("/i18n/blood/src/catalog.blood") || path.contains("/dist/")
 }
 
-fn word_of_change(kind: ket.DiffKind) -> str {
+fn word_of_change(kind: braid.DiffKind) -> str {
     match kind {
         .Added => "added"
         .Deleted => "removed"
@@ -48,13 +48,13 @@ fn word_of_change(kind: ket.DiffKind) -> str {
 }
 
 /// What a commit changed, as a landing keeps it.
-pub fn parts_json(parts: [ket.EntityDiff]) -> str {
+pub fn parts_json(parts: [braid.EntityDiff]) -> str {
     let out: Vec<str> = []
     for part in parts {
         if out.len() >= MAX_PARTS { break }
         let fields: Vec<(str, str)> = [
             ("change", json_str(word_of_change(part.kind)))
-            ("kind", json_str(ket.kind_word(part.entity_kind)))
+            ("kind", json_str(braid.kind_word(part.entity_kind)))
             ("name", json_str(part.name))
             ("path", json_str(part.path))
             ("line", "${part.start_line}")
@@ -67,8 +67,8 @@ pub fn parts_json(parts: [ket.EntityDiff]) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
-pub fn parts_between(root: str, from: str, to: str) -> Vec<ket.EntityDiff> needs { std.sys.Process } {
-    ket.diff_change(changed_files(root, from, to))
+pub fn parts_between(root: str, from: str, to: str) -> Vec<braid.EntityDiff> needs { std.sys.Process } {
+    braid.diff_change(changed_files(root, from, to))
 }
 
 pub fn run_sem_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -101,20 +101,20 @@ pub fn run_sem_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.En
             write_stdout("\n${path}\n")
         }
         let was = if !part.previous_name.is_empty() { " (${part.previous_name})" } else if !part.previous_path.is_empty() { " (${part.previous_path})" } else { "" }
-        write_stdout("  ${word_of_change(part.kind)} ${ket.kind_word(part.entity_kind)} ${part.name}${was}  ${part.start_line}-${part.end_line}\n")
+        write_stdout("  ${word_of_change(part.kind)} ${braid.kind_word(part.entity_kind)} ${part.name}${was}  ${part.start_line}-${part.end_line}\n")
     }
     write_stdout("\n")
     0
 }
 
-/// Tells Ket what each of these commits changed, for the ones that landed before landings said so themselves.
+/// Tells Braid what each of these commits changed, for the ones that landed before landings said so themselves.
 fn save_parts(args: [str], root: str, from: str, to: str, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let saved: u64 = 0
     for line in git_text(root, ["rev-list", "--first-parent", "${from}..${to}"]).lines() {
         let sha = line.trim()
         let parts = parts_json(parts_between(root, "${sha}^", sha).view_of())
-        let gate_url = ket_gate_url(args)
-        let answer = http_request("PUT", "${gate_url}/landings/${sha}/parts", ket_gate_headers(gate_url), parts, "", 30)
+        let gate_url = braid_gate_url(args)
+        let answer = http_request("PUT", "${gate_url}/landings/${sha}/parts", braid_gate_headers(gate_url), parts, "", 30)
         if !(answer is .Some(said) && said.status == 200) {
             return fail_msg(1, i18n.fmt(cli_locale(), .CliSemErrorNotSaved, [("sha", slice_str(sha, 0, 9))]), json_mode)
         }

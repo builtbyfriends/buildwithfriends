@@ -55,9 +55,9 @@ describe("FeatureFlags", () => {
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "dev" })).toBe(true)
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "dev", raw: "-email-sign-in" })).toBe(true)
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "local", raw: "all,-email-sign-in" })).toBe(true)
-    expect(FeatureFlags.resolve({ CF_VERSION_METADATA: { id: "" }, BWF_FLAGS: "-ket-gate-chats" })).toEqual({
+    expect(FeatureFlags.resolve({ CF_VERSION_METADATA: { id: "" }, BWF_FLAGS: "-braid-gate-chats" })).toEqual({
       "email-sign-in": { enabled: true, source: "dev" },
-      "ket-gate-chats": { enabled: true, source: "dev" },
+      "braid-gate-chats": { enabled: true, source: "dev" },
     })
 
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "prod" })).toBe(false)
@@ -65,9 +65,9 @@ describe("FeatureFlags", () => {
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "prod", raw: "email-sign-in" })).toBe(true)
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "prod", raw: "all" })).toBe(true)
     expect(FeatureFlags.isEnabled("email-sign-in", { channel: "prod", raw: "all,-email-sign-in" })).toBe(false)
-    expect(FeatureFlags.resolve({ CF_VERSION_METADATA: { id: "ver-123" }, BWF_FLAGS: "ket-gate-chats" })).toEqual({
+    expect(FeatureFlags.resolve({ CF_VERSION_METADATA: { id: "ver-123" }, BWF_FLAGS: "braid-gate-chats" })).toEqual({
       "email-sign-in": { enabled: false, source: "default" },
-      "ket-gate-chats": { enabled: true, source: "env" },
+      "braid-gate-chats": { enabled: true, source: "env" },
     })
   })
 })

@@ -1,4 +1,4 @@
-/// `bwf land`: checks a branch, hands it to Ket, and says "landed" only once main has the commit.
+/// `bwf land`: checks a branch, hands it to Braid, and says "landed" only once main has the commit.
 /// People read one line per check and a short answer. With `--json` there is one object and nothing else.
 namespace cli
 
@@ -29,7 +29,7 @@ pub fn is_valid_conventional_commit(subject: str) -> bool {
         || kind == "revert"
 }
 
-priv const DEFAULT_KET_GATE_URL: str = "https://bwf-ket-gate.buildwithfriends.workers.dev"
+priv const DEFAULT_BRAID_GATE_URL: str = "https://bwf-braid-gate.buildwithfriends.workers.dev"
 
 priv fn hex_encode(raw: [u8]) -> str {
     let out = std.bytes.Bytes.new()
@@ -152,7 +152,7 @@ fn reason_of(message: str) -> str {
     ""
 }
 
-/// The script that reads a changelog entry, with the rules that Ket checks as well.
+/// The script that reads a changelog entry, with the rules that Braid checks as well.
 const ENTRY_SCRIPT: str = "script/change-entry.ts"
 
 /// An agent merged something, and somebody has to read that before it lands.
@@ -182,10 +182,10 @@ fn agent_name() -> str needs { std.sys.Env } {
     "bwf-cli"
 }
 
-/// Ket has the commit, but main doesn't. Landing again is safe.
+/// Braid has the commit, but main doesn't. Landing again is safe.
 const EXIT_NOT_ON_MAIN: u8 = 4
 
-/// Each tick lets Ket try to move main once more.
+/// Each tick lets Braid try to move main once more.
 const TICKS: u64 = 5
 /// Each try takes a second or two, so more would mean that somebody else always gets in first.
 const TRIES: u64 = 10
@@ -226,7 +226,7 @@ fn refusal(exit: u8, reason: str, message: str) -> Refusal {
 @derive(Copy)
 enum MainState {
     HasIt
-    /// Main is still where it was, so Ket can still move it.
+    /// Main is still where it was, so Braid can still move it.
     Behind
     /// Something else landed first. Main can't take this commit any more.
     Moved
@@ -251,7 +251,7 @@ fn read_main(root: str, commit: str) -> (MainState, str) needs { std.sys.Process
     (main_state(inside, under), main)
 }
 
-/// Parses `GET /refs` JSON from Ket Gate and compares `refs/heads/main` against `commit`.
+/// Parses `GET /refs` JSON from Braid Gate and compares `refs/heads/main` against `commit`.
 fn main_state_from_refs(body: str, commit: str) -> (MainState, str) {
     let .Some(parsed) = json_parse(body) else { return (.Unread, "") }
     let .Some(refs_val) = parsed.get_view("refs") else { return (.Unread, "") }
@@ -271,14 +271,14 @@ fn main_state_from_refs(body: str, commit: str) -> (MainState, str) {
     }
 }
 
-/// Reads `refs/heads/main` without requiring GitHub: uses Artifacts remote when available, falls back to `origin`, then `GET ${ket_url}/refs`.
-fn read_main_ket(
+/// Reads `refs/heads/main` without requiring GitHub: uses Artifacts remote when available, falls back to `origin`, then `GET ${braid_url}/refs`.
+fn read_main_braid(
     root: str,
     commit: str,
     origin_is_github: bool,
     artifacts_remote: str,
     artifacts_env: Vec<(str, str)>,
-    ket_url: str,
+    braid_url: str,
     auth_headers: Vec<(str, str)>,
 ) -> (MainState, str) needs { std.sys.Env, std.sys.Process } {
     if origin_is_github {
@@ -299,7 +299,7 @@ fn read_main_ket(
     if !(origin_state is .Unread) {
         return (origin_state, origin_main)
     }
-    if http_request("GET", "${ket_url}/refs", auth_headers, "", "", 15) is .Some(ans) {
+    if http_request("GET", "${braid_url}/refs", auth_headers, "", "", 15) is .Some(ans) {
         if ans.status >= 200 && ans.status < 300 {
             let (ref_state, ref_sha) = main_state_from_refs(ans.body, commit)
             if ref_state is .HasIt || ref_sha.is_empty() {
@@ -323,7 +323,7 @@ fn took_text(ms: u64) -> str {
     "${seconds}.${ms % 1000 / 100}s"
 }
 
-/// The page of a change on Ket Hub.
+/// The page of a change on Braid Hub.
 fn commit_url(hub_url: str, sha: str) -> str {
     let base = hub_url.trim()
     if base.is_empty() || sha.is_empty() { return "" }
@@ -331,10 +331,10 @@ fn commit_url(hub_url: str, sha: str) -> str {
     "${clean}/changes/${sha}"
 }
 
-fn ket_hub_url() -> str needs { std.sys.Env } {
-    let custom = (std.sys.Env.var("KET_HUB_URL") ?? "").trim()
+fn braid_hub_url() -> str needs { std.sys.Env } {
+    let custom = (std.sys.Env.var("BRAID_HUB_URL") ?? "").trim()
     if !custom.is_empty() { return custom }
-    "https://ket.buildwithfriends.dev"
+    "https://braid.buildwithfriends.dev"
 }
 
 /// The last lines that say something.
@@ -370,7 +370,7 @@ priv struct TouchedFiles {
     existing_paths: Vec<str>
     touched_cli: bool
     touched_desktop: bool
-    touched_ket: bool
+    touched_braid: bool
     touched_voice: bool
     touched_other_blood: bool
     touched_i18n: bool
@@ -383,7 +383,7 @@ priv fn collect_touched_files(root: str) -> TouchedFiles needs { std.sys.Fs, std
     let existing_paths: Vec<str> = []
     let touched_cli = false
     let touched_desktop = false
-    let touched_ket = false
+    let touched_braid = false
     let touched_voice = false
     let touched_other_blood = false
     let touched_i18n = false
@@ -401,13 +401,13 @@ priv fn collect_touched_files(root: str) -> TouchedFiles needs { std.sys.Fs, std
             touched_i18n = true
         }
         if p.starts_with("packages/i18n/") { touched_i18n = true }
-        if p.starts_with("packages/ket/") { touched_ket = true }
+        if p.starts_with("packages/braid/") { touched_braid = true }
         if p.starts_with("packages/voice/") { touched_voice = true }
         if p.ends_with(".blood")
             && !p.starts_with("packages/cli/")
             && !p.starts_with("packages/desktop/")
             && !p.starts_with("packages/seven/")
-            && !p.starts_with("packages/ket/")
+            && !p.starts_with("packages/braid/")
             && !p.starts_with("packages/voice/")
         {
             touched_other_blood = true
@@ -421,7 +421,7 @@ priv fn collect_touched_files(root: str) -> TouchedFiles needs { std.sys.Fs, std
         existing_paths,
         touched_cli,
         touched_desktop,
-        touched_ket,
+        touched_braid,
         touched_voice,
         touched_other_blood,
         touched_i18n,
@@ -476,10 +476,10 @@ priv fn run_tier1_checks(
             .Ok(ms) => passed_checks.push(("blood:desktop-checks", "bwf check desktop", ms))
         }
     }
-    if touched.touched_ket {
-        match landing.check("ket", [Run { argv: ["bash", "packages/ket/tools/check.sh"], dir: root.clone(), exit: EXIT_BLOOD }]) {
+    if touched.touched_braid {
+        match landing.check("braid", [Run { argv: ["bash", "packages/braid/tools/check.sh"], dir: root.clone(), exit: EXIT_BLOOD }]) {
             .Err(code) => return .Err(code)
-            .Ok(ms) => passed_checks.push(("blood:ket", "packages/ket/tools/check.sh", ms))
+            .Ok(ms) => passed_checks.push(("blood:braid", "packages/braid/tools/check.sh", ms))
         }
     }
     if touched.touched_voice {
@@ -598,8 +598,8 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
     if has_flag(args, "--template") { return run_passthrough(locale, "bun", [ENTRY_SCRIPT, "template"], root) }
     let intent = reason_of(git_text(root, ["log", "-1", "--pretty=%B"]))
     let dry_run = has_flag(args, "--dry-run")
-    let ket_url = ket_gate_url(args)
-    let auth_headers = ket_gate_headers(ket_url)
+    let braid_url = braid_gate_url(args)
+    let auth_headers = braid_gate_headers(braid_url)
     if !dry_run && auth_headers.len() < 2 { return landing.refuse(refusal(1, "no_token", i18n.t(locale, .CliLandErrorNoToken))) }
 
     // 1. A clean branch of its own
@@ -618,7 +618,7 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
     if behind == 1 {
         // A dry run leaves the branch alone.
         if dry_run { return landing.refuse(refusal(2, "behind_main", i18n.t(locale, .CliLandErrorBehindMain))) }
-        match sync_with_main(SyncMainRequest { root: root.clone(), ket_url: ket_url.clone(), reason: intent.clone(), log: landing.log.clone() }) {
+        match sync_with_main(SyncMainRequest { root: root.clone(), braid_url: braid_url.clone(), reason: intent.clone(), log: landing.log.clone() }) {
             .Failed { files } => return landing.refuse(refusal(1, "conflict", i18n.fmt(locale, .CliSyncErrorConflict, [("files", files)])))
             .Done { by_agent } => if by_agent {
                 return landing.refuse(Refusal { log: merged_by_agent(read_or_empty(merges_path(root))), ..refusal(EXIT_READ_MERGE, "read_agent_merge", i18n.t(locale, .CliLandReadAgentMerge)) })
@@ -713,13 +713,13 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
         }
     }
 
-    // 7. What Ket needs to know about the commit
+    // 7. What Braid needs to know about the commit
     let commit_sha = git_text(root, ["rev-parse", "HEAD"]).trim()
     if commit_sha.is_empty() { return landing.refuse(refusal(1, "git_failed", i18n.t(locale, .CliLandErrorResolveHeadSha))) }
     let tree_sha = git_text(root, ["rev-parse", "HEAD^{tree}"]).trim()
     if tree_sha.is_empty() { return landing.refuse(refusal(1, "git_failed", i18n.t(locale, .CliLandErrorResolveTreeSha))) }
     let origin_url = git_text(root, ["remote", "get-url", "origin"]).trim()
-    let hub_url = ket_hub_url()
+    let hub_url = braid_hub_url()
     landing.sha = commit_sha.clone()
     landing.url = commit_url(hub_url, commit_sha)
     landing.proofs = parse_proof_trailers_json(git_text(root, ["log", "--pretty=%B", "origin/main..HEAD"]))
@@ -737,18 +737,18 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
     let domain = flag_value(args, "--domain")
         ?? if touched.touched_desktop { "desktop" }
         else if touched.touched_voice { "voice" }
-        else if touched.touched_ket { "ket" }
+        else if touched.touched_braid { "braid" }
         else if touched.touched_cli { "cli" }
         else { "platform" }
 
-    // 8. Hand it to Ket. When another landing got in first, go on top of that one and hand it over again.
+    // 8. Hand it to Braid. When another landing got in first, go on top of that one and hand it over again.
     let state = MainState.Unread
     let main = ""
     let tries: u64 = 0
     while tries < TRIES {
         tries += 1
         if tries > 1 {
-            match sync_with_main(SyncMainRequest { root: root.clone(), ket_url: ket_url.clone(), reason: intent.clone(), log: landing.log.clone() }) {
+            match sync_with_main(SyncMainRequest { root: root.clone(), braid_url: braid_url.clone(), reason: intent.clone(), log: landing.log.clone() }) {
                 .Failed { files } => return landing.refuse(refusal(1, "conflict", i18n.fmt(locale, .CliSyncErrorConflict, [("files", files)])))
                 .Done { by_agent } => if by_agent {
                     return landing.refuse(Refusal { log: merged_by_agent(read_or_empty(merges_path(root))), ..refusal(EXIT_READ_MERGE, "read_agent_merge", i18n.t(locale, .CliLandReadAgentMerge)) })
@@ -820,9 +820,9 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
             ("chatRef", json_str(chat_ref)),
         ])
 
-        // Stage objects under `refs/ket/staged/<bundle_id>` before admission; never push directly to `refs/heads/main` before the gate admits the bundle.
-        let staged_ref = "refs/ket/staged/${bundle_id}"
-        let token_res = http_request("POST", "${ket_url}/repo/token", auth_headers, json_obj([("scope", json_str("write")), ("ttlSeconds", "600")]), "", 30)
+        // Stage objects under `refs/braid/staged/<bundle_id>` before admission; never push directly to `refs/heads/main` before the gate admits the bundle.
+        let staged_ref = "refs/braid/staged/${bundle_id}"
+        let token_res = http_request("POST", "${braid_url}/repo/token", auth_headers, json_obj([("scope", json_str("write")), ("ttlSeconds", "600")]), "", 30)
         let artifacts_remote = ""
         let artifacts_env: Vec<(str, str)> = []
         let staged_artifacts = false
@@ -839,23 +839,23 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
                 staged_artifacts = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", remote, "HEAD:${staged_ref}"], root) == 0
             }
         }
-        let staged = origin_is_github && run_quiet_env(landing, [("KET_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", "HEAD:${staged_ref}"], root) == 0
+        let staged = origin_is_github && run_quiet_env(landing, [("BRAID_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", "HEAD:${staged_ref}"], root) == 0
         if !staged && !staged_artifacts {
-            let (now, at) = read_main_ket(root, commit_sha, origin_is_github, artifacts_remote, artifacts_env, ket_url, auth_headers)
+            let (now, at) = read_main_braid(root, commit_sha, origin_is_github, artifacts_remote, artifacts_env, braid_url, auth_headers)
             state = now
             main = at
             if state is .Moved && tries < TRIES { continue }
             return landing.refuse(Refusal { log: last_lines(read_or_empty(landing.log), LOG_LINES), ..refusal(1, "push_failed", i18n.t(locale, .CliLandErrorPushFailed)) })
         }
 
-        let landed = http_request("POST", "${ket_url}/bundles/land", auth_headers, payload, "", 60)
+        let landed = http_request("POST", "${braid_url}/bundles/land", auth_headers, payload, "", 60)
         let accepted = landed is .Some(ans) && ans.status >= 200 && ans.status < 300
         if !accepted {
             if staged_artifacts && !artifacts_remote.is_empty() {
                 let _ = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", artifacts_remote.clone(), ":${staged_ref}"], root)
             }
             if staged {
-                let _ = run_quiet_env(landing, [("KET_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", ":${staged_ref}"], root)
+                let _ = run_quiet_env(landing, [("BRAID_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", ":${staged_ref}"], root)
             }
             return landing.refuse(gate_refusal(locale, landed))
         }
@@ -866,24 +866,24 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
             let _ = run_quiet_env(landing, artifacts_env, ["git", "push", "--no-verify", artifacts_remote.clone(), ":${staged_ref}"], root)
         }
 
-        // Ket answers a tick with success even when the remote refused to move main, so only main itself says what happened.
+        // Braid answers a tick with success even when the remote refused to move main, so only main itself says what happened.
         let tick: u64 = 0
         while tick < TICKS {
-            let _ = http_request("POST", "${ket_url}/train/tick", auth_headers, "{}", "", 60)
-            let (now, at) = read_main_ket(root, commit_sha, origin_is_github, artifacts_remote, artifacts_env, ket_url, auth_headers)
+            let _ = http_request("POST", "${braid_url}/train/tick", auth_headers, "{}", "", 60)
+            let (now, at) = read_main_braid(root, commit_sha, origin_is_github, artifacts_remote, artifacts_env, braid_url, auth_headers)
             state = now
             main = at
             if state is .HasIt | .Moved { break }
             tick += 1
         }
-        // While main is behind, Ket may still move it, and needs the commit on GitHub for that.
+        // While main is behind, Braid may still move it, and needs the commit on GitHub for that.
         if staged && state is .HasIt | .Moved {
-            let _ = run_quiet_env(landing, [("KET_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", ":${staged_ref}"], root)
+            let _ = run_quiet_env(landing, [("BRAID_MIRROR_PUSH", "1")], ["git", "push", "--no-verify", "origin", ":${staged_ref}"], root)
         }
         if !(state is .Moved) { break }
     }
     let ms = ms_since(mut sent)
-    if !landing.json { write_stdout("  ket ${if state is .HasIt { "✓" } else { "✗" }} ${took_text(ms)}\n") }
+    if !landing.json { write_stdout("  braid ${if state is .HasIt { "✓" } else { "✗" }} ${took_text(ms)}\n") }
     match state {
         .HasIt => ()
         .Moved => {
@@ -908,11 +908,11 @@ priv struct ConversationContext {
     bundle_id: str
 }
 
-/// Sends the conversation behind the change. Where Ket keeps it, and the agent it was with, or Ket's refusal.
+/// Sends the conversation behind the change. Where Braid keeps it, and the agent it was with, or Braid's refusal.
 fn send_conversation(args: [str], ctx: ConversationContext) -> Result<(str, str), Option<HttpAnswer>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let bundle_agent = agent_name()
     let ctx_argv: Vec<str> = [
-        "script/ket-context.ts",
+        "script/braid-context.ts",
         "--root",
         ctx.root.clone(),
         "--base",
@@ -966,8 +966,8 @@ fn send_conversation(args: [str], ctx: ConversationContext) -> Result<(str, str)
             ("entityMap", "[]"),
         ])
     }
-    let gate_url = ket_gate_url(args)
-    let answer = http_request("POST", "${gate_url}/context", ket_gate_headers(gate_url), ctx_payload, "", 30)
+    let gate_url = braid_gate_url(args)
+    let answer = http_request("POST", "${gate_url}/context", braid_gate_headers(gate_url), ctx_payload, "", 30)
     let chat_ref = if answer is .Some(ans) && ans.status >= 200 && ans.status < 300 { json_field(ans.body, "chatRef") } else { "" }
     if chat_ref.is_empty() { .Err(answer) } else { .Ok((chat_ref, bundle_agent)) }
 }
@@ -976,13 +976,13 @@ fn json_field(body: str, name: str) -> str {
     if json_parse(body) is .Some(parsed) { json_text_at(parsed, [name.clone()]) } else { "" }
 }
 
-/// Why Ket said no, in its own words when it gave some.
+/// Why Braid said no, in its own words when it gave some.
 fn gate_refusal(locale: i18n.Locale, answer: Option<HttpAnswer>) -> Refusal {
-    let ans = answer ?? return refusal(1, "ket_unreachable", i18n.t(locale, .CliLandErrorKetUnreachable))
+    let ans = answer ?? return refusal(1, "braid_unreachable", i18n.t(locale, .CliLandErrorBraidUnreachable))
     let said = json_field(ans.body, "reason")
     let error = json_field(ans.body, "error")
     let why = if !said.is_empty() { said } else if !error.is_empty() { error } else { "HTTP ${ans.status}" }
-    Refusal { next: json_field(ans.body, "remediation"), ..refusal(1, "ket_refused", i18n.fmt(locale, .CliLandErrorKetRefused, [("reason", why)])) }
+    Refusal { next: json_field(ans.body, "remediation"), ..refusal(1, "braid_refused", i18n.fmt(locale, .CliLandErrorBraidRefused, [("reason", why)])) }
 }
 
 test "main_state_from_refs reads refs/heads/main without GitHub" {

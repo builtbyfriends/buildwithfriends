@@ -51,17 +51,17 @@ blood build cli.main -o packages/cli/bwf
 ### Repo Workflows (inside a BWF checkout)
 
 - `bwf dev <backend|app|code|desktop>` — run local backend, multi-step desktop/daemon/voice/transcribe build, or print sign-in code
-- `bwf check [all|ts|lint|changed|effect|codegen|blood|desktop|voice|ket|cli] [--tsc]` — deterministic exit codes (`10` lint, `11` typecheck, `12` codegen drift, `13` blood check, `14` test failure)
+- `bwf check [all|ts|lint|changed|effect|codegen|blood|desktop|voice|braid|cli] [--tsc]` — deterministic exit codes (`10` lint, `11` typecheck, `12` codegen drift, `13` blood check, `14` test failure)
 - `bwf verify <attention|sfu|bot-storm|ai-bridge|social|turn|wasm> [--local]` — run verification suites with saved credentials and local TLS/gateway env wired automatically
 - `bwf snap <state> [--dark|--light] [--frames N] [--out path.png] [--local] [--upload --label L]` — build `packages/desktop/app`, capture headless PNG from `packages/desktop`, and optionally upload proof
-- `bwf ket <land|sync|sem|find-break|merge-file|changes|runs|watch|status|version>` — built-in Ket plugin (also installed as the `ket` wrapper by `install.sh`)
-- `bwf land [--template] [--proof file...] [--label L] [--domain D] [--ket-url U] [--skip-checks] [--dry-run] [--json]`: reads the changelog entry in HEAD's message (`--template` prints the format) and refuses without a complete one, checks what the branch touches, uploads the entry's pictures and attaches `Proof:` trailers, and hands the commit to Ket Gate. It says "Landed" only after reading main and finding the commit there. When another change lands first, it puts the branch on top of that one and tries again, as GitHub's merge button does, so only a real conflict stops it. Exit code `4` means that Ket has the commit but main doesn't yet, so run it again. `--json` prints one object: `ok`, `status` (`landed`, `ready` or `not_landed`), `reason`, `error`, `next`, `sha`, `subject`, `url`, `checks`, `proofs`, `log`
+- `bwf braid <land|sync|sem|find-break|merge-file|changes|runs|watch|status|version>` — built-in Braid plugin (also installed as the `braid` wrapper by `install.sh`)
+- `bwf land [--template] [--proof file...] [--label L] [--domain D] [--braid-url U] [--skip-checks] [--dry-run] [--json]`: reads the changelog entry in HEAD's message (`--template` prints the format) and refuses without a complete one, checks what the branch touches, uploads the entry's pictures and attaches `Proof:` trailers, and hands the commit to Braid Gate. It says "Landed" only after reading main and finding the commit there. When another change lands first, it puts the branch on top of that one and tries again, as GitHub's merge button does, so only a real conflict stops it. Exit code `4` means that Braid has the commit but main doesn't yet, so run it again. `--json` prints one object: `ok`, `status` (`landed`, `ready` or `not_landed`), `reason`, `error`, `next`, `sha`, `subject`, `url`, `checks`, `proofs`, `log`
 
 ## Plugins
 
 `bwf` dispatches external subcommands via an explicit registry and `PATH` discovery:
 
-- `bwf plugin list [--json]` — list built-in (`ket`), registered, and `PATH`-discovered (`bwf-<name>`) plugins
+- `bwf plugin list [--json]` — list built-in (`braid`), registered, and `PATH`-discovered (`bwf-<name>`) plugins
 - `bwf plugin add <name> <path> [--json]` — register an executable in `~/.config/bwf/plugins/plugins.json` (`0700`/`0600`; override dir with `BWF_PLUGIN_DIR`)
 - `bwf plugin remove <name> [--json]` — unregister a plugin
 

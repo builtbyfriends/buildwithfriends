@@ -252,14 +252,14 @@ describe("MCP secret tools, scopes, and blind intake HTTP routes", () => {
     expect(tokenAllowsSecretTool(["mcp:attention"], "secret_bind_sandbox")).toBe(true)
 
     const { vault } = makeFixture()
-    const secretValue = "ket_super_secret_token_value_123"
+    const secretValue = "braid_super_secret_token_value_123"
     const created = await vault.create({
       actor: bob,
       scope: "personal",
-      name: "KET_AUTH_TOKEN",
+      name: "BRAID_AUTH_TOKEN",
       kind: "api_key",
       value: secretValue,
-      allowedHosts: ["bwf-ket-gate.buildwithfriends.workers.dev"],
+      allowedHosts: ["bwf-braid-gate.buildwithfriends.workers.dev"],
       injection: { mode: "header", name: "Authorization", prefix: "Bearer " },
       rotation: {
         provider: "cloudflare",
@@ -269,7 +269,7 @@ describe("MCP secret tools, scopes, and blind intake HTTP routes", () => {
       },
       shareWithEmails: ["joseph@bwf.chat"],
     })
-    expect(created.metadata.name).toBe("KET_AUTH_TOKEN")
+    expect(created.metadata.name).toBe("BRAID_AUTH_TOKEN")
 
     const joseph: SecretActor = {
       userID: User.ID.make("usr_joseph000000000000000000"),
@@ -278,8 +278,8 @@ describe("MCP secret tools, scopes, and blind intake HTTP routes", () => {
 
     // Granular scope check on REST proxy route
     const denied = await handleAuthenticatedSecretRoute({
-      request: new Request("https://app.bwf.chat/api/secrets/proxy/KET_AUTH_TOKEN/landings", { method: "GET" }),
-      url: new URL("https://app.bwf.chat/api/secrets/proxy/KET_AUTH_TOKEN/landings"),
+      request: new Request("https://app.bwf.chat/api/secrets/proxy/BRAID_AUTH_TOKEN/landings", { method: "GET" }),
+      url: new URL("https://app.bwf.chat/api/secrets/proxy/BRAID_AUTH_TOKEN/landings"),
       actor: joseph,
       vault,
       appDomain: "app.bwf.chat",
@@ -306,18 +306,18 @@ describe("MCP secret tools, scopes, and blind intake HTTP routes", () => {
 
     try {
       const proxied = await handleAuthenticatedSecretRoute({
-        request: new Request("https://app.bwf.chat/api/secrets/proxy/KET_AUTH_TOKEN/landings?limit=5", {
+        request: new Request("https://app.bwf.chat/api/secrets/proxy/BRAID_AUTH_TOKEN/landings?limit=5", {
           method: "GET",
           headers: { authorization: "Bearer bwf_agent_joseph" },
         }),
-        url: new URL("https://app.bwf.chat/api/secrets/proxy/KET_AUTH_TOKEN/landings?limit=5"),
+        url: new URL("https://app.bwf.chat/api/secrets/proxy/BRAID_AUTH_TOKEN/landings?limit=5"),
         actor: joseph,
         vault,
         appDomain: "app.bwf.chat",
         tokenScopes: ["mcp:attention"],
       })
       expect(proxied?.status).toBe(200)
-      expect(capturedURL).toBe("https://bwf-ket-gate.buildwithfriends.workers.dev/landings?limit=5")
+      expect(capturedURL).toBe("https://bwf-braid-gate.buildwithfriends.workers.dev/landings?limit=5")
       expect(capturedAuth).toBe(`Bearer ${secretValue}`)
       const bodyText = await proxied!.text()
       expect(bodyText).not.toContain(secretValue)

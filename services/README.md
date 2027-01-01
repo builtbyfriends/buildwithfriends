@@ -15,7 +15,7 @@ Deployed via `bwf deploy` / `bun run deploy:services` (which runs `packages/db` 
 | [`users`](./users)                       | `bwf-user-hub`         |    No     | User profile and cross-space hub Durable Objects                         |
 | [`app-sandbox`](./app-sandbox)           | `bwf-app-sandbox`      |    No     | Container-backed sandbox Worker for hosted live apps (`Dockerfile`)      |
 | [`agent-cli-runner`](./agent-cli-runner) | `bwf-agent-cli-runner` |    No     | Container-backed proxy Worker for agent CLI runners (`Dockerfile`)       |
-| [`ket-gate`](./ket-gate)                 | `bwf-ket-gate`         |    No     | Scheduled merge-gate Worker for Ket CI receipts and landings             |
+| [`braid-gate`](./braid-gate)             | `bwf-braid-gate`       |    No     | Scheduled merge-gate Worker for Braid CI receipts and landings           |
 | [`qa-mailbox`](./qa-mailbox)             | `bwf-qa-mailbox`       |    No     | QA email verification mailbox Durable Object (`qa-mailbox.bwf.chat`)     |
 
 These directories are Bun workspaces. Run package commands (`bun test`, `bun typecheck`) from each service's directory. Repository-wide Turbo commands discover them through `services/*`.
@@ -24,7 +24,7 @@ These directories are Bun workspaces. Run package commands (`bun test`, `bun typ
 
 Members of the root [`workspace.blood`](../workspace.blood):
 
-| Service                | Runtime             | Purpose                                                                           |
-| :--------------------- | :------------------ | :-------------------------------------------------------------------------------- |
-| [`voice`](./voice)     | Fly.io (`fly.toml`) | Signaling gateway, edge UDP SFU, `:443` TURN fallback, and 3-rate AI voice bridge |
-| [`ket-hub`](./ket-hub) | Local / Ket host    | Read-only Ket dashboard and agent API for observing runs and locks                |
+| Service                    | Runtime             | Purpose                                                                           |
+| :------------------------- | :------------------ | :-------------------------------------------------------------------------------- |
+| [`voice`](./voice)         | Fly.io (`fly.toml`) | Signaling gateway, edge UDP SFU, `:443` TURN fallback, and 3-rate AI voice bridge |
+| [`braid-hub`](./braid-hub) | Local / Braid host  | Read-only Braid dashboard and agent API for observing runs and locks              |

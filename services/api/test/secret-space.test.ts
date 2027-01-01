@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { SecretVault } from "@bwf/core/secret/service"
 import { OpenAuth } from "@bwf/db/auth/openauth"
@@ -43,7 +43,7 @@ test("secrets answer only people in their space, and login codes only their reci
   )
   const store = MemoryControlPlaneStore.layer()
   const control = ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(store))
-  const runtime = Layer.mergeAll(auth, store, control, GitHubApp.unconfiguredLayer, Ket.unconfiguredLayer)
+  const runtime = Layer.mergeAll(auth, store, control, GitHubApp.unconfiguredLayer, Braid.unconfiguredLayer)
   const secretVault = SecretVault.makeSecretVaultService({
     store: SecretVault.makeMemorySecretStore(),
     kek: { masterKey: "space-test-kek" },

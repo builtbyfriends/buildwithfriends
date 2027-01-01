@@ -145,7 +145,7 @@ export async function handleMockCommand(
     if (!provider || !outcome) {
       throw new AgentError(
         "Usage: mock outcome <provider> <mode>",
-        "Providers: email,linear,github,triage,stt,ket,google",
+        "Providers: email,linear,github,triage,stt,braid,google",
       )
     }
     const data = await mockReq(ctx, "/_mock/outcome", {

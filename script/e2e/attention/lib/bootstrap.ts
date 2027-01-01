@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import path from "node:path"
 import { OpenAuth } from "../../../../packages/db/src/auth/openauth.ts"
-import { Ket } from "../../../../packages/core/src/changes/ket.ts"
+import { Braid } from "../../../../packages/core/src/changes/braid.ts"
 import { MemoryControlPlaneStore } from "../../../../packages/db/src/control-plane/memory.ts"
 import { ControlPlane } from "../../../../packages/db/src/control-plane/service.ts"
 import { GitHubApp } from "../../../../packages/core/src/github/app.ts"
@@ -143,7 +143,7 @@ export async function startIntegratedStack(
     controlLayer,
     openAuthLayer,
     GitHubApp.unconfiguredLayer,
-    Ket.unconfiguredLayer,
+    Braid.unconfiguredLayer,
   )
 
   const scope = Scope.makeUnsafe()

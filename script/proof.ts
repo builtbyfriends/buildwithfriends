@@ -3,8 +3,8 @@ import { stat } from "node:fs/promises"
 import { basename, extname, resolve } from "node:path"
 import { parseArgs } from "node:util"
 
-type Transport = "auto" | "ket" | "r2"
-type ResolvedTransport = "ket" | "r2"
+type Transport = "auto" | "braid" | "r2"
+type ResolvedTransport = "braid" | "r2"
 type ProofKind = "image" | "video" | "link"
 
 type ProofItem = {
@@ -19,7 +19,7 @@ type ProofItem = {
   markdown: string
 }
 
-type KetProofResponse = {
+type BraidProofResponse = {
   key: string
   url: string
   kind?: ProofKind
@@ -32,8 +32,8 @@ type Config = {
   files: string[]
   labels: string[]
   via: Transport
-  ketUrl: string | undefined
-  ketAuth: string | undefined
+  braidUrl: string | undefined
+  braidAuth: string | undefined
   changeId: string | undefined
   bucket: string
   publicUrl: string
@@ -61,9 +61,9 @@ const USAGE = `Usage: bun script/proof.ts <file1> [file2 ...] [options]
 
 Options:
   --label <text>       Label for proof item (repeatable; defaults to humanized filename)
-  --via <mode>         Upload transport: auto | ket | r2 (default: auto)
-  --ket <url>          Ket Hub URL (overrides KET_URL; uses KET_AUTH bearer token)
-  --change <id>        Ket change ID to attach via X-Proof-Change header
+  --via <mode>         Upload transport: auto | braid | r2 (default: auto)
+  --braid <url>          Braid Hub URL (overrides BRAID_URL; uses BRAID_AUTH bearer token)
+  --change <id>        Braid change ID to attach via X-Proof-Change header
   --bucket <name>      R2 bucket name (default: BWF_PROOF_BUCKET or bwf-proof)
   --public-url <url>   Public base URL (default: BWF_PROOF_URL or https://proof.buildwithfriends.dev)
   --prefix <slug>      Key prefix slug (default: current git branch or repo name)
@@ -112,7 +112,7 @@ async function parseConfig(args: string[]): Promise<Config> {
     options: {
       label: { type: "string", multiple: true },
       via: { type: "string", default: "auto" },
-      ket: { type: "string" },
+      braid: { type: "string" },
       change: { type: "string" },
       bucket: { type: "string" },
       "public-url": { type: "string" },
@@ -144,8 +144,8 @@ async function parseConfig(args: string[]): Promise<Config> {
     files: parsed.positionals,
     labels: parsed.values.label ?? [],
     via,
-    ketUrl: stripTrailingSlash(parsed.values.ket ?? process.env.KET_URL),
-    ketAuth: process.env.KET_AUTH?.trim() || undefined,
+    braidUrl: stripTrailingSlash(parsed.values.braid ?? process.env.BRAID_URL),
+    braidAuth: process.env.BRAID_AUTH?.trim() || undefined,
     changeId,
     bucket: parsed.values.bucket ?? process.env.BWF_PROOF_BUCKET ?? "bwf-proof",
     publicUrl:
@@ -159,17 +159,17 @@ async function parseConfig(args: string[]): Promise<Config> {
 }
 
 function parseTransport(value: string): Transport {
-  if (value === "auto" || value === "ket" || value === "r2") return value
-  return fail(`Invalid --via value "${value}". Expected one of: auto, ket, r2.`)
+  if (value === "auto" || value === "braid" || value === "r2") return value
+  return fail(`Invalid --via value "${value}". Expected one of: auto, braid, r2.`)
 }
 
 function resolveTransport(cfg: Config): ResolvedTransport {
-  const hasKet = Boolean(cfg.ketUrl && cfg.ketAuth)
+  const hasBraid = Boolean(cfg.braidUrl && cfg.braidAuth)
   const hasCf = Boolean(Bun.which("cf"))
 
-  if (cfg.via === "ket") {
-    if (hasKet) return "ket"
-    return fail("Transport 'ket' requires KET_URL (or --ket) and KET_AUTH to be set.")
+  if (cfg.via === "braid") {
+    if (hasBraid) return "braid"
+    return fail("Transport 'braid' requires BRAID_URL (or --braid) and BRAID_AUTH to be set.")
   }
 
   if (cfg.via === "r2") {
@@ -177,13 +177,13 @@ function resolveTransport(cfg: Config): ResolvedTransport {
     return fail("Transport 'r2' requires the Cloudflare 'cf' CLI on PATH (run 'cf auth login').")
   }
 
-  if (hasKet) return "ket"
+  if (hasBraid) return "braid"
   if (hasCf) return "r2"
 
   return fail(
     [
       "No proof upload transport is configured. Set one of:",
-      "  1. Ket Hub:        KET_URL (or --ket) and KET_AUTH",
+      "  1. Braid Hub:        BRAID_URL (or --braid) and BRAID_AUTH",
       "  2. Cloudflare CLI: install 'cf' on PATH and run 'cf auth login'",
       "Or pass --dry-run to preview keys, URLs, and tags without uploading.",
     ].join("\n"),
@@ -217,8 +217,8 @@ async function processFile(
     return buildProofItem(inputPath, key, url, sha256, kind, mime, label)
   }
 
-  if (transport === "ket") {
-    return uploadViaKet(inputPath, name, bytes, sha256, mime, kind, label, cfg)
+  if (transport === "braid") {
+    return uploadViaBraid(inputPath, name, bytes, sha256, mime, kind, label, cfg)
   }
 
   const url = await uploadViaCf(fullPath, key, mime, cfg)
@@ -230,7 +230,7 @@ function headerText(text: string) {
   return Buffer.from(text, "utf8").toString("latin1")
 }
 
-async function uploadViaKet(
+async function uploadViaBraid(
   inputPath: string,
   filename: string,
   bytes: Uint8Array<ArrayBuffer>,
@@ -241,7 +241,7 @@ async function uploadViaKet(
   cfg: Config,
 ): Promise<ProofItem> {
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${cfg.ketAuth}`,
+    Authorization: `Bearer ${cfg.braidAuth}`,
     "Content-Type": mime,
     "X-Proof-Filename": headerText(filename),
     "X-Proof-Label": headerText(label),
@@ -250,7 +250,7 @@ async function uploadViaKet(
     headers["X-Proof-Change"] = cfg.changeId
   }
 
-  const response = await fetch(`${cfg.ketUrl}/proof`, {
+  const response = await fetch(`${cfg.braidUrl}/proof`, {
     method: "POST",
     headers,
     body: bytes,
@@ -258,12 +258,12 @@ async function uploadViaKet(
 
   if (!response.ok) {
     const body = (await response.text()).trim()
-    return fail(`Ket proof upload failed (${response.status} ${response.statusText}): ${body || "empty response"}`)
+    return fail(`Braid proof upload failed (${response.status} ${response.statusText}): ${body || "empty response"}`)
   }
 
-  const data = parseKetProofResponse(await response.json())
+  const data = parseBraidProofResponse(await response.json())
   if (!data) {
-    return fail("Ket proof upload returned invalid JSON: missing 'key' or 'url'.")
+    return fail("Braid proof upload returned invalid JSON: missing 'key' or 'url'.")
   }
 
   const resolvedKind = data.kind ?? fallbackKind
@@ -392,7 +392,7 @@ async function runGit(args: string[]): Promise<string | undefined> {
   return out || undefined
 }
 
-function parseKetProofResponse(raw: unknown): KetProofResponse | undefined {
+function parseBraidProofResponse(raw: unknown): BraidProofResponse | undefined {
   if (typeof raw !== "object" || raw === null) return undefined
   const key = "key" in raw && typeof raw.key === "string" ? raw.key : undefined
   const url = "url" in raw && typeof raw.url === "string" ? raw.url : undefined

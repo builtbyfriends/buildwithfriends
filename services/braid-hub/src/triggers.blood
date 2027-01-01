@@ -1,0 +1,144 @@
+/// Why a workflow ran or didn't: delegates glob & path matching to `disci.wire` as the single source of truth.
+namespace braid_hub
+
+priv const MAX_PATTERN_LEN: u64 = 256
+priv const MAX_PATTERNS: u64 = 200
+priv const MAX_PATH_LEN: u64 = 4096
+
+pub fn glob(pattern: str, path: str) -> bool {
+    if pattern.len() > MAX_PATTERN_LEN || path.len() > MAX_PATH_LEN { return false }
+    disci.wire.glob(pattern, path)
+}
+
+pub fn matches(patterns: Vec<str>, path: str) -> bool {
+    if path.len() > MAX_PATH_LEN { return false }
+    let bounded: Vec<str> = []
+    for p in patterns {
+        if bounded.len() >= MAX_PATTERNS { break }
+        if p.len() <= MAX_PATTERN_LEN { bounded.push(p.clone()) }
+    }
+    disci.wire.matches_paths(bounded, path)
+}
+
+pub struct Rule {
+    pub event: str
+    pub paths: Vec<str>
+    pub tags: Vec<str>
+}
+
+pub struct Workflow {
+    pub file: str
+    pub name: str
+    /// Each event that it listens to, with its filters.
+    pub on: Vec<Rule>
+    /// Inputs that someone has to fill in, which only GitHub asks for.
+    pub needs: Vec<str>
+}
+
+pub fn Workflow.unknown(file: str) -> Workflow { Workflow { file: file.clone(), name: file.clone(), on: [], needs: [] } }
+
+priv fn texts_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = doc.get(id, key) ?? return out
+    let node = doc.resolve(found) ?? found
+    if doc.kind(node) is .Scalar { return [doc.as_str(node) ?? ""] }
+    for i in 0..doc.child_count(node) {
+        if out.len() >= MAX_PATTERNS { break }
+        if doc.at(node, i) is .Some(one) {
+            let s = doc.as_str(one) ?? ""
+            if s.len() <= MAX_PATTERN_LEN { out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn workflow_of(file: str, text: str) -> Workflow {
+    let doc = yaml.parse(text) ?? return Workflow.unknown(file)
+    let root = doc.root_id() ?? return Workflow.unknown(file)
+    if !(doc.kind(root) is .Map) { return Workflow.unknown(file) }
+    let out = Workflow.unknown(file)
+    if doc.get(root, "name") is .Some(id) { out.name = doc.as_str(id) ?? file.clone() }
+    let on = doc.get(root, "on") ?? return out
+    if !(doc.kind(on) is .Map) {
+        for event in texts_at(doc, root, "on") { out.on.push(Rule { event: event.clone(), paths: [], tags: [] }) }
+        return out
+    }
+    let key = doc.first_child(on)
+    while key is .Some(k) {
+        let value = doc.next_sibling(k) ?? break
+        let event = doc.as_str(k) ?? ""
+        let is_map = doc.kind(value) is .Map
+        let paths: Vec<str> = if is_map { texts_at(doc, value, "paths") } else { [] }
+        let tags: Vec<str> = if is_map { texts_at(doc, value, "tags") } else { [] }
+        if event == "workflow_dispatch" && is_map { out.needs = needed_in(doc, value) }
+        out.on.push(Rule { event, paths, tags })
+        key = doc.next_sibling(value)
+    }
+    out
+}
+
+priv fn needed_in(doc: yaml.Doc, dispatch: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let inputs = doc.get(dispatch, "inputs") ?? return out
+    if !(doc.kind(inputs) is .Map) { return out }
+    let key = doc.first_child(inputs)
+    while key is .Some(k) {
+        let value = doc.next_sibling(k) ?? break
+        if doc.kind(value) is .Map {
+            let required = if doc.get(value, "required") is .Some(r) { doc.as_bool(r) ?? false } else { false }
+            if required && doc.get(value, "default") is .None { out.push(doc.as_str(k) ?? "") }
+        }
+        key = doc.next_sibling(value)
+    }
+    out
+}
+
+pub fn Workflow.rule(w: Workflow, event: str) -> Option<u64> { w.on.find_index({ rule => rule.event == event }) }
+
+pub struct Why {
+    pub reason: str
+    pub matched: Vec<str>
+    pub watches: Vec<str>
+}
+
+pub struct Ran {
+    pub event: str
+    pub branch: str
+    pub paths: Vec<str>
+    pub triggered: bool
+    /// What the runner said about one that didn't run.
+    pub skipped: str
+}
+
+pub fn why_of(w: Workflow, run: Ran) -> Why {
+    let event = run.event.clone()
+    for one in ["braid", "lkgr"] { if w.rule(one) is .Some(_) { event = one.clone() } }
+    let watches: Vec<str> = []
+    let tags: Vec<str> = []
+    if w.rule(event) is .Some(i) {
+        watches = w.on[i].paths.clone()
+        tags = w.on[i].tags.clone()
+    }
+    let files = braid_hub.wire.count(run.paths.len(), "changed file")
+    if !run.triggered {
+        let given = run.skipped
+        let reason = if std.text.contains(given, "changed paths matched on.") {
+            "It didn't run, because it watches none of the $files."
+        } else if given.starts_with("tag-only") {
+            if tags.is_empty() { "It only runs for tags." } else { "It only runs for tags such as ${std.text.join(tags, ", ")}." }
+        } else if std.text.contains(given, "paths-ignore") {
+            "It didn't run, because it ignores all of the $files."
+        } else if std.text.contains(given, "does not listen to") {
+            "It doesn't run on ${run.event}."
+        } else if given.is_empty() {
+            "It didn't run."
+        } else {
+            "It didn't run: $given."
+        }
+        return Why { reason, matched: [], watches }
+    }
+    if event == "workflow_dispatch" { return Why { reason: "Someone started it by hand.", matched: [], watches: [] } }
+    if watches.is_empty() { return Why { reason: "It runs for every change to ${run.branch}.", matched: [], watches } }
+    let matched = [path.clone() for path in run.paths if matches(watches, path)]
+    Why { reason: "It ran, because it watches ${matched.len()} of the $files.", matched, watches }
+}

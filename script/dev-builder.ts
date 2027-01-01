@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Fast, incremental macOS `dev`-channel builder & publisher (tied to `main`).
-// Subscribes to KetGateDO `/watch` (`main_advanced`), rebuilds ONLY changed components in an
+// Subscribes to BraidGateDO `/watch` (`main_advanced`), rebuilds ONLY changed components in an
 // isolated repo cache, signs locally with Developer ID (no DMG/notarization wait), uploads only
 // changed gzipped blobs to R2 (`downloads.buildwithfriends.dev/mac/dev/blobs/<sha256>.gz`), and
 // publishes `mac/dev.json` so `dev`-channel desktop apps download & auto-restart in seconds.
@@ -38,8 +38,8 @@ function requireEnv(name: string): string {
   return value
 }
 
-const DEFAULT_WATCH_URL = "wss://bwf-ket-gate.buildwithfriends.workers.dev/watch"
-const DEFAULT_RELEASE_NOTIFY_URL = "https://bwf-ket-gate.buildwithfriends.workers.dev/releases/notify"
+const DEFAULT_WATCH_URL = "wss://bwf-braid-gate.buildwithfriends.workers.dev/watch"
+const DEFAULT_RELEASE_NOTIFY_URL = "https://bwf-braid-gate.buildwithfriends.workers.dev/releases/notify"
 const REPO_URL = "git@github.com:builtbyfriends/buildwithfriends.git"
 const LAUNCH_AGENT_LABEL = "dev.buildwithfriends.dev-builder"
 
@@ -167,7 +167,7 @@ async function notifyReleasePush(opts: {
   sha: string
   url: string
 }): Promise<void> {
-  const token = loadKetToken()
+  const token = loadBraidToken()
   if (!token) return
   const notifyUrl = process.env.BWF_RELEASE_NOTIFY_URL ?? DEFAULT_RELEASE_NOTIFY_URL
   try {
@@ -913,12 +913,12 @@ async function ensureIsolatedRepo(seedRepo?: string): Promise<string> {
   return ISOLATED_REPO
 }
 
-function loadKetToken(explicit?: string): string {
+function loadBraidToken(explicit?: string): string {
   const fromArg = explicit?.trim()
   if (fromArg) return fromArg
-  const fromEnv = (process.env.KET_AUTH_TOKEN ?? process.env.KET_AUTH ?? "").trim()
+  const fromEnv = (process.env.BRAID_AUTH_TOKEN ?? process.env.BRAID_AUTH ?? "").trim()
   if (fromEnv) return fromEnv
-  const tokenPath = resolve(homedir(), ".config/bwf/ket-token")
+  const tokenPath = resolve(homedir(), ".config/bwf/braid-token")
   if (existsSync(tokenPath)) return readFileSync(tokenPath, "utf8").trim()
   return ""
 }
@@ -970,7 +970,7 @@ async function runWatchLoop(opts: {
   // Initial sync on startup.
   void triggerBuild("startup")
 
-  // Fallback git ls-remote poll every 30s in case WS drops or no KET_AUTH_TOKEN is configured.
+  // Fallback git ls-remote poll every 30s in case WS drops or no BRAID_AUTH_TOKEN is configured.
   setInterval(() => {
     void (async () => {
       const res = await $`git ls-remote ${REPO_URL} refs/heads/main`.quiet().nothrow()
@@ -989,7 +989,7 @@ async function runWatchLoop(opts: {
     let pingTimer: ReturnType<typeof setInterval> | undefined
 
     ws.addEventListener("open", () => {
-      console.log("[dev-builder] connected to KetGateDO /watch")
+      console.log("[dev-builder] connected to BraidGateDO /watch")
       attempt = 0
       pingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) ws.send("ping")
@@ -1136,8 +1136,8 @@ async function main() {
     return
   }
 
-  const wsUrl = parsed.values.url ?? process.env.KET_WATCH_URL ?? DEFAULT_WATCH_URL
-  const token = loadKetToken(parsed.values.token)
+  const wsUrl = parsed.values.url ?? process.env.BRAID_WATCH_URL ?? DEFAULT_WATCH_URL
+  const token = loadBraidToken(parsed.values.token)
   await runWatchLoop({
     wsUrl,
     token,

@@ -27,7 +27,7 @@ const ALL_APP_SERVICES = [
   "users",
   "auth",
   "api",
-  "ket-gate",
+  "braid-gate",
   "qa-mailbox",
 ] as const
 const VALID_SERVICES = new Set<string>(ALL_APP_SERVICES)
@@ -160,7 +160,7 @@ const WORKER_NAMES: Record<string, string> = {
   users: "bwf-user-hub",
   auth: "bwf-auth",
   api: "bwf-edge-gateway",
-  "ket-gate": "bwf-ket-gate",
+  "braid-gate": "bwf-braid-gate",
   "qa-mailbox": "bwf-qa-mailbox",
 }
 

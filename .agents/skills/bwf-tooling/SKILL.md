@@ -32,7 +32,7 @@ Prefer Blood's CLI app suite (`blood-tools`) when installed on `PATH`, falling b
 - **Transport:** JSON-RPC 2.0 over Streamable HTTP (`POST /api/mcp`), supporting `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`.
 - **Auth:** `Authorization: Bearer bwf_agent_<token>`.
 - **Token management:** Mint scoped tokens with `POST /api/mcp/tokens`, list with `GET /api/mcp/tokens`, revoke with `DELETE /api/mcp/tokens/:tokenID`.
-- **Set up your agent (OpenCode / Ket / Claude / Cursor):**
+- **Set up your agent (OpenCode / Braid / Claude / Cursor):**
 
 ```json
 {
@@ -100,20 +100,20 @@ List, read, create/update (CAS), comment on, and cancel/archive BWF issues.
 | `comment_issue` | mutating              | `issueID`, `body`       | Post a markdown comment on a BWF issue by UUID or human key (e.g. 'DSK-41').                                                                                                                                                                        |
 | `delete_issue`  | destructive           | `id`, `expectedVersion` | Cancel (default) or archive a BWF issue using CAS `expectedVersion`.                                                                                                                                                                                |
 
-#### Changes & Runs (Ket) (`changes`)
+#### Changes & Runs (Braid) (`changes`)
 
-Inspect Ket changes, CI/deploy/release runs, active locks, and scrubbed workflow logs.
+Inspect Braid changes, CI/deploy/release runs, active locks, and scrubbed workflow logs.
 
-| Tool               | Mode                  | Required args        | Description                                                                                                                                                              |
-| ------------------ | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `list_changes`     | read-only, idempotent | —                    | List recent Ket changes visible to a space (id, repo, title, status, author, updatedAt, diff counts, and run id).                                                        |
-| `get_change`       | read-only, idempotent | `change_id`          | Fetch full details for one Ket change by ID, including commits, checks, proofs, and diff summary.                                                                        |
-| `list_runs`        | read-only, idempotent | —                    | List active and recent Ket CI/deploy/release runs and active locks visible to a space (run id, commit range, status, startedAt, and workflows with status/skip reasons). |
-| `get_run`          | read-only, idempotent | `run_id`             | Fetch full details for one Ket run by ID, including changed paths, workflows with run/skip reasons, jobs, steps, and annotations.                                        |
-| `get_run_log`      | read-only, idempotent | `run_id`, `workflow` | Read scrubbed workflow log output for a Ket run by run_id and workflow file (e.g. 'check.yml'), with optional byte offset.                                               |
-| `list_repo_files`  | read-only, idempotent | `repo`               | List files and directories in a repository connected via the space's Ket source.                                                                                         |
-| `read_repo_file`   | read-only, idempotent | `repo`, `path`       | Read a file (with optional 1-based line slice) from a repository connected via the space's Ket source.                                                                   |
-| `search_repo_code` | read-only, idempotent | `repo`, `query`      | Search tracked text files in a repository connected via the space's Ket source.                                                                                          |
+| Tool               | Mode                  | Required args        | Description                                                                                                                                                                |
+| ------------------ | --------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_changes`     | read-only, idempotent | —                    | List recent Braid changes visible to a space (id, repo, title, status, author, updatedAt, diff counts, and run id).                                                        |
+| `get_change`       | read-only, idempotent | `change_id`          | Fetch full details for one Braid change by ID, including commits, checks, proofs, and diff summary.                                                                        |
+| `list_runs`        | read-only, idempotent | —                    | List active and recent Braid CI/deploy/release runs and active locks visible to a space (run id, commit range, status, startedAt, and workflows with status/skip reasons). |
+| `get_run`          | read-only, idempotent | `run_id`             | Fetch full details for one Braid run by ID, including changed paths, workflows with run/skip reasons, jobs, steps, and annotations.                                        |
+| `get_run_log`      | read-only, idempotent | `run_id`, `workflow` | Read scrubbed workflow log output for a Braid run by run_id and workflow file (e.g. 'check.yml'), with optional byte offset.                                               |
+| `list_repo_files`  | read-only, idempotent | `repo`               | List files and directories in a repository connected via the space's Braid source.                                                                                         |
+| `read_repo_file`   | read-only, idempotent | `repo`, `path`       | Read a file (with optional 1-based line slice) from a repository connected via the space's Braid source.                                                                   |
+| `search_repo_code` | read-only, idempotent | `repo`, `query`      | Search tracked text files in a repository connected via the space's Braid source.                                                                                          |
 
 #### Attention Inbox (`attention`)
 
@@ -227,7 +227,7 @@ Registered by `makeCoordinatorPlugin` in `services/ai/src/coordinator.ts`. Read-
 ## BWF CLI Reference (`packages/cli`)
 
 - Auth & Workspace commands: `bwf login [--local|--token|--email]`, `bwf logout`, `bwf status`, `bwf mcp <tools|discover|call|serve>`, `bwf account <emails|link|verify|alias|primary|unlink>`, `bwf space list`, `bwf project <list|get|create|update|delete>`, `bwf issue <list|get|save|comment|delete>`, `bwf changes [id]`, `bwf runs [id] [--log <workflow>]`, `bwf decision <post|poll>`, `bwf checklist update`, `bwf prefs`, `bwf secret <doctor|find|generate|create|share|compare|rotate|audit|import-1password|run>`.
-- Repo workflows: `bwf setup`, `bwf validate`, `bwf dev <backend|app|code|desktop|watch>`, `bwf check [all|ts|lint|hygiene|changed|effect|codegen|blood|desktop|voice|ket|cli]`, `bwf verify <suite> [--local]`, `bwf snap <state> [--dark|--light] [--local] [--upload]`, `bwf land [--template] [--proof <file>...] [--dry-run]`, `bwf deploy [service...] [--dry-run] [--migrate-only]`, `bwf feedback <log|audit>`.
+- Repo workflows: `bwf setup`, `bwf validate`, `bwf dev <backend|app|code|desktop|watch>`, `bwf check [all|ts|lint|hygiene|changed|effect|codegen|blood|desktop|voice|braid|cli]`, `bwf verify <suite> [--local]`, `bwf snap <state> [--dark|--light] [--local] [--upload]`, `bwf land [--template] [--proof <file>...] [--dry-run]`, `bwf deploy [service...] [--dry-run] [--migrate-only]`, `bwf feedback <log|audit>`.
 
 ## Local Dev Endpoints (`script/dev-backend.sh`)
 

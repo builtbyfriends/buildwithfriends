@@ -1,5 +1,5 @@
 import { Artifacts } from "@bwf/core/changes/artifacts"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { MemberGate } from "@bwf/core/gateway/member-gate"
 import type { GitHubApp } from "@bwf/core/github/app"
 import { GitHubRepoRead } from "@bwf/core/github/repo-read"
@@ -254,20 +254,20 @@ const decodeSessionWake = Schema.decodeUnknownOption(
   ),
 )
 
-const StoredKetSourceSchema = Schema.Struct({
+const StoredBraidSourceSchema = Schema.Struct({
   url: Schema.String.check(Schema.isNonEmpty()),
   apiKey: Schema.String.check(Schema.isNonEmpty()),
   gateUrl: Schema.optional(Schema.String),
   gateKey: Schema.optional(Schema.String),
   gateRepo: Schema.optional(GitHub.RepositoryName),
 })
-type StoredKetSource = typeof StoredKetSourceSchema.Type
+type StoredBraidSource = typeof StoredBraidSourceSchema.Type
 
-const decodeKetConfigure = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ source: Schema.NullOr(StoredKetSourceSchema) })),
+const decodeBraidConfigure = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ source: Schema.NullOr(StoredBraidSourceSchema) })),
 )
-const decodeStoredKetSource = Schema.decodeUnknownOption(StoredKetSourceSchema)
-const KET_SOURCE_STORAGE_KEY = "bwf:ket_source"
+const decodeStoredBraidSource = Schema.decodeUnknownOption(StoredBraidSourceSchema)
+const BRAID_SOURCE_STORAGE_KEY = "bwf:braid_source"
 
 /**
  * Internal route the Edge Gateway calls over the Durable Object binding. It is unreachable from
@@ -280,7 +280,7 @@ export const PROJECT_THREAD_STEER_PATH = "/__bwf_internal__/project-threads/stee
 export const PROJECT_THREAD_STOP_PATH = "/__bwf_internal__/project-threads/stop"
 export const PROJECT_THREAD_SIDE_QUERY_PATH = "/__bwf_internal__/project-threads/side-query"
 export const SESSION_WAKE_PATH = "/__bwf_internal__/session-wake"
-export const KET_CONFIGURE_PATH = "/__bwf_internal__/ket/configure"
+export const BRAID_CONFIGURE_PATH = "/__bwf_internal__/braid/configure"
 
 const WORKSPACE_HEADER = "x-opencode-workspace"
 
@@ -642,18 +642,18 @@ export class TenantOpenCodeDO {
 
   private activeUserID: string | undefined
   private readonly activeCliAccounts = new Map<string, ActiveAccount | undefined>()
-  private ketSource: StoredKetSource | undefined
-  private cachedKetReader: GitHubRepoRead.Reader | undefined
+  private braidSource: StoredBraidSource | undefined
+  private cachedBraidReader: GitHubRepoRead.Reader | undefined
 
   private buildRepoReader(githubCredentials?: GitHubApp.Credentials): GitHubRepoRead.Reader | undefined {
-    if (this.cachedKetReader) return this.cachedKetReader
+    if (this.cachedBraidReader) return this.cachedBraidReader
     const githubFallback = githubCredentials
       ? GitHubRepoRead.createReader({ credentials: githubCredentials })
       : undefined
-    const ketOrGitHub = (() => {
-      if (!this.ketSource) return githubFallback
-      const source = this.ketSource
-      const client = Ket.make({
+    const braidOrGitHub = (() => {
+      if (!this.braidSource) return githubFallback
+      const source = this.braidSource
+      const client = Braid.make({
         url: source.url,
         key: source.apiKey,
         gate:
@@ -661,31 +661,31 @@ export class TenantOpenCodeDO {
             ? { url: source.gateUrl, key: source.gateKey, repo: source.gateRepo, showsChats: true }
             : undefined,
       })
-      return Ket.asRepoReader(client, source.url, githubFallback)
+      return Braid.asRepoReader(client, source.url, githubFallback)
     })()
 
     if (!this.env.ARTIFACTS) {
-      this.cachedKetReader = ketOrGitHub
-      return ketOrGitHub
+      this.cachedBraidReader = braidOrGitHub
+      return braidOrGitHub
     }
     const repoMap = new Map<string, string>()
     const canonicalName = this.env.CANONICAL_REPO ?? "bwf"
-    const canonicalFullName = this.ketSource?.gateRepo ?? this.env.GITHUB_REPO ?? "builtbyfriends/buildwithfriends"
+    const canonicalFullName = this.braidSource?.gateRepo ?? this.env.GITHUB_REPO ?? "builtbyfriends/buildwithfriends"
     repoMap.set(canonicalFullName, canonicalName)
     repoMap.set(canonicalFullName.toLowerCase(), canonicalName)
-    this.cachedKetReader = Artifacts.createRepoReader({
+    this.cachedBraidReader = Artifacts.createRepoReader({
       artifacts: this.env.ARTIFACTS,
       repoMap,
-      hubUrl: this.ketSource?.url,
-      fallback: ketOrGitHub,
+      hubUrl: this.braidSource?.url,
+      fallback: braidOrGitHub,
     })
-    return this.cachedKetReader
+    return this.cachedBraidReader
   }
 
   private resolveArtifactsRepo(repo?: string | null): string | undefined {
-    if (!this.ketSource) return undefined
+    if (!this.braidSource) return undefined
     const canonicalName = this.env.CANONICAL_REPO ?? "bwf"
-    const canonicalFullName = this.ketSource.gateRepo ?? this.env.GITHUB_REPO ?? "builtbyfriends/buildwithfriends"
+    const canonicalFullName = this.braidSource.gateRepo ?? this.env.GITHUB_REPO ?? "builtbyfriends/buildwithfriends"
     if (!repo || repo.toLowerCase() === canonicalFullName.toLowerCase()) return canonicalName
     return undefined
   }
@@ -694,10 +694,10 @@ export class TenantOpenCodeDO {
     if (this.handler) return Promise.resolve(this.handler)
     if (this.booting) return this.booting
     const pending = (async () => {
-      const storedKet = await this.ctx.storage.get(KET_SOURCE_STORAGE_KEY)
-      const parsedKet = decodeStoredKetSource(storedKet)
-      this.ketSource = Option.isSome(parsedKet) ? parsedKet.value : undefined
-      this.cachedKetReader = undefined
+      const storedBraid = await this.ctx.storage.get(BRAID_SOURCE_STORAGE_KEY)
+      const parsedBraid = decodeStoredBraidSource(storedBraid)
+      this.braidSource = Option.isSome(parsedBraid) ? parsedBraid.value : undefined
+      this.cachedBraidReader = undefined
       const blobs = await Effect.runPromise(
         TenantBlobStore.Service.pipe(
           Effect.provide(TenantBlobStore.bucketLayer(makeR2ObjectBucket(this.env.TENANT_BLOBS))),
@@ -753,18 +753,18 @@ export class TenantOpenCodeDO {
       await this.panels?.revoke(user.value)
       return new Response(null, { status: 204 })
     }
-    if (pathname === KET_CONFIGURE_PATH) {
-      if (request.method !== "POST") return invalidRequest("Use POST to configure Ket source.")
-      const parsed = decodeKetConfigure(await request.text())
-      if (Option.isNone(parsed)) return invalidRequest("Invalid Ket source payload.")
+    if (pathname === BRAID_CONFIGURE_PATH) {
+      if (request.method !== "POST") return invalidRequest("Use POST to configure Braid source.")
+      const parsed = decodeBraidConfigure(await request.text())
+      if (Option.isNone(parsed)) return invalidRequest("Invalid Braid source payload.")
       if (parsed.value.source === null) {
-        this.ketSource = undefined
-        this.cachedKetReader = undefined
-        await this.ctx.storage.delete(KET_SOURCE_STORAGE_KEY)
+        this.braidSource = undefined
+        this.cachedBraidReader = undefined
+        await this.ctx.storage.delete(BRAID_SOURCE_STORAGE_KEY)
       } else {
-        this.ketSource = parsed.value.source
-        this.cachedKetReader = undefined
-        await this.ctx.storage.put(KET_SOURCE_STORAGE_KEY, parsed.value.source)
+        this.braidSource = parsed.value.source
+        this.cachedBraidReader = undefined
+        await this.ctx.storage.put(BRAID_SOURCE_STORAGE_KEY, parsed.value.source)
       }
       return json(200, { ok: true })
     }

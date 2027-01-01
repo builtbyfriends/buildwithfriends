@@ -131,7 +131,7 @@ function checkRange(baseRef: string, headRef: string) {
     }
   }
 
-  if (process.env.KET_SKIP_PROOF_CHECK === "1") return 0
+  if (process.env.BRAID_SKIP_PROOF_CHECK === "1") return 0
 
   const diff = runGit(["diff", "--name-only", `${baseRef}...${headRef}`])
   if (!diff.ok) {

@@ -1,0 +1,177 @@
+/// Signing in with Cloudflare Access. Cloudflare signs who each request is from, and the hub only believes that signature.
+namespace braid_hub
+
+/// Cloudflare changes its keys now and then. A made-up key id must not make the hub ask for them over and over.
+priv const ASK_AGAIN_MS: u64 = 60_000
+/// How far this computer's clock may be off.
+priv const LEEWAY_S: u64 = 30
+priv const MOST_SIGNED: u64 = 50
+priv const MAX_TOKEN_BYTES: u64 = 4096
+
+@derive(std.Json)
+priv struct SigningKeyFile {
+    kid: str
+    n: str
+    e: str
+}
+
+@derive(std.Json)
+priv struct CertsFile { keys: Vec<SigningKeyFile> }
+
+@derive(std.Json)
+priv struct WhoFile { email: str = "" }
+
+pub struct SigningKey {
+    pub id: str
+    pub modulus: Vec<u8>
+    pub exponent: Vec<u8>
+}
+
+pub struct SigningKeys {
+    pub keys: Vec<SigningKey>
+    pub asked_at: u64
+    /// True while one worker is fetching certs so unknown kids cannot trigger a thundering herd.
+    pub asking: bool = false
+    /// Tokens whose signature is right. When they end is checked each time.
+    pub signed: Vec<str>
+}
+
+pub fn SigningKeys.new() -> SigningKeys { SigningKeys { keys: [], asked_at: 0, asking: false, signed: [] } }
+
+priv fn ask_for_keys(team: str) -> Option<Vec<SigningKey>> needs { std.sys.Process } {
+    let answer = http_get("$team/cdn-cgi/access/certs", "", 10) ?? return .None
+    if answer.status != 200 { return .None }
+    let file = std.json.decode<CertsFile>(answer.body) ?? return .None
+    let out: Vec<SigningKey> = []
+    for key in file.keys {
+        out.push(SigningKey {
+            id: key.kid.clone()
+            modulus: std.enc.base64_decode_vec(std.bytes.of_str(key.n), .UrlNoPad) ?? continue
+            exponent: std.enc.base64_decode_vec(std.bytes.of_str(key.e), .UrlNoPad) ?? continue
+        })
+    }
+    .Some(out)
+}
+
+priv fn der(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    if body.len() < 128 {
+        out.push(body.len().to_u8())
+    } else if body.len() < 256 {
+        out.push(0x81)
+        out.push(body.len().to_u8())
+    } else {
+        out.push(0x82)
+        out.push((body.len() / 256).to_u8())
+        out.push((body.len() % 256).to_u8())
+    }
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { for b in part { out.push(b) } }
+    out
+}
+
+/// A number in DER is signed, so a zero goes in front of a high bit.
+priv fn number(bytes: Vec<u8>) -> Vec<u8> {
+    let zero: Vec<u8> = if bytes.len() > 0 && bytes[0] >= 128 { [0] } else { [] }
+    der(0x02, joined([zero, bytes.clone()]))
+}
+
+/// The way that OpenSSL reads a public key.
+priv fn pem_of(key: SigningKey) -> str {
+    let kind: Vec<u8> = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]
+    let pair = der(0x30, joined([number(key.modulus), number(key.exponent)]))
+    let whole = der(0x30, joined([kind, der(0x03, joined([[0], pair]))]))
+    let text = std.enc.base64_str(whole, .Standard)
+    let out = "-----BEGIN PUBLIC KEY-----\n"
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 64, text.len())
+        out.push(text[at..end])
+        out.push("\n")
+        at = end
+    }
+    out.push("-----END PUBLIC KEY-----\n")
+    out
+}
+
+/// Whether `key` signed the first two parts of the token, with RS256.
+priv fn is_signed(data: str, key: SigningKey, token: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3 { return false }
+    let signature = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) ?? return false
+    let name = "$data/access-${secret() ?? return false}"
+    defer {
+        std.sys.Fs.remove("$name.pem") ?? ()
+        std.sys.Fs.remove("$name.sig") ?? ()
+    }
+    if !write_private_file("$name.pem", std.bytes.of_str(pem_of(key)).view_of()) { return false }
+    if !write_private_file("$name.sig", signature.view_of()) { return false }
+    let command = std.sys.command("/usr/bin/openssl")
+    command.args = ["dgst", "-sha256", "-verify", "$name.pem", "-signature", "$name.sig"]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return false
+    child.write_all(std.bytes.of_str("${parts[0]}.${parts[1]}")) ?? {
+        (move child).abort()
+        return false
+    }
+    let done = (move child).close() ?? return false
+    done.status is .Code { code: 0 }
+}
+
+/// Whether Cloudflare signed this token for someone in the list.
+pub fn is_let_in(config: Config, access: AccessFile, held: std.sync.Shared<std.sync.Mutex<SigningKeys>>, token: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if token.is_empty() || token.len() > MAX_TOKEN_BYTES { return false }
+    let now = now_ms()
+    // Validate algorithm, issuer, audience, exp, nbf, kid, and email allowlist BEFORE fetching keys or spawning openssl.
+    let rules = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.empty(), now: (now / 1000).to_i64(), leeway: LEEWAY_S, issuer: .Some(access.team.clone()), audience: .Some(access.audience.clone()) }
+    let read = jwt.verify_with(token, ["RS256"], rules, 1024, { _, _, _ => true }) ?? return false
+    let who = std.json.decode<WhoFile>(read.payload_json) ?? return false
+    if who.email.is_empty() || !access.emails.contains(std.text.lower(who.email)) { return false }
+    let id = read.header.kid.clone() ?? return false
+    if id.is_empty() { return false }
+
+    let (signed, known, should_ask) = held.with_mutex(|mut k| {
+        if k.signed.contains(token) {
+            (true, k.keys.clone(), false)
+        } else {
+            let has_key = k.keys.find_index({ key => key.id == id }) is .Some(_)
+            if !has_key && !k.asking && now >= k.asked_at + ASK_AGAIN_MS {
+                k.asking = true
+                k.asked_at = now
+                (false, k.keys.clone(), true)
+            } else {
+                (false, k.keys.clone(), false)
+            }
+        }
+    })
+    if signed { return true }
+    if should_ask {
+        let fetched = ask_for_keys(access.team)
+        let finished = now_ms()
+        if fetched is .Some(keys) {
+            known = keys.clone()
+            held.with_mutex(|mut k| {
+                k.asking = false
+                k.asked_at = finished
+                k.keys = keys.clone()
+            })
+        } else {
+            held.with_mutex(|mut k| {
+                k.asking = false
+                k.asked_at = finished
+            })
+            say("Can't get Cloudflare's keys, so nobody can sign in with it")
+        }
+    }
+    let .Some(at) = known.find_index({ key => key.id == id }) else { return false }
+    if !is_signed(config.data, known[at], token) { return false }
+    held.with_mutex(|mut k| {
+        if k.signed.len() >= MOST_SIGNED { k.signed.drop_front(1) }
+        k.signed.push(token.clone())
+    })
+    true
+}

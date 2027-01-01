@@ -59,8 +59,8 @@ export const MCP_DOMAINS: ReadonlyArray<DomainInfo> = [
   },
   {
     id: "changes",
-    title: "Changes & Runs (Ket)",
-    summary: "Inspect Ket changes, CI/deploy/release runs, active locks, and scrubbed workflow logs.",
+    title: "Changes & Runs (Braid)",
+    summary: "Inspect Braid changes, CI/deploy/release runs, active locks, and scrubbed workflow logs.",
   },
   {
     id: "attention",
@@ -450,7 +450,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "changes",
     name: "list_changes",
     description:
-      "List recent Ket changes visible to a space (id, repo, title, status, author, updatedAt, diff counts, and run id).",
+      "List recent Braid changes visible to a space (id, repo, title, status, author, updatedAt, diff counts, and run id).",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -463,14 +463,14 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
   {
     domain: "changes",
     name: "get_change",
-    description: "Fetch full details for one Ket change by ID, including commits, checks, proofs, and diff summary.",
+    description: "Fetch full details for one Braid change by ID, including commits, checks, proofs, and diff summary.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       required: ["change_id"],
       properties: {
         target_space_id: { type: "string" },
-        change_id: { type: "string", minLength: 1, description: "Ket change ID." },
+        change_id: { type: "string", minLength: 1, description: "Braid change ID." },
       },
     },
   },
@@ -478,7 +478,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "changes",
     name: "list_runs",
     description:
-      "List active and recent Ket CI/deploy/release runs and active locks visible to a space (run id, commit range, status, startedAt, and workflows with status/skip reasons).",
+      "List active and recent Braid CI/deploy/release runs and active locks visible to a space (run id, commit range, status, startedAt, and workflows with status/skip reasons).",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -492,14 +492,14 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "changes",
     name: "get_run",
     description:
-      "Fetch full details for one Ket run by ID, including changed paths, workflows with run/skip reasons, jobs, steps, and annotations.",
+      "Fetch full details for one Braid run by ID, including changed paths, workflows with run/skip reasons, jobs, steps, and annotations.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       required: ["run_id"],
       properties: {
         target_space_id: { type: "string" },
-        run_id: { type: "string", minLength: 1, description: "Ket run ID." },
+        run_id: { type: "string", minLength: 1, description: "Braid run ID." },
       },
     },
   },
@@ -507,14 +507,14 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "changes",
     name: "get_run_log",
     description:
-      "Read scrubbed workflow log output for a Ket run by run_id and workflow file (e.g. 'check.yml'), with optional byte offset.",
+      "Read scrubbed workflow log output for a Braid run by run_id and workflow file (e.g. 'check.yml'), with optional byte offset.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       required: ["run_id", "workflow"],
       properties: {
         target_space_id: { type: "string" },
-        run_id: { type: "string", minLength: 1, description: "Ket run ID." },
+        run_id: { type: "string", minLength: 1, description: "Braid run ID." },
         workflow: { type: "string", minLength: 1, description: "Workflow file name (e.g. 'check.yml')." },
         offset: { type: "integer", minimum: 0, description: "Byte offset to read from (default 0)." },
       },
@@ -523,7 +523,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
   {
     domain: "changes",
     name: "list_repo_files",
-    description: "List files and directories in a repository connected via the space's Ket source.",
+    description: "List files and directories in a repository connected via the space's Braid source.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -540,7 +540,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "changes",
     name: "read_repo_file",
     description:
-      "Read a file (with optional 1-based line slice) from a repository connected via the space's Ket source.",
+      "Read a file (with optional 1-based line slice) from a repository connected via the space's Braid source.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -558,7 +558,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
   {
     domain: "changes",
     name: "search_repo_code",
-    description: "Search tracked text files in a repository connected via the space's Ket source.",
+    description: "Search tracked text files in a repository connected via the space's Braid source.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",

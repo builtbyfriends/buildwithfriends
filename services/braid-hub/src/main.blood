@@ -1,0 +1,211 @@
+namespace braid_hub
+
+priv const HELP: str = "braid-hub [--config hub.json] [--web folder] <command>
+
+  serve                          Runs the hub.
+  key                            Shows the person's key, to sign in on this computer.
+  agent add NAME [--reads-only]  Makes a key for an agent and shows it once.
+  agent revoke NAME              Stops a key.
+  agent list                     Lists the agents.
+"
+
+priv const EVERY_RUNS_MS: i64 = 1000
+priv const EVERY_CHANGES_MS: i64 = 4000
+/// About three months.
+priv const KEPT_FOR_MS: u64 = 7_776_000_000
+/// How many workflows that people asked for can run at once.
+priv const STARTERS: u64 = 4
+
+pub fn main() needs { std.sys.Host, std.sys.Threads } {
+    let words: Vec<str> = []
+    let file = "hub.json"
+    let web = "web/dist"
+    let reads_only = false
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        if word == "--config" || word == "--web" {
+            i += 1
+            let value = std.sys.Env.arg(i) ?? ""
+            if word == "--config" { file = value } else { web = value }
+        } else if word == "--reads-only" { reads_only = true } else { words.push(word) }
+        i += 1
+    }
+    try {
+        let config = load_config(file, web)?
+        open_keys(config.data)?
+        let first = if words.len() > 0 { words[0].clone() } else { "" }
+        let second = if words.len() > 1 { words[1].clone() } else { "" }
+        let name = if words.len() > 2 { words[2].clone() } else { "" }
+        if first == "serve" {
+            open_kept(config.data)?
+            forget_runs_before(config.data, "${now_ms() - KEPT_FOR_MS}")?
+            serve(config)?
+        } else if first == "key" {
+            print_line(person_key(config.data))
+        } else if first == "agent" && second == "add" {
+            print_line(add_agent(config, name, reads_only)?)
+        } else if first == "agent" && second == "revoke" {
+            revoke_agent(config.data, name)?
+        } else if first == "agent" && second == "list" {
+            for one in agents_in(config.data)? { print_line("${one.name}${if one.reads_only { "  reads only" } else { "" }}${if one.revoked { "  revoked" } else { "" }}") }
+        } else {
+            print_line(HELP)
+        }
+    } catch { Wrong { why } => {
+        say(why)
+        std.sys.Process.exit(1)
+    } }
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+@derive(Copy)
+priv enum Job { Runs, Changes, Starts }
+
+priv struct Work {
+    config: Config
+    board: std.sync.Shared<std.sync.Mutex<Board>>
+    job: Job
+}
+
+priv fn in_background(name: str, config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, job: Job) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Wrong } {
+    match std.sys.Thread.spawn(Work { config: config.clone(), board: board.share(), job }, std.sys.Thread.Options { name: .Some(name.clone()) }, |move w| {
+        let Work { config: worker_config, board: worker_board, job: worker_job } = move w
+        match worker_job {
+            .Runs => read_runs(worker_config, worker_board)
+            .Changes => read_changes(worker_config, worker_board)
+            .Starts => run_starts(worker_config, worker_board)
+        }
+        std.sync.Shared.release_mutex(move worker_board)
+    }) {
+        .Ok(thread) => thread
+        .Err(e) => {
+            let Work { board: unused, .. } = move e.arg
+            std.sync.Shared.release_mutex(move unused)
+            fail Wrong { why: "Can't start a thread" }
+        }
+    }
+}
+
+priv fn is_open(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool { board.with_mutex(|mut b| !b.closing) }
+
+priv fn read_runs(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(runner) = config.runner else { return }
+    let reader = RunReader.new(config, runner)
+    while is_open(board) {
+        reader.read(board)
+        std.time.sleep(std.time.millis(EVERY_RUNS_MS))
+    }
+}
+
+priv fn read_changes(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reader = ChangeReader.new(config)
+    while is_open(board) { if !reader.read(board) { std.time.sleep(std.time.millis(EVERY_CHANGES_MS)) } }
+}
+
+priv fn run_starts(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    while is_open(board) {
+        let next = board.with_mutex(|mut b| {
+            // Prioritize real runs ahead of dry runs so dry runs cannot starve real runs.
+            if b.waiting.find_index({ one => one.order.real }) is .Some(at) {
+                return try { Option<Launch>.Some(b.waiting.remove(at)?) } catch { std.NotFound => Option<Launch>.None }
+            }
+            if b.active_dry < MAX_DRY_RUNS {
+                if b.waiting.find_index({ one => !one.order.real }) is .Some(at) {
+                    b.active_dry += 1
+                    return try { Option<Launch>.Some(b.waiting.remove(at)?) } catch { std.NotFound => Option<Launch>.None }
+                }
+            }
+            Option<Launch>.None
+        })
+        if next is .Some(launch) { launch.run(config, board) } else { std.time.sleep(std.time.millis(200)) }
+    }
+}
+
+priv struct Pool {
+    pool: http.WorkerPool
+    config: Config
+    board: std.sync.Shared<std.sync.Mutex<Board>>
+    signing: std.sync.Shared<std.sync.Mutex<SigningKeys>>
+}
+
+priv fn Pool.release(move p: Pool) {
+    let Pool { pool, board, signing, .. } = move p
+    (move pool).release()
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Shared.release_mutex(move signing)
+}
+
+priv fn run_pool(move p: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    provide { http.SseHub.None, HubWorker(p.config, p.board, p.signing) } { p.pool.run() }
+    (move p).release()
+}
+
+priv fn serve(config: Config) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { Wrong } {
+    let site = load_site(config.web)?
+    let initial = Board.new(now_ms())
+    if config.runner is .None {
+        let kept = kept_runs(config.data) catch { Wrong { .. } => [] }
+        for one in kept {
+            if one.run is .Some(run) { initial.runs.push(run.clone()) }
+        }
+        initial.runs.sort_by({ one, other =>
+            if other.started_at != one.started_at { other.started_at.cmp(one.started_at) } else { other.id.cmp(one.id) }
+        })
+        if initial.runs.len() > MOST_RUNS { initial.runs.truncate(MOST_RUNS) }
+    }
+    let board = std.sync.Shared.new_mutex(initial)
+    let threads: Vec<std.sys.Thread<()>> = []
+    let problem = try {
+        serve_with(config, site, board, mut threads)?
+        ""
+    } catch { Wrong { why } => why }
+    board.with_mutex(|mut b| { b.closing = true })
+    for thread in move threads { std.sys.Thread.join(move thread) }
+    std.sync.Shared.release_mutex(move board)
+    if !problem.is_empty() { fail Wrong { why: problem } }
+}
+
+priv fn serve_with(config: Config, site: Site, board: std.sync.Shared<std.sync.Mutex<Board>>, mut threads: Vec<std.sys.Thread<()>>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { Wrong } {
+    threads.push(in_background("runs", config, board, Job.Runs)?)
+    threads.push(in_background("changes", config, board, Job.Changes)?)
+    for _ in 0..STARTERS { threads.push(in_background("starts", config, board, Job.Starts)?) }
+    provide { std.tasks.PoolTasks } {
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 128 }, workers: 8 }) ?? fail Wrong { why: "Can't start the workers" }
+        let args = Pool { pool: pool.share(), config: config.clone(), board: board.share(), signing: std.sync.Shared.new_mutex(SigningKeys.new()) }
+        let workers = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("workers") }, |move p| {
+            provide { std.tasks.PoolTasks } { run_pool(move p) }
+        })
+        let bind_any = match std.sys.Env.var("BRAID_HUB_BIND") {
+            .Some(v) => v.trim() == "0.0.0.0"
+            .None => false
+        }
+        let listen_label = if bind_any { "0.0.0.0" } else { "localhost" }
+        say("The hub is on http://${listen_label}:${config.port}")
+        let trouble = provide { HubApp(site), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.PipeLane.None, http.WorkerLane.FromPool(pool) } {
+            try {
+                if bind_any {
+                    let listener = std.sys.Net.listen(
+                        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: config.port },
+                        std.sys.ListenOptions {},
+                    )?
+                    defer { let _ = std.sys.Net.close(move listener) ?? () }
+                    http.serve_exchange_on(listener, http.ServeOptions {})?
+                } else {
+                    http.serve_exchange(config.port)?
+                }
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => "Can't listen on port ${config.port}: $kind"
+                conflict => "Two routes are the same: ${conflict}"
+            }
+        }
+        pool.close()
+        match move workers {
+            .Ok(thread) => std.sys.Thread.join(move thread)
+            .Err(e) => (move e.arg).release()
+        }
+        (move pool).release()
+        if !trouble.is_empty() { fail Wrong { why: trouble } }
+    }
+}

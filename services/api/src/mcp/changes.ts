@@ -1,10 +1,10 @@
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { GitHubApp } from "@bwf/core/github/app"
 import { Change } from "@bwf/schema/change"
 import { Run } from "@bwf/schema/run"
 import { Effect, Layer, Option, Schema } from "effect"
-import { resolveTenantKet } from "../ket-repos.js"
+import { resolveTenantBraid } from "../braid-repos.js"
 import { mcpErr, mcpOk, requireSpaceScope } from "./context.js"
 import type { McpArgs, McpContext } from "./context.js"
 
@@ -51,14 +51,14 @@ function runStatus(run: Pick<Run.Summary, "finishedAt" | "dryRun" | "workflows">
   return "skipped"
 }
 
-function runKetEffect<A>(
+function runBraidEffect<A>(
   ctx: McpContext,
-  effect: Effect.Effect<A, { readonly message: string }, ControlPlaneStore.Service | GitHubApp.Service | Ket.Service>,
+  effect: Effect.Effect<A, { readonly message: string }, ControlPlaneStore.Service | GitHubApp.Service | Braid.Service>,
 ) {
   const layer = Layer.mergeAll(
     Layer.succeed(ControlPlaneStore.Service, ctx.store),
     Layer.succeed(GitHubApp.Service, ctx.github),
-    Layer.succeed(Ket.Service, ctx.ket),
+    Layer.succeed(Braid.Service, ctx.braid),
   )
   return Effect.runPromise(
     effect.pipe(
@@ -102,10 +102,10 @@ export async function handleChangeTool(
 
   if (toolName === "list_changes") {
     const limit = parseLimit(parsedArgs.limit, DEFAULT_CHANGE_LIMIT)
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         const found = yield* Effect.forEach(resolved.repos, (entry) => entry.client.changes(entry.repo), {
           concurrency: 4,
         })
@@ -137,10 +137,10 @@ export async function handleChangeTool(
     if (Option.isNone(parsedID)) {
       return mcpErr(ctx.rpcID, -32602, "get_change requires a valid `change_id`.")
     }
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         return resolved.repos.length > 0 ? yield* resolved.change(parsedID.value) : undefined
       }),
     )
@@ -186,10 +186,10 @@ export async function handleChangeTool(
 
   if (toolName === "list_runs") {
     const limit = parseLimit(parsedArgs.limit, DEFAULT_RUN_LIMIT)
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         const found = yield* Effect.forEach(resolved.repos, (entry) => entry.client.runs(entry.repo), {
           concurrency: 4,
         })
@@ -234,10 +234,10 @@ export async function handleChangeTool(
     if (Option.isNone(parsedID)) {
       return mcpErr(ctx.rpcID, -32602, "get_run requires a valid `run_id`.")
     }
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         const found = resolved.repos.length > 0 ? yield* resolved.run(parsedID.value) : undefined
         return found?.run
       }),
@@ -270,10 +270,10 @@ export async function handleChangeTool(
   if (toolName === "list_repo_files") {
     const repoName = parsedArgs.repo?.trim() ?? ""
     if (!repoName) return mcpErr(ctx.rpcID, -32602, "list_repo_files requires `repo`.")
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         const entry = resolved.repos.find((item) => item.repo.fullName === repoName || item.repo.name === repoName)
         if (!entry) return undefined
         const listed = yield* entry.client.listFiles(
@@ -299,10 +299,10 @@ export async function handleChangeTool(
     const repoName = parsedArgs.repo?.trim() ?? ""
     const filePath = parsedArgs.path?.trim() ?? ""
     if (!repoName || !filePath) return mcpErr(ctx.rpcID, -32602, "read_repo_file requires `repo` and `path`.")
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         const entry = resolved.repos.find((item) => item.repo.fullName === repoName || item.repo.name === repoName)
         if (!entry) return { kind: "no_repo" as const }
         const file = yield* entry.client.readFile(entry.repo, filePath, parsedArgs.ref?.trim() ?? "")
@@ -342,10 +342,10 @@ export async function handleChangeTool(
     const query = parsedArgs.query?.trim() ?? ""
     if (!repoName || !query) return mcpErr(ctx.rpcID, -32602, "search_repo_code requires `repo` and `query`.")
     const limit = parseLimit(parsedArgs.limit, 30)
-    const result = await runKetEffect(
+    const result = await runBraidEffect(
       ctx,
       Effect.gen(function* () {
-        const resolved = yield* resolveTenantKet(spaceID)
+        const resolved = yield* resolveTenantBraid(spaceID)
         const entry = resolved.repos.find((item) => item.repo.fullName === repoName || item.repo.name === repoName)
         if (!entry) return undefined
         const found = yield* entry.client.searchCode(entry.repo, query, limit)
@@ -372,10 +372,10 @@ export async function handleChangeTool(
   }
   const offset = parsedArgs.offset !== undefined && parsedArgs.offset >= 0 ? Math.trunc(parsedArgs.offset) : 0
 
-  const result = await runKetEffect(
+  const result = await runBraidEffect(
     ctx,
     Effect.gen(function* () {
-      const resolved = yield* resolveTenantKet(spaceID)
+      const resolved = yield* resolveTenantBraid(spaceID)
       const found = resolved.repos.length > 0 ? yield* resolved.run(parsedID.value) : undefined
       if (!found) return { kind: "no_run" as const }
       const match = found.run.workflows.find((item) => item.file === rawWorkflow || item.name === rawWorkflow)

@@ -14,7 +14,7 @@ import {
   TenantBlockTable,
   TenantGitHubInstallationTable,
   TenantInviteLinkTable,
-  TenantKetSourceTable,
+  TenantBraidSourceTable,
   TenantMemberTable,
   UserEmailTable,
 } from "../src/db/schema.js"
@@ -92,7 +92,7 @@ describe.skipIf(!DATABASE_URL)("PostgresControlPlaneStore integration", () => {
     })
   })
 
-  test("account merge preserves tenant_block, github installations, and ket source", async () => {
+  test("account merge preserves tenant_block, github installations, and braid source", async () => {
     await withDb(async (_client, db, store) => {
       const now = Date.now()
       const suffix = crypto.randomUUID().slice(0, 8)
@@ -129,9 +129,9 @@ describe.skipIf(!DATABASE_URL)("PostgresControlPlaneStore integration", () => {
         added_by: mergeID,
         created_at: now,
       })
-      await db.insert(TenantKetSourceTable).values({
+      await db.insert(TenantBraidSourceTable).values({
         tenant_id: tenantID,
-        url: "https://ket.example.com",
+        url: "https://braid.example.com",
         api_key: "key",
         added_by: mergeID,
         created_at: now,
@@ -163,8 +163,8 @@ describe.skipIf(!DATABASE_URL)("PostgresControlPlaneStore integration", () => {
       expect(blocks.some((b) => b.userID === keepID)).toBe(true)
       const installs = await Effect.runPromise(store.listGitHubInstallations(tenantID))
       expect(installs).toHaveLength(1)
-      const ket = await Effect.runPromise(store.getKetSource(tenantID))
-      expect(ket?.addedBy).toBe(keepID)
+      const braid = await Effect.runPromise(store.getBraidSource(tenantID))
+      expect(braid?.addedBy).toBe(keepID)
     })
   })
 

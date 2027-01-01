@@ -10,7 +10,7 @@ Options:
   --title <text>         Title shown on charts, e.g. bwf-edge-gateway@abc1234
   --time <rfc3339>       Rollout start time in RFC3339 (default: now)
   --end-time <rfc3339>   Rollout end time in RFC3339 (optional)
-  --url <url>            Commit or Ket change URL (optional)
+  --url <url>            Commit or Braid change URL (optional)
   --description <text>   Optional description (max 512 chars)
   --datasets <csv>       Target datasets (default: bwf-prod-logs,bwf-prod-traces)
   --require-token        Fail with exit 1 if AXIOM_API_TOKEN is unset

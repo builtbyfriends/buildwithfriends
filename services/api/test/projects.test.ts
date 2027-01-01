@@ -3,7 +3,7 @@ import { OpenAuth } from "@bwf/db/auth/openauth"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { ControlPlane } from "@bwf/db/control-plane/service"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { GitHubApp } from "@bwf/core/github/app"
 import { BwfError } from "@bwf/schema/error"
 import { GitHub } from "@bwf/schema/github"
@@ -46,7 +46,7 @@ describe("Projects & Coordinator session lifecycle", () => {
       storeLayer,
       ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(storeLayer)),
       GitHubApp.unconfiguredLayer,
-      Ket.unconfiguredLayer,
+      Braid.unconfiguredLayer,
     )
     const scope = Scope.makeUnsafe()
     const { gateway, store } = await Effect.runPromise(
@@ -236,7 +236,7 @@ describe("Projects & Coordinator session lifecycle", () => {
       storeLayer,
       ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(storeLayer)),
       GitHubApp.unconfiguredLayer,
-      Ket.unconfiguredLayer,
+      Braid.unconfiguredLayer,
     )
     const scope = Scope.makeUnsafe()
     const gateway = await Effect.runPromise(

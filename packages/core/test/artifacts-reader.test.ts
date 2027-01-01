@@ -82,7 +82,7 @@ describe("Artifacts.createRepoReader (direct edge reads)", () => {
     const reader = Artifacts.createRepoReader({
       artifacts: mockArtifacts,
       repoMap: new Map([[repo, "bwf"]]),
-      hubUrl: "https://ket.buildwithfriends.dev",
+      hubUrl: "https://braid.buildwithfriends.dev",
     })
 
     expect(await reader.listFiles({ repo })).toEqual([
@@ -104,14 +104,14 @@ describe("Artifacts.createRepoReader (direct edge reads)", () => {
       {
         path: "src/main.ts",
         sha: "22".repeat(20),
-        url: "https://ket.buildwithfriends.dev/code/bwf?path=src%2Fmain.ts",
+        url: "https://braid.buildwithfriends.dev/code/bwf?path=src%2Fmain.ts",
       },
     ])
     expect(await reader.listPullRequests({ repo })).toMatchObject([
       {
         title: "feat: initial edge commit",
         author: "Zack",
-        url: `https://ket.buildwithfriends.dev/changes/${"aa".repeat(20)}`,
+        url: `https://braid.buildwithfriends.dev/changes/${"aa".repeat(20)}`,
       },
     ])
     // Every capability handle was cleanly disposed

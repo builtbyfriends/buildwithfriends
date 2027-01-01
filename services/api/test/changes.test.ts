@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { OpenAuth } from "@bwf/db/auth/openauth"
-import { Ket } from "@bwf/core/changes/ket"
+import { Braid } from "@bwf/core/changes/braid"
 import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { ControlPlane } from "@bwf/db/control-plane/service"
@@ -12,9 +12,9 @@ import { Tenant } from "@bwf/schema/tenant"
 import { User } from "@bwf/schema/user"
 import { Effect, Layer, Schema, Scope } from "effect"
 import { makeGateway } from "../src/gateway.js"
-import { allowLoopbackKetUrlLayer, ketAiSyncLayer } from "../src/ket-repos.js"
+import { allowLoopbackBraidUrlLayer, braidAiSyncLayer } from "../src/braid-repos.js"
 
-const decodeKetInput = Schema.decodeUnknownSync(
+const decodeBraidInput = Schema.decodeUnknownSync(
   Schema.Struct({
     repo: Schema.optionalKey(Schema.String),
     change: Schema.optionalKey(Schema.String),
@@ -63,7 +63,7 @@ const row = (id: string, repo: string) => ({
   removed: 1,
   files: 1,
 })
-/** What Ket has of commits that it found on GitHub, newest first: one that it took back out, and two without a run. */
+/** What Braid has of commits that it found on GitHub, newest first: one that it took back out, and two without a run. */
 const synced = [
   { title: "revert(quarantine): bad00000bad00000", commit: "4e4e4e4e4e4e" },
   { title: "chore: update everything", commit: "bad00000bad00000" },
@@ -107,8 +107,8 @@ const run = (id: string, repo: string) => ({
 const landed = "ab".repeat(20)
 const bad = "ba".repeat(20)
 const chat = "c4".repeat(32)
-/** Our Ket's second address, where it couldn't check two changes that are on the main branch, and one that isn't. */
-const stuckKet = Bun.serve({
+/** Our Braid's second address, where it couldn't check two changes that are on the main branch, and one that isn't. */
+const stuckBraid = Bun.serve({
   port: 0,
   fetch(request) {
     const { pathname } = new URL(request.url)
@@ -185,7 +185,7 @@ const watched = [
 ]
 
 const asked: Array<{ readonly path: string; readonly key: string | null; readonly access: string | null }> = []
-const ket = Bun.serve({
+const braid = Bun.serve({
   port: 0,
   async fetch(request) {
     const { pathname } = new URL(request.url)
@@ -194,7 +194,7 @@ const ket = Bun.serve({
       key: request.headers.get("authorization"),
       access: request.headers.get("cf-access-client-id"),
     })
-    const input = decodeKetInput(await request.json())
+    const input = decodeBraidInput(await request.json())
     if (pathname === "/api/list_repos") {
       return Response.json([
         { repo: "app", full_name: "acme/app" },
@@ -350,7 +350,7 @@ const ket = Bun.serve({
   },
 })
 afterAll(async () => {
-  await Promise.all([ket.stop(true), gate.stop(true), stuckKet.stop(true), foreign.stop(true)])
+  await Promise.all([braid.stop(true), gate.stop(true), stuckBraid.stop(true), foreign.stop(true)])
 })
 
 const githubLayer = Layer.succeed(
@@ -388,7 +388,7 @@ const foreign = Bun.serve({
 })
 
 /** A gateway with one space that is linked to `acme/app`, which Vera can look at, and one of Bob that isn't. */
-async function spaces(more: Pick<Ket.Config, "runs"> = {}) {
+async function spaces(more: Pick<Braid.Config, "runs"> = {}) {
   const storeLayer = MemoryControlPlaneStore.layer()
   const runtimeLayer = Layer.mergeAll(
     Layer.succeed(
@@ -405,14 +405,14 @@ async function spaces(more: Pick<Ket.Config, "runs"> = {}) {
     storeLayer,
     ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(storeLayer)),
     githubLayer,
-    Ket.layer({
+    Braid.layer({
       ...more,
-      url: ket.url.origin,
-      key: "ket-key",
+      url: braid.url.origin,
+      key: "braid-key",
       access: { clientID: "id", clientSecret: "secret" },
       gate: { url: gate.url.origin, key: "gate-key", repo: GitHub.RepositoryName.make("acme/gated"), showsChats: true },
     }),
-    allowLoopbackKetUrlLayer,
+    allowLoopbackBraidUrlLayer,
   )
   const { gateway, store } = await Effect.runPromise(
     Effect.all({
@@ -458,7 +458,7 @@ describe("changes", () => {
   test("shows every member the repositories of their space, and nobody those of another", async () => {
     const { api, link, ours, theirs } = await spaces()
 
-    // Without a GitHub connection a space sees nothing, and Ket isn't even asked.
+    // Without a GitHub connection a space sees nothing, and Braid isn't even asked.
     expect(await (await api("tok_alice", `/tenants/${ours.id}/changes`)).json()).toEqual({
       connected: false,
       repos: [],
@@ -477,11 +477,11 @@ describe("changes", () => {
       expect(list.repos).toEqual(["acme/app"])
       expect(list.changes).toMatchObject([
         { id: "app-1", repo: "acme/app", status: "passed" },
-        // Ket verified it because of a later change.
+        // Braid verified it because of a later change.
         { id: "app-2", repo: "acme/app", status: "failed" },
       ])
     }
-    expect(asked.every((one) => one.key === "Bearer ket-key" && one.access === "id")).toBe(true)
+    expect(asked.every((one) => one.key === "Bearer braid-key" && one.access === "id")).toBe(true)
 
     const change = await (await api("tok_vera", `/tenants/${ours.id}/changes/app-1`)).json()
     expect(change).toMatchObject({
@@ -578,12 +578,12 @@ describe("changes", () => {
     expect(failed).not.toHaveProperty("parts")
     expect(failed).not.toHaveProperty("chat")
   })
-  test("reads our gate for a space that connected our Ket itself, and for no other Ket", async () => {
-    const { api, ours, theirs } = await spaces({ runs: { url: `${stuckKet.url.origin}/`, key: "runs-key" } })
+  test("reads our gate for a space that connected our Braid itself, and for no other Braid", async () => {
+    const { api, ours, theirs } = await spaces({ runs: { url: `${stuckBraid.url.origin}/`, key: "runs-key" } })
     const connect = async (token: "tok_alice" | "tok_bob", tenantID: Tenant.ID, url: string) =>
-      expect((await api(token, `/tenants/${tenantID}/ket`, { url, key: "own-key" }, "PUT")).status).toBe(200)
+      expect((await api(token, `/tenants/${tenantID}/braid`, { url, key: "own-key" }, "PUT")).status).toBe(200)
 
-    await connect("tok_alice", ours.id, stuckKet.url.origin)
+    await connect("tok_alice", ours.id, stuckBraid.url.origin)
     const list = await (await api("tok_alice", `/tenants/${ours.id}/changes`)).json()
     expect(list).toMatchObject({
       changes: [
@@ -596,14 +596,14 @@ describe("changes", () => {
       main: [{ status: "broken", since: 2, brokenBy: "stuck-1", lastGood: landed }],
     })
     expect(JSON.stringify(list)).not.toContain("gate-key")
-    expect(await (await api("tok_alice", `/tenants/${ours.id}/ket`)).json()).not.toHaveProperty("source.gateUrl")
+    expect(await (await api("tok_alice", `/tenants/${ours.id}/braid`)).json()).not.toHaveProperty("source.gateUrl")
 
     await connect("tok_bob", theirs.id, foreign.url.origin)
     const other = decodeChangesList(await (await api("tok_bob", `/tenants/${theirs.id}/changes`)).json())
     expect(other.changes).toMatchObject([{ id: "foreign-1", status: "blocked" }])
     expect(other.changes[0]).not.toHaveProperty("entry")
   })
-  test("shows what Ket runs with the same rule, a log too", async () => {
+  test("shows what Braid runs with the same rule, a log too", async () => {
     const { api, link, ours, theirs } = await spaces()
     expect(await (await api("tok_alice", `/tenants/${ours.id}/runs`)).json()).toEqual({ runs: [], locks: [] })
     await link(ours.id, acme, "acme")
@@ -638,15 +638,15 @@ describe("changes", () => {
     expect(asked.filter((one) => one.path === "/api/get_run_log")).toHaveLength(before)
     expect((await log("app-run", "workflow=check.yml&offset=-1")).status).toBe(400)
   })
-  test("connects a per-space Ket source without GitHub, even when global Ket is unconfigured", async () => {
-    const spaceKet = Bun.serve({
+  test("connects a per-space Braid source without GitHub, even when global Braid is unconfigured", async () => {
+    const spaceBraid = Bun.serve({
       port: 0,
       async fetch(request) {
-        if (request.headers.get("authorization") !== "Bearer space-ket-key") {
+        if (request.headers.get("authorization") !== "Bearer space-braid-key") {
           return new Response("Unauthorized", { status: 401 })
         }
         const { pathname } = new URL(request.url)
-        const input = decodeKetInput(await request.json())
+        const input = decodeBraidInput(await request.json())
         if (pathname === "/api/list_repos") {
           return Response.json([{ repo: "gated", full_name: "acme/gated" }])
         }
@@ -658,7 +658,7 @@ describe("changes", () => {
             ...row("sv-1", "gated"),
             state: "admitted",
             commit: landed,
-            body: "Per-space Ket change",
+            body: "Per-space Braid change",
             commits: [],
             checks: [],
             diff: "",
@@ -709,10 +709,10 @@ describe("changes", () => {
       },
     })
     try {
-      const syncedKetConfigs: Array<unknown> = []
+      const syncedBraidConfigs: Array<unknown> = []
       const forwardOpenCode = async (_tenantID: Tenant.ID, req: Request) => {
-        if (new URL(req.url).pathname === "/__bwf_internal__/ket/configure") {
-          syncedKetConfigs.push(await req.json())
+        if (new URL(req.url).pathname === "/__bwf_internal__/braid/configure") {
+          syncedBraidConfigs.push(await req.json())
         }
         return Response.json({ ok: true })
       }
@@ -732,9 +732,9 @@ describe("changes", () => {
         storeLayer,
         ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(storeLayer)),
         GitHubApp.unconfiguredLayer,
-        Ket.unconfiguredLayer,
-        ketAiSyncLayer(forwardOpenCode),
-        allowLoopbackKetUrlLayer,
+        Braid.unconfiguredLayer,
+        braidAiSyncLayer(forwardOpenCode),
+        allowLoopbackBraidUrlLayer,
       )
       const { gateway } = await Effect.runPromise(
         Effect.all({
@@ -771,7 +771,7 @@ describe("changes", () => {
       await call("tok_vera", `/invite-links/${invite.code}/join`, "POST", {})
 
       // Initially not connected
-      expect(await (await call("tok_alice", `/tenants/${ours.id}/ket`)).json()).toEqual({ repos: [] })
+      expect(await (await call("tok_alice", `/tenants/${ours.id}/braid`)).json()).toEqual({ repos: [] })
       expect(await (await call("tok_alice", `/tenants/${ours.id}/changes`)).json()).toEqual({
         connected: false,
         repos: [],
@@ -782,48 +782,49 @@ describe("changes", () => {
       // Viewer cannot connect or disconnect
       expect(
         (
-          await call("tok_vera", `/tenants/${ours.id}/ket`, "PUT", {
-            url: spaceKet.url.origin,
-            key: "space-ket-key",
+          await call("tok_vera", `/tenants/${ours.id}/braid`, "PUT", {
+            url: spaceBraid.url.origin,
+            key: "space-braid-key",
           })
         ).status,
       ).toBe(403)
 
       // Bad URL or bad API key is rejected before saving
       expect(
-        (await call("tok_alice", `/tenants/${ours.id}/ket`, "PUT", { url: "not-a-url", key: "space-ket-key" })).status,
+        (await call("tok_alice", `/tenants/${ours.id}/braid`, "PUT", { url: "not-a-url", key: "space-braid-key" }))
+          .status,
       ).toBe(400)
       expect(
-        (await call("tok_alice", `/tenants/${ours.id}/ket`, "PUT", { url: spaceKet.url.origin, key: "wrong-key" }))
+        (await call("tok_alice", `/tenants/${ours.id}/braid`, "PUT", { url: spaceBraid.url.origin, key: "wrong-key" }))
           .status,
       ).toBe(400)
 
-      // Connect with Ket Hub + optional Gate (auto-infers single repo)
+      // Connect with Braid Hub + optional Gate (auto-infers single repo)
       const connected: unknown = await (
-        await call("tok_alice", `/tenants/${ours.id}/ket`, "PUT", {
-          url: `${spaceKet.url.origin}/`,
-          key: "space-ket-key",
+        await call("tok_alice", `/tenants/${ours.id}/braid`, "PUT", {
+          url: `${spaceBraid.url.origin}/`,
+          key: "space-braid-key",
           gateUrl: gate.url.origin,
           gateKey: "gate-key",
         })
       ).json()
       expect(connected).toMatchObject({
-        source: { url: spaceKet.url.origin, gateUrl: gate.url.origin, gateRepo: "acme/gated" },
+        source: { url: spaceBraid.url.origin, gateUrl: gate.url.origin, gateRepo: "acme/gated" },
         repos: ["acme/gated"],
       })
       // Never leaks secrets
-      expect(JSON.stringify(connected)).not.toContain("space-ket-key")
+      expect(JSON.stringify(connected)).not.toContain("space-braid-key")
       expect(JSON.stringify(connected)).not.toContain("gate-key")
-      // Synced Ket source to TenantOpenCodeDO for Coordinator repo tools
-      expect(syncedKetConfigs).toHaveLength(1)
-      expect(syncedKetConfigs[0]).toMatchObject({
-        source: { url: spaceKet.url.origin, apiKey: "space-ket-key" },
+      // Synced Braid source to TenantOpenCodeDO for Coordinator repo tools
+      expect(syncedBraidConfigs).toHaveLength(1)
+      expect(syncedBraidConfigs[0]).toMatchObject({
+        source: { url: spaceBraid.url.origin, apiKey: "space-braid-key" },
       })
 
-      // Ket.asRepoReader serves listFiles, readFile (sliced), searchCode, and listPullRequests
-      const repoReader = Ket.asRepoReader(
-        Ket.make({ url: spaceKet.url.origin, key: "space-ket-key" }),
-        spaceKet.url.origin,
+      // Braid.asRepoReader serves listFiles, readFile (sliced), searchCode, and listPullRequests
+      const repoReader = Braid.asRepoReader(
+        Braid.make({ url: spaceBraid.url.origin, key: "space-braid-key" }),
+        spaceBraid.url.origin,
       )
       const repoName = GitHub.RepositoryName.make("acme/gated")
       expect(await repoReader.listFiles({ repo: repoName })).toEqual([
@@ -841,7 +842,7 @@ describe("changes", () => {
         { path: "src/a.ts", sha: landed },
       ])
 
-      // Both admin and viewer can read Ket status, changes, runs, and logs
+      // Both admin and viewer can read Braid status, changes, runs, and logs
       const list = await (await call("tok_vera", `/tenants/${ours.id}/changes`)).json()
       expect(list).toMatchObject({
         connected: true,
@@ -851,7 +852,7 @@ describe("changes", () => {
       const detail = await (await call("tok_vera", `/tenants/${ours.id}/changes/sv-1`)).json()
       expect(detail).toMatchObject({
         id: "sv-1",
-        description: "Per-space Ket change",
+        description: "Per-space Braid change",
         landing: { reason: "People wait too long" },
       })
       expect(await (await call("tok_vera", `/tenants/${ours.id}/runs`)).json()).toMatchObject({
@@ -870,10 +871,10 @@ describe("changes", () => {
       })
 
       // Disconnect removes the source and notifies TenantOpenCodeDO
-      expect((await call("tok_vera", `/tenants/${ours.id}/ket`, "DELETE")).status).toBe(403)
-      expect(await (await call("tok_alice", `/tenants/${ours.id}/ket`, "DELETE")).json()).toBe(true)
-      expect(syncedKetConfigs.at(-1)).toEqual({ source: null })
-      expect(await (await call("tok_alice", `/tenants/${ours.id}/ket`)).json()).toEqual({ repos: [] })
+      expect((await call("tok_vera", `/tenants/${ours.id}/braid`, "DELETE")).status).toBe(403)
+      expect(await (await call("tok_alice", `/tenants/${ours.id}/braid`, "DELETE")).json()).toBe(true)
+      expect(syncedBraidConfigs.at(-1)).toEqual({ source: null })
+      expect(await (await call("tok_alice", `/tenants/${ours.id}/braid`)).json()).toEqual({ repos: [] })
       expect(await (await call("tok_alice", `/tenants/${ours.id}/changes`)).json()).toEqual({
         connected: false,
         repos: [],
@@ -881,7 +882,7 @@ describe("changes", () => {
         main: [],
       })
     } finally {
-      await spaceKet.stop(true)
+      await spaceBraid.stop(true)
     }
   })
 })

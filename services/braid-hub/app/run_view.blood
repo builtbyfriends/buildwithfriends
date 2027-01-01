@@ -1,0 +1,188 @@
+/// One run: its workflows, and the log of the one that is open.
+namespace braid_hub.app
+
+/// So many lines of a step show at first, counted from the end.
+priv const LAST_LINES: u64 = 300
+
+pub fn back(page: Page, mut v: web.View<Msg>) {
+    v.link(page.address(), web.Attrs { class: "back" }) { v =>
+        icon(.Back, mut v)
+        v.text(page.name())
+    }
+}
+
+pub fn draw_run(s: State, mut v: web.View<Msg>) {
+    back(.Runs, mut v)
+    if !s.problem.is_empty() { return trouble(s.problem, mut v) }
+    let .Some(run) = s.run else { return busy("Loading", mut v) }
+    let chosen = s.chosen()
+    v.div(web.Attrs { class: "title" }) { v =>
+        v.h1 { v => v.text(run.heading()) }
+        if !chosen.is_empty() && s.runners.find_index({ one => one.repo == run.repo && one.can_start }) is .Some(_) {
+            v.el("button", web.Attrs { class: "button", disabled: s.is_busy() }) { v =>
+                v.attr("type", "button")
+                v.on_click(.AskAgain)
+                icon(.Play, mut v)
+                v.text("Run again")
+            }
+        }
+    }
+    v.p(web.Attrs { class: "facts" }) { v =>
+        sign(sign_of(run.status), "", mut v)
+        words("", run.status.label(), mut v)
+        words("figures", if run.status == .Running { braid_hub.wire.lasted(if s.now > run.started_at { s.now - run.started_at } else { 0 }) } else { run.length() }, mut v)
+        if run.dry_run && run.status != .DryRun { words("", "Dry run", mut v) }
+        words("", run.domain, mut v)
+        words("third", if run.by.is_empty() { "" } else { "by ${run.by}" }, mut v)
+        let when = braid_hub.wire.ago(s.now, run.started_at)
+        words("figures third", if when == "now" || when.is_empty() { when } else { "$when ago" }, mut v)
+        words("code third", run.range(), mut v)
+    }
+    if run.status == .Stopped {
+        v.p(web.Attrs { class: "banner" }) { v =>
+            sign(.Needs, "", mut v)
+            v.text("This run was stopped. Something ended the runner before it was done, which happens when a newer run takes its place.")
+        }
+    }
+    v.section(web.Attrs { class: "folds" }) { v =>
+        for i in 0..run.flows.len() {
+            let flow = run.flows[i]
+            if flow.status == .Skipped { continue }
+            let open = flow.file == chosen
+            v.div(web.Attrs { class: "fold", key: flow.file }) { v =>
+                fold_line(open, { => .PickFlow(i) }, { v =>
+                    sign(sign_of(flow.status), flow.status.label(), mut v)
+                    words("strong", flow.name, mut v)
+                    words("cut third grow", flow.reason, mut v)
+                    words("figures third", if flow.status == .Running { braid_hub.wire.lasted(if s.now > flow.started_at { s.now - flow.started_at } else { 0 }) } else if flow.duration_ms > 0 { braid_hub.wire.took(flow.duration_ms) } else { "" }, mut v)
+                }, mut v)
+                if open {
+                    v.div(web.Attrs { class: "inside" }) { v => draw_flow(s, run, flow, mut v) }
+                }
+            }
+        }
+        let skipped = run.flows.count({ flow => flow.status == .Skipped })
+        if skipped > 0 { fold(s, Fold { kind: .Skipped, a: 0, b: 0 }, skipped == run.flows.len(), { v => words("second", "${braid_hub.wire.count(skipped, "workflow")} skipped", mut v) }, { v =>
+            for flow in run.flows {
+                if flow.status != .Skipped { continue }
+                v.p(web.Attrs { class: "step" }) { v =>
+                    sign(.Minus, "", mut v)
+                    words("second", flow.name, mut v)
+                    words("cut third", flow.reason, mut v)
+                }
+            }
+        }, mut v) }
+        if run.commits.len() > 0 { fold(s, Fold { kind: .Commits, a: 0, b: 0 }, run.flows.is_empty(), { v => words("second", braid_hub.wire.count(run.commits.len() + run.more_commits, "commit"), mut v) }, { v =>
+            for i in 0..run.commits.len() {
+                let commit = run.commits[i]
+                let known = s.change_of(commit.sha)
+                v.p(web.Attrs { class: "step" }) { v =>
+                    words("code third", braid_hub.wire.short(commit.sha), mut v)
+                    if known is .Some(at) {
+                        v.link(Place.of(.Changes, s.changes[at].id).address(), web.Attrs { class: "cut link" }) { v =>
+                            v.text(commit.title)
+                        }
+                    } else { words("cut", commit.title, mut v) }
+                }
+            }
+            if run.more_commits > 0 { words("third", "and ${run.more_commits} more", mut v) }
+        }, mut v) }
+        if run.changed_paths.len() > 0 { fold(s, Fold { kind: .Paths, a: 0, b: 0 }, false, { v => words("second", braid_hub.wire.count(run.changed_paths.len() + run.more_paths, "changed file"), mut v) }, { v => paths(run.changed_paths, run.more_paths, mut v) }, mut v) }
+    }
+}
+
+priv fn draw_flow(s: State, run: braid_hub.wire.Run, flow: braid_hub.wire.Flow, mut v: web.View<Msg>) {
+    if !flow.error.is_empty() { draw_note("error", "", flow.error, mut v) }
+    for note in run.notes {
+        if note.workflow == flow.file { draw_note(note.level, braid_hub.wire.line([note.job.clone(), note.step.clone()]), note.message, mut v) }
+    }
+    for lock in s.locks {
+        if lock.run_id == run.id && lock.alive && lock.group == flow.group {
+            v.p(web.Attrs { class: "note" }) { v =>
+                sign(.Lock, "", mut v)
+                v.text("It holds ${lock.group}, so nothing else in that group runs.")
+            }
+        }
+    }
+    if flow.matched.len() > 0 { fold(s, Fold { kind: .Matched, a: 0, b: 0 }, false, { v => words("second", "Runs because of ${braid_hub.wire.count(flow.matched.len(), "file")}", mut v) }, { v => paths(flow.matched, 0, mut v) }, mut v) }
+    if flow.watches.len() > 0 { fold(s, Fold { kind: .Watches, a: 0, b: 0 }, false, { v => words("second", "What it watches", mut v) }, { v => paths(flow.watches, 0, mut v) }, mut v) }
+    if !flow.has_log { return empty("It has no log.", mut v) }
+    let .Some(log) = s.log else { return busy("Loading the log", mut v) }
+    if log.file != flow.file { return busy("Loading the log", mut v) }
+    v.memo(1, s.rev) { v => v.div(web.Attrs { class: "jobs" }) { v =>
+        if log.cut { empty("The beginning of this log is left out, because it is very long.", mut v) }
+        if log.read.before.len() > 0 { draw_lines(s, log.read.before, Fold { kind: .Earlier, a: 0, b: 0 }, false, mut v) }
+        if log.read.jobs.is_empty() && log.read.before.is_empty() { empty(if log.done { "It printed nothing." } else { "Nothing yet." }, mut v) }
+        for j in 0..log.read.jobs.len() { draw_job(s, log.read.jobs[j], j, log.read.jobs.len() == 1, mut v) }
+    } }
+}
+
+pub fn draw_note(level: str, place: str, message: str, mut v: web.View<Msg>) {
+    v.div(web.Attrs { class: match level { "error" => "tint red", "warning" => "tint orange", _ => "tint" } }) { v =>
+        if !place.is_empty() { words("strong", place, mut v) }
+        v.p { v => v.text(message) }
+    }
+}
+
+priv fn draw_job(s: State, job: braid_hub.wire.LogJob, j: u64, only: bool, mut v: web.View<Msg>) {
+    let loud = job.status == .Running || job.status == .Failure || job.status == .Stopped
+    fold(s, Fold { kind: .Job, a: j, b: 0 }, only || loud, { v =>
+        sign(sign_of(job.status), job.status.label(), mut v)
+        words("strong grow", job.name, mut v)
+        words("figures third", if job.duration_ms > 0 { braid_hub.wire.took(job.duration_ms) } else { "" }, mut v)
+    }, { v =>
+        if !job.error.is_empty() { draw_note("error", "", job.error, mut v) }
+        for i in 0..job.steps.len() {
+            let one = job.steps[i]
+            if one.blocks.is_empty() && one.step.error.is_empty() {
+                v.p(web.Attrs { class: "step bare" }) { v => draw_step_head(one.step, mut v) }
+                continue
+            }
+            let status = one.step.status
+            fold(s, Fold { kind: .Step, a: j, b: i }, status == .Running || status == .Failure, { v => draw_step_head(one.step, mut v) }, { v =>
+                if !one.step.error.is_empty() { draw_note("error", "", one.step.error, mut v) }
+                for b in 0..one.blocks.len() {
+                    let block = one.blocks[b]
+                    let at = j * 1000 + i
+                    if block.title.is_empty() {
+                        draw_lines(s, block.lines, Fold { kind: .Earlier, a: at, b: b + 1 }, status == .Running, mut v)
+                        continue
+                    }
+                    fold(s, Fold { kind: .Block, a: at, b }, false, { v =>
+                        words("code cut grow", block.title, mut v)
+                        words("figures third", braid_hub.wire.count(block.lines.len(), "line"), mut v)
+                    }, { v => draw_lines(s, block.lines, Fold { kind: .Earlier, a: at, b: b + 1 }, status == .Running, mut v) }, mut v)
+                }
+            }, mut v)
+        }
+    }, mut v)
+}
+
+priv fn draw_step_head(step: braid_hub.wire.Step, mut v: web.View<Msg>) {
+    sign(sign_of(step.status), step.status.label(), mut v)
+    words(if step.status == .Skipped { "cut grow third" } else { "cut grow" }, step.name, mut v)
+    words("figures third", if step.duration_ms > 0 { braid_hub.wire.took(step.duration_ms) } else { "" }, mut v)
+}
+
+/// The last lines, and the ones before them when the person asks for them.
+/// While the step runs, the newest line stays in sight.
+priv fn draw_lines(s: State, lines: Vec<braid_hub.wire.LogLine>, earlier: Fold, live: bool, mut v: web.View<Msg>) {
+    let from = if lines.len() > LAST_LINES && !s.is_turned(earlier) { lines.len() - LAST_LINES } else { 0 }
+    if from > 0 { button("small ghost", "Show ${braid_hub.wire.count(from, "earlier line")}", .Turn(earlier), mut v) }
+    v.pre(web.Attrs { class: if live { "sunk live" } else { "sunk" }, tab: .Yes }) { v =>
+        v.code { v =>
+            // Lines of the same tone are one piece, so that a long log stays light.
+            let i = from
+            while i < lines.len() {
+                let tone = lines[i].tone
+                let text = ""
+                while i < lines.len() && lines[i].tone == tone {
+                    text.push(lines[i].text)
+                    text.push("\n")
+                    i += 1
+                }
+                words(match tone { .Plain => "", .Danger => "wrong", .Warning => "careful" }, text, mut v)
+            }
+        }
+    }
+}

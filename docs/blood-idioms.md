@@ -1,6 +1,6 @@
 # Blood `v0.0.28` Idioms & Common Compiler Rejections
 
-Quick reference for agents writing Blood in `packages/{desktop,seven,cli,daemon,ket,voice}`. Query live symbols first instead of guessing:
+Quick reference for agents writing Blood in `packages/{desktop,seven,cli,daemon,braid,voice}`. Query live symbols first instead of guessing:
 
 ```sh
 blood map src --docs

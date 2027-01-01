@@ -629,7 +629,6 @@ async function buildAndPublishLocked(opts: {
   const daemonDir = join(opts.repoDir, "packages", "daemon")
   const voiceDir = join(opts.repoDir, "packages", "voice")
   const sevenDir = join(opts.repoDir, "packages", "seven")
-  const glorbDir = join(opts.repoDir, "packages", "glorb")
   const workDir = join(STATE_ROOT, "work")
   await mkdir(workDir, { recursive: true })
 
@@ -637,7 +636,6 @@ async function buildAndPublishLocked(opts: {
     gitTreeHash(opts.repoDir, [
       "packages/desktop",
       "packages/seven",
-      "packages/glorb",
       "packages/i18n/blood",
       "workspace.blood",
       "package.lock",
@@ -656,7 +654,6 @@ async function buildAndPublishLocked(opts: {
       "packages/desktop/assets",
       "packages/seven/fonts",
       "packages/seven/shaders",
-      "packages/glorb/data",
       ".github/assets/bwf-icon-dev.png",
       ".github/assets/bwf-icon.png",
     ]),
@@ -747,11 +744,9 @@ async function buildAndPublishLocked(opts: {
       (async () => {
         await rm(join(resources, "desktop"), { recursive: true, force: true })
         await rm(join(resources, "seven"), { recursive: true, force: true })
-        await rm(join(resources, "glorb"), { recursive: true, force: true })
         await cp(join(desktopDir, "assets"), join(resources, "desktop", "assets"), { recursive: true })
         await cp(join(sevenDir, "fonts"), join(resources, "seven", "fonts"), { recursive: true })
         await cp(join(sevenDir, "shaders"), join(resources, "seven", "shaders"), { recursive: true })
-        await cp(join(glorbDir, "data"), join(resources, "glorb", "data"), { recursive: true })
         const devIcon = join(opts.repoDir, ".github", "assets", "bwf-icon-dev.png")
         const iconPath = existsSync(devIcon) ? devIcon : join(opts.repoDir, ".github", "assets", "bwf-icon.png")
         await buildIcns(iconPath, join(resources, "icon.icns"), workDir)

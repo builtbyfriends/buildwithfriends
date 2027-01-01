@@ -26,5 +26,5 @@ Native desktop client in [Blood](https://github.com/anomalyco/blood) (pinned in 
 - **Design system:** Keep shared colors, spacing, typography, icons, and controls in `packages/seven` (`seven.*`, `src/theme.blood`) rather than duplicating chrome here.
 - **Explicit state machines:** Model modal, sign-in, gateway, and reply phases with Blood enums (`Gate`, `Stage`, `Ask`, `Heard`, `GatewayAsk`) carrying only state-valid data.
 - **Visibility & idioms:** Mark exported items `pub` and internal helpers/constants `priv`; zero `unsafe`. Read [`docs/blood-idioms.md`](../../docs/blood-idioms.md).
-- **Bot faces:** A bot is the [Glorb](../glorb) character of its model's family (`character_of`, `src/cast.blood`) and keeps the model's name. Only the newest words in a talk have a live one (`Seat`), in the server-reported `Mood`. Model pickers show the provider logo (`Look.logo`).
-- **Frame throttling:** Animate bots and spinners only while visible (`Cast.play`, `seven.is_spinning`) and preserve idle/occluded throttling (`src/covered.blood`, `BUSY`/`CALM`/`COVERED` in `src/main.blood`).
+- **Bot faces:** A bot has the logo of the company that made its model (`Look.logo`), or `PLAIN_BOT` when the model is unknown. No mascots: [Glorb](../glorb) is a design, not part of the app.
+- **Frame throttling:** Animate spinners only while visible (`seven.is_spinning`) and preserve idle/occluded throttling (`src/covered.blood`, `BUSY`/`CALM`/`COVERED` in `src/main.blood`).

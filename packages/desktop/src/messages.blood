@@ -173,9 +173,9 @@ priv fn one_message(mut v: ui.View<Msg>, s: App, t: Talk, at: u64, width: f32, n
     let next = builds && row.queued && row.delivery == "queue"
     let note = if edited.len() > 0 { i18n.t(loc, .ChatMessageSaving) } else if next { i18n.t(loc, .BuildNextLabel) } else if row.queued { if row.delivery == "queue" { i18n.t(loc, .UiStatusQueued) } else { i18n.t(loc, .ChatMessageSteering) } } else if row.edited_at > 0 { i18n.t(loc, .ChatMessageEdited) } else { "" }
     let shown = if builds && t.runs_at(at) { s.time_worked(t) } else if note.len() == 0 { time.clone() } else if time.len() == 0 { note.clone() } else { "${time} · ${note}" }
-    let author = if row.answer { s.model_author(row.model_id, row.provider_id, if s.is_newest(t, at) { t.seat() } else { .Portrait }) } else if row.author_id.len() == 0 && (name == "Coordinator" || name == "Threads") {
+    let author = if row.answer { s.model_author(row.model_id, row.provider_id) } else if row.author_id.len() == 0 && (name == "Coordinator" || name == "Threads") {
         // The service wrote it, not a person with that name.
-        seven.Author { name: name.clone(), face: s.look.service_bot(name), bot: true }
+        seven.Author { name: name.clone(), face: PLAIN_BOT, bot: true }
     } else { seven.Author { name: name.clone(), face: if writer is .Some(who) { s.person_face(who) } else { s.face(name) } } }
     let can_change = row.editable && current.writable && pending is .None
     let tools: Vec<seven.Tool> = []
@@ -281,26 +281,15 @@ priv fn App.goes_on_writing(s: App, t: Talk, row: SharedRow) -> bool {
     row.answer && (t.view.partial.len() > 0 || t.view.bot is .Thinking | .AskedAgain | .Stopped)
 }
 
-/// Nothing follows this message or those that stand together with it, so the face above them is the one that is alive.
-priv fn App.is_newest(s: App, t: Talk, at: u64) -> bool {
-    let rows = t.view.rows
-    let end = rows.find_index({ x => x.queued }) ?? rows.len()
-    if at >= end || t.heads[end - 1] != t.heads[at] { return false }
-    t.view.bot is .Quiet && t.view.partial.len() == 0 || s.goes_on_writing(t, rows[end - 1])
-}
-
-/// Where the bot of this talk is.
-priv fn Talk.seat(t: Talk) -> Seat { if t.is_thread() { .Thread } else { .Page } }
-
-/// The model as the one who writes: its name, and its character.
-pub fn App.model_author(s: App, id: str, provider: str, seat: Seat = .Portrait) -> seven.Author {
-    let face = s.look.bot(character_of(id), seat)
-    if id.len() == 0 { return seven.Author { name: i18n.t(s.locale, .ChatUnknownModel), face } }
-    seven.Author { name: s.model_named(id, provider).name.clone(), face }
+/// The model as the one who writes: its name, and the logo of who made it.
+pub fn App.model_author(s: App, id: str, provider: str) -> seven.Author {
+    if id.len() == 0 { return seven.Author { name: i18n.t(s.locale, .ChatUnknownModel), face: PLAIN_BOT } }
+    let m = s.model_named(id, provider)
+    seven.Author { name: m.name.clone(), face: .Maker { logo: s.look.logo(m.company) } }
 }
 
 /// The model that this person picked.
-pub fn App.own_model(s: App, seat: Seat = .Portrait) -> seven.Author { if s.model is .Some(m) { s.model_author(m.id, m.provider_id, seat) } else { s.model_author("", "", seat) } }
+pub fn App.own_model(s: App) -> seven.Author { if s.model is .Some(m) { s.model_author(m.id, m.provider_id) } else { s.model_author("", "") } }
 
 /// Which model writes now or stopped, and its provider. Until it says that itself, it is the one of the talk.
 priv fn App.model_now(s: App, t: Talk) -> (str, str) {
@@ -313,7 +302,7 @@ priv fn App.model_now(s: App, t: Talk) -> (str, str) {
 
 pub fn App.author_now(s: App, t: Talk) -> seven.Author {
     let (id, provider) = s.model_now(t)
-    s.model_author(id, provider, t.seat())
+    s.model_author(id, provider)
 }
 
 /// What the bot writes now, or what it does while it writes nothing.

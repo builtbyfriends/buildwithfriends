@@ -2,7 +2,7 @@
 namespace desktop
 
 /// The window's loop, until it closes. What the bots need goes out through `asks`, and `news` has what the remote runtime says.
-priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, mut cast: Cast, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, cli_tunnel_asks: std.sync.Channel<CliTunnelAsk>, worker_asks: std.sync.Channel<RemoteTarget>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
+priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, cli_tunnel_asks: std.sync.Channel<CliTunnelAsk>, worker_asks: std.sync.Channel<RemoteTarget>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
     let mac = std.os.target() is .MacOs && gw_url == GATEWAY && bwf == BWF
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     state.glass = glass
@@ -54,7 +54,6 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, mut
     // The time of the short films and of the line between before and now. It stands still and steps with the inspector's clock.
     let (reel, reeled) = (0u64, 0u64)
     let before_runs = ui.WindowHost.now_ns()
-    let before_cast = ui.WindowHost.now_ns()
     let capture = if !glass && steps.len() > 0 { std.sys.Env.var("BWF_CAPTURE_DIR") ?? "" } else { "" }
     let captured = 0u64
     let (looked_for_morning, looked_for_dusk) = (false, false)
@@ -606,12 +605,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, mut
         }
         let stepped = std.perf.now_ns()
         window.set_cursor(if state.tools.picker.is_picking() { ui.PointerCursor.Pointer } else { state.look.own.hands.cursor() ?? (state.shell_cursor(scene) ?? state.panes.cursor(scene, PANES)) })
-        // After the step, which says who is in view, and before a new face is shown for the first time.
-        let played = !covered && cast.play(mut window, state, seven.pictures_in_view(scene), window.pixel_size().w.to_f32() / scene.vp().w, ((real - before_cast).to_f64() * pace + leap.to_f64()) / SECOND.to_f64())
-        before_cast = real
         let _ = window.swap_defer_encode(false)
-        // A bot moves inside its own picture, so the rest of the window is shown again as it was laid out.
-        let kind = if played { kind.join(.Paint) } else { kind }
         if !covered && !(kind is .Idle) { window.encode(scene, kind) }
         let encoded = std.perf.now_ns()
         // While it is active, the screen wakes the loop each time it is ready for a frame.
@@ -668,7 +662,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, mut
         if capture.len() > 0 && state.gate is .None && captured < step_at {
             if window.screenshot("${capture}/${step_at}.png") { captured = step_at }
         }
-        wait = if covered { COVERED } else if spins || cast.moves && pace > 0.0 || active || polled - heard_at < NEWS_AGE || scene.wants_frame() || state.plays_tape() || state.spotlights.film.plays() || state.log_sweeps() || inspector.is_busy() { BUSY } else { CALM }
+        wait = if covered { COVERED } else if spins || active || polled - heard_at < NEWS_AGE || scene.wants_frame() || state.plays_tape() || state.spotlights.film.plays() || state.log_sweeps() || inspector.is_busy() { BUSY } else { CALM }
         if state.gate is .Some(_) && state.is_dark() && !looked_for_dusk {
             looked_for_dusk = true
             state.look.pictures.dusk = city_in(mut window, "assets/city-dusk.jpg")

@@ -9,6 +9,14 @@ pub const MENU_WIDTH: f32 = 264.0
 pub const FINDER_WIDTH: f32 = 336.0
 /// How many rows of a long list show before it scrolls.
 priv const SEEN: f32 = 11.0
+priv const ROW_GAP: f32 = 2.0
+priv const FIND: f32 = 32.0
+/// The base and the panel of the rows, and the gap to what comes after them.
+priv const AROUND_ROWS: f32 = 2.0 * (GAP + 1.0) + 2.0 * GAP + GAP
+
+/// How high the whole menu of the models can get, and how much of that `more` takes. The rows scroll when they don't fit in the rest.
+@derive(Copy)
+pub struct MenuRoom { high: f32, more: f32 }
 
 /// How wide the button is, so that a composer can leave room for it. It is `faced` with a face or a logo.
 pub fn model_button_width<Msg>(mut v: ui.View<Msg>, label: str, faced: bool, note: str = "") -> f32 {
@@ -55,17 +63,59 @@ pub enum FinderRow {
 
 /// One row for each model, and below them what `more` draws, such as a `menu_panel` that leads to the rest of them.
 /// Put it in `float_above`, at the end of the composer and 4 above it. `go` is what `menu_keys` needs.
-pub fn model_menu<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, models: [ModelRow], picked: Option<u64>, pick: |u64| -> Msg, go: |ui.Id| -> Msg, width: f32 = MENU_WIDTH, more: |mut ui.View<Msg>| -> ()) {
+/// With `room` the rows scroll when they don't fit, so turn them by `model_turn` when it opens and after `go`.
+pub fn model_menu<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, models: [ModelRow], picked: Option<u64>, pick: |u64| -> Msg, go: |ui.Id| -> Msg, width: f32 = MENU_WIDTH, room: Option<MenuRoom> = .None, more: |mut ui.View<Msg>| -> ()) {
     base(mut v, look, key, width) { v =>
-        if models.len() > 0 { menu_panel(mut v, look, "models") { v => model_rows(mut v, look, models, picked, pick, go) } }
+        if models.len() > 0 {
+            let all = rows_height(look, models.len())
+            let high = seen_height(look, all, room, false)
+            menu_panel(mut v, look, "models") { v =>
+                if high < all { v.scroll("list", ui.Box { h: .Fixed(high), gap: ROW_GAP }) { v => model_rows(mut v, look, models, picked, pick, go) } } else { model_rows(mut v, look, models, picked, pick, go) }
+            }
+        }
         more(mut v)
     }
+}
+
+/// The part of the menu that scrolls when it has no room for all rows.
+pub fn model_list(menu: ui.Id) -> ui.Id { menu.child("models").child("list") }
+
+/// The part of a `model_finder` that scrolls. `query` is what the person looks for.
+pub fn finder_list(menu: ui.Id, query: str) -> ui.Id { menu.child("models").child("list ${query}") }
+
+/// A row in `model_list`, as `go` gets it.
+pub fn model_row(list: ui.Id, at: u64) -> ui.Id { list.child("model ${at}").child("press") }
+
+/// How far to turn the wheel over one of these lists so that the row can be seen, or 0. `row` is what `go` gets.
+pub fn model_turn<Msg>(scene: ui.Scene<Msg>, list: ui.Id, row: ui.Id) -> f32 {
+    let (.Some(box), .Some(at)) = (scene.rect_of(list), scene.rect_of(row)) else { return 0.0 }
+    if at.y < box.y { at.y - box.y } else { std.f32.max(0.0, at.y + at.h - box.y - box.h) }
+}
+
+/// How high a `menu_panel` with this many rows is.
+pub fn menu_panel_height(look: Look, rows: u64) -> f32 { rows_height(look, rows) + 2.0 * GAP }
+
+/// The menu of the models doesn't get lower than this when its rows scroll, and `finds` is the one with a field.
+pub fn model_menu_least(look: Look, more: f32, finds: bool) -> f32 { more + AROUND_ROWS + least_seen(look) + if finds { FIND + GAP } else { 0.0 } }
+
+priv fn rows_height(look: Look, rows: u64) -> f32 { if rows == 0 { 0.0 } else { rows.to_f32() * (look.fit(28.0, 44.0) + ROW_GAP) - ROW_GAP } }
+
+/// Two rows and half of the next one.
+priv fn least_seen(look: Look) -> f32 { 2.0 * (look.fit(28.0, 44.0) + ROW_GAP) + look.fit(28.0, 44.0) / 2.0 }
+
+/// As high as all the rows, or what there is room for. Then it ends in the middle of a row, so that the list shows that it goes on.
+priv fn seen_height(look: Look, all: f32, room: Option<MenuRoom>, finds: bool) -> f32 {
+    let .Some(whole) = room else { return all }
+    let row = look.fit(28.0, 44.0)
+    let most = whole.high - whole.more - AROUND_ROWS - if finds { FIND + GAP } else { 0.0 }
+    if all <= most { return all }
+    std.f32.min(all, std.f32.max(least_seen(look), std.f32.floor((most - row / 2.0) / (row + ROW_GAP)) * (row + ROW_GAP) + row / 2.0))
 }
 
 /// The same for more models than fit, with a field that looks for one. Give the keyboard to `finder_field` when it opens.
 /// It stays scrolled for as long as `key` is the same.
 /// `press` gets the row that was pressed, and `rest` says what isn't in the list, and can be empty.
-pub fn model_finder<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, query: ui.TextField, rows: [FinderRow], picked: Option<u64>, rest: str, write: |move ui.FieldChange| -> Msg, press: |u64| -> Msg, go: |ui.Id| -> Msg, more: |mut ui.View<Msg>| -> ()) {
+pub fn model_finder<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, query: ui.TextField, rows: [FinderRow], picked: Option<u64>, rest: str, write: |move ui.FieldChange| -> Msg, press: |u64| -> Msg, go: |ui.Id| -> Msg, room: Option<MenuRoom> = .None, more: |mut ui.View<Msg>| -> ()) {
     base(mut v, look, key, FINDER_WIDTH) { v =>
         let first = rows.find_index({ x => x is .Model(_) })
         text_field(mut v, look, look.base, "find", Field { label: "", hint: i18n.t(look.locale, .UiPickerSearchModels), icon: .Some(.Search) }, query, if first is .Some(at) { .Some(press(at)) } else { .None }) { move change => write(move change) }
@@ -77,7 +127,7 @@ pub fn model_finder<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str
             // The line above a source takes its height and a gap.
             let lines: f32 = -1.0
             for x in rows { if x is .Head { inner: false, .. } { lines += 1.0 } }
-            let high = std.f32.min(rows.len().to_f32() * 30.0 + lines * (HAIRLINE + 2.0), SEEN * 30.0) - 2.0
+            let high = seen_height(look, std.f32.min(rows.len().to_f32() * 30.0 + lines * (HAIRLINE + 2.0), SEEN * 30.0) - 2.0, room, true)
             // What another search finds starts at the top again.
             v.scroll("list ${query.value}", ui.Box { h: .Fixed(high), gap: 2.0 }) { v =>
                 finder_rows(mut v, look, rows, picked, press, go)

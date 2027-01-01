@@ -7,9 +7,10 @@ pub const FRAME_BUDGET: u64 = 16_666_667
 pub const FRAMES_KEPT: u64 = 30_000_000_000
 /// How often new figures show. Reading faster than that is hard.
 priv const REFRESH: u64 = 250_000_000
-/// How often it asks how much memory the app has, and how many of these answers it keeps.
+/// How often it asks how much memory the app has. The tab shows a minute of the answers, and three of them tell whether it keeps growing.
 priv const SAMPLE: u64 = 1_000_000_000
-pub const SAMPLES_KEPT: u64 = 60
+priv const SAMPLES_SHOWN: u64 = 60
+priv const SAMPLES_KEPT: u64 = 3 * SAMPLES_SHOWN + 1
 /// Over how many of them it says how fast the memory grows, and how long that takes at first.
 priv const CLIMB_OVER: u64 = 15
 priv const CLIMB_AFTER: u64 = 5 * SAMPLE
@@ -201,7 +202,7 @@ pub fn Perf.read(mut p: Perf, now: u64) {
     p.fresh = false
     let old = p.frames.find_index({ x => now - x.at < FRAMES_KEPT }) ?? p.frames.len()
     p.frames.drop_front(old)
-    let next = PerfReading { frames: p.frames.clone(), memory: p.memory.clone() }
+    let next = PerfReading { frames: p.frames.clone(), memory: [x for x in p.memory[p.memory.len() - std.num.min(p.memory.len(), SAMPLES_SHOWN)..]] }
     let works: Vec<u64> = []
     let waits: Vec<u64> = []
     let sum = Stages {}
@@ -255,8 +256,9 @@ pub fn climb_over(samples: [MemorySample], over: u64) -> i64 {
     (last.resident.to_i64() - first.resident.to_i64()) * 1000 / ((last.at - first.at) / 1_000_000).to_i64()
 }
 
-/// Memory that grows in each part of a minute doesn't stop by itself.
-priv const PARTS: u64 = 4
+/// Each screen that opens for the first time takes some memory and keeps it. That comes in steps and ends, so a minute of it says nothing:
+/// only memory that grows in each half minute of three doesn't stop by itself.
+priv const PARTS: u64 = 6
 
 pub fn Perf.grows(p: Perf) -> bool {
     if p.memory.len() < SAMPLES_KEPT { return false }

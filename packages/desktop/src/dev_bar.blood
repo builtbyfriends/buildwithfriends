@@ -16,7 +16,7 @@ pub struct Glance {
     resident: u64 = 0
     /// When the slowest frame was done, if it was late, and what took most of it.
     late: Option<(u64, str)> = .None
-    /// How many megabytes came on top in the last minute, if it grew all the time.
+    /// How many megabytes came on top in the last three minutes, if it grew all the time.
     grown: Option<u64> = .None
     /// How old the build is.
     age: str = ""
@@ -129,7 +129,7 @@ priv fn App.dev_news(s: App) -> Option<(str, seven.Hue, DevAct)> {
     if !s.shows_tool(.Performance) {
         let seen = s.tools.glance
         if seen.late is .Some((at, stage)) { return .Some(("A frame took ${seen.slowest} ms, most of it in ${stage}", .Orange, .Frame(at))) }
-        if seen.grown is .Some(more) { return .Some(("Memory grew ${more} MB in the last minute", .Orange, .Show(.Performance))) }
+        if seen.grown is .Some(more) { return .Some(("Memory grew ${more} MB in three minutes", .Orange, .Show(.Performance))) }
     }
     .None
 }
@@ -150,15 +150,19 @@ pub fn App.place_title(s: App) -> str {
 pub fn dev_bar(mut v: ui.View<Msg>, s: App) {
     if s.dev_bar_room() == 0.0 { return }
     let look = s.look.own
-    let on = look.sidebar
-    v.col("devbar", ui.Box { h: .Fill, justify: .End }) { v =>
-        v.stack("ground", ui.Box { h: .Fixed(DEV_BAR_HEIGHT), style: v.style(ui.Style { bg: if s.sidebar_hidden { .Some(on.fill) } else { .None } }) }) { v =>
-            seven.dock_bar(mut v, look, on, s.tools.docks, DEV_BAR_HEIGHT, { key => s.dev_face(tab_of(key)) }, { key => .Dev(.Toggle(tab_of(key))) }, 24.0, { v => dev_select_button(mut v, s, on, 24.0) }) { v, room => dev_rest(mut v, s, on, room, true) }
+    // Edge to edge it is the last row of the page's column, so it has the page's ground and a line above it.
+    let flat = s.edge_to_edge
+    let on = if flat { look.page } else { look.sidebar }
+    let left = s.column_left()
+    v.col("devbar", ui.Box { h: .Fill, justify: .End, pad: insets(left, 0.0, 0.0, 0.0) }) { v =>
+        v.stack("ground", ui.Box { h: .Fixed(DEV_BAR_HEIGHT), style: v.style(ui.Style { bg: if flat || s.sidebar_hidden { .Some(on.fill) } else { .None } }) }) { v =>
+            if flat { v.rect("line", ui.Box { h: .Fixed(seven.EDGE), style: v.style(ui.Style { bg: .Some(on.line) }) }) }
+            seven.dock_bar(mut v, look, on, s.tools.docks, v.vp().w - left, flat, DEV_BAR_HEIGHT, { key => s.dev_face(tab_of(key)) }, { key => .Dev(.Toggle(tab_of(key))) }, 24.0, { v => dev_select_button(mut v, s, on, 24.0) }) { v, room => dev_rest(mut v, s, on, room, true) }
         }
     }
 }
 
-/// What is after the tabs. Without room for all of it, the build goes first and then the place.
+/// What is after the tabs. Without room for all of it, the build goes first, then the place and then the servers.
 pub fn dev_rest(mut v: ui.View<Msg>, s: App, on: seven.Ground, room: f32, closes: bool) {
     if !s.developing { return }
     let look = s.look.own
@@ -172,13 +176,14 @@ pub fn dev_rest(mut v: ui.View<Msg>, s: App, on: seven.Ground, room: f32, closes
     let least = if news is .Some((text, _, _)) { std.f32.min(v.measure_text(text, seven.Type.Figures.font()) + 42.0, 340.0) } else { 0.0 }
     let shows_build = left - wide[0] - wide[1] - wide[2] >= least
     let shows_place = shows_build || left - wide[0] - wide[1] >= least
+    let shows_away = away.len() > 0 && left >= wide[0]
     let whole = v.scope_id()
     v.row("news", ui.Box { h: .Fill, align: .Center, pad: sides(12.0, 12.0) }) { v => if news is .Some((text, hue, act)) {
         let ink = look.tone(hue).text
         seven.press(mut v, look, "tell", text, seven.Press { hover: on.hover, pressed: on.pressed, radius: 6.0, ring: on.ink }, .Hug, .Fixed(24.0), ui.Box { align: .Center, pad: sides(8.0, 8.0) }, .Some(.Dev(act.clone()))) { v, _ => seven.cut_words(mut v, "text", text, .Figures, ink) }
     } }
     v.row("facts", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { v =>
-        if away.len() > 0 { dev_fact(mut v, look, on, "servers", away, "Change the servers in Flags", look.tone(.Orange).text, .Dev(.Show(.Flags))) } // i18n-scan: ok
+        if shows_away { dev_fact(mut v, look, on, "servers", away, "Change the servers in Flags", look.tone(.Orange).text, .Dev(.Show(.Flags))) } // i18n-scan: ok
         if shows_place && place.len() > 0 { dev_fact(mut v, look, on, "place", place, "Copy where this is", on.second, .Sync(.CopyPlace)) } // i18n-scan: ok
         if shows_build && build.len() > 0 { dev_fact(mut v, look, on, "build", build, "Copy which build this is", on.second, .Dev(.CopyBuild)) } // i18n-scan: ok
         // Always there for a press or the keyboard, and drawn once the pointer is on the bar.

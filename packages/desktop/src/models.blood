@@ -105,13 +105,17 @@ pub fn App.model_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ModelAct) {
     match move act {
         .Toggle => {
             s.model_menu = if s.model_menu is .Closed | .Effort { .Short } else { .Closed }
-            if s.model_menu is .Short { s.suggested = s.suggest() }
+            if s.model_menu is .Short {
+                s.suggested = s.suggest()
+                // The rows may have to scroll, and then the picked one can be out of sight.
+                s.to_model = .Some(.Show(seven.model_row(s.model_list(), s.picked_in(s.suggested) ?? 0)))
+            }
         }
         .More => {
             s.model_menu = .All
             s.model_query.set("")
             s.finder_opened += 1
-            cmds.focus(seven.finder_field(ui.key("window").child("model menu").child("place").child(s.finder_key())))
+            cmds.focus(seven.finder_field(model_menu_id().child(s.finder_key())))
         }
         .Type(change) => { let _ = s.model_query.apply_change(change) }
         .Pick(model) => {
@@ -317,14 +321,65 @@ priv fn App.pick_shared(mut s: App, move model: ModelItem, move effort: str) {
     s.main.picking = .Some(move picking)
 }
 
+/// How far the menu stays from the top and the end of the window.
+priv const MENU_EDGE: f32 = seven.GAP
+
 /// It hangs below what opened it in a build channel, or ends above the one in the message box. `right` and `bottom` are where that is in the window.
+/// Its rows scroll where the window has no room for all of them, and it covers what opened it only when not even a few of them fit.
 pub fn model_menu(mut v: ui.View<Msg>, s: App, right: f32, bottom: f32) {
     if s.model_menu is .Closed { return }
     if s.builds(s.main) {
         let wide = if s.model_menu is .All { seven.FINDER_WIDTH } else { s.model_menu_width() }
         let x = std.f32.min(s.model_place.x, v.vp().w - wide - SIDES)
-        seven.float_over(mut v, "model menu", x, s.model_place.y + s.model_place.h + 4.0, .Model(if s.model_menu is .Effort { .Efforts } else { .Toggle })) { v => model_menus(mut v, s) }
-    } else { seven.float_above(mut v, "model menu", right, bottom, .Model(.Toggle)) { v => model_menus(mut v, s) } }
+        let y = std.f32.max(MENU_EDGE, std.f32.min(s.model_place.y + s.model_place.h + 4.0, v.vp().h - MENU_EDGE - s.model_menu_least()))
+        let room = v.vp().h - MENU_EDGE - y
+        seven.float_over(mut v, "model menu", x, y, .Model(if s.model_menu is .Effort { .Efforts } else { .Toggle })) { v => model_menus(mut v, s, room) }
+    } else {
+        let end = std.f32.max(bottom, MENU_EDGE + s.model_menu_least())
+        seven.float_above(mut v, "model menu", right, end, .Model(.Toggle)) { v => model_menus(mut v, s, end - MENU_EDGE) }
+    }
+}
+
+priv fn App.model_menu_least(s: App) -> f32 {
+    let look = s.look.own
+    if s.model_menu is .Effort { return seven.menu_panel_height(look, s.effort_rows()) + seven.menu_panel_height(look, 1) + 3.0 * seven.GAP + 2.0 }
+    seven.model_menu_least(look, s.model_more_height(), s.model_menu is .All)
+}
+
+/// What comes after the rows of the models.
+priv fn App.model_more_height(s: App) -> f32 {
+    let look = s.look.own
+    let last = seven.menu_panel_height(look, if s.model_menu is .Short && s.builds(s.main) { 2 } else { 1 })
+    if s.has_efforts_below() { last + seven.GAP + seven.menu_panel_height(look, 1 + s.effort_rows()) } else { last }
+}
+
+/// The menu of the models has how long they think too, where nothing else shows that.
+priv fn App.has_efforts_below(s: App) -> bool { s.model_menu is .Short && s.builds(s.main) && !s.shows_column() && s.efforts().len() > 0 }
+
+priv fn App.effort_rows(s: App) -> u64 { s.efforts().len() + if s.has_usual_effort() { 1 } else { 0 } }
+
+/// The model didn't say how long it thinks on its own.
+priv fn App.has_usual_effort(s: App) -> bool { if s.model_of(s.main) is .Some(m) { m.usual_effort.len() == 0 } else { false } }
+
+priv fn model_menu_id() -> ui.Id { ui.key("window").child("model menu").child("place") }
+
+/// The part of the open menu that scrolls.
+priv fn App.model_list(s: App) -> ui.Id { if s.model_menu is .All { seven.finder_list(model_menu_id().child(s.finder_key()), s.model_query.value) } else { seven.model_list(model_menu_id().child("models")) } }
+
+/// `Show` brings a row of the open menu into sight. `Reach` does that for the one that the arrows went to, and `Hold` then gives it the keyboard,
+/// because one that is out of sight can't have it.
+@derive(Copy)
+pub enum RowStep { Show(ui.Id), Reach(ui.Id), Hold(ui.Id) }
+
+pub fn model_step(mut scene: ui.Scene<Msg>, mut s: App, step: RowStep) {
+    let row = match step {
+        .Hold(id) => return scene.input_with(mut s, .Focus { id }, draw, on)
+        .Show(id) | .Reach(id) => id
+    }
+    let dy = seven.model_turn(scene, s.model_list(), row)
+    if dy == 0.0 { return }
+    scroll(mut scene, s.model_list(), dy)
+    if step is .Reach(_) { s.to_model = .Some(.Hold(row)) }
 }
 
 /// In the details of a build channel it is as wide as the row that it belongs to.
@@ -332,15 +387,15 @@ priv fn App.model_menu_width(s: App) -> f32 { if s.shows_column() { s.model_plac
 
 priv fn effort_rows(mut v: ui.View<Msg>, s: App) {
     let now = s.effort_here()
-    // The model didn't say how long it thinks on its own.
-    if s.model_of(s.main) is .Some(m) && m.usual_effort.len() == 0 { seven.menu_item(mut v, s.look.own, "usual", s.effort_name(""), seven.MenuItem { checked: now.len() == 0 }, .Some(.Model(.PickEffort("")))) }
+    if s.has_usual_effort() { seven.menu_item(mut v, s.look.own, "usual", s.effort_name(""), seven.MenuItem { checked: now.len() == 0 }, .Some(.Model(.PickEffort("")))) }
     for x in s.efforts() { seven.menu_item(mut v, s.look.own, x, s.effort_name(x), seven.MenuItem { checked: x == now }, .Some(.Model(.PickEffort(x.clone())))) }
 }
 
 /// What everyone in a build channel should know before they pick.
 priv fn shared_note(mut v: ui.View<Msg>, s: App) { v.row("shared", bar(28.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", i18n.t(s.locale, .BuildModelShared), .Meta, s.look.own.card.second) } }
 
-priv fn model_menus(mut v: ui.View<Msg>, s: App) {
+/// `high` is how much of the window it can take.
+priv fn model_menus(mut v: ui.View<Msg>, s: App, high: f32) {
     let look = s.look.own
     let loc = s.locale
     let builds = s.builds(s.main)
@@ -351,10 +406,11 @@ priv fn model_menus(mut v: ui.View<Msg>, s: App) {
         }
         return
     }
+    let room: Option<seven.MenuRoom> = .Some(seven.MenuRoom { high, more: s.model_more_height() })
     if s.model_menu is .Short {
         let rows = [seven.ModelRow { name: m.name.clone(), note: s.told_apart(s.suggested, m), logo: s.look.logo(m.company) } for m in s.suggested]
-        seven.model_menu(mut v, look, "models", rows, s.picked_in(s.suggested), { i => .Model(.Pick(s.suggested[i].clone())) }, { id => .Focus(id) }, if builds { s.model_menu_width() } else { seven.MENU_WIDTH }) { v =>
-            if builds && !s.shows_column() && s.efforts().len() > 0 {
+        seven.model_menu(mut v, look, "models", rows, s.picked_in(s.suggested), { i => .Model(.Pick(s.suggested[i].clone())) }, { id => .Focus(id) }, if builds { s.model_menu_width() } else { seven.MENU_WIDTH }, room) { v =>
+            if s.has_efforts_below() {
                 seven.menu_panel(mut v, look, "effort") { v =>
                     v.row("title", bar(28.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", i18n.t(loc, .BuildColumnEffort), .Meta, look.card.second) }
                     effort_rows(mut v, s)
@@ -376,7 +432,7 @@ priv fn model_menus(mut v: ui.View<Msg>, s: App) {
             .Pick(at) => .Model(.Pick(s.models[at].clone()))
             .Fold(key) => .Fold(key.clone())
         }
-    }, { id => .Focus(id) }) { v =>
+    }, { id => .Focus(id) }, room) { v =>
         seven.menu_panel(mut v, look, "more") { v => manage(mut v, s) }
     }
 }

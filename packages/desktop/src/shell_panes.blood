@@ -17,6 +17,23 @@ pub fn App.sidebar_width(s: App) -> f32 {
 /// Not tabbed, not draggable, never accepts drops.
 pub fn sidebar_pane(mut v: ui.View<Msg>, s: App) {
     if s.sidebar_hidden { return }
+    v.row("sidebar-pane", ui.Box { w: .Hug, h: .Fill }) { v =>
+        sidebar(mut v, s)
+        v.rect("sidebar-room", ui.Box { w: .Fixed(seven.EDGE), h: .Fill })
+    }
+}
+
+/// The edge between the sidebar and the page, with a line that always shows when the page goes edge to edge. Draw it after both
+/// and the tools, because its grip lies over both.
+pub fn sidebar_line(mut v: ui.View<Msg>, s: App) {
+    if s.sidebar_hidden { return }
+    let room = s.free(v.vp())
+    // A wide dock at the right can go over the sidebar in a small window, and hides the line then.
+    if room.w <= s.sidebar_width() + seven.EDGE { return }
+    v.row("sidebar-line", ui.Box { h: if s.edge_to_edge { .Fill } else { .Fixed(room.h) }, pad: insets(s.sidebar_width() - seven.GRIP, 0.0, 0.0, 0.0) }) { v => sidebar_edge(mut v, s, s.edge_to_edge) }
+}
+
+priv fn sidebar_edge(mut v: ui.View<Msg>, s: App, line: bool) {
     let edge = seven.EdgeState {
         size: s.sidebar_split.edge.size
         min: SIDEBAR_MIN
@@ -25,22 +42,20 @@ pub fn sidebar_pane(mut v: ui.View<Msg>, s: App) {
         invert: false
         dragging: s.sidebar_split.edge.dragging
     }
-    v.row("sidebar-pane", ui.Box { w: .Hug, h: .Fill }) { v =>
-        sidebar(mut v, s)
-        seven.resize_edge(mut v, s.look.own, "sidebar-edge", "Resize sidebar", .Vertical, edge, SIDEBAR_MAX, { move act => .SidebarEdge(move act) }, false) // i18n-scan: ok
-    }
+    seven.resize_edge(mut v, s.look.own, "sidebar-edge", "Resize sidebar", .Vertical, edge, SIDEBAR_MAX, { move act => .SidebarEdge(move act) }, line) // i18n-scan: ok
 }
 
-/// Area 2 (Content): elevated rounded page card (`look.page.fill`, `PAGE_RADIUS`, `PAGE_GAP` inset when sidebar is shown).
+/// Area 2 (Content): elevated rounded page card (`look.page.fill`, `PAGE_RADIUS`, `PAGE_GAP` inset when sidebar is shown),
+/// or flat up to the edges of the window with `edge_to_edge`. `foot` is what the tools below it take.
 /// Hosts `seven.Panes` (Build / Project) or single-view pages (Inbox / Changes / Issues / Settings).
-pub fn content_pane(mut v: ui.View<Msg>, s: App, width: f32) {
-    seven.page_panel(mut v, s.look.own, "page", !s.sidebar_hidden) { v => page(mut v, s, width) }
+pub fn content_pane(mut v: ui.View<Msg>, s: App, width: f32, foot: f32) {
+    seven.page_panel(mut v, s.look.own, "page", !s.sidebar_hidden && !s.edge_to_edge, foot) { v => page(mut v, s, width) }
 }
 
 /// Resolves the active resize cursor across all shell and dev pane dividers.
 pub fn App.shell_cursor(s: App, scene: ui.Scene<Msg>) -> Option<ui.PointerCursor> {
     if !s.sidebar_hidden {
-        let side_edge_id = ui.key("window").child("root").child("sidebar-pane").child("sidebar-edge")
+        let side_edge_id = ui.key("window").child("sidebar-line").child("sidebar-edge")
         if s.sidebar_split.edge.cursor(scene, side_edge_id, .Vertical) is .Some(c) { return .Some(c) }
     }
     if s.shows_tools() && s.tools.docks.cursor(scene, DEVTOOLS) is .Some(c) { return .Some(c) }

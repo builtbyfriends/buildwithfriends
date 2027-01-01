@@ -88,8 +88,13 @@ export const Kind = Schema.Literals([
   "oauth_connection",
   "asymmetric_key",
   "symmetric_key",
+  "config",
 ]).annotate({ identifier: "Terces.Kind" })
 export type Kind = typeof Kind.Type
+
+export function isConfigKind(kind: Kind): boolean {
+  return kind === "config"
+}
 
 export const Scope = Schema.Literals(["personal", "space"]).annotate({
   identifier: "Terces.Scope",
@@ -162,7 +167,10 @@ export const Rotation = Schema.Struct({
 }).annotate({ identifier: "Terces.Rotation" })
 export type Rotation = typeof Rotation.Type
 
-/** Non-secret metadata view returned to agents and discovery APIs. Never carries raw secret bytes. */
+/**
+ * Metadata view returned to agents and discovery APIs.
+ * Never carries raw secret bytes — `value` is only populated for non-secret `kind: "config"` entries.
+ */
 export const Metadata = Schema.Struct({
   id: ID,
   ref: Schema.String,
@@ -175,6 +183,7 @@ export const Metadata = Schema.Struct({
   injection: Injection,
   rotation: Rotation,
   publicKey: optional(Schema.String),
+  value: optional(Schema.String),
   notes: optional(Schema.String),
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
@@ -206,6 +215,7 @@ export const ReceiptAction = Schema.Literals([
   "rotated",
   "compared",
   "revealed",
+  "read_config",
 ]).annotate({ identifier: "Terces.ReceiptAction" })
 export type ReceiptAction = typeof ReceiptAction.Type
 

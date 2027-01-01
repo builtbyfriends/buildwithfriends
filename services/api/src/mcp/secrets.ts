@@ -6,6 +6,8 @@ import type { McpArgs, McpContext } from "./context.js"
 
 const SECRET_TOOLS = new Set([
   "secret_find",
+  "config_get",
+  "config_set",
   "secret_generate",
   "secret_request_input",
   "secret_app_complete_intake",

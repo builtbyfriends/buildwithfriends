@@ -47,6 +47,7 @@ export const Kind = Schema.Literals([
   "oauth_connection",
   "asymmetric_key",
   "symmetric_key",
+  "config",
 ]).annotate({ identifier: "Terces.Kind" })
 export type Kind = typeof Kind.Type
 

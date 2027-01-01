@@ -666,7 +666,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "secrets",
     name: "secret_find",
     description:
-      "Batch fuzzy search for accessible BWF secrets (personal, shared by email, or space). Returns opaque handles (`id`, `ref`) and metadata—never secret values.",
+      "Batch fuzzy search for accessible BWF secrets and config entries (personal, shared by email, or space). Real secrets return only opaque handles and metadata—never secret values; non-secret kind='config' entries include their readable value.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -674,6 +674,39 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
       properties: {
         target_space_id: { type: "string" },
         queries: { type: "array", items: { type: "string" }, minItems: 1 },
+      },
+    },
+  },
+  {
+    domain: "secrets",
+    name: "config_get",
+    description: "Read a non-secret config value (kind='config') by name or ID. Refuses real secrets.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      required: ["id_or_name"],
+      properties: {
+        target_space_id: { type: "string" },
+        id_or_name: { type: "string", minLength: 1 },
+      },
+    },
+  },
+  {
+    domain: "secrets",
+    name: "config_set",
+    description:
+      "Create or update a non-secret config value (kind='config') that agents can read and display. Rejects secret-like values and never overwrites real secrets.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      required: ["name", "value"],
+      properties: {
+        target_space_id: { type: "string" },
+        scope: { type: "string", enum: ["personal", "space"] },
+        name: { type: "string", minLength: 1 },
+        value: { type: "string", minLength: 1 },
+        notes: { type: "string" },
+        share_with_emails: { type: "array", items: { type: "string" } },
       },
     },
   },

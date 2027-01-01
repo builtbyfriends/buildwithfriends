@@ -11,7 +11,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Schema } from "effect"
-import { COMMAND_HELP, DOC_TOPICS, MAIN_HELP } from "./cli-docs.js"
+import { ALL_HELP, CLI_COMMAND_CATALOG, COMMAND_HELP, DOC_TOPICS, MAIN_HELP } from "./cli-docs.js"
 import { SecretCrypto } from "./crypto.js"
 import { handleBaseUrlReverseProxy } from "./gateway.js"
 import { SecretImporter } from "./importer.js"
@@ -49,6 +49,89 @@ const decodeSessionCreateResp = Schema.decodeUnknownSync(
     }),
   ),
 )
+const decodeRemoteSessionRunResp = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      session: Schema.Struct({ id: Secret.SessionID }),
+      env: Schema.Record(Schema.String, Schema.String),
+    }),
+  ),
+)
+
+const decodeRemoteFindFullResp = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      matches: Schema.Array(
+        Schema.Struct({
+          id: Secret.ID,
+          name: Schema.String,
+          kind: Secret.Kind,
+          scope: Secret.Scope,
+          allowedHosts: Schema.Array(Schema.String),
+          matchedQueries: Schema.Array(Schema.String),
+          value: Schema.optional(Schema.String),
+          notes: Schema.optional(Schema.String),
+        }),
+      ),
+      suggestions: Schema.Array(
+        Schema.Struct({
+          query: Schema.String,
+          candidates: Schema.Array(Schema.String),
+        }),
+      ),
+    }),
+  ),
+)
+
+class CliError extends Error {
+  readonly code?: string
+  readonly hint?: string
+
+  constructor(message: string, opts?: { readonly code?: string; readonly hint?: string }) {
+    super(message)
+    this.name = "CliError"
+    this.code = opts?.code
+    this.hint = opts?.hint
+  }
+}
+
+function compactFindResult(result: {
+  readonly matches: ReadonlyArray<{
+    readonly id: string
+    readonly name: string
+    readonly kind: Secret.Kind
+    readonly scope: Secret.Scope
+    readonly allowedHosts: ReadonlyArray<string>
+    readonly matchedQueries: ReadonlyArray<string>
+    readonly value?: string
+    readonly notes?: string
+  }>
+  readonly suggestions: ReadonlyArray<{ readonly query: string; readonly candidates: ReadonlyArray<string> }>
+}) {
+  return {
+    matches: result.matches.map((m) => ({
+      id: m.id,
+      name: m.name,
+      kind: m.kind,
+      scope: m.scope,
+      ...(Secret.isConfigKind(m.kind)
+        ? { ...(m.value !== undefined ? { value: m.value } : null) }
+        : { allowedHosts: m.allowedHosts }),
+      ...(m.notes ? { notes: m.notes } : null),
+      matchedQueries: m.matchedQueries,
+    })),
+    suggestions: result.suggestions,
+  }
+}
+
+const decodeRemoteConfigGetResp = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      value: Schema.String,
+    }),
+  ),
+)
+
 const decodeRemoteFindResp = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({
@@ -87,16 +170,27 @@ const sepIndex = args.indexOf("--")
 const flagArgs = sepIndex === -1 ? args : args.slice(0, sepIndex)
 
 function flag(name: string): string | undefined {
-  const index = flagArgs.indexOf(`--${name}`)
-  if (index === -1) return undefined
-  return flagArgs[index + 1]
+  const prefix = `--${name}=`
+  for (let i = 0; i < flagArgs.length; i += 1) {
+    const cur = flagArgs[i] ?? ""
+    if (cur.startsWith(prefix)) return cur.slice(prefix.length)
+    if (cur === `--${name}`) return flagArgs[i + 1]
+  }
+  return undefined
 }
 
 function flagAll(name: string): Array<string> {
   const out: Array<string> = []
+  const prefix = `--${name}=`
   for (let i = 0; i < flagArgs.length; i += 1) {
+    const cur = flagArgs[i] ?? ""
+    if (cur.startsWith(prefix)) {
+      const val = cur.slice(prefix.length)
+      if (val) out.push(val)
+      continue
+    }
     const next = flagArgs[i + 1]
-    if (flagArgs[i] === `--${name}` && next) out.push(next)
+    if (cur === `--${name}` && next) out.push(next)
   }
   return out
 }
@@ -348,7 +442,10 @@ async function readClipboard(): Promise<string> {
 
 async function readHiddenTTY(promptText: string): Promise<string> {
   if (!process.stdin.isTTY) {
-    throw new Error("Not an interactive TTY. Pass --stdin or --clipboard (never pass secret values as CLI args).")
+    throw new CliError("Not an interactive TTY.", {
+      code: "NON_INTERACTIVE_TTY",
+      hint: "Pass --stdin (e.g. printf '%s' \"$VAL\" | terces create --name ... --stdin), --clipboard, or use MCP secret_request_input for blind human intake.",
+    })
   }
   process.stderr.write(promptText)
   const sttyOff = Bun.spawnSync(["stty", "-echo"], { stdin: "inherit" })
@@ -584,12 +681,24 @@ async function runServe() {
 
 async function main() {
   if (!command || command === "-h" || command === "--help" || command === "help") {
-    const sub = command === "help" ? args[1] : undefined
+    if (hasFlag("json")) {
+      printJson(CLI_COMMAND_CATALOG)
+      return
+    }
+    if (hasFlag("all")) {
+      process.stdout.write(`${ALL_HELP}\n`)
+      return
+    }
+    const sub = command === "help" ? args.slice(1).find((a) => !a.startsWith("--")) : undefined
     process.stdout.write(`${(sub && COMMAND_HELP[sub]) ?? MAIN_HELP}\n`)
     return
   }
 
   if (args.slice(1).some((a) => a === "-h" || a === "--help")) {
+    if (hasFlag("json")) {
+      printJson({ command, help: COMMAND_HELP[command] ?? MAIN_HELP })
+      return
+    }
     process.stdout.write(`${COMMAND_HELP[command] ?? MAIN_HELP}\n`)
     return
   }
@@ -956,16 +1065,138 @@ async function main() {
 
   if (command === "find") {
     const queries = args.slice(1).filter((a) => !a.startsWith("--"))
+    const full = hasFlag("full") || hasFlag("verbose")
     if (localMode) {
       const { vault, store, actor } = openLocalSqliteVault()
       try {
-        printJson(await vault.find({ actor, queries }))
+        const res = await vault.find({ actor, queries })
+        printJson(full ? res : compactFindResult(res))
       } finally {
         store.close()
       }
       return
     }
-    process.stdout.write(`${await callRemoteText("POST", "/api/secrets/find", { queries })}\n`)
+    const raw = await callRemoteText("POST", "/api/secrets/find", { queries })
+    if (full) {
+      process.stdout.write(`${raw}\n`)
+    } else {
+      printJson(compactFindResult(decodeRemoteFindFullResp(raw)))
+    }
+    return
+  }
+
+  if (command === "get") {
+    const positionals = args.slice(1).filter((a) => !a.startsWith("--"))
+    const idOrName = positionals[0] ?? flag("name") ?? flag("id") ?? ""
+    if (!idOrName.trim()) {
+      throw new CliError("Missing config name or ID.", {
+        code: "INVALID_ARGS",
+        hint: "Usage: terces get <NAME_OR_ID> [--local] [--json]",
+      })
+    }
+    const wrapGetError = (err: unknown): never => {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/is a secret \(/u.test(msg)) {
+        throw new CliError(msg, {
+          code: "SECRET_NOT_READABLE",
+          hint: `Use 'terces run --secret ${idOrName} -- <cmd>' or 'terces session create --secret ${idOrName}' to use this secret without viewing plaintext.`,
+        })
+      }
+      if (/not found/iu.test(msg)) {
+        throw new CliError(msg, {
+          code: "NOT_FOUND",
+          hint: `Run 'terces find ${idOrName}' to search available config entries and secrets.`,
+        })
+      }
+      throw err
+    }
+    if (localMode) {
+      const { vault, store, actor } = openLocalSqliteVault()
+      try {
+        const result = await vault.getConfig({ actor, idOrName })
+        if (hasFlag("json")) printJson(result)
+        else process.stdout.write(`${result.value}\n`)
+      } catch (err) {
+        wrapGetError(err)
+      } finally {
+        store.close()
+      }
+      return
+    }
+    try {
+      const raw = await callRemoteText("POST", "/api/config/get", { id_or_name: idOrName })
+      if (hasFlag("json")) {
+        process.stdout.write(`${raw}\n`)
+      } else {
+        const parsed = decodeRemoteConfigGetResp(raw)
+        process.stdout.write(`${parsed.value}\n`)
+      }
+    } catch (err) {
+      wrapGetError(err)
+    }
+    return
+  }
+
+  if (command === "set") {
+    const positionals: Array<string> = []
+    for (let i = 1; i < flagArgs.length; i += 1) {
+      const cur = flagArgs[i] ?? ""
+      if (cur.startsWith("--")) {
+        if (
+          cur === "--scope" ||
+          cur === "--notes" ||
+          cur === "--share" ||
+          cur === "--db" ||
+          cur === "--vault-host" ||
+          cur === "--token"
+        ) {
+          i += 1
+        }
+        continue
+      }
+      positionals.push(cur)
+    }
+    const name = positionals[0] ?? flag("name") ?? ""
+    const value = positionals[1] ?? flag("value") ?? ""
+    if (!name.trim() || !value) {
+      throw new Error(COMMAND_HELP.set ?? "Usage: terces set <NAME> <VALUE> [--scope personal|space] [--notes ...]")
+    }
+    const rawScope = flag("scope") ?? "personal"
+    if (rawScope !== "personal" && rawScope !== "space") {
+      throw new Error(`Invalid --scope "${rawScope}". Use "personal" or "space".`)
+    }
+    const notes = flag("notes")
+    const shareWithEmails = flagAll("share")
+    const force = hasFlag("force")
+    if (localMode) {
+      const { vault, store, actor } = openLocalSqliteVault()
+      try {
+        printJson(
+          await vault.setConfig({
+            actor,
+            scope: rawScope,
+            name,
+            value,
+            ...(notes !== undefined ? { notes } : null),
+            ...(shareWithEmails.length > 0 ? { shareWithEmails } : null),
+            ...(force ? { force: true } : null),
+          }),
+        )
+      } finally {
+        store.close()
+      }
+      return
+    }
+    process.stdout.write(
+      `${await callRemoteText("POST", "/api/config/set", {
+        scope: rawScope,
+        name,
+        value,
+        ...(notes !== undefined ? { notes } : null),
+        ...(shareWithEmails.length > 0 ? { share_with_emails: shareWithEmails } : null),
+        ...(force ? { force: true } : null),
+      })}\n`,
+    )
     return
   }
 
@@ -1400,16 +1631,143 @@ async function main() {
     if (flagArgs.some((arg) => arg === "--reveal" || arg.startsWith("--reveal=")))
       return runRevealed(args.slice(sep + 1))
     const secretRefs = [...flagAll("secret"), ...flagAll("name")]
-    if (secretRefs.length === 0) throw new Error("Pass at least one --secret <sec_...|NAME>.")
+    const configRefs = flagAll("config")
+    if (secretRefs.length === 0 && configRefs.length === 0) {
+      throw new CliError("Pass at least one --secret <sec_...|NAME> or --config <sec_...|NAME>.", {
+        code: "INVALID_ARGS",
+        hint: "Example: terces run --config CLOUDFLARE_ACCOUNT_ID --secret CLOUDFLARE_API_TOKEN -- <cmd>",
+      })
+    }
     const allowMissing = hasFlag("allow-missing")
+    const useLocalRun = localMode || Boolean(flag("db") ?? flag("store") ?? process.env.TERCES_DB)
+
+    if (!useLocalRun) {
+      let remoteSessionID: Secret.SessionID | undefined
+      let autoTempDir: string | undefined
+      try {
+        const childEnv = childEnvironment()
+        const secretIDs: Array<Secret.ID> = []
+        for (const ref of configRefs) {
+          try {
+            const raw = await callRemoteText("POST", "/api/config/get", { id_or_name: ref })
+            const parsed = decodeRemoteConfigGetResp(raw)
+            const envName = ref.replaceAll(/[^A-Za-z0-9_]/gu, "_").toUpperCase()
+            childEnv[envName] = parsed.value
+          } catch (err) {
+            if (allowMissing) continue
+            throw err
+          }
+        }
+        if (secretRefs.length > 0) {
+          const rawFind = await callRemoteText("POST", "/api/secrets/find", { queries: [] })
+          const found = decodeRemoteFindFullResp(rawFind)
+          for (const ref of secretRefs) {
+            const match = /^sec_[a-z0-9]+$/u.test(ref)
+              ? found.matches.find((m) => m.id === ref)
+              : found.matches.find((m) => m.name.toLowerCase() === ref.toLowerCase())
+            if (!match) {
+              if (allowMissing) continue
+              throw new CliError(`Secret "${ref}" not found in remote vault.`, {
+                code: "NOT_FOUND",
+                hint: `Run 'terces find ${ref}' or pass --local to use the local SQLite vault.`,
+              })
+            }
+            if (Secret.isConfigKind(match.kind) && match.value !== undefined) {
+              childEnv[match.name.replaceAll(/[^A-Za-z0-9_]/gu, "_").toUpperCase()] = match.value
+              continue
+            }
+            secretIDs.push(match.id)
+          }
+        }
+        if (secretIDs.length > 0) {
+          const rawSess = await callRemoteText("POST", "/api/sessions", {
+            secret_ids: secretIDs,
+            ttl_seconds: 3600,
+            label: "remote-run",
+          })
+          const sess = decodeRemoteSessionRunResp(rawSess)
+          remoteSessionID = sess.session.id
+          for (const [k, v] of Object.entries(sess.env)) {
+            childEnv[k] = v
+          }
+        }
+        const userEnvFile = flag("env-file")
+        const manifestJson = JSON.stringify({ remoteSessionID, envKeys: Object.keys(childEnv) }, null, 2)
+        if (userEnvFile) {
+          const fd = fs.openSync(
+            userEnvFile,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW,
+            0o600,
+          )
+          try {
+            fs.fchmodSync(fd, 0o600)
+            fs.writeSync(fd, manifestJson)
+          } finally {
+            fs.closeSync(fd)
+          }
+          childEnv.TERCES_FILE = userEnvFile
+        } else {
+          autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "terces-"))
+          fs.chmodSync(autoTempDir, 0o700)
+          const virtualFilePath = path.join(autoTempDir, "manifest.json")
+          const fd = fs.openSync(
+            virtualFilePath,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+            0o600,
+          )
+          try {
+            fs.writeSync(fd, manifestJson)
+          } finally {
+            fs.closeSync(fd)
+          }
+          childEnv.TERCES_FILE = virtualFilePath
+        }
+        await runScrubbed(args.slice(sep + 1), childEnv, [])
+      } finally {
+        if (autoTempDir) {
+          try {
+            fs.rmSync(autoTempDir, { recursive: true, force: true })
+          } catch {
+            // Ignore already-removed temp directory
+          }
+        }
+        if (remoteSessionID) {
+          await callRemoteText("POST", `/api/sessions/${remoteSessionID}/revoke`, {}).catch(() => {})
+        }
+      }
+      return
+    }
+
     const { vault, store, actor } = openLocalSqliteVault()
     let created: Awaited<ReturnType<typeof vault.createSandboxSession>> | undefined
     let server: ReturnType<typeof Bun.serve> | undefined
     let autoTempDir: string | undefined
     try {
       const secretIDs: Array<Secret.ID> = []
+      const plainConfigs: Array<{ readonly envName: string; readonly value: string }> = []
+      for (const ref of configRefs) {
+        try {
+          const cfg = await vault.getConfig({ actor, idOrName: ref })
+          plainConfigs.push({
+            envName: cfg.metadata.name.replaceAll(/[^A-Za-z0-9_]/gu, "_").toUpperCase(),
+            value: cfg.value,
+          })
+        } catch (err) {
+          if (allowMissing) continue
+          throw err
+        }
+      }
       for (const ref of secretRefs) {
         if (/^sec_[a-z0-9]+$/u.test(ref)) {
+          const found = await vault.find({ actor, queries: [] })
+          const match = found.matches.find((m) => m.id === ref)
+          if (match && Secret.isConfigKind(match.kind) && match.value !== undefined) {
+            plainConfigs.push({
+              envName: match.name.replaceAll(/[^A-Za-z0-9_]/gu, "_").toUpperCase(),
+              value: match.value,
+            })
+            continue
+          }
           secretIDs.push(Secret.ID.make(ref))
         } else {
           const found = await vault.find({ actor, queries: [ref] })
@@ -1417,6 +1775,13 @@ async function main() {
           if (!exact) {
             if (allowMissing) continue
             throw new Error(`Secret "${ref}" not found in local SQLite vault.`)
+          }
+          if (Secret.isConfigKind(exact.kind) && exact.value !== undefined) {
+            plainConfigs.push({
+              envName: exact.name.replaceAll(/[^A-Za-z0-9_]/gu, "_").toUpperCase(),
+              value: exact.value,
+            })
+            continue
           }
           secretIDs.push(exact.id)
         }
@@ -1450,6 +1815,9 @@ async function main() {
             })
           : undefined
       const childEnv = childEnvironment()
+      for (const cfg of plainConfigs) {
+        childEnv[cfg.envName] = cfg.value
+      }
       const virtualManifest: Record<
         string,
         { readonly id: Secret.ID; readonly placeholder: string; readonly proxyUrl: string }
@@ -1513,10 +1881,23 @@ async function main() {
     return
   }
 
-  throw new Error(`Unknown command: ${command}. Run "terces --help" for available commands.`)
+  throw new CliError(`Unknown command: ${command}.`, {
+    code: "UNKNOWN_COMMAND",
+    hint: "Run 'terces --help' for core commands or 'terces help --all' for all commands.",
+  })
 }
 
 main().catch((error: unknown) => {
-  console.error(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }))
+  const message = error instanceof Error ? error.message : String(error)
+  const payload =
+    error instanceof CliError
+      ? {
+          ok: false,
+          error: message,
+          ...(error.code ? { code: error.code } : null),
+          ...(error.hint ? { hint: error.hint } : null),
+        }
+      : { ok: false, error: message }
+  console.error(JSON.stringify(payload))
   process.exit(1)
 })

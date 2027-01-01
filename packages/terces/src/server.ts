@@ -454,11 +454,39 @@ function renderIntakeHtml(token: string, spec: IntakeSpec, csrfToken: string): s
 const MCP_TOOLS = [
   {
     name: "secret_find",
-    description: "Search secret metadata by name/provider. Never returns raw secret values.",
+    description:
+      "Search secret and config metadata by name/provider. Real secrets never return raw values; non-secret kind='config' entries include their readable value.",
     inputSchema: {
       type: "object",
       properties: { queries: { type: "array", items: { type: "string" } } },
       required: ["queries"],
+    },
+  },
+  {
+    name: "config_get",
+    description: "Read a non-secret config value (kind='config') by name or ID. Refuses real secrets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id_or_name: { type: "string", description: "Config name (e.g. CLOUDFLARE_ACCOUNT_ID) or sec_... ID" },
+      },
+      required: ["id_or_name"],
+    },
+  },
+  {
+    name: "config_set",
+    description:
+      "Create or update a non-secret config value (kind='config') readable by agents. Rejects secret-like values and never overwrites real secrets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Config name (e.g. CLOUDFLARE_ACCOUNT_ID)" },
+        value: { type: "string", description: "Public/non-secret value" },
+        scope: { type: "string", enum: ["personal", "space"] },
+        notes: { type: "string" },
+        share_with_emails: { type: "array", items: { type: "string" } },
+      },
+      required: ["name", "value"],
     },
   },
   {
@@ -676,15 +704,55 @@ export function makeSecretServer(options: SecretServerOptions): (request: Reques
         return json(200, await vault.find({ actor, queries: parseStringArray(body.get("queries")) }))
       }
 
+      if (request.method === "POST" && url.pathname === "/api/config/get") {
+        const body = await readJsonBody(request)
+        const idOrName = getStr(body, "id_or_name") ?? getStr(body, "name") ?? getStr(body, "id") ?? ""
+        return json(200, await vault.getConfig({ actor, idOrName }))
+      }
+
+      if (request.method === "POST" && url.pathname === "/api/config/set") {
+        const body = await readJsonBody(request)
+        const scopeOpt = decodeScope(body.get("scope") ?? "personal")
+        if (Option.isNone(scopeOpt)) return json(400, { ok: false, error: "Invalid scope." })
+        const notes = getStr(body, "notes")
+        const force = body.get("force") === true
+        return json(
+          200,
+          await vault.setConfig({
+            actor,
+            scope: scopeOpt.value,
+            name: getStr(body, "name") ?? "",
+            value: getStr(body, "value") ?? "",
+            ...(notes !== undefined ? { notes } : null),
+            shareWithEmails: parseStringArray(body.get("share_with_emails")),
+            ...(force ? { force: true } : null),
+          }),
+        )
+      }
+
       if (request.method === "POST" && url.pathname === "/api/secrets/create") {
         const body = await readJsonBody(request)
         const kindOpt = decodeKind(body.get("kind") ?? "api_key")
         const scopeOpt = decodeScope(body.get("scope") ?? "personal")
-        const rotation = parseRotation(body.get("rotation"))
-        if (Option.isNone(kindOpt) || Option.isNone(scopeOpt) || typeof rotation === "string") {
-          return json(400, { ok: false, error: typeof rotation === "string" ? rotation : "Invalid kind or scope." })
+        if (Option.isNone(kindOpt) || Option.isNone(scopeOpt)) {
+          return json(400, { ok: false, error: "Invalid kind or scope." })
+        }
+        const isConfig = Secret.isConfigKind(kindOpt.value)
+        const rawRotation = body.get("rotation")
+        const rotation =
+          isConfig && rawRotation === undefined
+            ? {
+                provider: "config",
+                managementURL: "https://terces.local/config",
+                strategy: "manual_guided" as const,
+                cadenceDays: 3650,
+              }
+            : parseRotation(rawRotation)
+        if (typeof rotation === "string") {
+          return json(400, { ok: false, error: rotation })
         }
         const notes = getStr(body, "notes")
+        const force = body.get("force") === true
         const created = await vault.create({
           actor,
           scope: scopeOpt.value,
@@ -692,10 +760,12 @@ export function makeSecretServer(options: SecretServerOptions): (request: Reques
           kind: kindOpt.value,
           value: getStr(body, "value") ?? "",
           allowedHosts: parseStringArray(body.get("allowed_hosts")),
-          injection: parseInjection(body.get("injection")),
+          injection:
+            isConfig && body.get("injection") === undefined ? { mode: "none" } : parseInjection(body.get("injection")),
           rotation,
           ...(notes ? { notes } : null),
           shareWithEmails: parseStringArray(body.get("share_with_emails")),
+          ...(force ? { force: true } : null),
         })
         return json(200, created)
       }
@@ -916,6 +986,22 @@ export function makeSecretServer(options: SecretServerOptions): (request: Reques
             const queries = parseStringArray(toolArgs.get("queries"))
             if (queries.length === 0) throw new Error("queries must be a non-empty array of search terms.")
             payload = await vault.find({ actor: mcpActor, queries })
+          } else if (toolName === "config_get") {
+            const idOrName = getStr(toolArgs, "id_or_name") ?? getStr(toolArgs, "name") ?? ""
+            if (!idOrName.trim()) throw new Error("id_or_name is required.")
+            payload = await vault.getConfig({ actor: mcpActor, idOrName })
+          } else if (toolName === "config_set") {
+            const scopeOpt = decodeScope(toolArgs.get("scope") ?? "personal")
+            if (Option.isNone(scopeOpt)) throw new Error("Invalid scope.")
+            const notes = getStr(toolArgs, "notes")
+            payload = await vault.setConfig({
+              actor: mcpActor,
+              scope: scopeOpt.value,
+              name: getStr(toolArgs, "name") ?? "",
+              value: getStr(toolArgs, "value") ?? "",
+              ...(notes !== undefined ? { notes } : null),
+              shareWithEmails: parseStringArray(toolArgs.get("share_with_emails")),
+            })
           } else if (toolName === "secret_audit") {
             payload = await vault.audit({ actor: mcpActor })
           } else if (toolName === "secret_generate") {

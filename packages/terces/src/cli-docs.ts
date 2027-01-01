@@ -3,46 +3,98 @@
  * Powers `--help`, `<command> --help`, and `terces docs [topic]`.
  */
 
-export const MAIN_HELP = `terces — Agent-first, zero-knowledge secret manager & remote sandbox proxy
+export const MAIN_HELP = `terces — Agent-first, zero-knowledge secret & config manager
 
 Usage:
   terces <command> [options]
+
+Core Commands:
+  find [query...]    Search secrets (handles only) and config entries (includes value; --full for all metadata)
+  get <name|id>      Read a non-secret config value (refuses real secrets; --json for metadata)
+  set <name> <val>   Create or update a non-secret config value (rejects secret-like values)
+  run                Run a command with phantom-proxied secrets (--secret) and plaintext config (--config)
+  session            Mint, list, or revoke short-lived remote sandbox sessions (create|list|revoke)
+  doctor             Check Bun, post-quantum WebCrypto, auth config, and vault /health
+
+More:
+  terces help --all           List all 20 commands (create, generate, share, rotate, audit, onboard, serve, ...)
+  terces <command> --help     Flags and examples for a specific command
+  terces docs [topic]         Guides: overview, sandboxes, cloudflare, coworkers, mcp
+  terces --help --json        Machine-readable command directory
+`
+
+export const ALL_HELP = `terces — All commands
+
+Usage:
   terces <command> [options]
 
-Auth & Server:
-  doctor             Check Bun, native PQ WebCrypto (ML-KEM-768/ML-DSA-65), auth, and /health
-  login              Save remote vault URL & token to ~/.config/terces/auth.json (0600)
-  serve              Run self-hosted SQLite vault + remote proxy + MCP + blind intake server
-
-Remote Sandboxes & Local Proxy:
+Core (Daily Use):
+  find [query...]    Search secrets (handles only) and config entries (includes value; --full for all metadata)
+  get <name|id>      Read a non-secret config value (refuses real secrets; --json for metadata)
+  set <name> <val>   Create or update a non-secret config value (rejects secret-like values)
+  run                Run a command with phantom-proxied secrets (--secret) and plaintext config (--config)
   session            Mint, list, or revoke short-lived remote sandbox sessions (create|list|revoke)
-  run                Run a local command behind a phantom-token proxy + scrubbed stdout/stderr
+  doctor             Check Bun, post-quantum WebCrypto, auth config, and vault /health
 
-Vault Operations (value-blind by default):
-  find               Batch fuzzy search returning opaque handles + suggestions (never values)
+Secret Lifecycle (Value-Blind):
   generate           Blindly generate a post-quantum secret (256-bit CSPRNG, ML-KEM-768, ML-DSA-65)
   create             Ingest a secret via --stdin, --clipboard, or hidden TTY prompt (never argv)
-  share              Share a secret with a coworker by email (defaults to capability: use)
+  share              Share a secret or config with a coworker by email (defaults to capability: use)
   revoke             Take back all of a coworker's access to a secret (--from <email>)
   compare            Blind constant-time equality check via --clipboard or --stdin
   rotate             Rotate a secret via registered strategy (auto_internal, auto_api, manual_guided)
   audit              Report overdue rotations, duplicates, and offboarding queues (--revoked-email)
+
+Setup, Providers & Sync:
+  login              Save remote vault URL & token to ~/.config/terces/auth.json (0600)
+  serve              Run self-hosted SQLite vault + remote proxy + MCP + blind intake server
+  providers          List known providers (--check to live-verify provider URLs, --json for structured output)
+  guide <q>          Provider setup guide, prefilled create URLs, scopes, and rotate/revoke steps
+  onboard <q>        Guided/CLI onboarding: prefilled URL, prefix check, live API verify, seal
   import-1password   Blindly migrate 1Password Environments (.env, op://, --all-environments)
   sync               Push local SQLite vault secrets up to the remote vault
-
-Documentation & Provider Directory:
-  providers [--check] List known providers (or live-check all 47+ provider URLs with --check)
-  guide <q>           Bottle-feed setup, prefilled create URLs, manifests, scopes, rotate/revoke steps
-  onboard <q>         End-to-end guided/CLI onboarding: prefilled URL, prefix check, live API verify, seal
-  docs [topic]        Show built-in guides (overview, sandboxes, cloudflare, coworkers, mcp)
+  docs [topic]       Show built-in guides (overview, sandboxes, cloudflare, coworkers, mcp)
 
 Global Flags:
   --local            Operate on local SQLite vault (~/.terces/secrets.sqlite) instead of remote
   --db <path>        Override local SQLite database path (env: TERCES_DB)
   --vault-host <u>   Override remote vault URL (env: TERCES_HOST)
   --token <tok>      Override bearer token (env: TERCES_TOKEN)
-  -h, --help         Show help for the CLI or any subcommand (e.g. terces session --help)
+  --json             Machine-readable JSON output where applicable
+  -h, --help         Show help for the CLI or any subcommand (e.g. terces run --help)
 `
+
+export const CLI_COMMAND_CATALOG = {
+  core: [
+    {
+      name: "find",
+      summary: "Search secrets (handles only) and config entries (includes value; --full for all metadata)",
+    },
+    { name: "get", summary: "Read a non-secret config value by name or ID (refuses real secrets)" },
+    { name: "set", summary: "Create or update a non-secret config value (rejects secret-like values)" },
+    { name: "run", summary: "Run a command with phantom-proxied secrets (--secret) and plaintext config (--config)" },
+    { name: "session", summary: "Mint, list, or revoke short-lived remote sandbox sessions" },
+    { name: "doctor", summary: "Check Bun, native PQ WebCrypto, auth config, and /health" },
+  ],
+  admin: [
+    { name: "generate", summary: "Blindly generate a post-quantum secret inside the vault" },
+    { name: "create", summary: "Ingest a secret via --stdin, --clipboard, or hidden TTY prompt" },
+    { name: "share", summary: "Share a secret or config with a coworker by email" },
+    { name: "revoke", summary: "Revoke all of a coworker's access to a secret" },
+    { name: "compare", summary: "Blind constant-time equality check via --clipboard or --stdin" },
+    { name: "rotate", summary: "Rotate a secret via its registered rotation strategy" },
+    { name: "audit", summary: "Report overdue rotations, duplicates, and offboarding queues" },
+    { name: "login", summary: "Save remote vault URL & token to ~/.config/terces/auth.json" },
+    { name: "serve", summary: "Start a self-hosted SQLite vault + remote proxy + MCP server" },
+    { name: "providers", summary: "List known providers or live-check provider URLs" },
+    { name: "guide", summary: "Show provider setup guide, prefilled create URLs, and scopes" },
+    { name: "onboard", summary: "End-to-end provider onboarding with prefix check and live verify" },
+    { name: "import-1password", summary: "Blindly migrate 1Password Environments or .env files" },
+    { name: "sync", summary: "Push local SQLite vault secrets to the remote vault" },
+    { name: "docs", summary: "Read built-in topic guides" },
+  ],
+  docs: ["overview", "sandboxes", "cloudflare", "coworkers", "mcp"],
+} as const
 
 export const COMMAND_HELP: Readonly<Record<string, string>> = {
   doctor: `terces doctor — Verify runtime, post-quantum WebCrypto, auth config, and vault health
@@ -55,6 +107,21 @@ Checks:
   - Native WebCrypto ML-KEM-768 and ML-DSA-65 support
   - Saved auth file (~/.config/terces/auth.json) and env overrides
   - Live GET /health and GET /api/me reachability`,
+
+  get: `terces get — Read a non-secret config value (kind="config") by name or ID
+
+Usage:
+  terces get <NAME_OR_ID> [--local] [--json]
+
+Refuses real secrets. Prints the raw value by default, or full JSON metadata with --json.`,
+
+  set: `terces set — Create or update a non-secret config value (kind="config")
+
+Usage:
+  terces set <NAME> <VALUE> [--scope personal|space] [--notes "<text>"] [--share <email>] [--force] [--local]
+
+Stores public IDs, domains, URLs, and other non-secret configuration alongside secrets.
+Rejects secret-like values (sk-, ghp_, PEM keys, etc.) unless --force is passed, and never overwrites a real secret.`,
 
   login: `terces login — Save remote vault host & token and verify identity
 
@@ -95,14 +162,33 @@ Examples:
 Emitted env vars contain only opaque placeholders (terces_sec_...) and Base-URL proxy URLs
 (/p/<session_token>/<secret_id>). Real secrets never enter sandbox memory.`,
 
-  find: `terces find — Batch fuzzy secret discovery (never returns raw values)
+  find: `terces find — Batch fuzzy discovery (secrets return handles only; kind="config" includes value)
 
 Usage:
-  terces find <query...> [--local]
+  terces find [query...] [--full] [--local]
+
+Options:
+  --full, --verbose  Include full rotation, injection, ref, and timestamp metadata (compact by default)
+  --local            Search local SQLite vault instead of remote
 
 Examples:
   terces find openai stripe cloudflare
-  terces find prod --local`,
+  terces find --full --local`,
+
+  providers: `terces providers — List known secret providers and live-check their URLs
+
+Usage:
+  terces providers [--check] [--json]`,
+
+  guide: `terces guide — Show provider setup instructions, prefilled create URLs, and scopes
+
+Usage:
+  terces guide <provider-or-env-var> [--name <ENV_NAME>] [--scopes <a,b>] [--account-id <id>] [--json]`,
+
+  onboard: `terces onboard — End-to-end guided or CLI secret onboarding
+
+Usage:
+  terces onboard <provider-or-env-var> [--name <ENV_NAME>] [--scopes <a,b>] [--account-id <id>] [--auto] [--open] [--stdin|--clipboard] [--no-verify] [--force] [--local] [--json]`,
 
   generate: `terces generate — Blindly generate a post-quantum secret inside the vault
 
@@ -176,13 +262,14 @@ Usage:
 Usage:
   terces sync [--name <filter>] [--share <email>] [--overwrite] [--dry-run]`,
 
-  run: `terces run — Run a local command behind a phantom-token proxy + stdout scrubbing
+  run: `terces run — Run a command with phantom-proxied secrets and plaintext config entries
 
 Usage:
-  terces run --secret <sec_...|NAME> [--allow-missing] [--env-file <path>] -- <command...>
+  terces run [--secret <sec_...|NAME>] [--config <sec_...|NAME>] [--allow-missing] [--env-file <path>] [--local] -- <command...>
 
-Strips VAULT_MASTER_KEY / TERCES_TOKEN from child env, injects opaque placeholders + *_PROXY_URL
-/ *_BASE_URL, writes an ephemeral 0600 TERCES_FILE manifest, and scrubs stdout/stderr.
+Defaults to the remote vault (or local SQLite when --local or TERCES_DB is set).
+Real secrets inject opaque placeholders + *_PROXY_URL / *_BASE_URL and scrub stdout/stderr.
+Non-secret config entries (kind="config") inject plaintext env vars directly without scrubbing.
 
   terces run --owner <email> --reveal <NAME> [--reveal <NAME> ...] -- <command...>
 

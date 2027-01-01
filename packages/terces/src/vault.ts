@@ -237,8 +237,40 @@ export function makeMemorySecretStore(): SecretStoreBackend {
   }
 }
 
-function normalizeHostsOrThrow(hosts: ReadonlyArray<string>): Array<string> {
-  if (hosts.length === 0) {
+const SECRET_VALUE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly pattern: RegExp }> = [
+  { label: "PEM private key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u },
+  { label: "API secret key (sk-)", pattern: /^sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}/u },
+  { label: "Stripe restricted key (rk_)", pattern: /^rk_(?:live|test)_[A-Za-z0-9]{16,}/u },
+  { label: "Stripe webhook secret (whsec_)", pattern: /^whsec_[A-Za-z0-9]{16,}/u },
+  { label: "GitHub token", pattern: /^(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|^github_pat_[A-Za-z0-9_]{20,}/u },
+  { label: "Slack token", pattern: /^xox[baprs]-[A-Za-z0-9-]{16,}|^xapp-[A-Za-z0-9-]{16,}/u },
+  { label: "Google API key (AIza)", pattern: /^AIza[0-9A-Za-z_-]{20,}/u },
+  { label: "AWS access key (AKIA/ASIA)", pattern: /^(?:AKIA|ASIA)[0-9A-Z]{16}$/u },
+  { label: "Linear API key (lin_api_)", pattern: /^lin_api_[A-Za-z0-9]{20,}/u },
+  { label: "PlanetScale token (pscale_tkn_)", pattern: /^pscale_tkn_[A-Za-z0-9_-]{20,}/u },
+  { label: "Resend API key (re_)", pattern: /^re_[A-Za-z0-9_]{20,}/u },
+  { label: "Terces placeholder", pattern: /^terces_sec_[A-Za-z0-9_-]{12,}/u },
+  { label: "Bearer token", pattern: /^Bearer\s+\S{16,}/iu },
+  { label: "Postgres/MySQL URL with password", pattern: /^(?:postgres(?:ql)?|mysql):\/\/[^/\s:@]+:[^/\s@]+@/iu },
+]
+
+export function detectSecretLikeValue(value: string): string | undefined {
+  const trimmed = value.trim()
+  for (const rule of SECRET_VALUE_PATTERNS) {
+    if (rule.pattern.test(trimmed)) return rule.label
+  }
+  return undefined
+}
+
+const DEFAULT_CONFIG_ROTATION: Secret.Rotation = {
+  provider: "config",
+  managementURL: "https://terces.local/config",
+  strategy: "manual_guided",
+  cadenceDays: 3650,
+}
+
+function normalizeHostsOrThrow(hosts: ReadonlyArray<string>, allowEmpty = false): Array<string> {
+  if (!allowEmpty && hosts.length === 0) {
     throw new Error("allowed_hosts is required and must contain at least one exact hostname.")
   }
   const normalized: Array<string> = []
@@ -309,7 +341,25 @@ export interface SecretVaultService {
     readonly notes?: string
     readonly publicKey?: string
     readonly shareWithEmails?: ReadonlyArray<string>
+    readonly force?: boolean
   }): Promise<{ readonly metadata: Secret.Metadata; readonly verified: true }>
+
+  /** Read a non-secret (`kind: "config"`) entry by ID or exact name. Refuses real secrets. */
+  getConfig(input: {
+    readonly actor: SecretActor
+    readonly idOrName: string
+  }): Promise<{ readonly metadata: Secret.Metadata; readonly value: string }>
+
+  /** Create or update a non-secret (`kind: "config"`) entry. Refuses secret-like values unless `force: true` and never overwrites a real secret. */
+  setConfig(input: {
+    readonly actor: SecretActor
+    readonly scope: Secret.Scope
+    readonly name: string
+    readonly value: string
+    readonly notes?: string
+    readonly shareWithEmails?: ReadonlyArray<string>
+    readonly force?: boolean
+  }): Promise<{ readonly metadata: Secret.Metadata; readonly value: string; readonly created: boolean }>
 
   generate(input: {
     readonly actor: SecretActor
@@ -504,6 +554,15 @@ export function makeSecretVaultService(input: {
       kekID: row.kekID,
       decode: decodeEncryptedMetadata,
     })
+    const configValue = Secret.isConfigKind(row.kind)
+      ? await SecretCrypto.unsealSecretValue({
+          encryptedDEK: row.encryptedDEK,
+          encryptedPayload: row.encryptedPayload,
+          ad: adFor(row),
+          kek,
+          kekID: row.kekID,
+        })
+      : undefined
     return {
       id: row.id,
       ref: Secret.refFor(row.id, row.name),
@@ -516,6 +575,7 @@ export function makeSecretVaultService(input: {
       injection: meta.injection,
       rotation: meta.rotation,
       ...(row.publicKey ? { publicKey: row.publicKey } : null),
+      ...(configValue !== undefined ? { value: configValue } : null),
       ...(meta.notes ? { notes: meta.notes } : null),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -628,7 +688,16 @@ export function makeSecretVaultService(input: {
       if (params.scope === "space" && !params.actor.tenantID) {
         throw new Error("Space-scoped secrets require a target space (tenantID).")
       }
-      const allowedHosts = normalizeHostsOrThrow(params.allowedHosts)
+      const isConfig = Secret.isConfigKind(params.kind)
+      if (isConfig && !params.force) {
+        const secretLike = detectSecretLikeValue(params.value)
+        if (secretLike) {
+          throw new Error(
+            `Value for config "${cleanName}" looks like a real secret (${secretLike}). Store it as a secret instead, or pass force=true if this is truly public.`,
+          )
+        }
+      }
+      const allowedHosts = normalizeHostsOrThrow(params.allowedHosts, isConfig)
       const rotation = validateRotationOrThrow(params.rotation, now)
 
       const existing = store.listSecretsForActor
@@ -730,7 +799,157 @@ export function makeSecretVaultService(input: {
       return { metadata: await toMetadata(readBack), verified: true }
     },
 
+    async getConfig(params) {
+      const now = Date.now()
+      const ref = params.idOrName.trim()
+      if (!ref) throw new Error("Config name or ID is required.")
+      let row: StoredSecretRow | undefined
+      if (/^sec_[a-z0-9]+$/u.test(ref)) {
+        const candidate = await store.getSecret(Secret.ID.make(ref))
+        if (candidate && (await canAccess(candidate, params.actor, "use", now))) {
+          row = candidate
+        }
+      } else {
+        const accessible = await listAccessibleRows(params.actor, "use", now)
+        row = accessible.find((r) => r.name.toLowerCase() === ref.toLowerCase())
+      }
+      if (!row) throw new Error(`Config "${ref}" not found.`)
+      if (!Secret.isConfigKind(row.kind)) {
+        throw new Error(`"${row.name}" (${row.id}) is a secret (${row.kind}), not a readable config value.`)
+      }
+      const metadata = await toMetadata(row)
+      const value = metadata.value ?? ""
+      await store.insertReceipt({
+        id: Secret.ReceiptID.create(),
+        secretID: row.id,
+        version: row.version,
+        actorEmail: params.actor.email.toLowerCase(),
+        ...(params.actor.agentID ? { actorAgentID: params.actor.agentID } : null),
+        action: "read_config",
+        at: now,
+      })
+      return { metadata, value }
+    },
+
+    async setConfig(params) {
+      const now = Date.now()
+      const cleanName = params.name.trim()
+      if (!cleanName) throw new Error("Config name is required.")
+      if (!params.value) throw new Error("Config value cannot be empty.")
+      if (params.scope === "space" && !params.actor.tenantID) {
+        throw new Error("Space-scoped config entries require a target space (tenantID).")
+      }
+      if (!params.force) {
+        const secretLike = detectSecretLikeValue(params.value)
+        if (secretLike) {
+          throw new Error(
+            `Value for config "${cleanName}" looks like a real secret (${secretLike}). Store it as a secret instead, or pass force=true if this is truly public.`,
+          )
+        }
+      }
+
+      const existingRows = store.listSecretsForActor
+        ? await store.listSecretsForActor(params.actor, now)
+        : await store.listSecrets()
+      const existing = existingRows.find(
+        (row) =>
+          row.name.toLowerCase() === cleanName.toLowerCase() &&
+          row.scope === params.scope &&
+          (params.scope === "space"
+            ? row.tenantID === params.actor.tenantID
+            : row.ownerEmail.toLowerCase() === params.actor.email.toLowerCase()),
+      )
+
+      if (!existing) {
+        const created = await service.create({
+          actor: params.actor,
+          scope: params.scope,
+          name: cleanName,
+          kind: "config",
+          value: params.value,
+          allowedHosts: [],
+          injection: { mode: "none" },
+          rotation: DEFAULT_CONFIG_ROTATION,
+          ...(params.notes ? { notes: params.notes } : null),
+          ...(params.shareWithEmails ? { shareWithEmails: params.shareWithEmails } : null),
+          ...(params.force ? { force: true } : null),
+        })
+        return { metadata: created.metadata, value: params.value, created: true }
+      }
+
+      if (!Secret.isConfigKind(existing.kind)) {
+        throw new Error(
+          `Cannot overwrite secret "${cleanName}" (${existing.id}, kind=${existing.kind}) with a config value.`,
+        )
+      }
+      if (!(await canAccess(existing, params.actor, "rotate", now))) {
+        throw new Error(`Actor ${params.actor.email} lacks permission to update config "${cleanName}".`)
+      }
+
+      const meta = await toMetadata(existing)
+      const nextVersion = existing.version + 1
+      const ad = {
+        scope: existing.scope,
+        tenantID: existing.tenantID ?? "personal",
+        secretID: existing.id,
+        version: nextVersion,
+      }
+      const nextNotes = params.notes !== undefined ? params.notes : meta.notes
+      const sealed = await SecretCrypto.sealSecret({
+        value: params.value,
+        metadata: {
+          allowedHosts: meta.allowedHosts,
+          injection: meta.injection,
+          rotation: meta.rotation,
+          ...(nextNotes ? { notes: nextNotes } : null),
+        },
+        ad,
+        kek,
+      })
+      const nextRow: StoredSecretRow = {
+        ...existing,
+        version: nextVersion,
+        encryptedDEK: sealed.encryptedDEK,
+        encryptedPayload: sealed.encryptedPayload,
+        encryptedMetadata: sealed.encryptedMetadata,
+        kekID: sealed.kekID,
+        valueHash: await SecretCrypto.computeValueHash(params.value, existing.id, kek, sealed.kekID),
+        updatedAt: now,
+      }
+      await store.updateSecret(nextRow)
+
+      const readBack = await store.getSecret(existing.id)
+      if (!readBack || readBack.version !== nextVersion) {
+        throw new Error("Config update verification failed: entry not found or version mismatch on read-back.")
+      }
+      await store.insertReceipt({
+        id: Secret.ReceiptID.create(),
+        secretID: existing.id,
+        version: nextVersion,
+        actorEmail: params.actor.email.toLowerCase(),
+        ...(params.actor.agentID ? { actorAgentID: params.actor.agentID } : null),
+        action: "rotated",
+        at: now,
+      })
+      if (params.shareWithEmails && params.shareWithEmails.length > 0) {
+        for (const rawEmail of params.shareWithEmails) {
+          const granteeEmail = rawEmail.trim().toLowerCase()
+          if (!granteeEmail || granteeEmail === params.actor.email.toLowerCase()) continue
+          await service.share({
+            actor: params.actor,
+            secretID: existing.id,
+            granteeEmail,
+            capabilities: ["use"],
+          })
+        }
+      }
+      return { metadata: await toMetadata(readBack), value: params.value, created: false }
+    },
+
     async generate(params) {
+      if (Secret.isConfigKind(params.kind)) {
+        throw new Error('Cannot generate a post-quantum secret with kind="config". Use a secret kind instead.')
+      }
       const generated = await SecretCrypto.generatePostQuantumSecret(params.algorithm)
       const created = await service.create({
         actor: params.actor,
@@ -1256,7 +1475,8 @@ export function makeSecretVaultService(input: {
       const now = params.now ?? Date.now()
       const rows = await listAccessibleRows(params.actor, "use", now)
       const metas = await Promise.all(rows.map((r) => toMetadata(r)))
-      const overdueRotations = metas.flatMap((m) =>
+      const secretMetas = metas.filter((m) => !Secret.isConfigKind(m.kind))
+      const overdueRotations = secretMetas.flatMap((m) =>
         m.rotation.nextRotationAt !== undefined && m.rotation.nextRotationAt <= now
           ? [
               {
@@ -1273,14 +1493,14 @@ export function makeSecretVaultService(input: {
       const duplicateNames = Array.from(seen.entries())
         .filter(([, count]) => count > 1)
         .map(([name]) => name)
-      const dynamicCredentials = metas.filter(
+      const dynamicCredentials = secretMetas.filter(
         (m) => m.kind === "oauth_connection" || m.rotation.strategy !== "manual_guided",
       ).length
       return {
         total: metas.length,
         overdueRotations,
         duplicateNames,
-        staticCredentials: metas.length - dynamicCredentials,
+        staticCredentials: secretMetas.length - dynamicCredentials,
         dynamicCredentials,
       }
     },
@@ -1301,7 +1521,7 @@ export function makeSecretVaultService(input: {
       for (const [secretID, receipt] of latestBySecret.entries()) {
         const row = await store.getSecret(secretID)
         if (!row) continue
-        if (row.kind === "oauth_connection") continue
+        if (row.kind === "oauth_connection" || Secret.isConfigKind(row.kind)) continue
         const allowed =
           (await canAccess(row, params.actor, "share", now)) || (await canAccess(row, params.actor, "rotate", now))
         if (!allowed) continue

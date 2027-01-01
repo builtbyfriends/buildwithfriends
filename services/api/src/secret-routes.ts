@@ -21,6 +21,8 @@ const decodeTenantID = Schema.decodeUnknownOption(Tenant.ID)
 
 const SECRET_TOOL_SCOPES: Readonly<Record<string, string>> = {
   secret_find: "secrets:discover",
+  config_get: "secrets:discover",
+  config_set: "secrets:generate",
   secret_generate: "secrets:generate",
   secret_request_input: "secrets:generate",
   secret_app_complete_intake: "secrets:generate",
@@ -454,6 +456,53 @@ export async function handleSecretMcpTool(input: {
       )
     }
 
+    if (input.toolName === "config_get") {
+      const idOrName =
+        typeof input.args.id_or_name === "string"
+          ? input.args.id_or_name
+          : typeof input.args.name === "string"
+            ? input.args.name
+            : ""
+      if (!idOrName.trim()) {
+        return json(200, AttentionMcp.jsonRpcError(input.rpcID, -32602, "id_or_name is required."))
+      }
+      const result = await input.vault.getConfig({ actor: input.actor, idOrName })
+      return json(
+        200,
+        AttentionMcp.jsonRpcSuccess(input.rpcID, {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          structuredContent: result,
+        }),
+      )
+    }
+
+    if (input.toolName === "config_set") {
+      const name = typeof input.args.name === "string" ? input.args.name : ""
+      const value = typeof input.args.value === "string" ? input.args.value : ""
+      const scopeOpt = decodeScope(input.args.scope ?? (input.actor.tenantID ? "space" : "personal"))
+      if (!name.trim() || !value || Option.isNone(scopeOpt)) {
+        return json(200, AttentionMcp.jsonRpcError(input.rpcID, -32602, "Invalid config_set arguments."))
+      }
+      const shareWithEmails = Array.isArray(input.args.share_with_emails)
+        ? input.args.share_with_emails.filter((e): e is string => typeof e === "string")
+        : undefined
+      const result = await input.vault.setConfig({
+        actor: input.actor,
+        scope: scopeOpt.value,
+        name,
+        value,
+        ...(typeof input.args.notes === "string" ? { notes: input.args.notes } : null),
+        ...(shareWithEmails ? { shareWithEmails } : null),
+      })
+      return json(
+        200,
+        AttentionMcp.jsonRpcSuccess(input.rpcID, {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          structuredContent: result,
+        }),
+      )
+    }
+
     if (input.toolName === "secret_generate") {
       const name = typeof input.args.name === "string" ? input.args.name : ""
       const kindOpt = decodeKind(input.args.kind)
@@ -841,6 +890,8 @@ export async function handlePublicSecretRoute(input: {
 
 function requiredToolForSecretRoute(method: string, sub: string): string | undefined {
   if (sub === "/find" && method === "POST") return "secret_find"
+  if (sub === "/config/get" && method === "POST") return "config_get"
+  if (sub === "/config/set" && method === "POST") return "config_set"
   if (sub === "/create" && method === "POST") return "secret_generate"
   if (sub === "/generate" && method === "POST") return "secret_generate"
   if (sub === "/audit" && method === "GET") return "secret_audit"
@@ -915,6 +966,44 @@ export async function handleAuthenticatedSecretRoute(input: {
       const body = asRecord(await input.request.json().catch(() => ({}))) ?? {}
       const queries = Array.isArray(body.queries) ? body.queries.filter((q): q is string => typeof q === "string") : []
       return json(200, await input.vault.find({ actor: input.actor, queries }))
+    }
+
+    if (sub === "/config/get" && input.request.method === "POST") {
+      const body = asRecord(await input.request.json().catch(() => undefined))
+      if (!body) return json(400, { _tag: "Bwf.InvalidRequestError", message: "Invalid JSON body." })
+      const idOrName =
+        typeof body.id_or_name === "string"
+          ? body.id_or_name
+          : typeof body.name === "string"
+            ? body.name
+            : typeof body.id === "string"
+              ? body.id
+              : ""
+      return json(200, await input.vault.getConfig({ actor: input.actor, idOrName }))
+    }
+
+    if (sub === "/config/set" && input.request.method === "POST") {
+      const body = asRecord(await input.request.json().catch(() => undefined))
+      if (!body) return json(400, { _tag: "Bwf.InvalidRequestError", message: "Invalid JSON body." })
+      const scopeOpt = decodeScope(body.scope ?? (input.actor.tenantID ? "space" : "personal"))
+      if (typeof body.name !== "string" || typeof body.value !== "string" || Option.isNone(scopeOpt)) {
+        return json(400, { _tag: "Bwf.InvalidRequestError", message: "Invalid config payload." })
+      }
+      const shareWithEmails = Array.isArray(body.share_with_emails)
+        ? body.share_with_emails.filter((e): e is string => typeof e === "string")
+        : undefined
+      return json(
+        200,
+        await input.vault.setConfig({
+          actor: input.actor,
+          scope: scopeOpt.value,
+          name: body.name,
+          value: body.value,
+          ...(typeof body.notes === "string" ? { notes: body.notes } : null),
+          ...(shareWithEmails ? { shareWithEmails } : null),
+          ...(body.force === true ? { force: true } : null),
+        }),
+      )
     }
 
     if (sub === "/create" && input.request.method === "POST") {

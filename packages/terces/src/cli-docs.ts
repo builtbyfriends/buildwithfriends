@@ -53,6 +53,7 @@ Setup, Providers & Sync:
   onboard <q>        Guided/CLI onboarding: prefilled URL, prefix check, live API verify, seal
   import-1password   Blindly migrate 1Password Environments (.env, op://, --all-environments)
   sync               Push local SQLite vault secrets up to the remote vault
+  push-cf            Blindly push vault secrets directly to a Cloudflare Worker (zero local visibility)
   docs [topic]       Show built-in guides (overview, sandboxes, cloudflare, coworkers, mcp)
 
 Global Flags:
@@ -91,6 +92,7 @@ export const CLI_COMMAND_CATALOG = {
     { name: "onboard", summary: "End-to-end provider onboarding with prefix check and live verify" },
     { name: "import-1password", summary: "Blindly migrate 1Password Environments or .env files" },
     { name: "sync", summary: "Push local SQLite vault secrets to the remote vault" },
+    { name: "push-cf", summary: "Blindly push vault secrets directly to a Cloudflare Worker" },
     { name: "docs", summary: "Read built-in topic guides" },
   ],
   docs: ["overview", "sandboxes", "cloudflare", "coworkers", "mcp"],
@@ -261,6 +263,18 @@ Usage:
 
 Usage:
   terces sync [--name <filter>] [--share <email>] [--overwrite] [--dry-run]`,
+
+  "push-cf": `terces push-cf — Blindly push vault secrets directly to a Cloudflare Worker
+
+Usage:
+  terces push-cf --worker <worker-name> --account-id <cf-account-id> --secret <NAME[:BINDING]> [--secret ...] [--cf-token-secret <NAME>] [--local]
+
+The vault unseals the requested secrets inside its boundary and uploads them directly to Cloudflare's
+Workers Secrets API using the vault's stored CLOUDFLARE_API_TOKEN. No secret bytes ever reach the CLI or agent.
+
+Examples:
+  terces push-cf --worker bwf-braid-gate --account-id e2c844d4dfb413db0306afbe8e3f6403 --secret KET_AUTH_TOKEN --secret KET_READ_TOKEN --secret CONTEXT_HMAC_SALT
+  terces push-cf --worker bwf-edge-gateway --account-id e2c844d4dfb413db0306afbe8e3f6403 --secret KET_READ_TOKEN:KET_GATE_KEY`,
 
   run: `terces run — Run a command with phantom-proxied secrets and plaintext config entries
 

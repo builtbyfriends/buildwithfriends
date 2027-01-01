@@ -216,6 +216,7 @@ export const ReceiptAction = Schema.Literals([
   "compared",
   "revealed",
   "read_config",
+  "pushed_cloudflare",
 ]).annotate({ identifier: "Terces.ReceiptAction" })
 export type ReceiptAction = typeof ReceiptAction.Type
 

@@ -1561,6 +1561,52 @@ async function main() {
     return
   }
 
+  if (command === "push-cf") {
+    const workerName = flag("worker") ?? ""
+    const accountID = flag("account-id") ?? process.env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? ""
+    const secretSpecs = flagAll("secret")
+    const cfTokenSecret = flag("cf-token-secret")
+    if (!workerName || !accountID || secretSpecs.length === 0) {
+      throw new CliError("Missing required flags for push-cf.", {
+        code: "INVALID_ARGS",
+        hint: "Usage: terces push-cf --worker <name> --account-id <32-hex-id> --secret <NAME[:BINDING]> [--local]",
+      })
+    }
+    const parsedSpecs = secretSpecs.map((spec) => {
+      const sep = spec.indexOf(":")
+      return sep > 0
+        ? { secret: spec.slice(0, sep).trim(), bindingName: spec.slice(sep + 1).trim() }
+        : { secret: spec.trim() }
+    })
+    if (localMode) {
+      const { vault, store, actor } = openLocalSqliteVault()
+      try {
+        printJson({
+          ok: true,
+          ...(await vault.pushCloudflareSecrets({
+            actor,
+            accountID,
+            workerName,
+            secrets: parsedSpecs,
+            ...(cfTokenSecret ? { cfTokenSecret } : null),
+          })),
+        })
+      } finally {
+        store.close()
+      }
+      return
+    }
+    process.stdout.write(
+      `${await callRemoteText("POST", "/api/secrets/push-cloudflare", {
+        account_id: accountID,
+        worker: workerName,
+        secrets: secretSpecs,
+        ...(cfTokenSecret ? { cf_token_secret: cfTokenSecret } : null),
+      })}\n`,
+    )
+    return
+  }
+
   if (command === "sync") {
     const dryRun = hasFlag("dry-run")
     const overwrite = hasFlag("overwrite")

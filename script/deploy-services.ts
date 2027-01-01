@@ -16,10 +16,12 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
+import { BWF_CF } from "../services/cf-base.mjs"
 
 const ROOT = path.resolve(import.meta.dir, "..")
 
 const ALL_APP_SERVICES = [
+  "secret-vault",
   "app-sandbox",
   "agent-cli-runner",
   "ai",
@@ -32,6 +34,15 @@ const ALL_APP_SERVICES = [
 ] as const
 const VALID_SERVICES = new Set<string>(ALL_APP_SERVICES)
 const DB_BACKED_SERVICES = new Set<string>(["chat", "auth", "api"])
+
+function serviceDirectory(service: string): string {
+  if (service === "secret-vault") return path.join(ROOT, "packages", "terces")
+  return path.join(ROOT, "services", service)
+}
+
+function serviceLabel(service: string): string {
+  return service === "secret-vault" ? "packages/terces" : `services/${service}`
+}
 
 function readWorkspaceDeps(pkgJsonPath: string): { readonly name?: string; readonly deps: ReadonlyArray<string> } {
   if (!existsSync(pkgJsonPath)) return { deps: [] }
@@ -63,7 +74,7 @@ function buildPackageDependents(): ReadonlyMap<string, ReadonlyArray<string>> {
   const serviceClosure = new Map<string, ReadonlySet<string>>()
   for (const service of ALL_APP_SERVICES) {
     const visited = new Set<string>()
-    const queue = [...readWorkspaceDeps(path.join(ROOT, "services", service, "package.json")).deps]
+    const queue = [...readWorkspaceDeps(path.join(serviceDirectory(service), "package.json")).deps]
     while (queue.length > 0) {
       const next = queue.pop()
       if (!next || visited.has(next)) continue
@@ -95,6 +106,9 @@ function computeAffectedServices(changedFiles: ReadonlyArray<string>): ReadonlyA
     if (GLOBAL_DEPLOY_FILES.has(file)) {
       for (const s of ALL_APP_SERVICES) affected.add(s)
       continue
+    }
+    if (file.startsWith("packages/terces/")) {
+      affected.add("secret-vault")
     }
     if (file.startsWith("services/")) {
       const name = file.slice("services/".length).split("/")[0]
@@ -153,6 +167,7 @@ async function resolveChangedServices(
 }
 
 const WORKER_NAMES: Record<string, string> = {
+  "secret-vault": "bwf-secret-vault",
   "app-sandbox": "bwf-app-sandbox",
   "agent-cli-runner": "bwf-agent-cli-runner",
   ai: "bwf-tenant-opencode",
@@ -162,6 +177,101 @@ const WORKER_NAMES: Record<string, string> = {
   api: "bwf-edge-gateway",
   "braid-gate": "bwf-braid-gate",
   "qa-mailbox": "bwf-qa-mailbox",
+}
+
+// Required Worker secrets per service (`SECRET_NAME` or `VAULT_NAME:BINDING_NAME`).
+// Missing bindings are pushed blindly from `bwf-secret-vault` via `terces push-cf` after deploy.
+const REQUIRED_SECRETS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "app-sandbox": ["GITHUB_APP_PRIVATE_KEY"],
+  ai: ["GITHUB_APP_PRIVATE_KEY"],
+  chat: ["LINEAR_CLIENT_ID", "LINEAR_CLIENT_SECRET"],
+  auth: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
+  api: [
+    "AXIOM_API_TOKEN",
+    "GITHUB_APP_CLIENT_ID",
+    "GITHUB_APP_CLIENT_SECRET",
+    "GITHUB_APP_PRIVATE_KEY",
+    "GITHUB_APP_WEBHOOK_SECRET",
+    "KET_ACCESS_CLIENT_ID",
+    "KET_ACCESS_CLIENT_SECRET",
+    "KET_READ_TOKEN:KET_GATE_KEY",
+    "KET_KEY",
+    "KET_RUNS_KEY",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+    "SECRET_MASTER_KEY",
+    "VOICE_SIGNING_SECRET",
+  ],
+  "braid-gate": ["CONTEXT_HMAC_SALT", "KET_AUTH_TOKEN", "KET_READ_TOKEN"],
+  "qa-mailbox": ["QA_MAILBOX_TOKEN"],
+}
+
+function parseSecretBindingName(spec: string): string {
+  const sep = spec.indexOf(":")
+  return sep > 0 ? spec.slice(sep + 1).trim() : spec.trim()
+}
+
+async function listWorkerSecretNames(serviceDir: string, workerName: string): Promise<ReadonlySet<string> | undefined> {
+  const proc = Bun.spawn(["bunx", "cf", "workers", "secrets", "list", "--worker", workerName, "--json"], {
+    cwd: serviceDir,
+    env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: BWF_CF.accountId() },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const stdout = (await new Response(proc.stdout).text()).trim()
+  const exit = await proc.exited
+  if (exit !== 0 || !stdout) return undefined
+  try {
+    const parsed: unknown = JSON.parse(stdout)
+    const items: ReadonlyArray<unknown> = Array.isArray(parsed)
+      ? parsed
+      : typeof parsed === "object" && parsed !== null && "result" in parsed && Array.isArray(parsed.result)
+        ? parsed.result
+        : []
+    const names = new Set<string>()
+    for (const item of items) {
+      if (typeof item === "object" && item !== null && "name" in item && typeof item.name === "string") {
+        names.add(item.name)
+      }
+    }
+    return names
+  } catch {
+    return undefined
+  }
+}
+
+async function syncMissingWorkerSecrets(service: string, serviceDir: string, workerName: string): Promise<void> {
+  const required = REQUIRED_SECRETS[service]
+  if (!required || required.length === 0) return
+
+  const existing = await listWorkerSecretNames(serviceDir, workerName)
+  if (!existing) {
+    console.warn(`deploy-services: could not list secrets on ${workerName}; skipping blind secret sync.`)
+    return
+  }
+  const missing = required.filter((spec) => !existing.has(parseSecretBindingName(spec)))
+  if (missing.length === 0) return
+
+  console.log(
+    `==> Syncing ${missing.length} missing secret(s) to ${workerName} blindly via terces push-cf: ${missing.map(parseSecretBindingName).join(", ")}`,
+  )
+  const args = [
+    "bun",
+    path.join(ROOT, "packages/terces/src/cli.ts"),
+    "push-cf",
+    "--worker",
+    workerName,
+    "--account-id",
+    BWF_CF.accountId(),
+    ...missing.flatMap((spec) => ["--secret", spec]),
+  ]
+  const code = await runCommand(args, ROOT)
+  if (code !== 0) {
+    console.error(
+      `deploy-services: failed to sync missing secrets to ${workerName}. Seed any absent vault entries via \`terces onboard <NAME>\` and re-run.`,
+    )
+    process.exit(code)
+  }
 }
 
 interface ResolvedDatabase {
@@ -351,6 +461,7 @@ async function main(): Promise<void> {
   const dryRun = argv.includes("--dry-run")
   const migrateOnly = argv.includes("--migrate-only")
   const noMigrate = argv.includes("--no-migrate")
+  const noSecretSync = argv.includes("--no-secret-sync")
   const changedOnly = argv.includes("--changed")
   const sinceIdx = argv.indexOf("--since")
   const sinceArg = sinceIdx >= 0 ? argv[sinceIdx + 1] : undefined
@@ -438,31 +549,44 @@ async function main(): Promise<void> {
     : await findBwfSecret(["AXIOM_API_TOKEN", "BWF-deploy-prod/AXIOM_API_TOKEN", "BWF-prod/AXIOM_API_TOKEN"])
 
   for (const service of services) {
-    const serviceDir = path.join(ROOT, "services", service)
+    const serviceDir = serviceDirectory(service)
+    const label = serviceLabel(service)
     const workerName = WORKER_NAMES[service] ?? service
     const cfAuthSource = process.env.CLOUDFLARE_API_TOKEN?.trim()
       ? "env"
       : cfSecret
         ? `bwf secret (${cfSecret.name})`
         : "cf CLI session"
+    const reqSecrets = REQUIRED_SECRETS[service] ?? []
     if (dryRun) {
-      console.log(`[dry-run] Would deploy: services/${service} (${workerName}@${sha}) via cf deploy [${cfAuthSource}]`)
+      const secretNote = !noSecretSync && reqSecrets.length > 0 ? ` + sync ${reqSecrets.length} required secret(s)` : ""
+      console.log(
+        `[dry-run] Would deploy: ${label} (${workerName}@${sha}) via cf deploy [${cfAuthSource}]${secretNote}`,
+      )
       continue
     }
 
-    console.log(`==> Deploying services/${service} (${workerName}@${sha}) [auth via ${cfAuthSource}]`)
+    console.log(`==> Deploying ${label} (${workerName}@${sha}) [auth via ${cfAuthSource}]`)
     const startTime = new Date().toISOString()
     const extraEnv: Record<string, string> = {}
     if (service === "ai") extraEnv.NODE_OPTIONS = "--max-old-space-size=6144"
+    if (service === "secret-vault") {
+      extraEnv.TERCES_WORKER_NAME = workerName
+      extraEnv.CLOUDFLARE_ACCOUNT_ID = BWF_CF.accountId()
+    }
     const deployCmd = cfSecret
       ? ["bwf", "secret", "run", "--secret", cfSecret.id, "--local", "--", "bunx", "cf", "deploy"]
       : ["bunx", "cf", "deploy"]
     const code = await runCommand(deployCmd, serviceDir, Object.keys(extraEnv).length > 0 ? extraEnv : undefined)
     if (code !== 0) {
-      console.error(`deploy-services: cf deploy failed for services/${service} (exit ${code}).`)
+      console.error(`deploy-services: cf deploy failed for ${label} (exit ${code}).`)
       process.exit(code)
     }
     const endTime = new Date().toISOString()
+
+    if (!noSecretSync) {
+      await syncMissingWorkerSecrets(service, serviceDir, workerName)
+    }
 
     if (process.env.AXIOM_API_TOKEN?.trim() || axiomSecret) {
       const annotateArgs = [

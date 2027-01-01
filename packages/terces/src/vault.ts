@@ -498,6 +498,28 @@ export interface SecretVaultService {
     readonly names: ReadonlyArray<string>
   }): Promise<ReadonlyArray<{ readonly secretID: Secret.ID; readonly envName: string; readonly value: string }>>
 
+  /**
+   * Blindly push secrets from the vault directly to a Cloudflare Worker's secret bindings.
+   * Uses the vault's own stored `CLOUDFLARE_API_TOKEN` (or `cfTokenSecret`) and never returns raw secret bytes.
+   */
+  pushCloudflareSecrets(input: {
+    readonly actor: SecretActor
+    readonly accountID: string
+    readonly workerName: string
+    readonly secrets: ReadonlyArray<{ readonly secret: string; readonly bindingName?: string }>
+    readonly cfTokenSecret?: string
+    readonly allowedWorkerPrefixes?: ReadonlyArray<string>
+    readonly fetchImpl?: typeof fetch
+  }): Promise<{
+    readonly workerName: string
+    readonly accountID: string
+    readonly pushed: ReadonlyArray<{
+      readonly secretID: Secret.ID
+      readonly secretName: string
+      readonly bindingName: string
+    }>
+  }>
+
   revokeSandboxSession(input: {
     readonly actor: SecretActor
     readonly sessionID: Secret.SessionID
@@ -1374,6 +1396,119 @@ export function makeSecretVaultService(input: {
         revealed.push({ secretID: row.id, envName: envNameFor(row.name), value })
       }
       return revealed
+    },
+
+    async pushCloudflareSecrets(params) {
+      const now = Date.now()
+      const accountID = params.accountID.trim()
+      const workerName = params.workerName.trim()
+      if (!/^[a-f0-9]{32}$/iu.test(accountID)) {
+        throw new Error(`Invalid Cloudflare account ID "${accountID}". Expected a 32-character hex ID.`)
+      }
+      if (!/^[a-z0-9][a-z0-9-]{0,62}$/u.test(workerName)) {
+        throw new Error(`Invalid Cloudflare Worker name "${workerName}".`)
+      }
+      if (params.allowedWorkerPrefixes && params.allowedWorkerPrefixes.length > 0) {
+        if (!params.allowedWorkerPrefixes.some((prefix) => workerName.startsWith(prefix))) {
+          throw new Error(
+            `Worker "${workerName}" is not permitted by allowedWorkerPrefixes (${params.allowedWorkerPrefixes.join(", ")}).`,
+          )
+        }
+      }
+      if (params.secrets.length === 0) {
+        throw new Error("Specify at least one secret to push to Cloudflare.")
+      }
+
+      const accessible = await listAccessibleRows(params.actor, "use", now)
+      const resolveOwned = (ref: string): StoredSecretRow => {
+        const clean = ref.trim()
+        const row = /^sec_[a-z0-9]+$/u.test(clean)
+          ? accessible.find((r) => r.id === clean)
+          : accessible.find((r) => r.name.toLowerCase() === clean.toLowerCase())
+        if (!row) {
+          throw new Error(`Secret "${clean}" not found in vault.`)
+        }
+        if (!ownsRow(row, params.actor) && !params.actor.isAdmin) {
+          throw new Error(`Actor ${params.actor.email} must own secret "${row.name}" to push it to Cloudflare.`)
+        }
+        return row
+      }
+
+      const cfTokenRef = params.cfTokenSecret?.trim() || "CLOUDFLARE_API_TOKEN"
+      const cfTokenRow = resolveOwned(cfTokenRef)
+      const cfToken = await SecretCrypto.unsealSecretValue({
+        encryptedDEK: cfTokenRow.encryptedDEK,
+        encryptedPayload: cfTokenRow.encryptedPayload,
+        ad: adFor(cfTokenRow),
+        kek,
+        kekID: cfTokenRow.kekID,
+      })
+
+      const resolvedItems: Array<{
+        readonly row: StoredSecretRow
+        readonly bindingName: string
+        readonly value: string
+      }> = []
+      for (const spec of params.secrets) {
+        const row = resolveOwned(spec.secret)
+        const bindingName = (spec.bindingName?.trim() || envNameFor(row.name)).trim()
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(bindingName)) {
+          throw new Error(`Invalid Cloudflare Worker binding name "${bindingName}".`)
+        }
+        const value = await SecretCrypto.unsealSecretValue({
+          encryptedDEK: row.encryptedDEK,
+          encryptedPayload: row.encryptedPayload,
+          ad: adFor(row),
+          kek,
+          kekID: row.kekID,
+        })
+        resolvedItems.push({ row, bindingName, value })
+      }
+
+      const scrubNeedles = [cfToken, ...resolvedItems.map((i) => i.value)]
+      const fetchFn = params.fetchImpl ?? fetch
+      const pushed: Array<{ readonly secretID: Secret.ID; readonly secretName: string; readonly bindingName: string }> =
+        []
+
+      for (const item of resolvedItems) {
+        const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountID}/workers/scripts/${workerName}/secrets`
+        const res = await fetchFn(endpoint, {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${cfToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            name: item.bindingName,
+            text: item.value,
+            type: "secret_text",
+          }),
+        })
+        if (!res.ok) {
+          const rawErr = await res.text().catch(() => "")
+          const safeErr = SecretCrypto.scrubSecrets(rawErr, scrubNeedles).slice(0, 300)
+          throw new Error(
+            `Cloudflare rejected secret "${item.bindingName}" on worker "${workerName}" (HTTP ${res.status}): ${safeErr}`,
+          )
+        }
+        await store.insertReceipt({
+          id: Secret.ReceiptID.create(),
+          secretID: item.row.id,
+          version: item.row.version,
+          actorEmail: params.actor.email.toLowerCase(),
+          ...(params.actor.agentID ? { actorAgentID: params.actor.agentID } : null),
+          targetHost: "api.cloudflare.com",
+          action: "pushed_cloudflare",
+          at: Date.now(),
+        })
+        pushed.push({
+          secretID: item.row.id,
+          secretName: item.row.name,
+          bindingName: item.bindingName,
+        })
+      }
+
+      return { workerName, accountID, pushed }
     },
 
     async rotate(params) {

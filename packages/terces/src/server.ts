@@ -854,6 +854,48 @@ export function makeSecretServer(options: SecretServerOptions): (request: Reques
         return json(200, { secrets: await vault.reveal({ actor, ownerEmail, names }) })
       }
 
+      if (request.method === "POST" && url.pathname === "/api/secrets/push-cloudflare") {
+        const body = await readJsonBody(request)
+        const accountID = getStr(body, "account_id") ?? ""
+        const workerName = getStr(body, "worker") ?? ""
+        const cfTokenSecret = getStr(body, "cf_token_secret")
+        const rawSecrets = body.get("secrets")
+        if (!Array.isArray(rawSecrets) || rawSecrets.length === 0) {
+          return json(400, { ok: false, error: "Send account_id, worker, and a non-empty secrets array." })
+        }
+        const secrets: Array<{ readonly secret: string; readonly bindingName?: string }> = []
+        for (const entry of rawSecrets) {
+          if (typeof entry === "string" && entry.trim()) {
+            const sep = entry.indexOf(":")
+            if (sep > 0) {
+              secrets.push({ secret: entry.slice(0, sep).trim(), bindingName: entry.slice(sep + 1).trim() })
+            } else {
+              secrets.push({ secret: entry.trim() })
+            }
+          } else {
+            const rec = toJsonMap(entry)
+            const secret = getStr(rec, "secret")?.trim()
+            const bindingName = getStr(rec, "binding_name")?.trim() ?? getStr(rec, "bindingName")?.trim()
+            if (!secret) {
+              return json(400, {
+                ok: false,
+                error: "Each secrets entry must be a string or { secret, binding_name? }.",
+              })
+            }
+            secrets.push({ secret, ...(bindingName ? { bindingName } : null) })
+          }
+        }
+        const result = await vault.pushCloudflareSecrets({
+          actor,
+          accountID,
+          workerName,
+          secrets,
+          ...(cfTokenSecret ? { cfTokenSecret } : null),
+          fetchImpl,
+        })
+        return json(200, { ok: true, ...result })
+      }
+
       if (request.method === "POST" && url.pathname === "/api/secrets/compare") {
         const body = await readJsonBody(request)
         const idOpt = decodeSecretID(body.get("secret_id"))

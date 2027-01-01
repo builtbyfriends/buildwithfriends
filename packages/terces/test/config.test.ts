@@ -364,4 +364,123 @@ describe("terces non-secret config entries (kind: 'config')", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test("pushCloudflareSecrets blindly pushes owned secrets via HTTP/vault, scrubs errors, and blocks non-owners", async () => {
+    const vault = makeTestVault()
+    const cfToken = "cf_secret_token_9876543210abcdef"
+    const ketRead = "ket_read_secret_value_abcdef123456"
+    await vault.create({
+      actor: ALICE,
+      scope: "personal",
+      name: "CLOUDFLARE_API_TOKEN",
+      kind: "api_key",
+      value: cfToken,
+      allowedHosts: ["api.cloudflare.com"],
+      injection: { mode: "header", name: "Authorization", prefix: "Bearer " },
+      rotation: {
+        provider: "cloudflare",
+        managementURL: "https://dash.cloudflare.com/profile/api-tokens",
+        strategy: "manual_guided",
+        cadenceDays: 90,
+      },
+    })
+    await vault.create({
+      actor: ALICE,
+      scope: "personal",
+      name: "KET_READ_TOKEN",
+      kind: "symmetric_key",
+      value: ketRead,
+      allowedHosts: ["bwf-braid-gate.buildwithfriends.workers.dev"],
+      injection: { mode: "header", name: "Authorization", prefix: "Bearer " },
+      rotation: {
+        provider: "bwf",
+        managementURL: "https://bwf-secret-vault.buildwithfriends.workers.dev",
+        strategy: "auto_internal",
+        cadenceDays: 90,
+      },
+      shareWithEmails: [BOB.email],
+    })
+
+    const calls: Array<{ url: string; auth: string; body: string }> = []
+    const mockFetch: typeof fetch = Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+        const headers = new Headers(init?.headers)
+        const body = typeof init?.body === "string" ? init.body : ""
+        calls.push({ url, auth: headers.get("authorization") ?? "", body })
+        if (url.includes("fail-worker")) {
+          return new Response(`upstream error echoing ${cfToken} and ${ketRead}`, { status: 500 })
+        }
+        return new Response(JSON.stringify({ success: true, result: { name: "ok", type: "secret_text" } }), {
+          status: 200,
+        })
+      },
+      { preconnect: () => {} },
+    )
+
+    const acct = "e2c844d4dfb413db0306afbe8e3f6403"
+    const handler = makeSecretServer({
+      vault,
+      authenticate: makeTokenAndAccessAuthenticator({
+        tokens: { tok_alice_123: ALICE.email, tok_bob_123: BOB.email },
+      }),
+      fetchImpl: mockFetch,
+    })
+
+    // Owner can push with binding alias (KET_READ_TOKEN:KET_GATE_KEY); response contains zero raw values
+    const res = await handler(
+      new Request("https://vault.local/api/secrets/push-cloudflare", {
+        method: "POST",
+        headers: { authorization: "Bearer tok_alice_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          account_id: acct,
+          worker: "bwf-edge-gateway",
+          secrets: ["KET_READ_TOKEN:KET_GATE_KEY"],
+        }),
+      }),
+    )
+    expect(res.status).toBe(200)
+    const rawResp = await res.text()
+    expect(rawResp).not.toContain(cfToken)
+    expect(rawResp).not.toContain(ketRead)
+    expect(rawResp).toContain("KET_GATE_KEY")
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.url).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${acct}/workers/scripts/bwf-edge-gateway/secrets`,
+    )
+    expect(calls[0]?.auth).toBe(`Bearer ${cfToken}`)
+    expect(calls[0]?.body).toBe(JSON.stringify({ name: "KET_GATE_KEY", text: ketRead, type: "secret_text" }))
+
+    // Non-owner (Bob) is refused even with a "use" grant
+    const bobRes = await handler(
+      new Request("https://vault.local/api/secrets/push-cloudflare", {
+        method: "POST",
+        headers: { authorization: "Bearer tok_bob_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          account_id: acct,
+          worker: "bwf-edge-gateway",
+          secrets: ["KET_READ_TOKEN"],
+        }),
+      }),
+    )
+    expect(bobRes.status).toBe(400)
+
+    // Cloudflare errors scrub both CF token and pushed secret value
+    const errRes = await handler(
+      new Request("https://vault.local/api/secrets/push-cloudflare", {
+        method: "POST",
+        headers: { authorization: "Bearer tok_alice_123", "content-type": "application/json" },
+        body: JSON.stringify({
+          account_id: acct,
+          worker: "fail-worker",
+          secrets: ["KET_READ_TOKEN"],
+        }),
+      }),
+    )
+    expect(errRes.status).toBe(400)
+    const errBody = await errRes.text()
+    expect(errBody).not.toContain(cfToken)
+    expect(errBody).not.toContain(ketRead)
+    expect(errBody).toContain("[TERCES_REDACTED]")
+  })
 })

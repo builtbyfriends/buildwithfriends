@@ -344,22 +344,23 @@ export function makeSqlSecretStore(driver: SqlDriver): SecretStoreBackend {
           `SELECT * FROM secret
            WHERE deleted_at IS NULL
              AND (
-               owner_email = ?
+               (owner_email = ? AND (scope != 'space' OR (? IS NOT NULL AND tenant_id = ?)))
                OR (scope = 'space' AND ? IS NOT NULL AND tenant_id = ?)
                OR EXISTS (
                  SELECT 1 FROM secret_grant g
                  WHERE g.secret_id = secret.id
                    AND g.revoked_at IS NULL
                    AND (g.expires_at IS NULL OR g.expires_at > ?)
-                   AND (
-                     g.grantee_email = ?
-                     OR (? IS NOT NULL AND g.grantee_tenant_id = ?)
-                     OR (? IS NOT NULL AND g.grantee_agent_id = ?)
-                   )
+                   AND (g.grantee_email IS NOT NULL OR g.grantee_tenant_id IS NOT NULL OR g.grantee_agent_id IS NOT NULL)
+                   AND (g.grantee_email IS NULL OR lower(g.grantee_email) = ?)
+                   AND (g.grantee_tenant_id IS NULL OR (? IS NOT NULL AND g.grantee_tenant_id = ?))
+                   AND (g.grantee_agent_id IS NULL OR (? IS NOT NULL AND g.grantee_agent_id = ?))
                )
              )
            LIMIT 500`,
           email,
+          tenantID,
+          tenantID,
           tenantID,
           tenantID,
           now,

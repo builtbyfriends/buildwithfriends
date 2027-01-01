@@ -18,6 +18,15 @@ export function openSqliteSecretStore(dbPath: string): SecretStoreBackend & { re
   const isMemory = dbPath === ":memory:" || dbPath.startsWith("file::memory:")
   if (!isMemory) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 })
+    const fd = fs.openSync(dbPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600)
+    try {
+      if (!fs.fstatSync(fd).isFile()) {
+        throw new Error(`Refusing to open non-regular SQLite database file: ${dbPath}`)
+      }
+      fs.fchmodSync(fd, 0o600)
+    } finally {
+      fs.closeSync(fd)
+    }
   }
   const db = new Database(dbPath, { create: true })
   db.exec("PRAGMA busy_timeout = 5000;")
@@ -36,7 +45,7 @@ export function openSqliteSecretStore(dbPath: string): SecretStoreBackend & { re
 
   if (!isMemory) {
     for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-      if (fs.existsSync(file)) {
+      if (fs.existsSync(file) && !fs.lstatSync(file).isSymbolicLink()) {
         fs.chmodSync(file, 0o600)
       }
     }

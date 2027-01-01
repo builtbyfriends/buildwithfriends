@@ -7,7 +7,7 @@ import path from "node:path"
 import { SecretCrypto } from "../src/crypto.js"
 import { handleBaseUrlReverseProxy, isBlockedHost, transformSecretRequest } from "../src/gateway.js"
 import { SecretImporter } from "../src/importer.js"
-import type { Secret } from "../src/schema.js"
+import { Secret } from "../src/schema.js"
 import { makeSecretServer, makeTokenAndAccessAuthenticator } from "../src/server.js"
 import { makeDurableObjectSecretStore } from "../src/store-do.js"
 import type { DoSqlStorage, SqlRow, SqlValue } from "../src/store-do.js"
@@ -640,11 +640,12 @@ describe("terces standalone package", () => {
       actor: tenantMember,
       secretID: secret.metadata.id,
       granteeEmail: "ext@external.com",
+      granteeTenantID: "ten_team_b",
       capabilities: ["use"],
     })
     await vault.revokeGrant({ actor: owner, grantID: tenantShare.id })
     const extFound = await vault.find({
-      actor: { userID: "usr_ext", email: "ext@external.com" },
+      actor: { userID: "usr_ext", email: "ext@external.com", tenantID: "ten_team_b" },
       queries: ["GITHUB"],
     })
     expect(extFound.matches.length).toBe(0)
@@ -894,6 +895,323 @@ describe("terces standalone package", () => {
       expect(batchGrantCalls).toBe(2)
     } finally {
       baseStore.close()
+    }
+  })
+
+  test("listSecretsForActor enforces AND semantics for space ownership and compound grants", async () => {
+    const store = openSqliteSecretStore(":memory:")
+    try {
+      const vault = makeSecretVaultService({
+        store,
+        kek: { masterKey: "and-semantics-kek" },
+      })
+      const aliceAlpha = { userID: "usr_alice", email: "alice@co.com", tenantID: "ten_alpha" }
+      const aliceBeta = { userID: "usr_alice", email: "alice@co.com", tenantID: "ten_beta" }
+      const aliceNoTenant = { userID: "usr_alice", email: "alice@co.com" }
+      const bobAlphaAgent1 = { userID: "usr_bob", email: "bob@co.com", tenantID: "ten_alpha", agentID: "agt_1" }
+      const bobAlphaAgent2 = { userID: "usr_bob", email: "bob@co.com", tenantID: "ten_alpha", agentID: "agt_2" }
+      const bobBetaAgent1 = { userID: "usr_bob", email: "bob@co.com", tenantID: "ten_beta", agentID: "agt_1" }
+      const rotation = {
+        provider: "example",
+        managementURL: "https://example.com/keys",
+        strategy: "manual_guided" as const,
+        cadenceDays: 90,
+      }
+      const injection = { mode: "header" as const, name: "Authorization", prefix: "Bearer " }
+
+      const spaceSecret = await vault.create({
+        actor: aliceAlpha,
+        scope: "space",
+        name: "ALPHA_SPACE_KEY",
+        kind: "api_key",
+        value: "alpha-space-secret",
+        allowedHosts: ["api.example.com"],
+        injection,
+        rotation,
+      })
+      const compoundSecret = await vault.create({
+        actor: aliceAlpha,
+        scope: "personal",
+        name: "COMPOUND_GRANT_KEY",
+        kind: "api_key",
+        value: "compound-grant-secret",
+        allowedHosts: ["api.example.com"],
+        injection,
+        rotation,
+      })
+      await vault.share({
+        actor: aliceAlpha,
+        secretID: compoundSecret.metadata.id,
+        granteeEmail: "bob@co.com",
+        granteeTenantID: "ten_alpha",
+        granteeAgentID: "agt_1",
+        capabilities: ["use"],
+      })
+
+      const now = Date.now()
+      // Space owner acting from outside the space must not receive the space secret
+      const aliceBetaRows = await store.listSecretsForActor!(aliceBeta, now)
+      expect(aliceBetaRows.map((r) => r.id)).toEqual([compoundSecret.metadata.id])
+      const aliceNoTenantRows = await store.listSecretsForActor!(aliceNoTenant, now)
+      expect(aliceNoTenantRows.map((r) => r.id)).toEqual([compoundSecret.metadata.id])
+      const aliceAlphaRows = await store.listSecretsForActor!(aliceAlpha, now)
+      expect(aliceAlphaRows.map((r) => r.id).sort()).toEqual(
+        [spaceSecret.metadata.id, compoundSecret.metadata.id].sort(),
+      )
+
+      // Compound grant requires ALL of email + tenantID + agentID
+      expect((await store.listSecretsForActor!(bobAlphaAgent1, now)).map((r) => r.id).sort()).toEqual(
+        [spaceSecret.metadata.id, compoundSecret.metadata.id].sort(),
+      )
+      expect((await store.listSecretsForActor!(bobAlphaAgent2, now)).map((r) => r.id)).toEqual([
+        spaceSecret.metadata.id,
+      ])
+      expect((await store.listSecretsForActor!(bobBetaAgent1, now)).map((r) => r.id)).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  test("openSqliteSecretStore refuses symlink dbPath and enforces 0600 permissions", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "terces-symlink-"))
+    try {
+      const targetPath = path.join(dir, "real.sqlite")
+      fs.writeFileSync(targetPath, "")
+      const linkPath = path.join(dir, "link.sqlite")
+      fs.symlinkSync(targetPath, linkPath)
+
+      expect(() => openSqliteSecretStore(linkPath)).toThrow()
+
+      const regularPath = path.join(dir, "vault.sqlite")
+      const store = openSqliteSecretStore(regularPath)
+      store.close()
+      expect(fs.statSync(regularPath).mode & 0o777).toBe(0o600)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("vault enforces tenant restriction on re-share, ancestor grant liveness, and ownsRow on session revoke", async () => {
+    const store = openSqliteSecretStore(":memory:")
+    try {
+      const vault = makeSecretVaultService({
+        store,
+        kek: { masterKey: "vault-hardening-kek" },
+      })
+      const aliceAlpha = { userID: "usr_alice", email: "alice@co.com", tenantID: "ten_alpha" }
+      const aliceBeta = { userID: "usr_alice", email: "alice@co.com", tenantID: "ten_beta" }
+      const bobAlpha = { userID: "usr_bob", email: "bob@co.com", tenantID: "ten_alpha" }
+      const carolAlpha = { userID: "usr_carol", email: "carol@co.com", tenantID: "ten_alpha" }
+      const rotation = {
+        provider: "example",
+        managementURL: "https://example.com/keys",
+        strategy: "manual_guided" as const,
+        cadenceDays: 90,
+      }
+      const injection = { mode: "header" as const, name: "Authorization", prefix: "Bearer " }
+
+      // 1. Re-sharing a tenant-scoped grant must preserve granteeTenantID
+      const personal = await vault.create({
+        actor: aliceAlpha,
+        scope: "personal",
+        name: "TENANT_SCOPED_KEY",
+        kind: "api_key",
+        value: "tenant-scoped-secret",
+        allowedHosts: ["api.example.com"],
+        injection,
+        rotation,
+      })
+      const parentGrant = await vault.share({
+        actor: aliceAlpha,
+        secretID: personal.metadata.id,
+        granteeEmail: bobAlpha.email,
+        granteeTenantID: "ten_alpha",
+        capabilities: ["use", "share"],
+      })
+      await expect(
+        vault.share({
+          actor: bobAlpha,
+          secretID: personal.metadata.id,
+          granteeEmail: carolAlpha.email,
+          capabilities: ["use"],
+        }),
+      ).rejects.toThrow(/tenant restriction/i)
+      await expect(
+        vault.share({
+          actor: bobAlpha,
+          secretID: personal.metadata.id,
+          granteeEmail: carolAlpha.email,
+          granteeTenantID: "ten_beta",
+          capabilities: ["use"],
+        }),
+      ).rejects.toThrow(/tenant restriction/i)
+      const childGrant = await vault.share({
+        actor: bobAlpha,
+        secretID: personal.metadata.id,
+        granteeEmail: carolAlpha.email,
+        granteeTenantID: "ten_alpha",
+        capabilities: ["use"],
+      })
+      expect(childGrant.parentGrantID).toBe(parentGrant.id)
+
+      // 2. Orphaned child grant whose parent is revoked in store must not grant access
+      const orphanedSecret = await vault.create({
+        actor: aliceAlpha,
+        scope: "personal",
+        name: "ORPHAN_LINEAGE_KEY",
+        kind: "api_key",
+        value: "orphan-lineage-secret",
+        allowedHosts: ["api.example.com"],
+        injection,
+        rotation,
+      })
+      const revokedParent = await vault.share({
+        actor: aliceAlpha,
+        secretID: orphanedSecret.metadata.id,
+        granteeEmail: bobAlpha.email,
+        capabilities: ["use", "share"],
+      })
+      await store.revokeGrant(revokedParent.id, Date.now())
+      await store.insertGrant({
+        id: Secret.GrantID.create(),
+        secretID: orphanedSecret.metadata.id,
+        parentGrantID: revokedParent.id,
+        granteeEmail: carolAlpha.email,
+        capabilities: ["use"],
+        grantedBy: bobAlpha.email,
+        createdAt: Date.now(),
+      })
+      await expect(
+        vault.resolveSandboxBindings({ actor: carolAlpha, secretIDs: [orphanedSecret.metadata.id] }),
+      ).rejects.toThrow(/lacks "use" permission/i)
+
+      // 3. Space-secret owner acting from outside the space cannot revoke another actor's sandbox session
+      const spaceSecret = await vault.create({
+        actor: aliceAlpha,
+        scope: "space",
+        name: "SPACE_SESSION_KEY",
+        kind: "api_key",
+        value: "space-session-secret",
+        allowedHosts: ["api.example.com"],
+        injection,
+        rotation,
+      })
+      const bobSession = await vault.createSandboxSession({
+        actor: bobAlpha,
+        secretIDs: [spaceSecret.metadata.id],
+        ttlSeconds: 300,
+      })
+      await expect(vault.revokeSandboxSession({ actor: aliceBeta, sessionID: bobSession.session.id })).rejects.toThrow(
+        /not authorized/i,
+      )
+      const revoked = await vault.revokeSandboxSession({ actor: aliceAlpha, sessionID: bobSession.session.id })
+      expect(revoked.revokedAt).toBeDefined()
+    } finally {
+      store.close()
+    }
+  })
+
+  test("CLI scrubs remote bearer token in errors, writes auth.json atomically, and revokes session on env-file failure", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "terces-cli-hardening-"))
+    const cliPath = path.resolve(import.meta.dir, "../src/cli.ts")
+    const bearerToken = "terces_secret_bearer_token_9876543210"
+    let failMe = true
+    const mockServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (failMe) {
+          return new Response(`Rejected token ${req.headers.get("authorization")}`, { status: 401 })
+        }
+        return Response.json({ email: "alice@co.com" })
+      },
+    })
+    try {
+      const configPath = path.join(dir, "config", "auth.json")
+      // 1. callRemoteText scrubs cfg.token from HTTP error output
+      const failedProc = Bun.spawn(
+        ["bun", cliPath, "login", "--host", `http://127.0.0.1:${mockServer.port}`, "--token", bearerToken],
+        {
+          env: { ...process.env, TERCES_CONFIG: configPath },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+      const [failedExit, errOut] = await Promise.all([failedProc.exited, new Response(failedProc.stderr).text()])
+      expect(failedExit).not.toBe(0)
+      expect(errOut).not.toContain(bearerToken)
+      expect(errOut).toContain("[TERCES_REDACTED]")
+
+      // 2. login writes auth.json atomically with 0600 permissions
+      failMe = false
+      const okProc = Bun.spawn(
+        ["bun", cliPath, "login", "--host", `http://127.0.0.1:${mockServer.port}`, "--token", bearerToken],
+        {
+          env: { ...process.env, TERCES_CONFIG: configPath },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+      expect(await okProc.exited).toBe(0)
+      expect(fs.statSync(configPath).mode & 0o777).toBe(0o600)
+
+      // 3. terces run cleans up (revokes) sandbox session when --env-file fails
+      const dbPath = path.join(dir, "local.sqlite")
+      const store = openSqliteSecretStore(dbPath)
+      const vault = makeSecretVaultService({ store, kek: { masterKey: "cli-run-cleanup-kek", kekID: "local-v1" } })
+      const actor = { userID: "usr_alice@local", email: "alice@local" }
+      await vault.create({
+        actor,
+        scope: "personal",
+        name: "CLEANUP_TEST_KEY",
+        kind: "api_key",
+        value: "cleanup-secret-value-123456",
+        allowedHosts: ["api.example.com"],
+        injection: { mode: "header", name: "Authorization", prefix: "Bearer " },
+        rotation: {
+          provider: "example",
+          managementURL: "https://example.com/keys",
+          strategy: "manual_guided",
+          cadenceDays: 90,
+        },
+      })
+      store.close()
+
+      const missingEnvFile = path.join(dir, "nonexistent-subdir", "manifest.json")
+      const runFail = Bun.spawnSync(
+        [
+          "bun",
+          cliPath,
+          "run",
+          "--db",
+          dbPath,
+          "--secret",
+          "CLEANUP_TEST_KEY",
+          "--env-file",
+          missingEnvFile,
+          "--",
+          "true",
+        ],
+        {
+          env: {
+            ...process.env,
+            TERCES_EMAIL: "alice@local",
+            VAULT_MASTER_KEY: "cli-run-cleanup-kek",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+      expect(runFail.exitCode).not.toBe(0)
+
+      const verifyStore = openSqliteSecretStore(dbPath)
+      const sessions = await verifyStore.listSessions!("alice@local")
+      verifyStore.close()
+      expect(sessions.length).toBe(1)
+      expect(sessions[0]?.revokedAt).toBeDefined()
+    } finally {
+      void mockServer.stop(true)
+      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 })

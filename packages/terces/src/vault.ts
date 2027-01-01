@@ -542,12 +542,27 @@ export function makeSecretVaultService(input: {
     required: Secret.Capability,
     now: number,
   ): boolean {
+    const byID = new Map(grants.map((g) => [g.id, g]))
+    const isLineageActive = (grant: Secret.Grant): boolean => {
+      const visited = new Set<Secret.GrantID>([grant.id])
+      let parentID = grant.parentGrantID
+      while (parentID !== undefined) {
+        if (visited.has(parentID)) return false
+        visited.add(parentID)
+        const parent = byID.get(parentID)
+        if (!parent || parent.revokedAt !== undefined) return false
+        if (parent.expiresAt !== undefined && parent.expiresAt <= now) return false
+        parentID = parent.parentGrantID
+      }
+      return true
+    }
     return grants.some(
       (grant) =>
         grant.revokedAt === undefined &&
         (grant.expiresAt === undefined || grant.expiresAt > now) &&
         grant.capabilities.includes(required) &&
-        grantMatchesActor(grant, actor),
+        grantMatchesActor(grant, actor) &&
+        isLineageActive(grant),
     )
   }
 
@@ -859,6 +874,9 @@ export function makeSecretVaultService(input: {
         for (const g of contributingGrants) {
           if (g.granteeAgentID && params.granteeAgentID !== g.granteeAgentID) {
             throw new Error("Cannot widen or drop agent restriction when re-sharing an agent-scoped grant.")
+          }
+          if (g.granteeTenantID && params.granteeTenantID !== g.granteeTenantID) {
+            throw new Error("Cannot widen or drop tenant restriction when re-sharing a tenant-scoped grant.")
           }
         }
         let ceiling = Math.min(
@@ -1473,7 +1491,7 @@ export function makeSecretVaultService(input: {
       if (!authorized) {
         for (const secretID of existing.secretIDs) {
           const secretRow = await store.getSecret(secretID)
-          if (secretRow && secretRow.ownerEmail.toLowerCase() === actorEmail) {
+          if (secretRow && ownsRow(secretRow, params.actor)) {
             authorized = true
             break
           }

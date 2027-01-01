@@ -30,6 +30,8 @@ export interface KekConfig {
   readonly kms?: AwsKmsConfig
   /** Active key version identifier persisted alongside wrapped DEKs for rotation. */
   readonly kekID?: string
+  /** Optional dedicated persistent key for keyed value hashing. */
+  readonly compareKey?: string
 }
 
 export interface AssociatedData {
@@ -81,11 +83,19 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer
 }
 
+function assertNoPipe(ad: AssociatedData): void {
+  if (ad.scope.includes("|") || ad.tenantID.includes("|") || ad.secretID.includes("|") || ad.field.includes("|")) {
+    throw new Error("AssociatedData fields must not contain '|'.")
+  }
+}
+
 function encodeAD(ad: AssociatedData): ArrayBuffer {
+  assertNoPipe(ad)
   return toArrayBuffer(encoder.encode(`terces.v1|${ad.scope}|${ad.tenantID}|${ad.secretID}|${ad.version}|${ad.field}`))
 }
 
 function encodeLegacyAD(ad: AssociatedData): ArrayBuffer {
+  assertNoPipe(ad)
   return toArrayBuffer(
     encoder.encode(`bwf.secret.v1|${ad.scope}|${ad.tenantID}|${ad.secretID}|${ad.version}|${ad.field}`),
   )
@@ -243,6 +253,23 @@ function resolveMasterKeyForUnwrap(
   return undefined
 }
 
+function resolveCompareKeyMaterial(kek: KekConfig, kekID?: string): string | undefined {
+  if (kek.compareKey) return kek.compareKey
+  if (kekID && kek.masterKeys && Object.hasOwn(kek.masterKeys, kekID)) {
+    return kek.masterKeys[kekID]
+  }
+  if (kek.kms) {
+    return `${kek.kms.keyID}:${kek.kms.secretAccessKey}`
+  }
+  if (kek.masterKeys || kek.masterKey) {
+    if (kekID) {
+      return (kek.masterKeys ? lookupMasterKey(kek.masterKeys, kekID) : undefined) ?? kek.masterKey
+    }
+    return resolveMasterKeyForWrap(kek)?.key
+  }
+  return undefined
+}
+
 /** Computes a keyed HMAC-SHA-256 hash over `${secretID}\0${value}` using an HKDF-derived compare subkey. */
 export async function computeValueHash(
   value: string,
@@ -250,18 +277,7 @@ export async function computeValueHash(
   kek: KekConfig,
   kekID?: string,
 ): Promise<string> {
-  let keyMaterial: string | undefined
-  if (kekID && kek.masterKeys && Object.hasOwn(kek.masterKeys, kekID)) {
-    keyMaterial = kek.masterKeys[kekID]
-  } else if (kek.kms) {
-    keyMaterial = `${kek.kms.keyID}:${kek.kms.secretAccessKey}`
-  } else if (kek.masterKeys || kek.masterKey) {
-    if (kekID) {
-      keyMaterial = (kek.masterKeys ? lookupMasterKey(kek.masterKeys, kekID) : undefined) ?? kek.masterKey
-    } else {
-      keyMaterial = resolveMasterKeyForWrap(kek)?.key
-    }
-  }
+  const keyMaterial = resolveCompareKeyMaterial(kek, kekID)
   if (!keyMaterial) {
     throw new Error("Secret KEK is not configured for keyed value hashing.")
   }
@@ -593,6 +609,7 @@ export function scrubSecrets(
   extraNeedles?: ReadonlyArray<string>,
 ): string {
   const needles = new Set<string>()
+  const hexNeedles = new Set<string>()
   for (const raw of secretValues) {
     if (raw.length < 6) continue
     needles.add(raw)
@@ -619,8 +636,7 @@ export function scrubSecrets(
     if (b64url.length >= 8) needles.add(b64url)
     const hex = toHex(rawBytes)
     if (hex.length >= 12) {
-      needles.add(hex)
-      needles.add(hex.toUpperCase())
+      hexNeedles.add(hex)
     }
     const jsonEscaped = JSON.stringify(raw).slice(1, -1)
     if (jsonEscaped !== raw && jsonEscaped.length >= 6) needles.add(jsonEscaped)
@@ -630,10 +646,15 @@ export function scrubSecrets(
       if (needle.length >= 6) needles.add(needle)
     }
   }
+  const entries = [
+    ...Array.from(needles, (needle) => ({ needle, caseInsensitive: false })),
+    ...Array.from(hexNeedles, (needle) => ({ needle, caseInsensitive: true })),
+  ].sort((a, b) => b.needle.length - a.needle.length)
   let out = text
-  const sorted = Array.from(needles).sort((a, b) => b.length - a.length)
-  for (const needle of sorted) {
-    out = out.replaceAll(needle, "[TERCES_REDACTED]")
+  for (const entry of entries) {
+    out = entry.caseInsensitive
+      ? out.replace(new RegExp(entry.needle, "giu"), "[TERCES_REDACTED]")
+      : out.replaceAll(entry.needle, "[TERCES_REDACTED]")
   }
   return out
 }

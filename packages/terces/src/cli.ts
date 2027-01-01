@@ -203,7 +203,7 @@ async function callRemoteText(
   if (!res.ok) {
     const bodyValue =
       typeof body === "object" && body !== null && "value" in body && typeof body.value === "string" ? [body.value] : []
-    const toScrub = [...(scrubValues ?? []), ...bodyValue]
+    const toScrub = [...(scrubValues ?? []), ...bodyValue, ...(cfg.token ? [cfg.token] : [])]
     const rawMsg = `HTTP ${res.status} ${pathname}: ${text}`
     throw new Error(toScrub.length > 0 ? SecretCrypto.scrubSecrets(rawMsg, toScrub) : rawMsg)
   }
@@ -416,16 +416,19 @@ function computeScrubOverlap(secretValues: ReadonlyArray<string>): number {
   for (const raw of secretValues) {
     if (raw.length < 6) continue
     const byteLength = textEncoder.encode(raw).byteLength
+    const encoded = encodeURIComponent(raw)
+    const rfc3986Encoded = encoded.replace(/[!'()*]/gu, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
     const candidateLen = Math.max(
       raw.length,
-      encodeURIComponent(raw).length,
+      encoded.length,
+      rfc3986Encoded.length,
       Math.ceil(byteLength / 3) * 4,
       byteLength * 2,
       JSON.stringify(raw).slice(1, -1).length,
     )
     if (candidateLen > maxNeedleLen) maxNeedleLen = candidateLen
   }
-  const capped = Math.min(maxNeedleLen, 65536)
+  const capped = Math.min(maxNeedleLen, 262144)
   return Math.max(0, capped - 1)
 }
 
@@ -646,8 +649,34 @@ async function main() {
     const configDir = path.dirname(filePath)
     fs.mkdirSync(configDir, { recursive: true, mode: 0o700 })
     fs.chmodSync(configDir, 0o700)
-    fs.writeFileSync(filePath, JSON.stringify({ host, ...(token ? { token } : null) }, null, 2), { mode: 0o600 })
-    fs.chmodSync(filePath, 0o600)
+    const tmpPath = path.join(configDir, `.auth.json.${process.pid}.${crypto.randomUUID().slice(0, 8)}`)
+    const payload = JSON.stringify({ host, ...(token ? { token } : null) }, null, 2)
+    let tmpCreated = false
+    try {
+      const fd = fs.openSync(
+        tmpPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+        0o600,
+      )
+      tmpCreated = true
+      try {
+        fs.fchmodSync(fd, 0o600)
+        fs.writeSync(fd, payload)
+        fs.fsyncSync(fd)
+      } finally {
+        fs.closeSync(fd)
+      }
+      fs.renameSync(tmpPath, filePath)
+      tmpCreated = false
+    } finally {
+      if (tmpCreated) {
+        try {
+          fs.unlinkSync(tmpPath)
+        } catch {
+          // Ignore already-unlinked temp file
+        }
+      }
+    }
     printJson({ ok: true, configPath: filePath, host, me })
     return
   }
@@ -769,22 +798,8 @@ async function main() {
         throw new Error(`--auto requires "${provider.cliCreateSpec.requiresCli}" on PATH.`)
       }
       process.stderr.write(`Running ${provider.cliCreateSpec.command.join(" ")}…\n`)
-      const sanitizedEnv: Record<string, string> = {}
-      for (const [k, v] of Object.entries(process.env)) {
-        if (v === undefined) continue
-        if (
-          k === "SECRET_MASTER_KEY" ||
-          k === "BWF_TOKEN" ||
-          k === "BWF_AGENT_TOKEN" ||
-          k.startsWith("VAULT_") ||
-          k.startsWith("TERCES_")
-        ) {
-          continue
-        }
-        sanitizedEnv[k] = v
-      }
       const proc = Bun.spawn([...provider.cliCreateSpec.command], {
-        env: sanitizedEnv,
+        env: childEnvironment(),
         stdout: "pipe",
         stderr: "pipe",
       })
@@ -1388,97 +1403,100 @@ async function main() {
     if (secretRefs.length === 0) throw new Error("Pass at least one --secret <sec_...|NAME>.")
     const allowMissing = hasFlag("allow-missing")
     const { vault, store, actor } = openLocalSqliteVault()
-    const secretIDs: Array<Secret.ID> = []
-    for (const ref of secretRefs) {
-      if (/^sec_[a-z0-9]+$/u.test(ref)) {
-        secretIDs.push(Secret.ID.make(ref))
-      } else {
-        const found = await vault.find({ actor, queries: [ref] })
-        const exact = found.matches.find((m) => m.name.toLowerCase() === ref.toLowerCase()) ?? found.matches[0]
-        if (!exact) {
-          if (allowMissing) continue
-          throw new Error(`Secret "${ref}" not found in local SQLite vault.`)
-        }
-        secretIDs.push(exact.id)
-      }
-    }
-    const created =
-      secretIDs.length > 0
-        ? await vault.createSandboxSession({ actor, secretIDs, ttlSeconds: 3600, label: "local-run" })
-        : undefined
-    const resolved = created ? await vault.resolveSandboxSession(created.token) : undefined
-    const server =
-      created && resolved
-        ? Bun.serve({
-            hostname: "127.0.0.1",
-            port: 0,
-            fetch(req) {
-              const url = new URL(req.url)
-              const match = /^\/p\/([^/]+)\/([^/]+)(?:\/(.*))?$/u.exec(url.pathname)
-              if (!match) return new Response("Not Found", { status: 404 })
-              const sessionToken = match[1] ?? ""
-              const secretID = match[2] ?? ""
-              const upstreamPath = match[3] ?? ""
-              if (!SecretCrypto.constantTimeEqual(sessionToken, created.token)) {
-                return new Response("Not Found", { status: 404 })
-              }
-              if (!resolved.bindings.some((b) => b.secretID === secretID)) {
-                return new Response("Not Found", { status: 404 })
-              }
-              return handleBaseUrlReverseProxy(req, secretID, upstreamPath, { bindings: resolved.bindings })
-            },
-          })
-        : undefined
-    const childEnv = childEnvironment()
-    const virtualManifest: Record<
-      string,
-      { readonly id: Secret.ID; readonly placeholder: string; readonly proxyUrl: string }
-    > = {}
-    if (created && server) {
-      for (const b of created.bindings) {
-        const proxyUrl = `http://127.0.0.1:${server.port}/p/${created.token}/${b.secretID}`
-        childEnv[b.envName] = b.placeholder
-        childEnv[`${b.envName}_PROXY_URL`] = proxyUrl
-        if (b.envName === "OPENAI_API_KEY") childEnv.OPENAI_BASE_URL = `${proxyUrl}/v1`
-        if (b.envName === "ANTHROPIC_API_KEY") childEnv.ANTHROPIC_BASE_URL = proxyUrl
-        if (b.envName === "STRIPE_SECRET_KEY") childEnv.STRIPE_API_BASE = proxyUrl
-        virtualManifest[b.envName] = { id: b.secretID, placeholder: b.placeholder, proxyUrl }
-      }
-    }
-    const userEnvFile = flag("env-file")
+    let created: Awaited<ReturnType<typeof vault.createSandboxSession>> | undefined
+    let server: ReturnType<typeof Bun.serve> | undefined
     let autoTempDir: string | undefined
-    let virtualFilePath: string
-    const manifestJson = JSON.stringify({ secrets: virtualManifest }, null, 2)
-    if (userEnvFile) {
-      virtualFilePath = userEnvFile
-      const fd = fs.openSync(
-        virtualFilePath,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW,
-        0o600,
-      )
-      try {
-        fs.fchmodSync(fd, 0o600)
-        fs.writeSync(fd, manifestJson)
-      } finally {
-        fs.closeSync(fd)
-      }
-    } else {
-      autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "terces-"))
-      fs.chmodSync(autoTempDir, 0o700)
-      virtualFilePath = path.join(autoTempDir, "manifest.json")
-      const fd = fs.openSync(
-        virtualFilePath,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
-        0o600,
-      )
-      try {
-        fs.writeSync(fd, manifestJson)
-      } finally {
-        fs.closeSync(fd)
-      }
-    }
-    childEnv.TERCES_FILE = virtualFilePath
     try {
+      const secretIDs: Array<Secret.ID> = []
+      for (const ref of secretRefs) {
+        if (/^sec_[a-z0-9]+$/u.test(ref)) {
+          secretIDs.push(Secret.ID.make(ref))
+        } else {
+          const found = await vault.find({ actor, queries: [ref] })
+          const exact = found.matches.find((m) => m.name.toLowerCase() === ref.toLowerCase()) ?? found.matches[0]
+          if (!exact) {
+            if (allowMissing) continue
+            throw new Error(`Secret "${ref}" not found in local SQLite vault.`)
+          }
+          secretIDs.push(exact.id)
+        }
+      }
+      created =
+        secretIDs.length > 0
+          ? await vault.createSandboxSession({ actor, secretIDs, ttlSeconds: 3600, label: "local-run" })
+          : undefined
+      const resolved = created ? await vault.resolveSandboxSession(created.token) : undefined
+      const activeSession = created
+      server =
+        activeSession && resolved
+          ? Bun.serve({
+              hostname: "127.0.0.1",
+              port: 0,
+              fetch(req) {
+                const url = new URL(req.url)
+                const match = /^\/p\/([^/]+)\/([^/]+)(?:\/(.*))?$/u.exec(url.pathname)
+                if (!match) return new Response("Not Found", { status: 404 })
+                const sessionToken = match[1] ?? ""
+                const secretID = match[2] ?? ""
+                const upstreamPath = match[3] ?? ""
+                if (!SecretCrypto.constantTimeEqual(sessionToken, activeSession.token)) {
+                  return new Response("Not Found", { status: 404 })
+                }
+                if (!resolved.bindings.some((b) => b.secretID === secretID)) {
+                  return new Response("Not Found", { status: 404 })
+                }
+                return handleBaseUrlReverseProxy(req, secretID, upstreamPath, { bindings: resolved.bindings })
+              },
+            })
+          : undefined
+      const childEnv = childEnvironment()
+      const virtualManifest: Record<
+        string,
+        { readonly id: Secret.ID; readonly placeholder: string; readonly proxyUrl: string }
+      > = {}
+      if (created && server) {
+        for (const b of created.bindings) {
+          const proxyUrl = `http://127.0.0.1:${server.port}/p/${created.token}/${b.secretID}`
+          childEnv[b.envName] = b.placeholder
+          childEnv[`${b.envName}_PROXY_URL`] = proxyUrl
+          if (b.envName === "OPENAI_API_KEY") childEnv.OPENAI_BASE_URL = `${proxyUrl}/v1`
+          if (b.envName === "ANTHROPIC_API_KEY") childEnv.ANTHROPIC_BASE_URL = proxyUrl
+          if (b.envName === "STRIPE_SECRET_KEY") childEnv.STRIPE_API_BASE = proxyUrl
+          virtualManifest[b.envName] = { id: b.secretID, placeholder: b.placeholder, proxyUrl }
+        }
+      }
+      const userEnvFile = flag("env-file")
+      let virtualFilePath: string
+      const manifestJson = JSON.stringify({ secrets: virtualManifest }, null, 2)
+      if (userEnvFile) {
+        virtualFilePath = userEnvFile
+        const fd = fs.openSync(
+          virtualFilePath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW,
+          0o600,
+        )
+        try {
+          fs.fchmodSync(fd, 0o600)
+          fs.writeSync(fd, manifestJson)
+        } finally {
+          fs.closeSync(fd)
+        }
+      } else {
+        autoTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "terces-"))
+        fs.chmodSync(autoTempDir, 0o700)
+        virtualFilePath = path.join(autoTempDir, "manifest.json")
+        const fd = fs.openSync(
+          virtualFilePath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+          0o600,
+        )
+        try {
+          fs.writeSync(fd, manifestJson)
+        } finally {
+          fs.closeSync(fd)
+        }
+      }
+      childEnv.TERCES_FILE = virtualFilePath
       await runScrubbed(args.slice(sep + 1), childEnv, resolved?.bindings.map((b) => b.value) ?? [])
     } finally {
       if (autoTempDir) {

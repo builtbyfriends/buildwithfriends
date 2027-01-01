@@ -111,6 +111,8 @@ async function dispatchRpc(store: SecretStoreBackend, body: VaultRpcRequest): Pr
       })
     case "listSessions":
       return Response.json({ result: store.listSessions ? await store.listSessions(body.actorEmail) : [] })
+    default:
+      return Response.json({ error: "Unsupported secret store method." }, { status: 400 })
   }
 }
 
@@ -127,7 +129,9 @@ export class SecretVaultDO {
       const body = await request.json<VaultRpcRequest>()
       return await dispatchRpc(this.store, body)
     } catch (error) {
-      return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 })
+      const msg = error instanceof Error ? error.message : "Secret store error."
+      const safe = msg.startsWith("Optimistic lock conflict") ? msg : "Secret store operation failed."
+      return Response.json({ error: safe }, { status: 500 })
     }
   }
 }

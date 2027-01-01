@@ -1,8 +1,8 @@
 import { AttentionMcp } from "@bwf/core/attention/mcp"
 import { SecretBrowserBroker } from "./secret/browser-broker.js"
-import { SecretCrypto } from "@bwf/core/secret/crypto"
 import { SecretVault } from "@bwf/core/secret/service"
 import type { IntakeSpec, SecretActor, SecretVaultService } from "@bwf/core/secret/service"
+import { handleBaseUrlReverseProxy } from "terces/gateway"
 import { Secret } from "@bwf/schema/secret"
 import { Tenant } from "@bwf/schema/tenant"
 import { Option, Schema } from "effect"
@@ -44,7 +44,7 @@ export function tokenAllowsSecretTool(rawScopes: string | ReadonlyArray<string>,
   if (!required) return true
   const list = typeof rawScopes === "string" ? rawScopes.split(/[,\s]+/u) : rawScopes
   const scopes = list.map((s) => s.trim().toLowerCase()).filter(Boolean)
-  if (scopes.length === 0) return true
+  if (scopes.length === 0) return false
   if (
     scopes.includes("*") ||
     scopes.includes("full") ||
@@ -57,20 +57,52 @@ export function tokenAllowsSecretTool(rawScopes: string | ReadonlyArray<string>,
   return scopes.includes(required)
 }
 
+const RFC9110_HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u
+const FORBIDDEN_INJECTION_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "upgrade",
+  "cookie",
+  "te",
+  "trailer",
+  "keep-alive",
+  "proxy-connection",
+  "proxy-authorization",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-real-ip",
+])
+
 function parseInjection(raw: unknown): Secret.Injection {
   const rec = asRecord(raw)
   if (!rec || typeof rec.mode !== "string") {
     return { mode: "header", name: "Authorization", prefix: "Bearer " }
   }
   if (rec.mode === "header" && typeof rec.name === "string" && rec.name.trim()) {
+    const name = rec.name.trim()
+    const lower = name.toLowerCase()
+    if (!RFC9110_HEADER_TOKEN.test(name) || FORBIDDEN_INJECTION_HEADERS.has(lower) || lower.startsWith("cf-")) {
+      throw new Error(`Invalid injection header name: "${name}".`)
+    }
+    const prefix = typeof rec.prefix === "string" ? rec.prefix : undefined
+    if (prefix !== undefined && /[\r\n\0]/u.test(prefix)) {
+      throw new Error("Invalid injection header prefix.")
+    }
     return {
       mode: "header",
-      name: rec.name.trim(),
-      ...(typeof rec.prefix === "string" ? { prefix: rec.prefix } : null),
+      name,
+      ...(prefix !== undefined ? { prefix } : null),
     }
   }
   if (rec.mode === "basic" && typeof rec.username === "string" && rec.username.trim()) {
-    return { mode: "basic", username: rec.username.trim() }
+    const username = rec.username.trim()
+    if (/[:\r\n\0]/u.test(username)) {
+      throw new Error("Invalid basic auth username.")
+    }
+    return { mode: "basic", username }
   }
   if (rec.mode === "browser_form" && typeof rec.login_url === "string" && typeof rec.username === "string") {
     return { mode: "browser_form", loginURL: rec.login_url, username: rec.username }
@@ -270,12 +302,16 @@ export function renderSecretIntakeHtml(input: {
       if (state.mode === 'intake' && state.spec) {
         titleEl.textContent = 'Blind Secret Intake — ' + state.spec.name;
         const hosts = (state.spec.allowedHosts || []).join(', ');
-        const mgmt = state.spec.rotation ? state.spec.rotation.managementURL : '';
+        const mgmt = state.spec.rotation ? String(state.spec.rotation.managementURL || '') : '';
+        const safeMgmt = mgmt.startsWith('https://') || mgmt.startsWith('http://') ? mgmt : '';
+        const mgmtHtml = safeMgmt
+          ? '<a href="' + esc(safeMgmt) + '" target="_blank" rel="noreferrer">' + esc(safeMgmt) + '</a>'
+          : '<code>' + esc(mgmt) + '</code>';
         metaEl.innerHTML =
           '<div><span>Name</span><code>' + esc(state.spec.name) + '</code></div>' +
           '<div><span>Kind</span><code>' + esc(state.spec.kind) + '</code></div>' +
           '<div><span>Allowed Hosts</span><code>' + esc(hosts) + '</code></div>' +
-          '<div><span>Rotation URL</span><a href="' + esc(mgmt) + '" target="_blank" rel="noreferrer">' + esc(mgmt) + '</a></div>';
+          '<div><span>Rotation URL</span>' + mgmtHtml + '</div>';
         formEl.classList.remove('hidden');
       } else if (state.structured) {
         metaEl.innerHTML = '<div><span>Summary</span><code>' + esc(JSON.stringify(state.structured)) + '</code></div>';
@@ -288,6 +324,7 @@ export function renderSecretIntakeHtml(input: {
     }
 
     window.addEventListener('message', (event) => {
+      if (event.source !== window.parent) return
       const msg = event.data;
       if (!msg || msg.jsonrpc !== '2.0') return;
       if (msg.id && pending.has(msg.id)) {
@@ -577,6 +614,19 @@ export async function handleSecretMcpTool(input: {
           ),
         )
       }
+      if (sandboxKey.includes(":")) {
+        const expectedPrefix = input.actor.tenantID ? `${input.actor.tenantID.toLowerCase()}:` : undefined
+        if (!expectedPrefix || !sandboxKey.toLowerCase().startsWith(expectedPrefix)) {
+          return json(
+            200,
+            AttentionMcp.jsonRpcError(
+              input.rpcID,
+              -32603,
+              "Forbidden: sandbox_key does not belong to the active space.",
+            ),
+          )
+        }
+      }
       const bindings = await input.vault.resolveSandboxBindings({ actor: input.actor, secretIDs })
       const sandboxResponse = await input.targets.forwardSandbox(
         sandboxKey,
@@ -703,7 +753,12 @@ export async function handlePublicSecretRoute(input: {
   readonly inboxWebhookSecret?: string
 }): Promise<Response | undefined> {
   if (input.url.pathname.startsWith("/secrets/intake/")) {
-    const token = decodeURIComponent(input.url.pathname.slice("/secrets/intake/".length)).trim()
+    let token: string
+    try {
+      token = decodeURIComponent(input.url.pathname.slice("/secrets/intake/".length)).trim()
+    } catch {
+      return json(400, { _tag: "Bwf.InvalidRequestError", message: "Malformed intake token encoding." })
+    }
     if (!token) return json(404, { _tag: "Bwf.NotFoundError", message: "Missing intake token." })
     const row = await input.vault.getIntake(token)
     if (!row) {
@@ -722,10 +777,21 @@ export async function handlePublicSecretRoute(input: {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
           "x-frame-options": "DENY",
+          "referrer-policy": "no-referrer",
+          "content-security-policy":
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         },
       })
     }
     if (input.request.method === "POST") {
+      const fetchSite = input.request.headers.get("sec-fetch-site")?.toLowerCase()
+      if (fetchSite === "cross-site") {
+        return json(403, { _tag: "Bwf.ForbiddenError", message: "Cross-site intake submission is forbidden." })
+      }
+      const origin = input.request.headers.get("origin")
+      if (origin && origin !== input.url.origin) {
+        return json(403, { _tag: "Bwf.ForbiddenError", message: "Origin mismatch on intake submission." })
+      }
       const body = asRecord(await input.request.json().catch(() => undefined))
       if (!body) return json(400, { _tag: "Bwf.InvalidRequestError", message: "Invalid JSON body." })
       const genOpt = body.generate_algorithm !== undefined ? decodeAlgorithm(body.generate_algorithm) : Option.none()
@@ -841,43 +907,9 @@ export async function handleAuthenticatedSecretRoute(input: {
       if (!targetHost) {
         return json(400, { _tag: "Bwf.InvalidRequestError", message: `Secret "${nameOrId}" has no allowed_hosts.` })
       }
-      const targetURL = new URL(`https://${targetHost}/${restPath}${input.url.search}`)
-      const headers = new Headers()
-      input.request.headers.forEach((value, key) => {
-        const lower = key.toLowerCase()
-        if (
-          lower === "host" ||
-          lower === "authorization" ||
-          lower === "cookie" ||
-          lower === "content-length" ||
-          lower.startsWith("cf-") ||
-          lower.startsWith("x-forwarded-")
-        ) {
-          return
-        }
-        headers.set(key, value)
+      return await handleBaseUrlReverseProxy(input.request, binding.secretID, `/${restPath}`, {
+        bindings: [binding],
       })
-      if (binding.injection.mode === "header") {
-        headers.set(binding.injection.name, `${binding.injection.prefix ?? ""}${binding.value}`)
-      }
-      if (binding.injection.mode === "basic") {
-        headers.set("authorization", `Basic ${btoa(`${binding.injection.username}:${binding.value}`)}`)
-      }
-      const hasBody = input.request.method !== "GET" && input.request.method !== "HEAD"
-      const upstream = await fetch(
-        new Request(targetURL.toString(), {
-          method: input.request.method,
-          headers,
-          body: hasBody ? input.request.body : undefined,
-        }),
-        { redirect: "manual" },
-      )
-      const rawText = await upstream.text()
-      const scrubbed = SecretCrypto.scrubSecrets(rawText, [binding.value])
-      const resHeaders = new Headers(upstream.headers)
-      resHeaders.delete("content-length")
-      resHeaders.delete("content-encoding")
-      return new Response(scrubbed, { status: upstream.status, headers: resHeaders })
     }
     if (sub === "/find" && input.request.method === "POST") {
       const body = asRecord(await input.request.json().catch(() => ({}))) ?? {}

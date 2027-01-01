@@ -192,6 +192,8 @@ export function isBlockedHost(hostname: string): boolean {
     return isBlockedIPv6(normalized)
   }
 
+  if (!normalized.includes(".")) return true
+
   if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(normalized)) {
     return isBlockedIPv4(normalized)
   }
@@ -213,13 +215,19 @@ function isHostAllowed(hostname: string, binding: Secret.SandboxBinding): boolea
 
 function hasForbiddenPathChars(pathname: string): boolean {
   if (FORBIDDEN_PATH_PATTERN.test(pathname)) return true
-  let decoded: string
-  try {
-    decoded = decodeURIComponent(pathname)
-  } catch {
-    return true
+  let current = pathname
+  for (let i = 0; i < 5; i += 1) {
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(current)
+    } catch {
+      return true
+    }
+    if (FORBIDDEN_PATH_PATTERN.test(decoded)) return true
+    if (decoded === current) return false
+    current = decoded
   }
-  return FORBIDDEN_PATH_PATTERN.test(decoded)
+  return true
 }
 
 function isPathAllowed(pathname: string, binding: Secret.SandboxBinding): boolean {
@@ -511,6 +519,15 @@ export async function handleBaseUrlReverseProxy(
 async function scrubUpstreamResponse(response: Response, secretValues: ReadonlyArray<string>): Promise<Response> {
   if (secretValues.length === 0) return response
 
+  const contentEncoding = response.headers.get("content-encoding")
+  if (contentEncoding !== null) {
+    const normalizedEncoding = contentEncoding.trim().toLowerCase()
+    if (normalizedEncoding !== "" && normalizedEncoding !== "identity") {
+      await response.body?.cancel().catch(() => {})
+      return errorResponse(502, "Upstream response used unsupported Content-Encoding.")
+    }
+  }
+
   const declaredLength = response.headers.get("content-length")
   if (declaredLength !== null) {
     const parsedLength = Number(declaredLength)
@@ -577,14 +594,22 @@ async function scrubUpstreamResponse(response: Response, secretValues: ReadonlyA
   return new Response(body, { status: response.status, statusText: scrubbedStatusText, headers })
 }
 
+function withIdentityEncoding(request: Request): Request {
+  if (request.headers.get("accept-encoding") === "identity") return request
+  const headers = new Headers(request.headers)
+  headers.set("accept-encoding", "identity")
+  return new Request(request, { headers })
+}
+
 export const SecretGateway = {
   async fetch(request: Request, _env: unknown, ctx: { readonly props?: SecretGatewayProps }): Promise<Response> {
     const props = ctx.props ?? { bindings: [] }
     const transformed = transformSecretRequest(request, props)
     if (!transformed.ok) return transformed.response
+    const outbound = props.bindings.length > 0 ? withIdentityEncoding(transformed.request) : transformed.request
     let upstream: Response
     try {
-      upstream = await fetch(transformed.request, { redirect: "manual" })
+      upstream = await fetch(outbound, { redirect: "manual" })
     } catch {
       return errorResponse(502, "Upstream request failed.")
     }

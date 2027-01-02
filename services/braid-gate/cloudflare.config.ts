@@ -6,6 +6,7 @@ export default defineConfig({
   worker: {
     name: "bwf-braid-gate",
     entrypoint: "./src/index.ts",
+    domains: ["braid-gate.buildwithfriends.dev"],
     compatibilityDate: BWF_CF.compatibilityDate,
     compatibilityFlags: BWF_CF.compatibilityFlags,
     triggers: [

@@ -1,6 +1,6 @@
 # Using Braid (Agent Quick Reference)
 
-All code lands through **Braid + Cloudflare Artifacts** (`https://bwf-braid-gate.buildwithfriends.workers.dev`). Never open GitHub PRs (`gh pr create`) or push directly to GitHub `main` — Braid shadows every commit one-way to GitHub automatically.
+All code lands through **Braid + Cloudflare Artifacts** (`https://braid-gate.buildwithfriends.dev`). Never open GitHub PRs (`gh pr create`) or push directly to GitHub `main` — Braid shadows every commit one-way to GitHub automatically.
 
 ## Landing Flow
 

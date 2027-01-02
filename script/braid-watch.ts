@@ -14,7 +14,7 @@ import { parseArgs } from "node:util"
 export { applyPushAdvance }
 export type { MainAdvancedEvent, SyncOutcome }
 
-const DEFAULT_WATCH_URL = "wss://bwf-braid-gate.buildwithfriends.workers.dev/watch"
+const DEFAULT_WATCH_URL = "wss://braid-gate.buildwithfriends.dev/watch"
 
 const USAGE = `Usage: bun script/braid-watch.ts [options]
 

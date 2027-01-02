@@ -273,8 +273,8 @@ The vault unseals the requested secrets inside its boundary and uploads them dir
 Workers Secrets API using the vault's stored CLOUDFLARE_API_TOKEN. No secret bytes ever reach the CLI or agent.
 
 Examples:
-  terces push-cf --worker bwf-braid-gate --account-id e2c844d4dfb413db0306afbe8e3f6403 --secret KET_AUTH_TOKEN --secret KET_READ_TOKEN --secret CONTEXT_HMAC_SALT
-  terces push-cf --worker bwf-edge-gateway --account-id e2c844d4dfb413db0306afbe8e3f6403 --secret KET_READ_TOKEN:KET_GATE_KEY`,
+  terces push-cf --worker bwf-braid-gate --account-id e2c844d4dfb413db0306afbe8e3f6403 --secret KET_AUTH_TOKEN:BRAID_AUTH_TOKEN --secret KET_READ_TOKEN:BRAID_READ_TOKEN --secret CONTEXT_HMAC_SALT
+  terces push-cf --worker bwf-edge-gateway --account-id e2c844d4dfb413db0306afbe8e3f6403 --secret KET_READ_TOKEN:BRAID_GATE_KEY`,
 
   run: `terces run — Run a command with phantom-proxied secrets and plaintext config entries
 

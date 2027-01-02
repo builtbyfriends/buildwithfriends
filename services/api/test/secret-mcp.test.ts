@@ -259,7 +259,7 @@ describe("MCP secret tools, scopes, and blind intake HTTP routes", () => {
       name: "BRAID_AUTH_TOKEN",
       kind: "api_key",
       value: secretValue,
-      allowedHosts: ["bwf-braid-gate.buildwithfriends.workers.dev"],
+      allowedHosts: ["braid-gate.buildwithfriends.dev"],
       injection: { mode: "header", name: "Authorization", prefix: "Bearer " },
       rotation: {
         provider: "cloudflare",
@@ -317,7 +317,7 @@ describe("MCP secret tools, scopes, and blind intake HTTP routes", () => {
         tokenScopes: ["mcp:attention"],
       })
       expect(proxied?.status).toBe(200)
-      expect(capturedURL).toBe("https://bwf-braid-gate.buildwithfriends.workers.dev/landings?limit=5")
+      expect(capturedURL).toBe("https://braid-gate.buildwithfriends.dev/landings?limit=5")
       expect(capturedAuth).toBe(`Bearer ${secretValue}`)
       const bodyText = await proxied!.text()
       expect(bodyText).not.toContain(secretValue)

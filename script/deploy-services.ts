@@ -438,7 +438,10 @@ function printUsage(): void {
 }
 
 async function checkServiceHealth(workerName: string): Promise<{ readonly ok: boolean; readonly status: string }> {
-  const url = `https://${workerName}.buildwithfriends.workers.dev/health`
+  // The gate answers only on its own domain.
+  const host =
+    workerName === "bwf-braid-gate" ? "braid-gate.buildwithfriends.dev" : `${workerName}.buildwithfriends.workers.dev`
+  const url = `https://${host}/health`
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(5_000) })
     return { ok: response.ok, status: `${response.status}` }

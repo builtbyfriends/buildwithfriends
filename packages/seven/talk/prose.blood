@@ -544,8 +544,8 @@ priv fn Flow.place<Msg>(mut f: Flow, mut v: ui.View<Msg>, spans: [Span], kind: T
                 let merged = n > 0 && f.line[n - 1].span == rest.span
                 let check_from = if merged { f.line[n - 1].from } else { rest.from }
                 if rest.to - check_from > 4096 { break }
-                let actual = v.measure_text(span.text[check_from..rest.to], font) + lead + tail
                 let base_x = if merged { f.line[n - 1].x } else { f.x + gap }
+                let actual = shaped(mut v, span.text[check_from..rest.to], font, f.x + gap + rest.w - base_x - lead - tail) + lead + tail
                 if base_x + actual <= f.width { break }
                 if f.x > 0.0 {
                     f.turn()
@@ -567,7 +567,7 @@ priv fn Flow.place<Msg>(mut f: Flow, mut v: ui.View<Msg>, spans: [Span], kind: T
             }
             let min_cut = rest.from + first_char(span.text[rest.from..rest.to])
             let seed_cut = if raw_cut > rest.from { raw_cut } else { min_cut }
-            let cut = shrink_to_fit(mut v, span.text, rest.from, seed_cut, min_cut, room, font, lead + tail)
+            let cut = shrink_to_fit(mut v, span.text, rest.from, seed_cut, min_cut, room, font, lead + tail, cut_inner.to_f32())
             if cut >= rest.to { break }
             let piece_w = if cut == raw_cut && raw_cut > rest.from {
                 (cut_inner + pad).to_f32()
@@ -586,8 +586,16 @@ priv fn Flow.place<Msg>(mut f: Flow, mut v: ui.View<Msg>, spans: [Span], kind: T
     }
 }
 
+/// The width of `text` as it is drawn, or `letters`, the sum of its letters, while `ui` only guesses it. `ui` measures in at most four
+/// passes, and a line can start only where the one above ends, so with guesses each line after the first few would end too early.
+priv fn shaped<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, letters: f32) -> f32 {
+    let measured = v.measure_text(text, font)
+    // Letters that are drawn together move by much less than this.
+    if (measured - letters).abs() > letters * 0.06 { letters } else { measured }
+}
+
 /// Shrinks a candidate line break until the host-shaped width fits `room - pads`, keeping at least one character.
-priv fn shrink_to_fit<Msg>(mut v: ui.View<Msg>, text: str, from: u64, raw_cut: u64, min_cut: u64, room: f32, font: ui.Font, pads: f32) -> u64 {
+priv fn shrink_to_fit<Msg>(mut v: ui.View<Msg>, text: str, from: u64, raw_cut: u64, min_cut: u64, room: f32, font: ui.Font, pads: f32, letters: f32) -> u64 {
     let cut = raw_cut
     let avail = room - pads
     if cut <= min_cut || avail <= 0.0 { return cut }
@@ -595,7 +603,7 @@ priv fn shrink_to_fit<Msg>(mut v: ui.View<Msg>, text: str, from: u64, raw_cut: u
         if cut <= min_cut { break }
         let slice = text[from..cut]
         if slice.len() > 4096 { break }
-        let measured = v.measure_text(slice, font)
+        let measured = if cut == raw_cut && letters > 0.0 { shaped(mut v, slice, font, letters) } else { v.measure_text(slice, font) }
         if measured <= avail || measured <= 0.0 { break }
         let est = (slice.len().to_f32() * avail / measured).to_u64()
         let next_len = std.num.min(est, slice.len() - 1)

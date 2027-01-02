@@ -4,7 +4,7 @@ import { GitHubApp } from "@bwf/core/github/app"
 import { Change } from "@bwf/schema/change"
 import { Run } from "@bwf/schema/run"
 import { Effect, Layer, Option, Schema } from "effect"
-import { resolveTenantBraid } from "../braid-repos.js"
+import { findTenantChange, listTenantChanges, resolveTenantBraid } from "../braid-repos.js"
 import { mcpErr, mcpOk, requireSpaceScope } from "./context.js"
 import type { McpArgs, McpContext } from "./context.js"
 
@@ -104,20 +104,13 @@ export async function handleChangeTool(
     const limit = parseLimit(parsedArgs.limit, DEFAULT_CHANGE_LIMIT)
     const result = await runBraidEffect(
       ctx,
-      Effect.gen(function* () {
-        const resolved = yield* resolveTenantBraid(spaceID)
-        const found = yield* Effect.forEach(resolved.repos, (entry) => entry.client.changes(entry.repo), {
-          concurrency: 4,
-        })
-        const all = found.flatMap((item) => item.changes).toSorted((a, b) => b.updatedAt - a.updatedAt)
-        return {
-          connected: resolved.connected,
-          repos: resolved.repos.map((entry) => entry.repo.fullName),
-          total: all.length,
-          changes: all.slice(0, limit),
-          main: found.map((item) => item.main),
-        }
-      }),
+      listTenantChanges(spaceID).pipe(
+        Effect.map((found) => ({
+          ...found,
+          total: found.changes.length,
+          changes: found.changes.slice(0, limit),
+        })),
+      ),
     )
     if (!result.ok) return mcpErr(ctx.rpcID, -32000, result.message)
     return mcpOk(ctx.rpcID, {
@@ -137,13 +130,7 @@ export async function handleChangeTool(
     if (Option.isNone(parsedID)) {
       return mcpErr(ctx.rpcID, -32602, "get_change requires a valid `change_id`.")
     }
-    const result = await runBraidEffect(
-      ctx,
-      Effect.gen(function* () {
-        const resolved = yield* resolveTenantBraid(spaceID)
-        return resolved.repos.length > 0 ? yield* resolved.change(parsedID.value) : undefined
-      }),
-    )
+    const result = await runBraidEffect(ctx, findTenantChange(spaceID, parsedID.value))
     if (!result.ok) return mcpErr(ctx.rpcID, -32000, result.message)
     if (!result.value) {
       return mcpErr(ctx.rpcID, -32004, `Change "${parsedID.value}" not found.`)

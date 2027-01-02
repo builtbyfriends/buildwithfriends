@@ -24,7 +24,7 @@ fn log_page(mut v: ui.View<Msg>, s: App, width: f32) {
     let log = s.changes.log
     let wide = std.f32.min(width - if width < 600.0 { 32.0 } else { 64.0 }, LOG_WIDTH)
     v.stack("log", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
-        if s.changes.list is .Some(list) { v.scroll(log.scroll_key(), ui.Box { h: .Fill }) { v => v.col("center", ui.Box { align: .Center, pad: insets(0.0, 44.0, 0.0, 48.0) }) { v => v.col("in", ui.Box { w: .Fixed(wide), gap: 16.0, pad: insets(0.0, 24.0, 0.0, 0.0) }) { v =>
+        if s.changes.list is .Some(list) { v.scroll(log.scroll_key(), ui.Box { h: .Fill }) { v => v.col("center", ui.Box { align: .Center, pad: insets(0.0, 44.0, 0.0, 48.0) }) { v => v.col("in", ui.Box { w: .Fixed(wide), gap: LOG_COLUMN, pad: insets(0.0, 24.0, 0.0, 0.0) }) { v =>
             if log.finding { v.col("find", ui.Box {}) { v =>
                 v.key(.Escape, ui.Mods {}, .Changes(.Log(.Find)))
                 seven.text_field(mut v, look, on, "field", seven.Field { label: "", hint: i18n.t(loc, .ChangesSearchPlaceholder), icon: .Some(.Search) }, log.query) { move change => .Changes(.Log(.Search(move change))) }
@@ -33,11 +33,7 @@ fn log_page(mut v: ui.View<Msg>, s: App, width: f32) {
             let none = parts.needs.len() + parts.days.len() + parts.unlanded.len() == 0
             for rows in parts.needs { log_problem(mut v, s, list, rows, wide) }
             if none { v.row("none", ui.Box { h: .Fixed(120.0), align: .Center, justify: .Center }) { v => seven.words(mut v, "text", i18n.t(loc, if std.text.trim(log.query.value).len() > 0 { .SettingsSearchEmpty } else { .ChangesLogNone }), .Body, on.second) } }
-            v.row("top", ui.Box { h: .Fixed(28.0), align: .Center }) { v =>
-                let day = if parts.days.len() > 0 { capital(day_said(loc, list.changes[parts.days[0].rows[0]].updated_at, s.now, s.inbox.zone)) } else { "" }
-                seven.log_head(mut v, look, "day", day, true)
-                for main in s.mains() { log_main(mut v, s, main) }
-            }
+            log_day(mut v, s, list, "top", parts.days, 0, wide) { v => for main in s.mains() { log_main(mut v, s, main) } }
             for i in 0..std.num.min(parts.days.len(), log.most) { log_item(mut v, s, list, parts.days, i, wide) }
             if parts.days.len() > log.most { v.row("more", ui.Box { justify: .Center }) { v => seven.button(mut v, look, on, "show", i18n.t(loc, .ChangesLogMore), seven.Button {}, .Some(.Changes(.Log(.More)))) } } else if parts.unlanded.len() > 0 { log_fold(mut v, s, list, "unlanded", i18n.plural(loc, .ChangesLogUnlandedCount, parts.unlanded.len()), parts.unlanded) }
         } } } } else {
@@ -65,6 +61,17 @@ priv fn log_main(mut v: ui.View<Msg>, s: App, main: MainInfo) {
     }
 }
 
+/// The name of the day that starts there, and what is next to it. The glow of a highlight below reaches over them, so it comes before the words.
+priv fn log_day(mut v: ui.View<Msg>, s: App, list: ChangeList, key: str, items: [LogItem], at: u64, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { h: .Fixed(28.0) }) { v =>
+        if at < items.len() && items[at].kind is .Large && s.glow_of(list.changes[items[at].rows[0]]) is .Some(image) { v.col("under", ui.Box { h: .Fixed(28.0), pad: insets(0.0, 28.0 + LOG_COLUMN, 0.0, 0.0) }) { v => seven.highlight_glow(mut v, s.look.own, "glow", image, width) } }
+        v.row("say", ui.Box { h: .Fixed(28.0), align: .Center }) { v =>
+            seven.log_head(mut v, s.look.own, "day", if at < items.len() { capital(day_said(s.locale, list.changes[items[at].rows[0]].updated_at, s.now, s.inbox.zone)) } else { "" }, true)
+            body(mut v)
+        }
+    }
+}
+
 /// Another day starts here, or the rest of the one whose best changes stand above.
 priv fn log_item(mut v: ui.View<Msg>, s: App, list: ChangeList, items: [LogItem], at: u64, width: f32) {
     let look = s.look.own
@@ -72,7 +79,7 @@ priv fn log_item(mut v: ui.View<Msg>, s: App, list: ChangeList, items: [LogItem]
     let item = items[at]
     let info = list.changes[item.rows[0]]
     let said = day_said(loc, info.updated_at, s.now, s.inbox.zone)
-    if at > 0 && items[at - 1].day != item.day { v.col("day/${item.day}", ui.Box { pad: insets(0.0, 16.0, 0.0, 0.0) }) { v => seven.log_head(mut v, look, "day", capital(said), true) } } else if at > 0 && items[at - 1].kind is .Large && !(item.kind is .Hood) { seven.log_head(mut v, look, "also/${item.day}", i18n.fmt(loc, .ChangesLogAlso, [("day", said)]), false) }
+    if at > 0 && items[at - 1].day != item.day { v.col("day/${item.day}", ui.Box { pad: insets(0.0, 16.0, 0.0, 0.0) }) { v => log_day(mut v, s, list, "top", items, at, width, { _ => () }) } } else if at > 0 && items[at - 1].kind is .Large && !(item.kind is .Hood) { seven.log_head(mut v, look, "also/${item.day}", i18n.fmt(loc, .ChangesLogAlso, [("day", said)]), false) }
     match item.kind {
         .Large => log_highlights(mut v, s, list, item.rows, width)
         .Entry => log_change(mut v, s, info, width)
@@ -156,6 +163,14 @@ priv fn highlight_of(s: App, info: ChangeInfo, at: u64) -> seven.Highlight {
     let told = [seven.SpotlightStep { title: if x.before && (named || steps.len() == 1) { i18n.t(s.locale, .ChangesHighlightCompare) } else { x.title }, text: if x.before && named { i18n.t(s.locale, .ChangesHighlightCompareText) } else { x.text } } for x in steps]
     let loaded = s.media.image_of(log_picture(info.id, steps[shown].which))
     seven.Highlight { name: info.name(), note: log_note(s, info), steps: told, at: shown, stage: stage_of(s, info, steps[shown]), glow: if loaded is .Some(x) { x.glow } else { .None }, open: has(s.changes.log.unfolded, info.id) }
+}
+
+/// The blur of the picture that the highlight of a change shows now.
+priv fn App.glow_of(s: App, info: ChangeInfo) -> Option<ui.ImageId> {
+    let steps = info.steps()
+    if steps.len() == 0 { return .None }
+    let at = std.num.min(s.changes.log.look_of(info.id).step, steps.len() - 1)
+    if s.media.image_of(log_picture(info.id, steps[at].which)) is .Some(x) { x.glow } else { .None }
 }
 
 /// What the step shows now: a picture of its film, or the line where it is.

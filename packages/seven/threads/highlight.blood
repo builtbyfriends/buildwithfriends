@@ -20,7 +20,7 @@ pub struct Highlight {
     steps: Vec<SpotlightStep>
     at: u64 = 0
     stage: Stage = Stage {}
-    /// The picture as a small blur, which shines out from behind the card.
+    /// The picture as a small blur, which shines out from behind it when it is large.
     glow: Option<ui.ImageId> = .None
     /// All that is known about it shows below.
     open: bool = false
@@ -54,12 +54,21 @@ priv fn wide_screen(width: f32) -> ui.Size { ui.Size { w: width, h: std.f32.roun
 /// Where the media of a highlight is, below the place of the highlight itself.
 pub fn highlight_media(place: ui.Id) -> ui.Id { place.child("card").child("top").child("media") }
 
+/// What shines out from behind the media of a leading `highlight` of that width. Draw it first, at the place of the highlight, so that it stays behind the words around the card too.
+pub fn highlight_glow<Msg>(mut v: ui.View<Msg>, look: Look, key: str, image: ui.ImageId, width: f32) {
+    let size = lead_screen(width)
+    // It falls a little, so that quiet words above the card stay easy to read.
+    v.col(key, ui.Box { h: .Fixed(size.h), pad: insets(0.0, size.h * 0.16, 0.0, 0.0) }) { v => v.image_styled("image", size, image, v.style(ui.Style { scale: GLOW_SCALE, opacity: if look.dark { 0.62 } else { 0.5 }, blocks_input: false })) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lead_screen(width: f32) -> ui.Size { wide_screen(if width >= HIGHLIGHT_BOTH { std.f32.round(width * 2.0 / 3.0) } else { width }) }
+
 /// The best change of a day, or a smaller one below it. `more` is what shows once it is open.
 pub fn highlight<Msg: std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, h: Highlight, width: f32, lead: bool, send: |HighlightAct| -> Msg, more: |mut ui.View<Msg>, f32| -> ()) {
     let both = lead && width >= HIGHLIGHT_BOTH
-    let size = wide_screen(if both { std.f32.round(width * 2.0 / 3.0) } else { width })
+    let size = if lead { lead_screen(width) } else { wide_screen(width) }
     v.stack(key, ui.Box { w: .Fixed(width), h: .Hug }) { v =>
-        if lead && h.glow is .Some(image) { v.image_styled("glow", size, image, v.style(ui.Style { scale: GLOW_SCALE, opacity: if look.dark { 0.62 } else { 0.5 }, blocks_input: false })) }
         let round = look.round(if lead { HIGHLIGHT_ROUND } else { BASE_RADIUS })
         v.col("card", ui.Box { w: .Fixed(width), style: v.style(ui.Style { bg: .Some(look.card.fill), radius: round, border_w: HAIRLINE, border: .Some(look.card_edge), clip_children: true }) }) { v =>
             if both {

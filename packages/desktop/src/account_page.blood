@@ -11,6 +11,8 @@ pub enum LinkStep {
 
 pub struct AccountLinkState {
     emails: Vec<LinkedEmailInfo> = []
+    /// The turn that last asked for them. An answer from before the space opened doesn't count.
+    asked: u64 = 0
     step: LinkStep = .Closed
     email_field: ui.TextField = ui.TextField {}
     code_field: ui.TextField = ui.TextField {}
@@ -41,7 +43,15 @@ pub enum AccountLinkAct {
 pub fn App.refresh_linked_emails(mut s: App) {
     if s.tokens().access_token.len() == 0 { return }
     s.gateway_turn += 1
+    s.account_link.asked = s.gateway_turn
     s.gateway_asks.push(.ListLinkedEmails { turn: s.gateway_turn, tokens: s.tokens() })
+}
+
+/// Asks for the emails when a page that shows them is open without having asked, as after a start.
+pub fn App.want_linked_emails(mut s: App) {
+    if s.place != "Settings" || s.setting != "Account" && s.setting != "Profiles" { return }
+    if s.active_space_id.len() == 0 || s.account_link.emails.len() > 0 || s.account_link.asked >= s.multiplayer.gateway_start { return }
+    s.refresh_linked_emails()
 }
 
 priv fn link_part() -> ui.Id { OPEN_PAGE.child("main").child("both").child("page").child("list").child("linked").child("rows").child("add") }

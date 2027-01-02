@@ -24,7 +24,15 @@ import { Clock, Context, Effect, Layer, Option, Schema } from "effect"
 import { HttpServerRequest } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { invalidateMembership } from "./membership-cache.js"
-import { BraidAiSync, BraidUrlPolicy, normalizeBraidUrl, resolveTenantBraid, tenantBraidClient } from "./braid-repos.js"
+import {
+  BraidAiSync,
+  BraidUrlPolicy,
+  findTenantChange,
+  listTenantChanges,
+  normalizeBraidUrl,
+  resolveTenantBraid,
+  tenantBraidClient,
+} from "./braid-repos.js"
 
 const USER_UPSERT_TTL_MS = 5 * 60 * 1000
 const MAX_UPSERT_CACHE_ENTRIES = 1024
@@ -1106,16 +1114,7 @@ const ChangeHandlers = HttpApiBuilder.group(BwfApi, "bwf.change", (handlers) =>
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.read")
-        const resolved = yield* resolveTenantBraid(ctx.params.tenantID)
-        const found = yield* Effect.forEach(resolved.repos, (entry) => entry.client.changes(entry.repo), {
-          concurrency: 4,
-        })
-        return new Change.List({
-          connected: resolved.connected,
-          repos: resolved.repos.map((entry) => entry.repo.fullName),
-          changes: found.flatMap((item) => item.changes).toSorted((a, b) => b.updatedAt - a.updatedAt),
-          main: found.map((item) => item.main),
-        })
+        return new Change.List(yield* listTenantChanges(ctx.params.tenantID))
       }),
     )
     .handle("change.get", (ctx) =>
@@ -1123,8 +1122,7 @@ const ChangeHandlers = HttpApiBuilder.group(BwfApi, "bwf.change", (handlers) =>
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "tenant.read")
-        const resolved = yield* resolveTenantBraid(ctx.params.tenantID)
-        const change = resolved.repos.length > 0 ? yield* resolved.change(ctx.params.changeID) : undefined
+        const change = yield* findTenantChange(ctx.params.tenantID, ctx.params.changeID)
         if (!change) {
           return yield* new BwfError.NotFoundError({
             resource: "change",

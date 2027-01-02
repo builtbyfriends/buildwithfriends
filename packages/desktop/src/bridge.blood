@@ -5,7 +5,7 @@ namespace desktop
 priv struct Problem { trouble: Trouble, why: str = "" }
 
 /// Only the signed-in sync worker has the refresh credential.
-priv fn call(mut target: RemoteTarget, out: std.sync.Channel<Heard>, method: str, path: str, body: str = "") -> str needs { std.sys.Process } fails { Problem } {
+priv fn call(mut target: RemoteTarget, out: std.sync.Channel<Heard>, method: str, path: str, body: str = "") -> str needs { std.sys.Process, MacHttp } fails { Problem } {
     if target.tenant_id.len() == 0 { fail Problem { trouble: .NotRunning, why: i18n.t(.En, .GatewayNoActiveSpace) } }
     let gateway = Gateway { url: target.gateway_url.clone(), auth_url: target.auth_url.clone() }
     let answer = try {
@@ -43,7 +43,7 @@ pub fn work(
     out: std.sync.Channel<Heard>,
     loopback_orders: std.sync.Channel<LoopbackOrder>,
     loopback_ready: std.sync.Channel<bool>,
-) needs { std.sys.Process } {
+) needs { std.sys.Process, MacHttp } {
     let target: Option<RemoteTarget> = .None
     loop {
         let ask = asks.recv() ?? return
@@ -169,7 +169,7 @@ pub fn work(
 }
 
 /// Asks the worker in the cloud how its tools are. It may have to start first, so this never holds up what the bots do.
-pub fn watch_worker(targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+pub fn watch_worker(targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process, MacHttp } {
     loop {
         let target = targets.recv() ?? return
         let space = target.tenant_id.clone()
@@ -191,7 +191,7 @@ priv struct ProviderAsk {
     answers: str
 }
 
-priv fn ask_provider(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req: ProviderAsk) -> str needs { std.sys.Process } fails { Problem } {
+priv fn ask_provider(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req: ProviderAsk) -> str needs { std.sys.Process, MacHttp } fails { Problem } {
     let t = target.clone() ?? fail Problem { trouble: .NotRunning }
     let more = if req.answers.len() > 0 { ",\"answer\":${req.answers}" } else { "" }
     let res = call(mut t, out, "POST", "/api/integration/${escaped(req.provider)}/connect/${req.way}", "{${req.first}${more}}")?
@@ -207,7 +207,7 @@ priv fn visit_in(answer: std.json.Value) -> SignNews fails { Problem } {
     .Page { visit: Visit { attempt, url: text_at(data, ["url"]), text: text_at(data, ["instructions"]), paste: can_paste } }
 }
 
-priv fn how_it_went(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, provider: str, attempt: str) -> Option<SignNews> needs { std.sys.Process } {
+priv fn how_it_went(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, provider: str, attempt: str) -> Option<SignNews> needs { std.sys.Process, MacHttp } {
     let t = target.clone()?
     let answer = try {
         let body = call(mut t, out, "GET", visit_path(provider, attempt))?
@@ -222,13 +222,13 @@ priv fn how_it_went(mut target: Option<RemoteTarget>, out: std.sync.Channel<Hear
     }
 }
 
-priv fn tell_sign(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, move provider: str, move news: SignNews) needs { std.sys.Process } {
+priv fn tell_sign(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, move provider: str, move news: SignNews) needs { std.sys.Process, MacHttp } {
     let _ = out.send(.Signs { provider, news })
     tell_providers(mut target, out)
     tell_models(mut target, out)
 }
 
-priv fn tell_providers(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+priv fn tell_providers(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process, MacHttp } {
     if target is .Some(t) {
         let copy = t.clone()
         let _ = try {
@@ -240,7 +240,7 @@ priv fn tell_providers(mut target: Option<RemoteTarget>, out: std.sync.Channel<H
     }
 }
 
-priv fn tell_models(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+priv fn tell_models(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process, MacHttp } {
     if target is .Some(t) {
         let copy = t.clone()
         let _ = try {
@@ -259,7 +259,7 @@ priv fn tell_models(mut target: Option<RemoteTarget>, out: std.sync.Channel<Hear
     }
 }
 
-priv fn quietly(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, path: str, body: str, verb: str = "POST") needs { std.sys.Process } {
+priv fn quietly(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, path: str, body: str, verb: str = "POST") needs { std.sys.Process, MacHttp } {
     if target is .Some(t) {
         let copy = t.clone()
         let _ = try {
@@ -283,7 +283,7 @@ priv struct SayRequest {
     tools: bool
 }
 
-priv fn say(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req: SayRequest) needs { std.sys.Process } fails { Problem } {
+priv fn say(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req: SayRequest) needs { std.sys.Process, MacHttp } fails { Problem } {
     let t = target.clone() ?? fail Problem { trouble: .NotRunning }
     let id = req.session.clone()
     let now = ""
@@ -311,7 +311,7 @@ priv fn say(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, req:
 }
 
 /// Runs a command, and gives back the message that it wrote for the bot. opencode doesn't name that one, so it is the newest.
-priv fn run_command(mut target: RemoteTarget, out: std.sync.Channel<Heard>, session: str, command: str, text: str) -> str needs { std.sys.Process } fails { Problem } {
+priv fn run_command(mut target: RemoteTarget, out: std.sync.Channel<Heard>, session: str, command: str, text: str) -> str needs { std.sys.Process, MacHttp } fails { Problem } {
     let path = "/api/session/${escaped(session)}"
     let _ = call(mut target, out, "POST", "${path}/command", "{\"name\":${std.json.encode(command)},\"text\":${std.json.encode(text)}}")?
     let newest = ""
@@ -325,7 +325,7 @@ priv fn run_command(mut target: RemoteTarget, out: std.sync.Channel<Heard>, sess
 }
 
 /// The commands and the skills that work in a session.
-priv fn tell_commands(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process } {
+priv fn tell_commands(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process, MacHttp } {
     if target is .Some(t) {
         let copy = t.clone()
         let _ = try {
@@ -341,7 +341,7 @@ priv fn tell_commands(mut target: Option<RemoteTarget>, out: std.sync.Channel<He
 
 priv fn has_model(answer: std.json.Value) -> bool { if answer.get_view("data") is .Some(x) { !x.is_null() } else { false } }
 
-priv fn begin(mut target: RemoteTarget, out: std.sync.Channel<Heard>, title: str, about: str, tools: bool) -> str needs { std.sys.Process } fails { Problem } {
+priv fn begin(mut target: RemoteTarget, out: std.sync.Channel<Heard>, title: str, about: str, tools: bool) -> str needs { std.sys.Process, MacHttp } fails { Problem } {
     if !has_model(json(call(mut target, out, "GET", "/api/model/default")?)?) { fail Problem { trouble: .NoModel } }
     let .Some(agent) = agent_in(json(call(mut target, out, "GET", "/api/agent")?)?) else { fail Problem { trouble: .Other } }
     let wanted = NewSession { title: title.clone(), agent: text_at(agent, ["id"]), location: Place { directory: "/workspace" }, permissions: if tools { rules_for(agent) } else { [Rule { action: "*", resource: "*", effect: "deny" }] } }
@@ -352,7 +352,7 @@ priv fn begin(mut target: RemoteTarget, out: std.sync.Channel<Heard>, title: str
     id
 }
 
-priv fn retold(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, session: str, message: str) -> Heard needs { std.sys.Process } fails { Problem } {
+priv fn retold(mut target: Option<RemoteTarget>, out: std.sync.Channel<Heard>, session: str, message: str) -> Heard needs { std.sys.Process, MacHttp } fails { Problem } {
     let t = target.clone() ?? fail Problem { trouble: .NotRunning }
     let active = json(call(mut t, out, "GET", "/api/session/active")?)?
     let running = if active.get_view("data") is .Some(all) { all.get_view(session) is .Some(_) } else { false }

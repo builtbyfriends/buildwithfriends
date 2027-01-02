@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto"
-import { access, mkdir, readdir, readFile, rm } from "node:fs/promises"
+import { access, mkdir, readdir, readFile, rm, stat } from "node:fs/promises"
 import path from "node:path"
 import { ContainerEgressProxy } from "./egress-proxy.js"
 
@@ -857,6 +857,31 @@ async function getOrCreatePtyRoom(
   return room
 }
 
+async function collectPathFingerprint(fullPath: string, relPrefix: string, out: Array<string>): Promise<void> {
+  const info = await stat(fullPath).catch(() => undefined)
+  if (!info) return
+  if (info.isDirectory()) {
+    const entries = await readdir(fullPath).catch(() => [] as Array<string>)
+    entries.sort()
+    for (const entry of entries) {
+      await collectPathFingerprint(path.join(fullPath, entry), `${relPrefix}/${entry}`, out)
+    }
+    return
+  }
+  out.push(`${relPrefix}:${info.size}:${Math.trunc(info.mtimeMs)}`)
+}
+
+async function computeAuthFingerprint(accountID = "default"): Promise<string> {
+  const homeDir = homeForAccount(accountID)
+  const parts: Array<string> = []
+  for (const profile of Object.values(PROFILES)) {
+    for (const rel of profile.authPaths) {
+      await collectPathFingerprint(path.join(homeDir, rel), rel, parts)
+    }
+  }
+  return parts.join("|")
+}
+
 async function exportAuthArchive(accountID = "default"): Promise<string> {
   const homeDir = homeForAccount(accountID)
   const existingPaths: Array<string> = []
@@ -1405,7 +1430,12 @@ Bun.serve<WsClientData>({
     }
 
     if (url.pathname === "/auth/export" && request.method === "GET") {
-      return json(200, { archiveBase64: await exportAuthArchive(accountID) })
+      const since = url.searchParams.get("since") ?? undefined
+      const fingerprint = await computeAuthFingerprint(accountID)
+      if (since !== undefined && since === fingerprint) {
+        return json(200, { unchanged: true, fingerprint })
+      }
+      return json(200, { archiveBase64: await exportAuthArchive(accountID), fingerprint })
     }
 
     if (url.pathname === "/auth/import" && request.method === "POST") {

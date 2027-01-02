@@ -24,6 +24,11 @@ pub struct Reel {
     room: str = ""
     /// Guessed from the length of the text until the row is drawn for the first time.
     heights: Vec<f32> = []
+    /// Prefix sums of `heights` (`offsets[i]` = total height of `0..i`), rebuilt only when `heights_dirty` or row count/width changes.
+    offsets: Vec<f32> = []
+    /// Measured heights of multiplayer message groups keyed by group-head row id, preserved across `EARLIER` prepends.
+    known_heights: Map<str, f32> = Map.new()
+    heights_dirty: bool = true
     first: u64 = 0
     /// Without a window, all of them are.
     end: u64 = std.u64.MAX
@@ -67,8 +72,53 @@ priv fn guess(item: Sent, width: f32) -> f32 {
 /// A letter is about 7 wide and a line 22 high.
 priv fn guess_text(text: str, width: f32) -> f32 { std.f32.ceil(text.len().to_f32() * 7.0 / std.f32.max(width, 1.0)) * 22.0 }
 
+/// A heuristic height estimate for a multiplayer message group before its first layout.
+priv fn guess_shared_group(rows: [SharedRow], at: u64, end: u64, width: f32, gap: f32, has_day: bool) -> f32 {
+    let h: f32 = if has_day { 32.0 + gap } else { 0.0 }
+    if rows[at].id.len() == 0 { return h + 24.0 + gap }
+    if rows[at].event { return h + 28.0 + gap }
+    let w = std.f32.max(width - 48.0, 120.0)
+    h += 24.0
+    for i in at..end {
+        let r = rows[i]
+        let lines = std.f32.max(1.0, std.f32.ceil(r.text.len().to_f32() * 7.2 / w))
+        h += lines * 22.0 + 8.0
+        if r.attachments.len() > 0 { h += r.attachments.len().to_f32() * 140.0 }
+        if r.reactions.len() > 0 { h += 28.0 }
+        if r.steps.len() > 0 { h += 28.0 }
+    }
+    h + gap
+}
+
+/// Binary-searches `offsets` (prefix sums of row heights) for rows intersecting `[from, to]`,
+/// snapped to group boundaries via `heads`.
+priv fn shared_rows_in(offsets: [f32], heads: [u64], confirmed: u64, from: f32, to: f32) -> (u64, u64) {
+    if confirmed == 0 { return (0, 0) }
+    // Lower bound: first index i where offsets[i + 1] >= from
+    let lo = 0u64
+    let hi = confirmed
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if offsets[mid + 1] < from { lo = mid + 1 } else { hi = mid }
+    }
+    let first = if lo < confirmed { heads[lo] } else { heads[confirmed - 1] }
+    // Upper bound: first index i where offsets[i] > to
+    let lo2 = first
+    let hi2 = confirmed
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if offsets[mid] <= to { lo2 = mid + 1 } else { hi2 = mid }
+    }
+    let end = lo2
+    if end <= first { end = std.num.min(first + 1, confirmed) }
+    // Snap end to the end of its group so we never split a message group mid-way.
+    while end < confirmed && heads[end] == heads[end - 1] { end += 1 }
+    (first, end)
+}
+
 /// Chooses the messages to draw for where the talk is scrolled now. True when that changed.
 pub fn App.aim(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    if s.shared_room() || s.main.is_thread() { return s.aim_shared(scene) }
     let messages = s.messages()
     let now = scene.scroll_of(messages)
     if now < s.main.reel.scroll { s.main.reel.follows = false } else if now > s.main.reel.scroll && now + NEAR_END >= s.main.reel.most { s.main.reel.follows = true }
@@ -98,6 +148,93 @@ pub fn App.aim(mut s: App, scene: ui.Scene<Msg>) -> bool {
         if i < s.main.reel.first { above += s.main.reel.heights[i] } else if i >= s.main.reel.end { below += s.main.reel.heights[i] }
     }
     let changed = above != s.main.reel.above || below != s.main.reel.below
+    s.main.reel.above = above
+    s.main.reel.below = below
+    s.hold(scene, now, high) || changed
+}
+
+/// Virtualizes multiplayer `t.view.rows` (`0..confirmed`) by message group using prefix sums and binary search.
+priv fn App.aim_shared(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let messages = s.messages()
+    let now = scene.scroll_of(messages)
+    if now < s.main.reel.scroll { s.main.reel.follows = false } else if now > s.main.reel.scroll && now + NEAR_END >= s.main.reel.most { s.main.reel.follows = true }
+    if s.main.reel.grew && s.main.reel.follows { s.main.to_end = true }
+    s.main.reel.grew = false
+    let list = s.main.view.rows
+    let heads = s.main.heads
+    let confirmed = list.find_index({ x => x.queued }) ?? list.len()
+    let high = if scene.rect_of(messages) is .Some(seen) { seen.h } else { scene.vp().h }
+    if confirmed == 0 || heads.len() < confirmed {
+        let changed = s.main.reel.first != 0 || s.main.reel.end != 0 || s.main.reel.above != 0.0 || s.main.reel.below != 0.0
+        s.main.reel.first = 0
+        s.main.reel.end = 0
+        s.main.reel.above = 0.0
+        s.main.reel.below = 0.0
+        return s.hold(scene, now, high) || changed
+    }
+    let width = if scene.rect_of(rows(messages)) is .Some(at) { at.w } else { COLUMN }
+    let width_changed = s.main.reel.wide > 0.0 && (width - s.main.reel.wide).abs() > 1.0
+    if width_changed {
+        s.main.reel.known_heights = Map.new()
+        s.main.reel.heights_dirty = true
+    }
+    let room = s.place_of(s.main)
+    if s.main.reel.heights_dirty || s.main.reel.room != room || s.main.reel.heights.len() != confirmed || s.main.reel.offsets.len() != confirmed + 1 {
+        let gap = s.tuned(.Between)
+        let heights = Vec.filled<f32>(confirmed, 0.0)
+        let offsets = Vec.filled<f32>(confirmed + 1, 0.0)
+        let at = 0u64
+        let acc: f32 = 0.0
+        while at < confirmed {
+            let end = at + 1
+            while end < confirmed && heads[end] == at { end += 1 }
+            let day = list[at].created_at.to_i64()
+            let has_day = day > 0 && (at == 0 || starts_day(list[at - 1].created_at.to_i64(), day, s.inbox.zone))
+            let h = if list[at].id.len() > 0 {
+                s.main.reel.known_heights.lookup(list[at].id) ?? guess_shared_group(list, at, end, width, gap, has_day)
+            } else {
+                guess_shared_group(list, at, end, width, gap, has_day)
+            }
+            heights[at] = h
+            for i in at..end {
+                offsets[i] = acc
+                if i == at { acc += h }
+            }
+            at = end
+        }
+        offsets[confirmed] = acc
+        s.main.reel.heights = move heights
+        s.main.reel.offsets = move offsets
+        s.main.reel.heights_dirty = false
+    }
+    let all = s.main.reel.offsets[confirmed]
+    let top = if s.main.to_end { std.f32.max(all - high, 0.0) } else { now - s.main.reel.lead }
+    let must = shared_rows_in(s.main.reel.offsets, heads, confirmed, top - high * 0.5, top + high * 1.5)
+    let need_reaim = s.main.reel.room != room || s.main.reel.end > confirmed || s.main.reel.first >= confirmed || must.0 < s.main.reel.first || must.1 > s.main.reel.end
+    // If searching/jumping to a specific message id, ensure its group is in the rendered window.
+    if s.main.reel.wanted.len() > 0 {
+        if list[0..confirmed].find_index({ x => x.id == s.main.reel.wanted }) is .Some(w) {
+            if w < s.main.reel.first || w >= s.main.reel.end { need_reaim = true }
+        }
+    }
+    if need_reaim {
+        let more = shared_rows_in(s.main.reel.offsets, heads, confirmed, top - high, top + high * 2.0)
+        if s.main.reel.wanted.len() > 0 {
+            if list[0..confirmed].find_index({ x => x.id == s.main.reel.wanted }) is .Some(w) {
+                let w_start = heads[w]
+                let w_end = w + 1
+                while w_end < confirmed && heads[w_end] == w_start { w_end += 1 }
+                more = (std.num.min(more.0, w_start), std.num.max(more.1, w_end))
+            }
+        }
+        s.main.reel.first = more.0
+        s.main.reel.end = more.1
+        s.main.reel.room = move room
+        s.main.reel.above = -1.0
+    }
+    let above = s.main.reel.offsets[s.main.reel.first]
+    let below = std.f32.max(all - s.main.reel.offsets[s.main.reel.end], 0.0)
+    let changed = (above - s.main.reel.above).abs() > 0.5 || (below - s.main.reel.below).abs() > 0.5
     s.main.reel.above = above
     s.main.reel.below = below
     s.hold(scene, now, high) || changed
@@ -172,6 +309,7 @@ priv fn App.rows_in(s: App, room: str, from: f32, to: f32) -> (u64, u64) {
 
 /// Learns the heights of the messages that were just laid out, and gives back how far that moved what is seen.
 priv fn App.learn(mut s: App, scene: ui.Scene<Msg>) -> f32 {
+    if s.shared_room() || s.main.is_thread() { return s.learn_shared(scene) }
     let messages = s.messages()
     let rows = rows(messages)
     let .Some(seen) = scene.rect_of(messages) else { return 0.0 }
@@ -196,14 +334,61 @@ priv fn App.learn(mut s: App, scene: ui.Scene<Msg>) -> f32 {
     moved
 }
 
+/// Learns the measured heights of the rendered multiplayer groups in `first..end`.
+priv fn App.learn_shared(mut s: App, scene: ui.Scene<Msg>) -> f32 {
+    let messages = s.messages()
+    let rows_id = rows(messages)
+    let .Some(seen) = scene.rect_of(messages) else { return 0.0 }
+    let scroll = scene.scroll_of(messages)
+    let gap = s.tuned(.Between)
+    let top = scroll - s.main.reel.lead
+    let old = s.main.reel.above
+    let new = s.main.reel.above
+    let moved: f32 = 0.0
+    let saw_first = false
+    let list = s.main.view.rows
+    let heads = s.main.heads
+    let limit = std.num.min(s.main.reel.end, std.num.min(list.len(), s.main.reel.heights.len()))
+    let at = s.main.reel.first
+    while at < limit {
+        let end = at + 1
+        while end < limit && end < heads.len() && heads[end] == at { end += 1 }
+        let row = list[at]
+        let group_rect = if row.id.len() == 0 { scene.rect_of(rows_id.child("someone ${at}")) } else { scene.rect_of(rows_id.child(talk_key(row.id))) }
+        if group_rect is .Some(rect) {
+            let start_y = if row.id.len() > 0 {
+                if scene.rect_of(rows_id.child("day-${row.id}")) is .Some(day_r) { day_r.y } else { rect.y }
+            } else { rect.y }
+            let is = rect.y + rect.h - start_y + gap
+            if !saw_first {
+                s.main.reel.lead = start_y - seen.y + scroll - new
+                saw_first = true
+            }
+            let was = s.main.reel.heights[at]
+            if old + was <= top { moved += is - was }
+            old += was
+            new += is
+            if (is - was).abs() > 0.5 {
+                s.main.reel.heights[at] = is
+                s.main.reel.heights_dirty = true
+            }
+            if row.id.len() > 0 { s.main.reel.known_heights.insert(row.id.clone(), is) }
+        }
+        at = end
+    }
+    moved
+}
+
 /// After a layout and before anyone sees it: keeps what is read in its place, or goes to the end if that was asked for.
 /// True when it has to be laid out again.
 pub fn App.settle(mut s: App, mut scene: ui.Scene<Msg>) -> bool {
     let messages = s.messages()
     // The panel was just opened, and its thread isn’t laid out before the next turn.
     if s.main.is_thread() && scene.rect_of(messages) is .None { return true }
-    let moved = s.learn(scene)
-    if s.place_in_talk(scene, s.main.reel.held) is .Some(y) { moved += y - s.main.reel.held_at }
+    let learned_moved = s.learn(scene)
+    let moved = if s.place_in_talk(scene, s.main.reel.held) is .Some(y) {
+        if s.shared_room() || s.main.is_thread() { y - s.main.reel.held_at } else { learned_moved + (y - s.main.reel.held_at) }
+    } else { learned_moved }
     let dock = if scene.rect_of(messages.child("below")) is .Some(room) { room.h } else { 0.0 }
     if s.main.reel.follows && dock > s.main.reel.dock { s.main.to_end = true }
     s.main.reel.dock = dock

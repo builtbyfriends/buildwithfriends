@@ -58,15 +58,25 @@ export function earlier(
   cursor: Required<SocialEngine.HistoryCursor>,
   limit: number,
 ) {
-  const rows = sql.exec<SocialEngine.SocialMessageRow>(
-    `SELECT * FROM social_message WHERE channel_id = ? AND (created_at, id) < (?, ?)
-     ORDER BY created_at DESC, id DESC LIMIT ?`,
-    channel,
-    cursor.createdAt,
-    cursor.id,
-    limit,
-  )
-  const messages = bounded(rows, undefined, SocialEngine.reactionsByMessageID(sql, channel)).reverse()
+  const rows = sql
+    .exec<SocialEngine.SocialMessageRow>(
+      `SELECT * FROM social_message WHERE channel_id = ? AND (created_at, id) < (?, ?)
+       ORDER BY created_at DESC, id DESC LIMIT ?`,
+      channel,
+      cursor.createdAt,
+      cursor.id,
+      limit,
+    )
+    .toArray()
+  const reactions =
+    rows.length > 0
+      ? SocialEngine.reactionsByMessageID(
+          sql,
+          channel,
+          rows.map((row) => row.id),
+        )
+      : undefined
+  const messages = bounded(rows, undefined, reactions).reverse()
   return { messages, more: messages.length > 0 && messages[0].id !== oldest(sql, channel) }
 }
 
@@ -105,19 +115,29 @@ export function read(sql: SocialEngine.SqlStorageAdapter, channel: Channel.ID, a
 export function alerts(sql: SocialEngine.SqlStorageAdapter, channel: Channel.ID, after: Position, through: number) {
   const current = position(sql, channel)
   if (current.epoch !== after.epoch || through <= after.head || through > current.head) return
-  const rows = sql.exec<SocialEngine.SocialMessageRow>(
-    `SELECT * FROM social_message WHERE channel_id = ? AND sync_seq > ? AND sync_seq <= ?
-     ORDER BY sync_seq DESC LIMIT ?`,
-    channel,
-    after.head,
-    through,
-    windowSize,
-  )
+  const rows = sql
+    .exec<SocialEngine.SocialMessageRow>(
+      `SELECT * FROM social_message WHERE channel_id = ? AND sync_seq > ? AND sync_seq <= ?
+       ORDER BY sync_seq DESC LIMIT ?`,
+      channel,
+      after.head,
+      through,
+      windowSize,
+    )
+    .toArray()
+  const reactions =
+    rows.length > 0
+      ? SocialEngine.reactionsByMessageID(
+          sql,
+          channel,
+          rows.map((row) => row.id),
+        )
+      : undefined
   return {
     kind: "alerts" as const,
     epoch: current.epoch,
     head: through,
-    messages: bounded(rows, undefined, SocialEngine.reactionsByMessageID(sql, channel)).reverse(),
+    messages: bounded(rows, undefined, reactions).reverse(),
   }
 }
 
@@ -138,7 +158,14 @@ function collectDelta(sql: SocialEngine.SqlStorageAdapter, channel: Channel.ID, 
       windowSize,
     )
     .toArray()
-  const reactions = SocialEngine.reactionsByMessageID(sql, channel)
+  const reactions =
+    messageRows.length > 0
+      ? SocialEngine.reactionsByMessageID(
+          sql,
+          channel,
+          messageRows.map((row) => row.id),
+        )
+      : new Map<string, ReadonlyArray<Channel.Reaction>>()
   const encoder = new TextEncoder()
   const messages: Channel.Message[] = []
   const vanishedSeen = new Set<Channel.MessageID>()
@@ -179,7 +206,7 @@ function collectDelta(sql: SocialEngine.SqlStorageAdapter, channel: Channel.ID, 
 }
 
 function collect(sql: SocialEngine.SqlStorageAdapter, channel: Channel.ID, after?: number) {
-  const rows =
+  const rows = (
     after === undefined
       ? sql.exec<SocialEngine.SocialMessageRow>(
           `SELECT * FROM social_message WHERE channel_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
@@ -192,22 +219,29 @@ function collect(sql: SocialEngine.SqlStorageAdapter, channel: Channel.ID, after
           after,
           windowSize,
         )
-  return bounded(rows, after, SocialEngine.reactionsByMessageID(sql, channel))
+  ).toArray()
+  const reactions =
+    rows.length > 0
+      ? SocialEngine.reactionsByMessageID(
+          sql,
+          channel,
+          rows.map((row) => row.id),
+        )
+      : undefined
+  return bounded(rows, after, reactions)
 }
 
 function bounded(
-  rows: SocialEngine.SqlRows<SocialEngine.SocialMessageRow>,
+  rows: ReadonlyArray<SocialEngine.SocialMessageRow>,
   after?: number,
   reactionsByMessage?: ReadonlyMap<string, ReadonlyArray<Channel.Reaction>>,
 ) {
   const encoder = new TextEncoder()
   const messages: Channel.Message[] = []
   let bytes = 0
-  // Cloudflare cursors stream rows. The in-memory SQL adapter exposes toArray only.
-  const iterator = rows[Symbol.iterator]?.() ?? rows.toArray()[Symbol.iterator]()
-  for (let item = iterator.next(); !item.done; item = iterator.next()) {
-    if (after !== undefined && item.value.sync_seq !== after + messages.length + 1) break
-    const message = SocialEngine.rowToMessage(item.value, reactionsByMessage?.get(item.value.id))
+  for (const row of rows) {
+    if (after !== undefined && row.sync_seq !== after + messages.length + 1) break
+    const message = SocialEngine.rowToMessage(row, reactionsByMessage?.get(row.id))
     bytes += encoder.encode(JSON.stringify(message)).length + 1
     if (bytes > byteLimit) {
       if (!messages.length) throw new Error("Message exceeds the recovery window")

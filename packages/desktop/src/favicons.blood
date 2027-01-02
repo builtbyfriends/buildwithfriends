@@ -34,23 +34,21 @@ pub struct FaviconResult {
 }
 
 pub struct FaviconCache {
-    icons: Vec<LoadedFavicon> = []
-    titles: Vec<UnfurledUrl> = []
-    pending_hosts: Vec<str> = []
-    pending_urls: Vec<str> = []
-    failed_hosts: Vec<str> = []
+    icons: Map<str, LoadedFavicon> = Map.new()
+    titles: Map<str, str> = Map.new()
+    failed_titles: Set<str> = Set.new()
+    pending_hosts: Set<str> = Set.new()
+    pending_urls: Set<str> = Set.new()
+    failed_hosts: Set<str> = Set.new()
     asks: Vec<FaviconAsk> = []
 }
 
 pub fn FaviconCache.icon_of(c: FaviconCache, host: str) -> Option<LoadedFavicon> {
-    let low = std.text.lower(host)
-    for item in c.icons { if item.host == low { return .Some(item.clone()) } }
-    .None
+    c.icons.lookup(std.text.lower(host))
 }
 
 pub fn FaviconCache.title_of(c: FaviconCache, url: str) -> Option<str> {
-    for item in c.titles { if item.url == url && item.title.len() > 0 { return .Some(item.title.clone()) } }
-    .None
+    c.titles.lookup(url)
 }
 
 /// Extracts the normalized lowercase host (without `www.`) from an `http://` or `https://` URL.
@@ -166,12 +164,12 @@ pub fn App.domain_logo(s: App, host: str) -> Option<seven.Logo> {
 pub fn App.request_favicon(mut s: App, url: str) {
     let host = url_host(url)
     if !has_valid_tld(host) { return }
-    let has_title = s.favicons.title_of(url) is .Some(_)
-    let has_icon = s.domain_logo(host) is .Some(_) || s.favicons.icon_of(host) is .Some(_) || has(s.favicons.failed_hosts, host)
+    let has_title = s.favicons.titles.contains(url) || s.favicons.failed_titles.contains(url)
+    let has_icon = s.domain_logo(host) is .Some(_) || s.favicons.icons.contains(host) || s.favicons.failed_hosts.contains(host)
     if has_title && has_icon { return }
-    if has(s.favicons.pending_urls, url) { return }
-    s.favicons.pending_urls.push(url.clone())
-    if !has_icon && !has(s.favicons.pending_hosts, host) { s.favicons.pending_hosts.push(host.clone()) }
+    if s.favicons.pending_urls.contains(url) { return }
+    let _ = s.favicons.pending_urls.insert(url.clone())
+    if !has_icon { let _ = s.favicons.pending_hosts.insert(host.clone()) }
     s.favicons.asks.push(FaviconAsk { url: url.clone(), host, gateway: s.gateway_url.clone(), token: s.tokens().access_token, skip_icon: has_icon })
 }
 
@@ -232,26 +230,12 @@ priv fn is_dark_rgba(pixels: [u8]) -> bool {
     (sum / count.to_f64()) < 62.0
 }
 
-priv fn fetch_unfurl_title(gateway: str, token: str, target_url: str) -> str needs { std.sys.Process } {
+priv fn fetch_unfurl_title(gateway: str, token: str, target_url: str) -> str needs { std.sys.Process, MacHttp } {
     if gateway.len() == 0 || token.len() == 0 { return "" }
     let req_url = "${gateway}/api/unfurl?url=${escaped(target_url)}"
-    let lines: Vec<str> = [
-        "url = ${quoted(req_url)}"
-        "globoff"
-        "header = ${quoted("Authorization: Bearer ${token}")}"
-    ]
-    let command = std.sys.command("curl")
-    for word in ["-q", "--silent", "--globoff", "--proto", "=https,http", "--connect-timeout", "3", "--max-time", "5", "--config", "-"] {
-        std.sys.arg(mut command, word)
-    }
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return ""
-    child.write_all(std.bytes.of_str(std.text.join(lines, "\n"))) ?? {
-        (move child).abort()
-        return ""
-    }
-    let done = (move child).close() ?? return ""
-    if done.status != (.Code { code: 0u8 }) { return "" }
-    let parsed = try std.json.decode<std.json.Value>(done.stdout)
+    let ans = http_send("GET", req_url, [("Authorization", "Bearer ${token}")], "", 5_000) ?? return ""
+    if ans.status < 200 || ans.status >= 300 { return "" }
+    let parsed = try std.json.decode<std.json.Value>(ans.body)
     match parsed {
         .Ok(val) => text_at(val, ["title"])
         .Err(_) => ""
@@ -260,7 +244,7 @@ priv fn fetch_unfurl_title(gateway: str, token: str, target_url: str) -> str nee
 
 /// Background worker that resolves page titles (`/api/unfurl`) and raster favicons (`/api/favicon`
 /// with Tier 2 Google S2 fallback) into the local disk cache.
-pub fn favicon_worker(home: str, asks: std.sync.Channel<FaviconAsk>, results: std.sync.Channel<FaviconResult>) needs { std.sys.Fs, std.sys.Process } {
+pub fn favicon_worker(home: str, asks: std.sync.Channel<FaviconAsk>, results: std.sync.Channel<FaviconResult>) needs { std.sys.Fs, std.sys.Process, MacHttp } {
     let dir = favicon_cache_dir(home)
     std.sys.Fs.make_dir_all(dir) ?? ()
     while !std.tasks.scope_cancelled() {

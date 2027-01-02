@@ -167,6 +167,11 @@ export interface Interface {
     now: number,
   ) => Effect.Effect<ReadonlyArray<Tenant.PendingInvite>>
 
+  readonly listPendingInvitesForEmails: (
+    emails: ReadonlyArray<string>,
+    now: number,
+  ) => Effect.Effect<ReadonlyArray<Tenant.PendingInvite>>
+
   readonly acceptInvite: (input: {
     readonly inviteID: Tenant.InviteID
     readonly userID: User.ID

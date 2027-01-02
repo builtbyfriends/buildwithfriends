@@ -299,18 +299,14 @@ needs { std.sys.Net } {
             }),
             move gateway_link,
         )
-        if bridge_social_cfg(core) is .Some(scfg) {
-            let _ = voice_gateway.social_client.post_ai_thought(
-                scfg,
-                core.config.tenant_id,
-                core.config.room_id,
-                core.config.ai_id,
-                core.turn_epoch,
-                core.active_turn_id,
-                msg.text,
-                msg.confidence,
-                now_ms,
-            )
+        if !core.config.social_url.is_empty() {
+            core.social_outbox.push(.Thought {
+                turn_epoch: core.turn_epoch,
+                turn_id: core.active_turn_id,
+                text: msg.text.clone(),
+                confidence: msg.confidence,
+                timestamp_ms: now_ms,
+            })
         }
         return gw
     }
@@ -329,18 +325,14 @@ needs { std.sys.Net } {
             }),
             move gateway_link,
         )
-        if bridge_social_cfg(core) is .Some(scfg) {
-            let _ = voice_gateway.social_client.post_ai_raise_hand(
-                scfg,
-                core.config.tenant_id,
-                core.config.room_id,
-                core.config.ai_id,
-                core.turn_epoch,
-                msg.topic,
-                msg.confidence,
-                true,
-                now_ms,
-            )
+        if !core.config.social_url.is_empty() {
+            core.social_outbox.push(.RaiseHand {
+                turn_epoch: core.turn_epoch,
+                topic: msg.topic.clone(),
+                confidence: msg.confidence,
+                raised: true,
+                timestamp_ms: now_ms,
+            })
         }
         return gw
     }
@@ -549,28 +541,25 @@ needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
-priv fn bridge_sync_from_social_do(mut core: AiBridgeCore)
-needs { std.sys.Net } {
-    let .Some(scfg) = bridge_social_cfg(core) else {
-        return
-    }
-    let outcome = voice_gateway.social_client.get_room(scfg, core.config.tenant_id, core.config.room_id)
-    if move outcome is .Ok { epoch, room: .Some(snap), .. } {
-        if epoch >= core.floor_epoch {
-            core.floor_epoch = epoch
-            core.ai_invited = snap.aiInvited
-            core.ai_raised_hand = snap.aiRaisedHand
-            for m in snap.members {
-                if !m.isAI && m.ssrc > 0u32 {
-                    let idx = bridge_ensure_speaker_idx(mut core, m.ssrc)
-                    core.speakers[idx].push_to_address = m.pushToAddress
-                    core.speakers[idx].role_u8 = if m.ssrc == snap.floorHolderSSRC {
-                        1u8
-                    } else if m.pushToAddress {
-                        2u8
-                    } else {
-                        0u8
-                    }
+priv fn bridge_apply_social_snapshot(
+    mut core: AiBridgeCore,
+    epoch: u64,
+    snap: voice_gateway.social_client.SocialRoomSnapshot,
+) {
+    if epoch >= core.floor_epoch {
+        core.floor_epoch = epoch
+        core.ai_invited = snap.aiInvited
+        core.ai_raised_hand = snap.aiRaisedHand
+        for m in snap.members {
+            if !m.isAI && m.ssrc > 0u32 {
+                let idx = bridge_ensure_speaker_idx(mut core, m.ssrc)
+                core.speakers[idx].push_to_address = m.pushToAddress
+                core.speakers[idx].role_u8 = if m.ssrc == snap.floorHolderSSRC {
+                    1u8
+                } else if m.pushToAddress {
+                    2u8
+                } else {
+                    0u8
                 }
             }
         }

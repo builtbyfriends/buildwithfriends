@@ -84,6 +84,8 @@ export const storeLayer = (connectionString: string) =>
         listInvitesForTenant: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.listInvitesForTenant(tenantID)),
         listPendingInvitesForEmail: (email, now) =>
           Effect.flatMap(ensureStore(), (s) => s.listPendingInvitesForEmail(email, now)),
+        listPendingInvitesForEmails: (emails, now) =>
+          Effect.flatMap(ensureStore(), (s) => s.listPendingInvitesForEmails(emails, now)),
         acceptInvite: (input) => Effect.flatMap(ensureStore(), (s) => s.acceptInvite(input)),
         createInvite: (input) => Effect.flatMap(ensureStore(), (s) => s.createInvite(input)),
         listChannels: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.listChannels(tenantID)),

@@ -163,7 +163,9 @@ pub fn App.publish(mut s: App, move incoming: SharedView) {
         if !s.in_local_build() { s.subscribe() }
         return
     }
+    let channels_changed = s.channels != incoming.channels
     s.channels = incoming.channels.clone()
+    if channels_changed { s.re_enrich_talks() }
     if s.multiplayer.voice_preview is .Some(preview) && (has(incoming.roster_updates, preview.channel) || !incoming.voice.any({ room => room.channel == preview.channel && room.epoch == preview.epoch })) {
         s.multiplayer.voice_preview = .None
     }
@@ -300,34 +302,65 @@ pub fn App.answer_shared(mut s: App, move act: seven.QuickAct) -> Option<ui.Id> 
 fn App.read_messages(mut s: App) {
     let names: Vec<str> = []
     for person in s.multiplayer.view.people { if person.name.len() > 0 { names.push(person.name.clone()) } }
-    s.main.read_rows(move names, s.inbox.zone, s.multiplayer.view.people)
+    let talk = std.mem.replace(mut s.main, Talk {})
+    s.read_into(mut talk, move names, true)
+    s.main = move talk
 }
 
-/// Reads the messages that weren’t read yet, and says which of them stand together.
-/// Of `people` the names are the ones of now, also where a message still has another one.
-pub fn Talk.read_rows(mut t: Talk, move names: Vec<str>, zone: i64, people: [desktop.replica.Author] = []) {
+/// Re-enriches open talks when issues, channels, or unfurled favicons/titles change.
+pub fn App.re_enrich_talks(mut s: App) {
+    s.enrich_ver += 1
+    if s.main.view.rows.len() > 0 { s.read_messages() }
+    if s.side.is_thread() && s.side.view.rows.len() > 0 { s.in_thread({ s => s.read_messages() }) }
+    if s.inbox.talk.view.rows.len() > 0 {
+        let names = s.inbox.talk.names.clone()
+        let talk = std.mem.replace(mut s.inbox.talk, Talk {})
+        s.read_into(mut talk, move names, false)
+        s.inbox.talk = move talk
+    }
+}
+
+/// Reads and enriches messages into `t`, and prefetches inline image attachments and URL metadata once on ingest.
+pub fn App.read_into(mut s: App, mut t: Talk, move names: Vec<str>, prefetch_urls: bool) {
     let same = names == t.names
     let known = std.mem.replace(mut t.read, [])
+    let ver = s.enrich_ver
+    let ctx = s.enrich_context()
     let from = 0u64
     let current = t.view
+    let to_prefetch: Vec<SharedRow> = []
     for row in current.rows {
         // Messages keep their order, so the search goes on where the last one was.
-        let at: Option<u64> = if from < known.len() && known[from].is_of(row) { .Some(from) } else { known.find_index({ x => x.is_of(row) }) }
+        let at: Option<u64> = if from < known.len() && known[from].is_of(row, ver) { .Some(from) } else { known.find_index({ x => x.is_of(row, ver) }) }
         if at is .Some(i) && (row.answer || same) {
             t.read.push(known[i].clone())
             from = i + 1
         } else {
-            t.read.push(ReadMessage { text: row.text.clone(), answer: row.answer, blocks: if row.answer { seven.read_markdown(row.text) } else { seven.read_message(row.called_now(people), names) } })
+            let raw = if row.answer { seven.read_markdown(row.text) } else { seven.read_message(row.called_now(s.multiplayer.view.people), names) }
+            let blocks = if raw.len() > 0 { s.enrich_blocks_with(raw, ctx) } else { [] }
+            t.read.push(ReadMessage { text: row.text.clone(), answer: row.answer, enriched_ver: ver, blocks })
+            to_prefetch.push(row.clone())
         }
     }
-    if current.partial != t.partial.text || current.partial.len() == 0 { t.partial = ReadMessage { text: current.partial.clone(), answer: true, blocks: seven.read_markdown(current.partial, true) } }
+    if current.partial != t.partial.text || current.partial.len() == 0 {
+        t.partial = ReadMessage { text: current.partial.clone(), answer: true, enriched_ver: ver, blocks: seven.read_markdown(current.partial, true) }
+    }
     t.names = move names
     let heads: Vec<u64> = []
     for i in 0..t.view.rows.len() {
-        let goes_on = i > 0 && t.view.rows[i].goes_on(t.view.rows[i - 1], zone)
+        let goes_on = i > 0 && t.view.rows[i].goes_on(t.view.rows[i - 1], s.inbox.zone)
         heads.push(if goes_on { heads[i - 1] } else { i })
     }
     t.heads = move heads
+    if to_prefetch.len() > 0 { t.reel.heights_dirty = true }
+    for row in to_prefetch {
+        for att in row.attachments {
+            if att.kind == "image" { s.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
+        }
+        if prefetch_urls {
+            for url in extract_urls(row.text) { s.request_favicon(url) }
+        }
+    }
 }
 
 /// Its text with the names that the people in it have now.

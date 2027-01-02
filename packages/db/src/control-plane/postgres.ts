@@ -823,6 +823,35 @@ export const layer = (db: PostgresDb) =>
           return rows.map((row) => new Tenant.PendingInvite(row))
         }),
 
+      listPendingInvitesForEmails: (emails, now) => {
+        const normalized = Array.from(new Set(emails.map((email) => email.toLowerCase())))
+        if (normalized.length === 0) return Effect.succeed([])
+        return Effect.promise(async () => {
+          const rows = await db
+            .select({
+              id: TenantInviteTable.id,
+              tenantID: TenantInviteTable.tenant_id,
+              tenantName: TenantTable.name,
+              tenantSlug: TenantTable.slug,
+              email: TenantInviteTable.email,
+              role: TenantInviteTable.role,
+              invitedBy: TenantInviteTable.invited_by,
+              expiresAt: TenantInviteTable.expires_at,
+              createdAt: TenantInviteTable.created_at,
+            })
+            .from(TenantInviteTable)
+            .innerJoin(TenantTable, eq(TenantInviteTable.tenant_id, TenantTable.id))
+            .where(
+              and(
+                inArray(TenantInviteTable.email, normalized),
+                isNull(TenantInviteTable.accepted_at),
+                gt(TenantInviteTable.expires_at, now),
+              ),
+            )
+          return rows.map((row) => new Tenant.PendingInvite(row))
+        })
+      },
+
       acceptInvite: (input) =>
         Effect.gen(function* () {
           const outcome = yield* Effect.promise(async () =>

@@ -631,6 +631,34 @@ export const layer = () =>
             })
         }),
 
+      listPendingInvitesForEmails: (emails, now) =>
+        Effect.sync(() => {
+          const normalized = new Set(emails.map((email) => email.toLowerCase()))
+          if (normalized.size === 0) return []
+          return Array.from(invites.values())
+            .filter(
+              (invite) =>
+                normalized.has(invite.email.toLowerCase()) && invite.acceptedAt === undefined && invite.expiresAt > now,
+            )
+            .flatMap((invite) => {
+              const tenant = tenants.get(invite.tenantID)
+              if (!tenant) return []
+              return [
+                new Tenant.PendingInvite({
+                  id: invite.id,
+                  tenantID: invite.tenantID,
+                  tenantName: tenant.name,
+                  tenantSlug: tenant.slug,
+                  email: invite.email,
+                  role: invite.role,
+                  invitedBy: invite.invitedBy,
+                  expiresAt: invite.expiresAt,
+                  createdAt: invite.createdAt,
+                }),
+              ]
+            })
+        }),
+
       acceptInvite: (input) =>
         Effect.gen(function* () {
           const invite = invites.get(input.inviteID)

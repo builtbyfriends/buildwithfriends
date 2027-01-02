@@ -10,7 +10,7 @@ pub struct TelemetryWorkerConfig {
 
 /// Background flusher: spools incoming records to `bsqlite` (`telemetry.sqlite`) and ships batches
 /// to `POST /api/telemetry` with exponential backoff on offline/error.
-pub fn telemetry_worker(config: TelemetryWorkerConfig, asks: std.sync.Channel<TelemetryAsk>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn telemetry_worker(config: TelemetryWorkerConfig, asks: std.sync.Channel<TelemetryAsk>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacHttp } {
     if config.folder.len() > 0 && private_folder(config.folder) {
         let db_path = "${config.folder}/telemetry.sqlite"
         if (try bsqlite.Database.open_rw(db_path)) is .Ok(db) {
@@ -48,7 +48,7 @@ priv fn ingest_pending_crash(folder: str, mut db: bsqlite.Database) -> bool need
     false
 }
 
-priv fn run_spooled_worker(mut db: bsqlite.Database, built: str, session_id: str, platform: str, asks: std.sync.Channel<TelemetryAsk>, initial_urgent: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn run_spooled_worker(mut db: bsqlite.Database, built: str, session_id: str, platform: str, asks: std.sync.Channel<TelemetryAsk>, initial_urgent: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacHttp } {
     let target = TelemetryTarget {}
     let last_flush_ns = std.perf.now_ns()
     let backoff_ns = 0u64
@@ -93,7 +93,7 @@ priv fn run_spooled_worker(mut db: bsqlite.Database, built: str, session_id: str
     }
 }
 
-priv fn run_memory_worker(built: str, session_id: str, platform: str, asks: std.sync.Channel<TelemetryAsk>) needs { std.sys.Process, std.tasks.Tasks } {
+priv fn run_memory_worker(built: str, session_id: str, platform: str, asks: std.sync.Channel<TelemetryAsk>) needs { std.sys.Process, std.tasks.Tasks, MacHttp } {
     let target = TelemetryTarget {}
     let last_flush_ns = std.perf.now_ns()
     let backoff_ns = 0u64
@@ -190,7 +190,7 @@ priv fn claim_spool_batch(mut db: bsqlite.Database, claim_id: i64, stale_before:
     rows
 }
 
-priv fn flush_spool(mut db: bsqlite.Database, target: TelemetryTarget, built: str, session_id: str, platform: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn flush_spool(mut db: bsqlite.Database, target: TelemetryTarget, built: str, session_id: str, platform: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, MacHttp } {
     let claim_id = std.time.wall_ns()
     let stale_before = claim_id - 60_000_000_000i64
     let rows = claim_spool_batch(mut db, claim_id, stale_before) ?? return false
@@ -212,15 +212,14 @@ priv fn flush_spool(mut db: bsqlite.Database, target: TelemetryTarget, built: st
     (try db.exec_params("DELETE FROM telemetry_queue WHERE claimed_at = ?", [bsqlite.OwnedVal.Int(claim_id)])) is .Ok(_)
 }
 
-priv fn send_telemetry_batch(target: TelemetryTarget, built: str, session_id: str, platform: str, events: Vec<str>) -> bool needs { std.sys.Process } {
+priv fn send_telemetry_batch(target: TelemetryTarget, built: str, session_id: str, platform: str, events: Vec<str>) -> bool needs { std.sys.Process, MacHttp } {
     let version = if built.len() > 0 { built } else { "dev" }
     let body = "{\"schema_version\":${TELEMETRY_SCHEMA_VERSION},\"session_id\":${json_str(session_id)},\"build_version\":${json_str(version)},\"platform\":${json_str(platform)},\"events\":[${std.text.join(events, ",")}]}"
-    let config = gateway_curl_config(target.gateway_url, target.access_token, GatewayRequest {
-        method: "POST"
-        path: "/api/telemetry"
-        body
-    })
-    match run_curl(config) {
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer ${target.access_token}")
+        ("Content-Type", "application/json")
+    ]
+    match http_send("POST", "${target.gateway_url}/api/telemetry", headers, body, 15_000) {
         .Some(answer) => answer.status >= 200 && answer.status < 300
         .None => false
     }

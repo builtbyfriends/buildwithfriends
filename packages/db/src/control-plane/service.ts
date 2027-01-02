@@ -184,6 +184,11 @@ export interface Interface {
     tenantID: Tenant.ID,
   ) => Effect.Effect<ReadonlyArray<Channel.Info>, BwfError.ForbiddenError>
 
+  readonly listAuthorizedInventory: (tenantID: Tenant.ID) => Effect.Effect<{
+    readonly channels: ReadonlyArray<Channel.Info>
+    readonly projects: ReadonlyArray<Project.Info>
+  }>
+
   readonly createChannel: (
     userID: User.ID,
     tenantID: Tenant.ID,
@@ -531,8 +536,11 @@ export const layer = (config: Config) => {
         listMyInvites: Effect.fn("ControlPlane.listMyInvites")(function* (userID) {
           const now = yield* Clock.currentTimeMillis
           const linked = yield* store.listUserEmails(userID)
-          const found = yield* Effect.forEach(linked, (one) => store.listPendingInvitesForEmail(one.email, now))
-          return found.flat()
+          if (linked.length === 0) return []
+          return yield* store.listPendingInvitesForEmails(
+            linked.map((one) => one.email),
+            now,
+          )
         }),
 
         acceptInvite: Effect.fn("ControlPlane.acceptInvite")(function* (userID, inviteID) {
@@ -566,6 +574,13 @@ export const layer = (config: Config) => {
         listChannels: Effect.fn("ControlPlane.listChannels")(function* (userID, tenantID) {
           yield* authorize(userID, tenantID, "channel.read")
           return (yield* store.listChannels(tenantID)).map(decorateChannel)
+        }),
+
+        listAuthorizedInventory: Effect.fn("ControlPlane.listAuthorizedInventory")(function* (tenantID) {
+          const [channels, projects] = yield* Effect.all([store.listChannels(tenantID), store.listProjects(tenantID)], {
+            concurrency: "unbounded",
+          })
+          return { channels: channels.map(decorateChannel), projects }
         }),
 
         createChannel: Effect.fn("ControlPlane.createChannel")(function* (userID, tenantID, input) {

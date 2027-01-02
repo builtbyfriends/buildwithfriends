@@ -36,16 +36,25 @@ import {
 
 const USER_UPSERT_TTL_MS = 5 * 60 * 1000
 const MAX_UPSERT_CACHE_ENTRIES = 1024
-const recentlyUpsertedUsers = new Map<string, number>()
+const recentlyUpsertedUsersByStore = new WeakMap<object, Map<string, number>>()
 
-function recordUpsertedUser(cacheKey: string, now: number) {
-  if (recentlyUpsertedUsers.has(cacheKey)) {
-    recentlyUpsertedUsers.delete(cacheKey)
-  } else if (recentlyUpsertedUsers.size >= MAX_UPSERT_CACHE_ENTRIES) {
-    const oldest = recentlyUpsertedUsers.keys().next().value
-    if (oldest !== undefined) recentlyUpsertedUsers.delete(oldest)
+function getUpsertCache(store: object) {
+  const existing = recentlyUpsertedUsersByStore.get(store)
+  if (existing) return existing
+  const created = new Map<string, number>()
+  recentlyUpsertedUsersByStore.set(store, created)
+  return created
+}
+
+function recordUpsertedUser(store: object, cacheKey: string, now: number) {
+  const cache = getUpsertCache(store)
+  if (cache.has(cacheKey)) {
+    cache.delete(cacheKey)
+  } else if (cache.size >= MAX_UPSERT_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
   }
-  recentlyUpsertedUsers.set(cacheKey, now)
+  cache.set(cacheKey, now)
 }
 
 export interface SocialSyncInterface {
@@ -369,7 +378,7 @@ export const authMiddlewareLayer = Layer.effect(
         const now = yield* Clock.currentTimeMillis
         const method = request.method.toUpperCase()
         const cacheKey = `${subject.userID}:${subject.email}:${subject.name}`
-        const lastUpserted = recentlyUpsertedUsers.get(cacheKey)
+        const lastUpserted = getUpsertCache(store).get(cacheKey)
         const isReadOnly = method === "GET" || method === "HEAD"
         const user =
           isReadOnly && lastUpserted !== undefined && now - lastUpserted < USER_UPSERT_TTL_MS
@@ -392,7 +401,7 @@ export const authMiddlewareLayer = Layer.effect(
                 .pipe(
                   Effect.tap(() =>
                     Effect.sync(() => {
-                      recordUpsertedUser(cacheKey, now)
+                      recordUpsertedUser(store, cacheKey, now)
                     }),
                   ),
                 )

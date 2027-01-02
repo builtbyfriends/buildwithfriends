@@ -26,11 +26,13 @@ priv const RECONNECT_MS: i64 = 1000
 /// Switches tenants and credentials when `targets` receives an update.
 pub fn keep_connected(targets: std.sync.Channel<RemoteTarget>, asks: std.sync.Channel<Ask>, out: std.sync.Channel<Heard>) needs { std.sys.Process, std.tasks.Tasks } {
     let current: Option<RemoteTarget> = .None
+    let last_event_id = ""
     while !std.tasks.scope_cancelled() {
         let .Some(target) = current.clone() else {
             let next = targets.recv() ?? return
             while targets.try_recv() is .Ok(newer) { next = newer }
             current = .Some(next.clone())
+            last_event_id = ""
             let _ = asks.send(.Use { target: next })
             continue
         }
@@ -38,20 +40,23 @@ pub fn keep_connected(targets: std.sync.Channel<RemoteTarget>, asks: std.sync.Ch
             let _ = out.send(.Shut)
             let _ = out.send(.Engine(.Disconnected))
             current = .None
+            last_event_id = ""
             continue
         }
         if target.tenant_id.len() == 0 {
             let _ = out.send(.Shut)
             let _ = out.send(.Engine(.Failed { why: .NoSpace }))
             current = .None
+            last_event_id = ""
             continue
         }
 
         let _ = out.send(.Engine(.Connecting))
         let _ = asks.send(.Use { target: target.clone() })
 
-        match stream_remote(target, targets, out) {
+        match stream_remote(target, targets, out, mut last_event_id) {
             .Switched(next) => {
+                if next.tenant_id != target.tenant_id { last_event_id = "" }
                 let _ = out.send(.Shut)
                 current = .Some(next.clone())
                 let _ = asks.send(.Use { target: next })
@@ -99,13 +104,13 @@ priv fn wait_or_switch(targets: std.sync.Channel<RemoteTarget>, mut current: Opt
 }
 
 /// Opens a streaming `curl` SSE request to `${gateway_url}/t/${tenant_id}/api/event?types=...`
-/// with `Authorization: Bearer <access_token>` passed securely via stdin `--config -`.
-priv fn stream_remote(target: RemoteTarget, targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>) -> StreamOutcome needs { std.sys.Process } {
+/// with `Authorization: Bearer <access_token>` and `Last-Event-ID` (for resumable ring-buffer replay) passed via stdin.
+priv fn stream_remote(target: RemoteTarget, targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>, mut last_event_id: str) -> StreamOutcome needs { std.sys.Process } {
     loop {
         let kinds: Vec<str> = []
         for kind in EVENTS { kinds.push("types=${kind}") }
         let url = "${target.gateway_url}${opencode_path(target.tenant_id, "/api/event")}?${std.text.join(kinds, "&")}"
-        let config = sse_curl_config(url, target.tokens.access_token)
+        let config = sse_curl_config(url, target.tokens.access_token, last_event_id)
         let command = std.sys.command("curl")
         for word in ["-q", "--silent", "--no-buffer", "--include", "--suppress-connect-headers", "--proto", "=https,http", "--connect-timeout", "15", "--config", "-"] {
             std.sys.arg(mut command, word)
@@ -153,12 +158,12 @@ priv fn stream_remote(target: RemoteTarget, targets: std.sync.Channel<RemoteTarg
                         let _ = out.send(.Engine(.Connected))
                         let _ = out.send(.Open)
                         raw.clear()
-                        feed_sse(parts.after, mut line_buf, mut data_lines, out)
+                        feed_sse(parts.after, mut line_buf, mut data_lines, mut last_event_id, out)
                     }
                 } else {
                     let chunk = std.text.from_utf8_lossy(raw.view_of()[before..])
                     raw.clear()
-                    feed_sse(chunk, mut line_buf, mut data_lines, out)
+                    feed_sse(chunk, mut line_buf, mut data_lines, mut last_event_id, out)
                 }
             } else if has_ended(mut child) {
                 if headers_done { flush_sse_event(mut data_lines, out) }
@@ -170,14 +175,16 @@ priv fn stream_remote(target: RemoteTarget, targets: std.sync.Channel<RemoteTarg
 }
 
 /// Builds the `curl --config -` stdin payload for a remote SSE stream.
-pub fn sse_curl_config(url: str, access_token: str) -> str {
-    std.text.join([
+pub fn sse_curl_config(url: str, access_token: str, last_event_id: str = "") -> str {
+    let lines: Vec<str> = [
         "url = ${quoted(url)}"
         "request = \"GET\""
         "header = ${quoted("Authorization: Bearer ${access_token}")}"
         "header = \"Accept: text/event-stream\""
         "header = \"Cache-Control: no-cache\""
-    ], "\n")
+    ]
+    if last_event_id.len() > 0 { lines.push("header = ${quoted("Last-Event-ID: ${last_event_id}")}") }
+    std.text.join(lines, "\n")
 }
 
 priv fn parse_status_line(head: str) -> u64 {
@@ -188,21 +195,28 @@ priv fn parse_status_line(head: str) -> u64 {
     std.text.parse_u64(parts[1]) ?? 0
 }
 
-priv fn feed_sse(chunk: str, mut line_buf: str, mut data_lines: Vec<str>, out: std.sync.Channel<Heard>) {
+priv fn feed_sse(chunk: str, mut line_buf: str, mut data_lines: Vec<str>, mut last_event_id: str, out: std.sync.Channel<Heard>) {
     line_buf.push(chunk)
-    loop {
-        let next_line = try { Option.Some(std.text.split_once(line_buf, "\n")?) } catch { std.NotFound { .. } => .None }
-        let .Some(split) = next_line else { break }
-        let line = split.before.clone()
-        line_buf = split.after.clone()
-        if line.ends_with("\r") { line = line[..line.len() - 1].clone() }
-        if line.len() == 0 {
+    let pos = 0u64
+    let n = line_buf.len()
+    while pos < n {
+        let nl = (try line_buf.find_from("\n", pos)).ok() ?? break
+        let end = if nl > pos && line_buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        if end == pos {
             flush_sse_event(mut data_lines, out)
-        } else if line.starts_with("data:") {
-            let payload = if line.starts_with("data: ") { line[6..].clone() } else { line[5..].clone() }
-            data_lines.push(payload)
+        } else {
+            let line = line_buf[pos..end]
+            if line.starts_with("data:") {
+                let payload = if line.starts_with("data: ") { line[6..].clone() } else { line[5..].clone() }
+                data_lines.push(payload)
+            } else if line.starts_with("id:") {
+                let id_val = if line.starts_with("id: ") { line[4..].clone() } else { line[3..].clone() }
+                if id_val.len() > 0 && !std.text.contains(id_val, "\u{0}") { last_event_id = move id_val }
+            }
         }
+        pos = nl + 1
     }
+    if pos > 0 { line_buf = if pos < n { line_buf[pos..].clone() } else { "" } }
 }
 
 priv fn flush_sse_event(mut data_lines: Vec<str>, out: std.sync.Channel<Heard>) {

@@ -21,7 +21,10 @@ pub fn App.edit_message_field(s: App, message_id: str) -> ui.Id { s.message_edit
 pub fn App.first_in_view(s: App, scene: ui.Scene<Msg>, dy: f32) -> (str, f32) {
     let messages = s.messages()
     let .Some(seen) = scene.rect_of(messages) else { return ("", 0.0) }
-    for i in 0..s.main.view.rows.len() {
+    let total = s.main.view.rows.len()
+    let from = std.num.min(s.main.reel.first, total)
+    let to = std.num.min(s.main.reel.end, total)
+    for i in from..to {
         if scene.rect_of(s.row_place(i, "msg")) is .Some(at) && at.y + at.h > seen.y + dy { return (s.main.view.rows[i].id.clone(), at.y - seen.y + scene.scroll_of(messages)) }
     }
     ("", 0.0)
@@ -78,19 +81,27 @@ pub fn shared_content(mut v: ui.View<Msg>, s: App, t: Talk, width: f32) {
         }
     } else if !t.is_thread() { start_of_talk(mut v, s, width) }
     let confirmed = current.rows.find_index({ x => x.queued }) ?? current.rows.len()
+    let vis_first = std.num.min(t.reel.first, confirmed)
+    let vis_end = std.num.min(t.reel.end, confirmed)
+    let between = s.tuned(.Between)
     // What comes next belongs to the same one, so the name isn’t there again.
     let joins = confirmed > 0 && s.goes_on_writing(t, current.rows[confirmed - 1])
     let sends = s.unsent_in(t)
     let mine = confirmed == current.rows.len() && confirmed > 0 && s.is_mine_now(t, current.rows[confirmed - 1])
-    groups(mut v, s, t, 0, confirmed, width) { v =>
-        if joins { bot_now(mut v, s, t, width, false) }
-        if mine { for item in sends { unsent(mut v, s, t, item, width, false) } }
+    let tail_visible = vis_end == confirmed
+    if t.reel.above > 0.0 { gap(mut v, "earlier", std.f32.max(t.reel.above - between, 0.0)) }
+    groups(mut v, s, t, vis_first, vis_end, width) { v =>
+        if tail_visible {
+            if joins { bot_now(mut v, s, t, width, false) }
+            if mine { for item in sends { unsent(mut v, s, t, item, width, false) } }
+        }
     }
-    if !joins { bot_now(mut v, s, t, width, true) }
+    if t.reel.below > 0.0 { gap(mut v, "later", std.f32.max(t.reel.below - between, 0.0)) }
+    if !joins || !tail_visible { bot_now(mut v, s, t, width, !joins) }
     // Below the messages, so not before they are there.
     if t.is_thread() && current.rows.len() > 0 { thread_progress(mut v, s, s.thread_open, width) }
     groups(mut v, s, t, confirmed, current.rows.len(), width) { _ => () }
-    if !mine { for i in 0..sends.len() { unsent(mut v, s, t, sends[i], width, i == 0) } }
+    if !mine || !tail_visible { for i in 0..sends.len() { unsent(mut v, s, t, sends[i], width, !mine && i == 0) } }
 }
 
 /// The messages from `from` to `to`, and `last` below them in the last group.
@@ -204,9 +215,12 @@ priv fn one_message(mut v: ui.View<Msg>, s: App, t: Talk, at: u64, width: f32, n
     seven.with_toolbar(mut v, look, "msg-${row.id}", tools, { i => actions[i].clone() }, if named { "" } else { time }) { v =>
         let style = v.style(ui.Style { opacity: if next { 0.6 } else { 1.0 } })
         v.col("as", ui.Box { style }) { v => written(mut v, s, "m", author, shown, named, if writer is .Some(who) { who.userID.clone() } else { "" }) { v =>
-            let raw_blocks = if edited.len() > 0 { seven.read_message(edited, t.names) } else if row.text.len() > 0 { t.read[at].blocks.clone() } else { [] }
-            let blocks = if raw_blocks.len() > 0 { s.enrich_blocks(raw_blocks) } else { [] }
-            if blocks.len() > 0 { answer_blocks(mut v, look, "body", blocks, if row.answer { std.f32.min(width, COLUMN) } else { width }, COLUMN) }
+            if edited.len() > 0 {
+                let blocks = s.enrich_blocks(seven.read_message(edited, t.names))
+                if blocks.len() > 0 { answer_blocks(mut v, look, "body", blocks, if row.answer { std.f32.min(width, COLUMN) } else { width }, COLUMN) }
+            } else if row.text.len() > 0 && t.read[at].blocks.len() > 0 {
+                answer_blocks(mut v, look, "body", t.read[at].blocks, if row.answer { std.f32.min(width, COLUMN) } else { width }, COLUMN)
+            }
             if row.attachments.len() > 0 { message_attachments(mut v, s, "att", row.attachments, width) }
             steps_of_row(mut v, s, row)
             for session in row.started { thread_link(mut v, s, session) }

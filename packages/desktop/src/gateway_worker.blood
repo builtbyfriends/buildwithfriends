@@ -2,13 +2,13 @@
 namespace desktop
 
 /// Lists all spaces (tenants) the authenticated user belongs to (`GET /api/tenants`).
-pub fn Gateway.list_spaces(g: Gateway, mut tokens: Tokens) -> Vec<Space> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_spaces(g: Gateway, mut tokens: Tokens) -> Vec<Space> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants" })?
     decode_spaces(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid spaces response." }
 }
 
 /// Creates a new space (tenant) (`POST /api/tenants`).
-pub fn Gateway.create_space(g: Gateway, mut tokens: Tokens, input: CreateSpaceInput) -> Space needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.create_space(g: Gateway, mut tokens: Tokens, input: CreateSpaceInput) -> Space needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call_raw(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants", body: encode_create_space(input) })?
     if answer.status == 409 && input.spare_slug.len() > 0 {
         let spare = CreateSpaceInput { name: input.name.clone(), slug: input.spare_slug.clone() }
@@ -19,35 +19,35 @@ pub fn Gateway.create_space(g: Gateway, mut tokens: Tokens, input: CreateSpaceIn
 }
 
 /// Lists projects in a space (`GET /api/tenants/:tenantID/projects`).
-pub fn Gateway.list_projects(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<ProjectInfo> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_projects(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<ProjectInfo> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/projects" })?
     decode_projects(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid projects response." }
 }
 
 /// Creates a project in a space (`POST /api/tenants/:tenantID/projects`).
-pub fn Gateway.create_project(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateProjectInput) -> ProjectInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.create_project(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateProjectInput) -> ProjectInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/projects", body: encode_create_project(input) })?
     decode_project_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid project response." }
 }
 
 /// Gives a space another name (`PATCH /api/tenants/:tenantID`).
-pub fn Gateway.rename_space(g: Gateway, mut tokens: Tokens, tenant_id: str, name: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.rename_space(g: Gateway, mut tokens: Tokens, tenant_id: str, name: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let _ = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}", body: "{\"name\":${std.json.encode(name)}}" })?
 }
 
 /// Takes someone out of a space (`DELETE /api/tenants/:tenantID/members/:userID`).
-pub fn Gateway.leave_space(g: Gateway, mut tokens: Tokens, tenant_id: str, user_id: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.leave_space(g: Gateway, mut tokens: Tokens, tenant_id: str, user_id: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/members/${escaped(user_id)}" })?
 }
 
 /// Gives a project another name (`PATCH /api/tenants/:tenantID/projects/:projectID`).
-pub fn Gateway.rename_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, name: str) -> ProjectInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.rename_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, name: str) -> ProjectInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}/projects/${escaped(project_id)}", body: "{\"name\":${std.json.encode(name)}}" })?
     decode_project_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid project response." }
 }
 
 /// Deletes a project in a space (`DELETE /api/tenants/:tenantID/projects/:projectID`).
-pub fn Gateway.delete_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.delete_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/projects/${escaped(project_id)}" })?
 }
 
@@ -57,7 +57,7 @@ priv fn project_social_base(tenant_id: str, project_id: str) -> str {
 }
 
 /// Lists live project threads (`GET /t/:tenantID/social/projects/:projectID/threads`).
-pub fn Gateway.list_project_threads(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<ProjectThread> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_project_threads(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<ProjectThread> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/threads" })?
     decode_project_threads(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid threads response." }
 }
@@ -75,44 +75,44 @@ pub struct ProjectDecisionRef {
 }
 
 /// Sends a steering note to a running thread (`POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/steer`).
-pub fn Gateway.steer_project_thread(g: Gateway, mut tokens: Tokens, thread: ProjectThreadRef, note: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.steer_project_thread(g: Gateway, mut tokens: Tokens, thread: ProjectThreadRef, note: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let body = "{\"note\":${std.json.encode(note)}}"
     let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(thread.tenant_id, thread.project_id)}/threads/${escaped(thread.session_id)}/steer", body })?
 }
 
 /// Stops a running thread (`POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/stop`).
-pub fn Gateway.stop_project_thread(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, session_id: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.stop_project_thread(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, session_id: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(tenant_id, project_id)}/threads/${escaped(session_id)}/stop" })?
 }
 
 /// Sends a non-interrupting side-query to a thread (`POST /t/:tenantID/social/projects/:projectID/threads/:sessionID/side-query`).
-pub fn Gateway.side_query_project_thread(g: Gateway, mut tokens: Tokens, thread: ProjectThreadRef, question: str) -> SideQueryAnswer needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.side_query_project_thread(g: Gateway, mut tokens: Tokens, thread: ProjectThreadRef, question: str) -> SideQueryAnswer needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let body = "{\"question\":${std.json.encode(question)}}"
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(thread.tenant_id, thread.project_id)}/threads/${escaped(thread.session_id)}/side-query", body })?
     decode_side_query_json(answer.body, question) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid side-query response." }
 }
 
 /// Lists project decisions (`GET /t/:tenantID/social/projects/:projectID/decisions`).
-pub fn Gateway.list_project_decisions(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<ProjectDecision> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_project_decisions(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<ProjectDecision> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/decisions" })?
     decode_project_decisions(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid decisions response." }
 }
 
 /// Answers an open decision (`POST /t/:tenantID/social/projects/:projectID/decisions/:decisionID/answer`).
-pub fn Gateway.answer_project_decision(g: Gateway, mut tokens: Tokens, decision: ProjectDecisionRef, option_id: str) -> ProjectDecision needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.answer_project_decision(g: Gateway, mut tokens: Tokens, decision: ProjectDecisionRef, option_id: str) -> ProjectDecision needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let body = "{\"optionID\":${std.json.encode(option_id)}}"
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "${project_social_base(decision.tenant_id, decision.project_id)}/decisions/${escaped(decision.decision_id)}/answer", body })?
     decode_project_decision_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid decision answer response." }
 }
 
 /// Lists project memory files (`GET /t/:tenantID/social/projects/:projectID/memory`).
-pub fn Gateway.list_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<MemoryFile> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str) -> Vec<MemoryFile> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/memory" })?
     decode_memory_files(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid memory files response." }
 }
 
 /// The text of what someone wrote in Linear (`GET /t/:tenantID/social/projects/:projectID/documents/:id`).
-pub fn Gateway.read_document(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, id: str) -> str needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.read_document(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, id: str) -> str needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "${project_social_base(tenant_id, project_id)}/documents/${escaped(id)}" })?
     let root = parsed(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "" }
     text_at(root, ["content"])
@@ -120,7 +120,7 @@ pub fn Gateway.read_document(g: Gateway, mut tokens: Tokens, tenant_id: str, pro
 
 /// Updates a project memory file with CAS `expectedVersion` (`PUT /t/:tenantID/social/projects/:projectID/memory`).
 /// Returns `.Conflict` on HTTP 409 so the UI can display an inline conflict notice and offer refresh.
-pub fn Gateway.save_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, input: UpdateMemoryInput) -> MemorySaveOutcome needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.save_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, input: UpdateMemoryInput) -> MemorySaveOutcome needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call_raw(mut tokens, GatewayRequest { method: "PUT", path: "${project_social_base(tenant_id, project_id)}/memory", body: encode_update_memory(input) })?
     if answer.status == 409 {
         let current: Option<MemoryFile> = if parsed(answer.body) is .Some(root) && root.get_view("current") is .Some(cur) {
@@ -135,7 +135,7 @@ pub fn Gateway.save_project_memory(g: Gateway, mut tokens: Tokens, tenant_id: st
 
 /// Background task that executes Edge Gateway requests in order and reports results
 /// (including any refreshed tokens) back through `out`.
-pub fn gateway_worker(gateway: Gateway, requests: std.sync.Channel<GatewayAsk>, out: std.sync.Channel<Heard>) needs { std.sys.Fs, std.sys.Process } {
+pub fn gateway_worker(gateway: Gateway, requests: std.sync.Channel<GatewayAsk>, out: std.sync.Channel<Heard>) needs { std.sys.Fs, std.sys.Process, MacHttp } {
     loop {
         let ask = requests.recv() ?? return
         match move ask {
@@ -457,17 +457,17 @@ pub fn gateway_worker(gateway: Gateway, requests: std.sync.Channel<GatewayAsk>, 
     }
 }
 
-pub fn Gateway.list_linked_emails(g: Gateway, mut tokens: Tokens) -> Vec<LinkedEmailInfo> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_linked_emails(g: Gateway, mut tokens: Tokens) -> Vec<LinkedEmailInfo> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/account/emails" })?
     decode_linked_emails(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid linked emails response." }
 }
 
-pub fn Gateway.send_link_code(g: Gateway, mut tokens: Tokens, email: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.send_link_code(g: Gateway, mut tokens: Tokens, email: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let body = "{\"email\":${std.json.encode(email)}}"
     let _ = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/account/emails/code", body })?
 }
 
-pub fn Gateway.verify_link_code(g: Gateway, mut tokens: Tokens, email: str, code: str, display_name: str) -> (LinkedEmailInfo, bool) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.verify_link_code(g: Gateway, mut tokens: Tokens, email: str, code: str, display_name: str) -> (LinkedEmailInfo, bool) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let fields: Vec<str> = [
         "\"email\":${std.json.encode(email)}",
         "\"code\":${std.json.encode(code)}",
@@ -483,7 +483,7 @@ pub fn Gateway.verify_link_code(g: Gateway, mut tokens: Tokens, email: str, code
     (linked, merged)
 }
 
-pub fn Gateway.update_linked_email(g: Gateway, mut tokens: Tokens, email: str, display_name: Option<str>, make_primary: bool) -> LinkedEmailInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.update_linked_email(g: Gateway, mut tokens: Tokens, email: str, display_name: Option<str>, make_primary: bool) -> LinkedEmailInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let fields: Vec<str> = []
     if display_name is .Some(name) {
         let trimmed = std.text.trim(name)
@@ -496,7 +496,7 @@ pub fn Gateway.update_linked_email(g: Gateway, mut tokens: Tokens, email: str, d
     decode_linked_email_value(root.get("email") ?? root) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid linked email in response." }
 }
 
-pub fn Gateway.unlink_email(g: Gateway, mut tokens: Tokens, email: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.unlink_email(g: Gateway, mut tokens: Tokens, email: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/account/emails/${escaped(email)}" })?
 }
 
@@ -518,50 +518,50 @@ pub fn decode_linked_email_value(v: std.json.Value) -> Option<LinkedEmailInfo> {
 }
 
 /// Lists channels in a space (`GET /api/tenants/:tenantID/channels`).
-pub fn Gateway.list_channels(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<ChannelInfo> needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.list_channels(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<ChannelInfo> needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/channels" })?
     decode_channels(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid channels response." }
 }
 
 /// Creates a channel in a space (`POST /api/tenants/:tenantID/channels`).
-pub fn Gateway.create_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateChannelInput) -> ChannelInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.create_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateChannelInput) -> ChannelInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/channels", body: encode_create_channel(input) })?
     decode_channel_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid channel response." }
 }
 
 /// Renames a channel in a space (`PATCH /api/tenants/:tenantID/channels/:channelID`).
-pub fn Gateway.rename_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str, name: str) -> ChannelInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.rename_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str, name: str) -> ChannelInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let body = "{\"name\":${std.json.encode(name)}}"
     let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}/channels/${escaped(channel_id)}", body })?
     decode_channel_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid channel response." }
 }
 
 /// Deletes a channel in a space (`DELETE /api/tenants/:tenantID/channels/:channelID`).
-pub fn Gateway.delete_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str) needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.delete_channel(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/channels/${escaped(channel_id)}" })?
 }
 
 /// Mints a short-lived scoped voice room token (`POST /api/voice/token`).
-pub fn Gateway.mint_voice_token(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str) -> VoiceTokenInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.mint_voice_token(g: Gateway, mut tokens: Tokens, tenant_id: str, channel_id: str) -> VoiceTokenInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let body = "{\"tenantID\":${std.json.encode(tenant_id)},\"channelID\":${std.json.encode(channel_id)}}"
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/voice/token", body })?
     decode_voice_token_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid voice token response." }
 }
 
 /// Creates a shareable invite link in a space (`POST /api/tenants/:tenantID/invite-links`).
-pub fn Gateway.create_invite_link(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateInviteLinkInput) -> InviteLinkInfo needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.create_invite_link(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateInviteLinkInput) -> InviteLinkInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/invite-links", body: encode_create_invite_link(input) })?
     decode_invite_link_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid invite link response." }
 }
 
 /// Shows what an invite link leads to (`GET /api/invite-links/:code`).
-pub fn Gateway.look_at_invite(g: Gateway, mut tokens: Tokens, code: str) -> InvitePreview needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.look_at_invite(g: Gateway, mut tokens: Tokens, code: str) -> InvitePreview needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { path: "/api/invite-links/${escaped(code)}" })?
     decode_invite_preview_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid invite link response." }
 }
 
 /// Joins the space of an invite link (`POST /api/invite-links/:code/join`).
-pub fn Gateway.join_space(g: Gateway, mut tokens: Tokens, code: str) -> GatewayNews needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.join_space(g: Gateway, mut tokens: Tokens, code: str) -> GatewayNews needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/invite-links/${escaped(code)}/join" })?
     decode_joined_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid join response." }
 }

@@ -92,7 +92,7 @@ fn state_in(json: std.json.Value) -> BuildState {
 }
 
 /// The bodies are `{…}`, which is what makes a request a POST.
-priv fn build_answer(ask: BuildAsk) -> Answer needs { std.sys.Process } {
+priv fn build_answer(ask: BuildAsk) -> Answer needs { std.sys.Process, MacHttp } {
     let (path, body): (str, str) = match ask.wish {
         .State { wake } => (if wake { "?wake=1" } else { "" }, "")
         .Lines(id) => ("/changes?id=${escaped(id)}", "")
@@ -106,7 +106,7 @@ priv fn build_answer(ask: BuildAsk) -> Answer needs { std.sys.Process } {
     authorized(HttpCall { url: "${ask.at}${path}", token: ask.token.clone(), body })
 }
 
-priv fn news_of(ask: BuildAsk) -> BuildNews needs { std.sys.Process, std.sys.Fs } {
+priv fn news_of(ask: BuildAsk) -> BuildNews needs { std.sys.Process, std.sys.Fs, MacHttp } {
     if ask.at.starts_with("local:") { return local_build_news(ask) }
     let answer = build_answer(ask)
     // No file is the same as one with nothing in it.
@@ -122,7 +122,7 @@ priv fn news_of(ask: BuildAsk) -> BuildNews needs { std.sys.Process, std.sys.Fs 
     }
 }
 
-pub fn build_worker(asks: std.sync.Channel<BuildAsk>, news: std.sync.Channel<BuildHeard>) needs { std.sys.Process, std.sys.Fs } {
+pub fn build_worker(asks: std.sync.Channel<BuildAsk>, news: std.sync.Channel<BuildHeard>) needs { std.sys.Process, std.sys.Fs, MacHttp } {
     loop {
         let ask = asks.recv() ?? return
         let _ = news.send(BuildHeard { session: ask.session.clone(), news: news_of(ask) })
@@ -134,7 +134,7 @@ priv const PICTURE_LOOK: i64 = 15
 priv const PICTURE_AGAIN: i64 = 1500
 
 /// Asks for pictures of the app as long as someone watches it. bwf.chat answers when there is a new one, or after a while without.
-pub fn app_eyes(home: str, views: std.sync.Channel<Option<AppView>>, news: std.sync.Channel<BuildHeard>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn app_eyes(home: str, views: std.sync.Channel<Option<AppView>>, news: std.sync.Channel<BuildHeard>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacHttp } {
     let dir = media_cache_dir(home)
     std.sys.Fs.make_dir_all(dir) ?? ()
     let (picture, head) = ("${dir}/app-now.jpg", "${dir}/app-now.txt")
@@ -188,7 +188,7 @@ pub fn app_eyes(home: str, views: std.sync.Channel<Option<AppView>>, news: std.s
 }
 
 /// Does in the app what the person did in its picture, one after the other. A wheel turns faster than answers come, so its turns are added up.
-pub fn app_hands(deeds: std.sync.Channel<AppDeed>) needs { std.sys.Process } {
+pub fn app_hands(deeds: std.sync.Channel<AppDeed>) needs { std.sys.Process, MacHttp } {
     let left: Vec<AppDeed> = []
     loop {
         if left.len() == 0 { left.push(deeds.recv() ?? return) }

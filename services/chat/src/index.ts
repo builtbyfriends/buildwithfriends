@@ -141,6 +141,7 @@ interface DurableObjectContext {
     readonly deleteAlarm?: () => Promise<void>
   }
   blockConcurrencyWhile(callback: () => Promise<void>): Promise<void>
+  waitUntil?(promise: Promise<unknown>): void
   acceptWebSocket(ws: SocialSocket): void
   getWebSockets(): Array<SocialSocket>
 }
@@ -243,6 +244,30 @@ function decodeHeaderValue(raw: string | null): string | undefined {
   }
 }
 
+const SOCIAL_SCHEMA_VERSION = "1"
+
+export function ensureSocialDoSchema(sql: SocialEngine.SqlStorageAdapter) {
+  try {
+    const current = sql
+      .exec<{ readonly value: string }>(`SELECT value FROM social_meta WHERE key = 'schema_version' LIMIT 1`)
+      .toArray()[0]?.value
+    if (current === SOCIAL_SCHEMA_VERSION) return
+  } catch {
+    // Fresh DO without social_meta yet — run full migrations below.
+  }
+  SocialEngine.migrateSocialSchema(sql)
+  ProjectStore.migrateProjectSchema(sql)
+  IssueStore.migrateIssueSchema(sql)
+  LinearStore.migrate(sql)
+  LinearDocuments.migrate(sql)
+  SearchEngine.migrateSearchSchema(sql, "social")
+  sql.exec(
+    `INSERT INTO social_meta (key, value) VALUES ('schema_version', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    SOCIAL_SCHEMA_VERSION,
+  )
+}
+
 export class TenantSocialDO {
   readonly ctx: DurableObjectContext
   readonly env: SocialEnv
@@ -263,12 +288,7 @@ export class TenantSocialDO {
         : null),
     }
     void ctx.blockConcurrencyWhile(async () => {
-      SocialEngine.migrateSocialSchema(this.sql)
-      ProjectStore.migrateProjectSchema(this.sql)
-      IssueStore.migrateIssueSchema(this.sql)
-      LinearStore.migrate(this.sql)
-      LinearDocuments.migrate(this.sql)
-      SearchEngine.migrateSearchSchema(this.sql, "social")
+      ensureSocialDoSchema(this.sql)
     })
   }
 
@@ -281,6 +301,7 @@ export class TenantSocialDO {
       tenantID,
       sql: this.sql,
       getSockets: () => this.ctx.getWebSockets(),
+      waitUntil: this.ctx.waitUntil ? (promise) => this.ctx.waitUntil?.(promise) : undefined,
       dispatchAgentPrompt: async (sessionID, payload) => {
         const stub = this.env.OPENCODE_TENANT.get(this.env.OPENCODE_TENANT.idFromName(tenantID.toLowerCase()))
         const res = await stub.fetch(

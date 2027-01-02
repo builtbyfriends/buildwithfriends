@@ -22,6 +22,7 @@ export interface SocialHost {
   readonly tenantID: Tenant.ID
   readonly sql: SocialEngine.SqlStorageAdapter
   readonly getSockets: () => ReadonlyArray<SocialSocket>
+  readonly waitUntil?: (promise: Promise<unknown>) => void
   readonly dispatchAgentPrompt: (sessionID: string, payload: SocialEngine.AgentPromptPayload) => Promise<void>
   readonly onMention?: (channelID: Channel.ID, message: Channel.Message, mentionedUserID: User.ID) => Promise<void>
   readonly onSpacePoke?: (input: {
@@ -1144,38 +1145,56 @@ export async function sendChat(
     ])
     return
   }
+  let fanout: Promise<unknown> | undefined
   if (appended.inserted) {
     // No await between insertion and reading the trigger-assigned head.
     const position = SocialRecovery.position(host.sql, command.channelID)
     broadcastEvents(host, [{ type: "chat.message", message: appended.message, position }])
     const mentionedUserIDs = new Set<User.ID>()
-    if (appended.message.mentions && appended.message.mentions.length > 0) {
+    const tasks: Array<Promise<unknown>> = []
+    if (appended.message.mentions && appended.message.mentions.length > 0 && host.onMention) {
       const members = new Set(SocialEngine.listMemberIDs(host.sql))
       for (const mention of appended.message.mentions) {
         if (mention.userID === actor.userID) continue
         if (!members.has(mention.userID)) continue
         mentionedUserIDs.add(mention.userID)
-        await host.onMention?.(command.channelID, appended.message, mention.userID)
+        tasks.push(host.onMention(command.channelID, appended.message, mention.userID))
       }
     }
     if (host.onSpacePoke) {
       const connectedUserIDs = new Set(allAttachments(host).map((attachment) => attachment.userID))
-      await host.onSpacePoke({
-        channelID: command.channelID,
-        epoch: position.epoch,
-        head: position.head,
-        authorUserID: actor.userID,
-        mentionedUserIDs,
-        connectedUserIDs,
-      })
+      tasks.push(
+        host.onSpacePoke({
+          channelID: command.channelID,
+          epoch: position.epoch,
+          head: position.head,
+          authorUserID: actor.userID,
+          mentionedUserIDs,
+          connectedUserIDs,
+        }),
+      )
+    }
+    if (tasks.length > 0) {
+      fanout = Promise.allSettled(tasks)
+      host.waitUntil?.(fanout)
     }
   } else {
     // Re-echo to the retrying sender so optimistic UI reconciles without duplicating human messages.
     report([{ type: "chat.message", message: appended.message }])
   }
 
-  if (!SocialEngine.shouldInvokeAgent(command.body, invokeAgent)) return
-  if (!Rbac.allows(actor.role, "agent.prompt")) return
+  const settleFanout = async () => {
+    if (fanout && !host.waitUntil) await fanout
+  }
+
+  if (!SocialEngine.shouldInvokeAgent(command.body, invokeAgent)) {
+    await settleFanout()
+    return
+  }
+  if (!Rbac.allows(actor.role, "agent.prompt")) {
+    await settleFanout()
+    return
+  }
 
   const sessionID = SocialEngine.getChannelSession(host.sql, command.channelID)
   if (!sessionID) {
@@ -1188,11 +1207,16 @@ export async function sendChat(
         message: "No agent session is bound to this channel yet.",
       },
     ])
+    await settleFanout()
     return
   }
 
-  if (appended.agentDispatched) return
+  if (appended.agentDispatched) {
+    await settleFanout()
+    return
+  }
   if (SocialEngine.isMessageDispatchedToSession(host.sql, command.channelID, sessionID, appended.message.id)) {
+    await settleFanout()
     return
   }
 
@@ -1235,6 +1259,8 @@ export async function sendChat(
         message: detail,
       },
     ])
+  } finally {
+    await settleFanout()
   }
 }
 

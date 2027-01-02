@@ -153,17 +153,13 @@ needs { std.sys.Net, std.sys.Clock } {
     let t1 = std.sys.Clock.now()
     core.last_pause_duck_ns = if t1 >= rx_start_ns { t1 - rx_start_ns } else { 0u64 }
 
-    if bridge_social_cfg(core) is .Some(scfg) {
-        let _ = voice_gateway.social_client.post_ai_speculative_barge_in(
-            scfg,
-            core.config.tenant_id,
-            core.config.room_id,
-            "pause_duck",
+    if !core.config.social_url.is_empty() {
+        core.social_outbox.push(.SpeculativeBargeIn {
+            phase: "pause_duck",
             speaker_ssrc,
-            core.config.ai_ssrc,
-            core.turn_epoch,
-            core.active_turn_id,
-        )
+            turn_epoch: core.turn_epoch,
+            turn_id: core.active_turn_id,
+        })
     }
 
     next_gw
@@ -252,24 +248,17 @@ needs { std.sys.Net, std.sys.Clock } {
         move gw2,
     )
 
-    if bridge_social_cfg(core) is .Some(scfg) {
-        let _ = voice_gateway.social_client.post_ai_speculative_barge_in(
-            scfg,
-            core.config.tenant_id,
-            core.config.room_id,
-            "confirm",
+    if !core.config.social_url.is_empty() {
+        core.social_outbox.push(.SpeculativeBargeIn {
+            phase: "confirm",
+            speaker_ssrc: interrupted_by_ssrc,
+            turn_epoch: core.turn_epoch,
+            turn_id: core.cancelled_turn_id,
+        })
+        core.social_outbox.push(.Interrupt {
             interrupted_by_ssrc,
-            core.config.ai_ssrc,
-            core.turn_epoch,
-            core.cancelled_turn_id,
-        )
-        let _ = voice_gateway.social_client.post_ai_interrupt(
-            scfg,
-            core.config.tenant_id,
-            core.config.room_id,
-            interrupted_by_ssrc,
-            core.turn_epoch,
-        )
+            turn_epoch: core.turn_epoch,
+        })
     }
 
     let t1 = std.sys.Clock.now()
@@ -313,17 +302,13 @@ needs { std.sys.Net } {
         }),
         move gateway_link,
     )
-    if bridge_social_cfg(core) is .Some(scfg) {
-        let _ = voice_gateway.social_client.post_ai_speculative_barge_in(
-            scfg,
-            core.config.tenant_id,
-            core.config.room_id,
-            "resume",
-            sp_ssrc,
-            core.config.ai_ssrc,
-            core.turn_epoch,
-            core.active_turn_id,
-        )
+    if !core.config.social_url.is_empty() {
+        core.social_outbox.push(.SpeculativeBargeIn {
+            phase: "resume",
+            speaker_ssrc: sp_ssrc,
+            turn_epoch: core.turn_epoch,
+            turn_id: core.active_turn_id,
+        })
     }
     next_gw
 }
@@ -406,19 +391,15 @@ needs { std.sys.Net } {
             }),
             move gw,
         )
-        if bridge_social_cfg(core) is .Some(scfg) {
+        if !core.config.social_url.is_empty() {
             let conf = r2.yield_permille.to_f64() / 1000.0f64
-            let _ = voice_gateway.social_client.post_ai_thought(
-                scfg,
-                core.config.tenant_id,
-                core.config.room_id,
-                core.config.ai_id,
-                core.turn_epoch,
-                core.active_turn_id,
-                thought_text,
-                conf,
-                ts_ms,
-            )
+            core.social_outbox.push(.Thought {
+                turn_epoch: core.turn_epoch,
+                turn_id: core.active_turn_id,
+                text: thought_text.clone(),
+                confidence: conf,
+                timestamp_ms: ts_ms,
+            })
         }
     }
 
@@ -439,19 +420,15 @@ needs { std.sys.Net } {
                 }),
                 move gw,
             )
-            if bridge_social_cfg(core) is .Some(scfg) {
+            if !core.config.social_url.is_empty() {
                 let conf = r2.yield_permille.to_f64() / 1000.0f64
-                let _ = voice_gateway.social_client.post_ai_raise_hand(
-                    scfg,
-                    core.config.tenant_id,
-                    core.config.room_id,
-                    core.config.ai_id,
-                    core.turn_epoch,
-                    topic,
-                    conf,
-                    true,
-                    ts_ms,
-                )
+                core.social_outbox.push(.RaiseHand {
+                    turn_epoch: core.turn_epoch,
+                    topic: topic.clone(),
+                    confidence: conf,
+                    raised: true,
+                    timestamp_ms: ts_ms,
+                })
             }
         }
     }

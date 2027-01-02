@@ -640,22 +640,47 @@ pub fn App.draft_inline_pills(s: App, t: Talk) -> Vec<seven.InlinePill> {
     out
 }
 
+/// O(1) lookup tables built once per enrichment pass so message enrichment never scans all issues or channels per span.
+pub struct EnrichContext {
+    issue_ids: Map<str, str> = Map.new()
+    channel_map: Map<str, (str, ChannelKind)> = Map.new()
+}
+
+pub fn App.enrich_context(s: App) -> EnrichContext {
+    let issue_ids: Map<str, str> = Map.new()
+    for issue in s.issues.all {
+        if issue.key.len() >= 3 { issue_ids.insert(issue.key.clone(), issue.id.clone()) }
+    }
+    let channel_map: Map<str, (str, ChannelKind)> = Map.new()
+    if s.multiplayer.view.channels.len() > 0 {
+        for ch in s.multiplayer.view.channels { channel_map.insert(ch.name.clone(), (ch.id.clone(), ch.kind)) }
+    } else {
+        for ch in s.channels { channel_map.insert(ch.name.clone(), (ch.id.clone(), ch.kind)) }
+    }
+    EnrichContext { issue_ids, channel_map }
+}
+
 /// Enriches rendered message blocks so `@person`, `@KEY` tickets, `@#channel`, `@model`, and `https://...`
 /// links render as rich interactive pills with avatars, company logos, and live favicons.
 pub fn App.enrich_blocks(s: App, blocks: [seven.Block]) -> Vec<seven.Block> {
+    let ctx = s.enrich_context()
+    s.enrich_blocks_with(blocks, ctx)
+}
+
+pub fn App.enrich_blocks_with(s: App, blocks: [seven.Block], ctx: EnrichContext) -> Vec<seven.Block> {
     let out: Vec<seven.Block> = []
     for block in blocks {
         out.push(match block {
-            .Text { spans } => .Text { spans: s.enrich_spans(spans) }
-            .Heading { level, spans } => .Heading { level, spans: s.enrich_spans(spans) }
-            .Quote { blocks: inner } => .Quote { blocks: s.enrich_blocks(inner) }
+            .Text { spans } => .Text { spans: s.enrich_spans_with(spans, ctx) }
+            .Heading { level, spans } => .Heading { level, spans: s.enrich_spans_with(spans, ctx) }
+            .Quote { blocks: inner } => .Quote { blocks: s.enrich_blocks_with(inner, ctx) }
             other => other.clone()
         })
     }
     out
 }
 
-priv fn App.enrich_spans(s: App, spans: [seven.Span]) -> Vec<seven.Span> {
+priv fn App.enrich_spans_with(s: App, spans: [seven.Span], ctx: EnrichContext) -> Vec<seven.Span> {
     let out: Vec<seven.Span> = []
     for span in spans {
         if span.mark is .Mention && span.face is .None && span.icon is .None && span.logo is .None && span.text.starts_with("@") {
@@ -671,9 +696,7 @@ priv fn App.enrich_spans(s: App, spans: [seven.Span]) -> Vec<seven.Span> {
             out.push(span.clone())
             continue
         }
-        // Split plain text on bare URLs and `@#channel` / `@TICKET-123` tokens.
-        let pieces = s.split_rich_plain(span)
-        for piece in pieces { out.push(piece.clone()) }
+        s.push_rich_plain(mut out, span, ctx)
     }
     out
 }
@@ -690,64 +713,95 @@ priv fn App.url_pill_span(s: App, url: str, raw_label: str) -> seven.Span {
     seven.entity_pill(label, url.clone(), fallback_icon, logo, fav_img, fav_dark, .Some(.Blue))
 }
 
-priv fn App.split_rich_plain(s: App, span: seven.Span) -> Vec<seven.Span> {
-    let text = span.text.clone()
-    let urls = extract_urls(text)
-    if urls.len() > 0 {
-        let out: Vec<seven.Span> = []
-        let rest = text.clone()
-        for url in urls {
-            if (try std.text.find(rest, url)) is .Ok(at) {
-                if at > 0 {
-                    let sub = s.split_rich_plain(seven.Span { text: rest[..at].clone(), ..span.clone() })
-                    for p in sub { out.push(p.clone()) }
-                }
-                out.push(s.url_pill_span(url, ""))
-                rest = rest[at + url.len()..].clone()
-            }
-        }
-        if rest.len() > 0 {
-            let sub = s.split_rich_plain(seven.Span { text: rest, ..span.clone() })
-            for p in sub { out.push(p.clone()) }
-        }
-        return out
+priv fn is_token_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+priv fn has_rich_marker(text: str) -> (bool, bool) {
+    let has_at = false
+    let has_http = false
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let c = text.byte(i)
+        if c == '@' { has_at = true } else if c == 'h' && !has_http && (text[i..].starts_with("https://") || text[i..].starts_with("http://")) { has_http = true }
+        if has_at && has_http { return (true, true) }
+        i += 1
     }
-    if std.text.contains(text, "@#") {
-        let list = if s.multiplayer.view.channels.len() > 0 { s.multiplayer.view.channels } else { s.channels }
-        for ch in list {
-            let needle = "@#${ch.name}"
-            if (try std.text.find(text, needle)) is .Ok(at) {
-                let out: Vec<seven.Span> = []
-                if at > 0 {
-                    let sub = s.split_rich_plain(seven.Span { text: text[..at].clone(), ..span.clone() })
-                    for p in sub { out.push(p.clone()) }
-                }
-                out.push(seven.entity_pill("#${ch.name}", "bwf://channel/${ch.id}", .Some(channel_icon(ch.kind)), .None, .None, false, .Some(.Blue)))
-                if at + needle.len() < text.len() {
-                    let sub = s.split_rich_plain(seven.Span { text: text[at + needle.len()..].clone(), ..span.clone() })
-                    for p in sub { out.push(p.clone()) }
-                }
-                return out
-            }
-        }
+    (has_at, has_http)
+}
+
+priv fn App.push_rich_plain(s: App, mut out: Vec<seven.Span>, span: seven.Span, ctx: EnrichContext) {
+    let text = span.text
+    let (has_at, has_http) = has_rich_marker(text)
+    if !has_at && !has_http {
+        out.push(span.clone())
+        return
     }
-    // Check for `@KEY` ticket mentions in plain text
-    for issue in s.issues.all {
-        if issue.key.len() < 3 { continue }
-        let needle = "@${issue.key}"
-        if (try std.text.find(text, needle)) is .Ok(at) {
-            let out: Vec<seven.Span> = []
-            if at > 0 {
-                let sub = s.split_rich_plain(seven.Span { text: text[..at].clone(), ..span.clone() })
-                for p in sub { out.push(p.clone()) }
+    if has_http {
+        let urls = extract_urls(text)
+        if urls.len() > 0 {
+            let pos = 0u64
+            for url in urls {
+                if (try text.find_from(url, pos)) is .Ok(at) {
+                    if at > pos { s.push_at_mentions(mut out, text, pos, at, span, ctx) }
+                    out.push(s.url_pill_span(url, ""))
+                    pos = at + url.len()
+                }
             }
-            out.push(seven.entity_pill("${issue.key}", "bwf://issue/${issue.id}", .Some(.Issues), .None, .None, false, .Some(.Orange)))
-            if at + needle.len() < text.len() {
-                let sub = s.split_rich_plain(seven.Span { text: text[at + needle.len()..].clone(), ..span.clone() })
-                for p in sub { out.push(p.clone()) }
-            }
-            return out
+            if pos < text.len() { s.push_at_mentions(mut out, text, pos, text.len(), span, ctx) }
+            return
         }
     }
-    [span.clone()]
+    s.push_at_mentions(mut out, text, 0, text.len(), span, ctx)
+}
+
+priv fn App.push_at_mentions(s: App, mut out: Vec<seven.Span>, text: str, from: u64, to: u64, span: seven.Span, ctx: EnrichContext) {
+    let start = from
+    let i = from
+    let matched = false
+    while i < to {
+        if text.byte(i) != '@' {
+            i += 1
+            continue
+        }
+        // `@#channel`
+        if i + 2 < to && text.byte(i + 1) == '#' && ctx.channel_map.len() > 0 {
+            let end = i + 2
+            while end < to && is_token_char(text.byte(end)) { end += 1 }
+            if end > i + 2 {
+                let name = text[i + 2..end]
+                if ctx.channel_map.lookup(name) is .Some((ch_id, ch_kind)) {
+                    if i > start { out.push(seven.Span { text: text[start..i].clone(), ..span.clone() }) }
+                    out.push(seven.entity_pill("#${name}", "bwf://channel/${ch_id}", .Some(channel_icon(ch_kind)), .None, .None, false, .Some(.Blue)))
+                    start = end
+                    i = end
+                    matched = true
+                    continue
+                }
+            }
+        }
+        // `@KEY` ticket mention (e.g. `@BWF-142`)
+        if i + 3 < to && ctx.issue_ids.len() > 0 {
+            let end = i + 1
+            while end < to && is_token_char(text.byte(end)) { end += 1 }
+            if end >= i + 4 {
+                let key = text[i + 1..end]
+                if ctx.issue_ids.lookup(key) is .Some(issue_id) {
+                    if i > start { out.push(seven.Span { text: text[start..i].clone(), ..span.clone() }) }
+                    out.push(seven.entity_pill(key.clone(), "bwf://issue/${issue_id}", .Some(.Issues), .None, .None, false, .Some(.Orange)))
+                    start = end
+                    i = end
+                    matched = true
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if !matched {
+        if from == 0 && to == text.len() { out.push(span.clone()) } else { out.push(seven.Span { text: text[from..to].clone(), ..span.clone() }) }
+    } else if start < to {
+        out.push(seven.Span { text: text[start..to].clone(), ..span.clone() })
+    }
 }

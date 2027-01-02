@@ -1,0 +1,102 @@
+/// Persistent HTTP/2 + TLS pooled client (`NSURLSession` on macOS, `curl` fallback elsewhere).
+namespace desktop
+
+@target(os: "macos")
+pub shareable extern service MacHttp {
+    priv fn send(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        mut meta: [u64],
+    ) -> u64 = "bwf_http_send"
+    priv fn take(handle: u64, mut hdr_buf: [u8], mut body_buf: [u8]) -> u8 = "bwf_http_take"
+    priv fn download(url: [u8], headers: [u8], out_path: [u8], timeout_ms: u64) -> u64 = "bwf_http_download"
+}
+
+priv fn format_header_lines(headers: [(str, str)]) -> str {
+    if headers.len() == 0 { return "" }
+    let lines: Vec<str> = []
+    for (k, v) in headers { lines.push("${k}: ${v}") }
+    std.text.join(lines, "\r\n")
+}
+
+priv fn parse_header_lines(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw.len() == 0 { return out }
+    for line in raw.split("\r\n") {
+        let at = std.text.split_once(line, ":") ?? continue
+        out.push((std.text.lower(at.before), std.text.trim(at.after)))
+    }
+    out
+}
+
+priv fn native_http_send(method: str, url: str, headers: [(str, str)], body: str, timeout_ms: u64) -> Option<Answer> needs { MacHttp } {
+    let hdr_text = format_header_lines(headers)
+    let meta = Vec.filled<u64>(3, 0u64)
+    let handle = MacHttp.send(
+        std.bytes.of_str(method).view_of(),
+        std.bytes.of_str(url).view_of(),
+        std.bytes.of_str(hdr_text).view_of(),
+        std.bytes.of_str(body).view_of(),
+        timeout_ms,
+        mut meta.items.slice_mut(0, 3),
+    )
+    if handle == 0 { return .None }
+    let status = meta[0]
+    let hdr_len = meta[1]
+    let body_len = meta[2]
+    let hdr_buf = Vec.filled<u8>(std.num.max(hdr_len, 1u64), 0u8)
+    let body_buf = Vec.filled<u8>(std.num.max(body_len, 1u64), 0u8)
+    let ok = MacHttp.take(handle, mut hdr_buf.items.slice_mut(0, hdr_buf.len()), mut body_buf.items.slice_mut(0, body_buf.len()))
+    if ok == 0u8 { return .None }
+    let hdr_str = if hdr_len > 0 { std.text.from_utf8_lossy(hdr_buf.view_of()[..hdr_len]) } else { "" }
+    let body_str = if body_len > 0 { std.text.from_utf8_lossy(body_buf.view_of()[..body_len]) } else { "" }
+    .Some(Answer { status, headers: parse_header_lines(hdr_str), body: body_str })
+}
+
+priv fn native_http_download(url: str, headers: [(str, str)], out_path: str, timeout_ms: u64) -> u64 needs { MacHttp } {
+    let hdr_text = format_header_lines(headers)
+    MacHttp.download(
+        std.bytes.of_str(url).view_of(),
+        std.bytes.of_str(hdr_text).view_of(),
+        std.bytes.of_str(out_path).view_of(),
+        timeout_ms,
+    )
+}
+
+/// Sends an HTTP/HTTPS request using the persistent in-process HTTP/2 connection pool on macOS
+/// (falling back to `curl` on other platforms).
+pub fn http_send(method: str, url: str, headers: [(str, str)], body: str = "", timeout_ms: u64 = 300_000) -> Option<Answer> needs { std.sys.Process, MacHttp } {
+    if std.os.target() is .MacOs {
+        return native_http_send(method, url, headers, body, timeout_ms)
+    }
+    let lines: Vec<str> = ["url = ${quoted(url)}", "globoff"]
+    if method.len() > 0 && method != "GET" { lines.push("request = ${quoted(method)}") }
+    for (k, v) in headers { lines.push("header = ${quoted("${k}: ${v}")}") }
+    if body.len() > 0 { lines.push("data-raw = ${quoted(body)}") }
+    run_curl(std.text.join(lines, "\n"))
+}
+
+/// Downloads an HTTP/HTTPS response directly to `out_path` using the persistent HTTP/2 pool on macOS
+/// (falling back to `curl` on other platforms). Returns the HTTP status code or 0 on failure.
+pub fn http_download(url: str, headers: [(str, str)], out_path: str, timeout_ms: u64 = 300_000) -> u64 needs { std.sys.Process, MacHttp } {
+    if std.os.target() is .MacOs {
+        return native_http_download(url, headers, out_path, timeout_ms)
+    }
+    let lines: Vec<str> = ["url = ${quoted(url)}", "globoff", "output = ${quoted(out_path)}"]
+    for (k, v) in headers { lines.push("header = ${quoted("${k}: ${v}")}") }
+    let command = std.sys.command("curl")
+    for word in ["-q", "--silent", "--globoff", "--proto", "=https,http", "--connect-timeout", "10", "--max-time", "300", "--write-out", "%{http_code}", "--config", "-"] {
+        std.sys.arg(mut command, word)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? return 0
+    child.write_all(std.bytes.of_str(std.text.join(lines, "\n"))) ?? {
+        (move child).abort()
+        return 0
+    }
+    let done = (move child).close() ?? return 0
+    if done.status != (.Code { code: 0u8 }) { return 0 }
+    std.text.parse_u64(std.text.trim(done.stdout)) ?? 0
+}

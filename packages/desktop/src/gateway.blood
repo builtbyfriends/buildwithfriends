@@ -438,7 +438,7 @@ pub struct InvitePreview {
 
 /// Sends an authenticated request to the Edge Gateway, refreshing on HTTP 401 once,
 /// and returning the raw HTTP answer without treating 4xx/5xx as errors.
-pub fn Gateway.call_raw(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> Answer needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.call_raw(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> Answer needs { std.sys.Process, MacHttp } fails { GatewayError } {
     if tokens.access_token.len() == 0 {
         fail GatewayError { fault: .Unauthorized, status: 401, message: "Missing access token." }
     }
@@ -461,7 +461,7 @@ pub fn Gateway.call_raw(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> 
 /// Sends an authenticated request to the Edge Gateway.
 /// On HTTP 401 with a `refresh_token`, refreshes tokens against `services/auth` (`/token`)
 /// and retries the request once with the new `access_token`.
-pub fn Gateway.call(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> Answer needs { std.sys.Process } fails { GatewayError } {
+pub fn Gateway.call(g: Gateway, mut tokens: Tokens, req: GatewayRequest) -> Answer needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call_raw(mut tokens, req)?
     if answer.status >= 400 { fail gateway_error_in(answer) }
     answer
@@ -485,8 +485,11 @@ pub fn gateway_curl_config(base_url: str, access_token: str, req: GatewayRequest
     std.text.join(lines, "\n")
 }
 
-priv fn send_gateway(base_url: str, access_token: str, req: GatewayRequest) -> Answer needs { std.sys.Process } fails { GatewayError } {
-    run_curl(gateway_curl_config(base_url, access_token, req)) ?? fail GatewayError { fault: .Offline, status: 0, message: "Edge Gateway did not answer." }
+priv fn send_gateway(base_url: str, access_token: str, req: GatewayRequest) -> Answer needs { std.sys.Process, MacHttp } fails { GatewayError } {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${access_token}")]
+    if req.traceparent.len() > 0 { headers.push((TELEMETRY_TRACEPARENT_HEADER, req.traceparent.clone())) }
+    if req.body.len() > 0 { headers.push(("Content-Type", "application/json")) }
+    http_send(req.method, "${base_url}${req.path}", headers, req.body) ?? fail GatewayError { fault: .Offline, status: 0, message: "Edge Gateway did not answer." }
 }
 
 pub fn gateway_error_in(answer: Answer) -> GatewayError {

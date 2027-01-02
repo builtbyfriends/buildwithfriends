@@ -358,48 +358,36 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             state.hear_axiom_logs(move heard)
             scene.invalidate()
         }
-        // Auto-prefetch inline image attachments for visible messages.
-        for row in state.main.view.rows {
-            for att in row.attachments {
-                if att.kind == "image" { state.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
-            }
-            for url in extract_urls(row.text) { state.request_favicon(url) }
-        }
-        for row in state.inbox.talk.view.rows {
-            for att in row.attachments {
-                if att.kind == "image" { state.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
-            }
-        }
-        for row in state.side.view.rows {
-            for att in row.attachments {
-                if att.kind == "image" { state.request_media(MediaRef { id: att.id.clone(), name: att.name.clone(), url: att.url.clone(), kind: att.kind.clone() }, false) }
-            }
-            for url in extract_urls(row.text) { state.request_favicon(url) }
-        }
         for ask in move std.mem.replace(mut state.favicons.asks, []) {
             if ask.gateway.len() == 0 { ask.gateway = gw_url.clone() }
             let _ = favicon_asks.send(move ask)
         }
+        let favicons_changed = false
         while favicon_results.try_recv() is .Ok(res) {
-            state.favicons.pending_urls.retain({ u => u != res.url })
-            state.favicons.pending_hosts.retain({ h => h != res.host })
+            let _ = state.favicons.pending_urls.remove(res.url)
+            let _ = state.favicons.pending_hosts.remove(res.host)
             if res.title.len() > 0 {
-                state.favicons.titles.retain({ x => x.url != res.url })
-                state.favicons.titles.push(UnfurledUrl { url: res.url.clone(), host: res.host.clone(), title: res.title.clone() })
+                let _ = state.favicons.failed_titles.remove(res.url)
+                state.favicons.titles.insert(res.url.clone(), res.title.clone())
+                favicons_changed = true
+            } else if res.url.len() > 0 {
+                // Record empty/unreachable unfurl results so we don't respawn `curl` forever.
+                let _ = state.favicons.failed_titles.insert(res.url.clone())
             }
             if res.ok && res.local_path.len() > 0 {
                 if decode_favicon_to_window(res.local_path, mut window) is .Some((img_id, dark_ink)) {
                     let low = std.text.lower(res.host)
-                    state.favicons.icons.retain({ x => x.host != low })
-                    state.favicons.icons.push(LoadedFavicon { host: low, image: img_id, dark_ink, local_path: res.local_path.clone() })
-                } else if !has(state.favicons.failed_hosts, res.host) {
-                    state.favicons.failed_hosts.push(res.host.clone())
+                    state.favicons.icons.insert(low.clone(), LoadedFavicon { host: low, image: img_id, dark_ink, local_path: res.local_path.clone() })
+                    favicons_changed = true
+                } else if res.host.len() > 0 {
+                    let _ = state.favicons.failed_hosts.insert(std.text.lower(res.host))
                 }
-            } else if !res.ok && res.host.len() > 0 && !has(state.favicons.failed_hosts, res.host) {
-                state.favicons.failed_hosts.push(res.host.clone())
+            } else if !res.ok && res.host.len() > 0 {
+                let _ = state.favicons.failed_hosts.insert(std.text.lower(res.host))
             }
             scene.invalidate()
         }
+        if favicons_changed { state.re_enrich_talks() }
         for x in std.mem.replace(mut state.media.gone, []) { window.release_image(x) }
         while film_pictures.try_recv() is .Ok(picture) {
             if state.spotlights.film.wants(picture) { state.spotlights.film.take(picture, window.upload_image(picture.pixels.view_of(), picture.width, picture.height)) }

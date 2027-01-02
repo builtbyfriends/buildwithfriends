@@ -1749,8 +1749,9 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
           if (Option.isNone(hubState)) {
             return yield* new BwfError.ServiceUnavailableError({ message: "User hub returned an invalid state." })
           }
-          const tenants = yield* control.listTenants(user.id)
-          const invites = yield* control.listMyInvites(user.id)
+          const [tenants, invites] = yield* Effect.all([control.listTenants(user.id), control.listMyInvites(user.id)], {
+            concurrency: "unbounded",
+          })
           return new Response(
             encodeHubState(
               new Hub.State({
@@ -1910,8 +1911,7 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
             return Response.json(result, { headers: { "cache-control": "no-store" } })
           }
           if (inventory) {
-            const channels = yield* control.listChannels(user.id, route.tenantID)
-            const projects = yield* control.listProjects(user.id, route.tenantID)
+            const { channels, projects } = yield* control.listAuthorizedInventory(route.tenantID)
             return yield* windowResponse(request, Response.json({ channels, projects }))
           }
           if (project) {

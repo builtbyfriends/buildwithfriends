@@ -45,6 +45,7 @@ interface AgentCliRunnerDurableObjectContext {
     readonly sql?: SqlLike
     readonly transactionSync?: <T>(fn: () => T) => T
   }
+  waitUntil?(promise: Promise<unknown>): void
 }
 
 export interface AgentCliRunnerEnv {
@@ -66,6 +67,8 @@ const StoredByoRunnerSchema = Schema.Struct({
 
 const AuthExportSchema = Schema.Struct({
   archiveBase64: Schema.optional(Schema.String),
+  unchanged: Schema.optional(Schema.Boolean),
+  fingerprint: Schema.optional(Schema.String),
 })
 
 const CliProfileStatusSchema = Schema.Struct({
@@ -151,6 +154,8 @@ export class AgentCliRunnerDO {
   private readonly accountLocks = new Map<string, Promise<void>>()
   /** Account IDs already hydrated into the currently running container instance. */
   private readonly hydratedAccounts = new Set<string>()
+  /** Last exported auth-file mtime/size fingerprint per account to skip redundant tar exports. */
+  private readonly lastAuthFingerprint = new Map<string, string>()
   /** Live outbound WebSocket reverse-tunnel pool keyed by userID for connected BWF desktop apps. */
   private readonly tunnel = new CliTunnel({
     onEgressReady: () => {
@@ -311,7 +316,8 @@ export class AgentCliRunnerDO {
   }
 
   private async snapshotAuthLocked(container: ContainerHandle, accountID = "default"): Promise<void> {
-    const qs = buildQuery({ account: accountID })
+    const since = this.lastAuthFingerprint.get(accountID)
+    const qs = buildQuery({ account: accountID, since })
     const res = await container.getTcpPort(INTERNAL_DAEMON_PORT).fetch(
       new Request(`http://agent-cli-runner.internal/auth/export${qs}`, {
         method: "GET",
@@ -322,7 +328,15 @@ export class AgentCliRunnerDO {
       throw new Error(`Failed to export CLI auth archive (${res.status}).`)
     }
     const parsed = decodeAuthExport(await res.json())
-    if (Option.isNone(parsed) || !parsed.value.archiveBase64) return
+    if (Option.isNone(parsed)) return
+    if (parsed.value.unchanged) {
+      this.hydratedAccounts.add(accountID)
+      return
+    }
+    if (parsed.value.fingerprint !== undefined) {
+      this.lastAuthFingerprint.set(accountID, parsed.value.fingerprint)
+    }
+    if (!parsed.value.archiveBase64) return
     const archive = decodeBase64(parsed.value.archiveBase64)
     if (archive.byteLength === 0) return
     const encrypted = await encryptAuthBlob(archive, this.getEncryptionKey())
@@ -677,51 +691,41 @@ export class AgentCliRunnerDO {
             console.error(`Failed to resolve Artifacts repo ${input.artifactsRepo} for CLI runner: ${String(error)}`)
           }
         }
-        const release = await this.acquireAccountLock(targetAccount)
-        let response: Response
-        let container: ContainerHandle | undefined
-        try {
-          const fetched = await this.fetchTarget(`/cli/${profile}/stream`, {
-            method: "POST",
-            body: JSON.stringify({
-              content: input.content,
-              model: input.model || undefined,
-              accountID: input.accountID || undefined,
-              systemPrompt: input.systemPrompt || undefined,
-              tools: input.tools && input.tools.length > 0 ? input.tools : undefined,
-              cwd: input.cwd || undefined,
-              gitRemote,
-              gitAuthHeader,
-            }),
-            signal: request.signal,
-            userID: input.userID,
-            profile,
-            target: input.target ?? "auto",
-            accountID: targetAccount,
-            accountLockHeld: true,
-          })
-          response = fetched.response
-          container = fetched.container
-        } catch (error) {
-          release()
-          throw error
-        }
+        const fetched = await this.fetchTarget(`/cli/${profile}/stream`, {
+          method: "POST",
+          body: JSON.stringify({
+            content: input.content,
+            model: input.model || undefined,
+            accountID: input.accountID || undefined,
+            systemPrompt: input.systemPrompt || undefined,
+            tools: input.tools && input.tools.length > 0 ? input.tools : undefined,
+            cwd: input.cwd || undefined,
+            gitRemote,
+            gitAuthHeader,
+          }),
+          signal: request.signal,
+          userID: input.userID,
+          profile,
+          target: input.target ?? "auto",
+          accountID: targetAccount,
+        })
+        const response = fetched.response
+        const container = fetched.container
         if (!response.ok || !response.body || !container) {
-          release()
           return response
         }
         const activeContainer = container
-        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
-          flush: async () => {
-            if (this.ctx.container?.running) {
-              await this.snapshotAuthLocked(activeContainer, targetAccount).catch(() => {})
-            }
-          },
-        })
-        void response.body
+        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+        const streamDone = response.body
           .pipeTo(writable)
           .catch(() => {})
-          .finally(release)
+          .finally(() => {
+            if (this.ctx.container?.running) {
+              const snap = this.snapshotAuthFrom(activeContainer, targetAccount).catch(() => {})
+              this.ctx.waitUntil?.(snap)
+            }
+          })
+        this.ctx.waitUntil?.(streamDone)
         return new Response(readable, { status: response.status, headers: response.headers })
       },
       attachPty: async (profile: CliProfileID, mode: "login" | "interactive", accountID?: string) => {

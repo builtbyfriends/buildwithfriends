@@ -192,6 +192,14 @@ fails { std.sys.IoError, std.Malformed } {
         "voice-ai-bridge active on udp://$host_str:$bound_udp_port (admin=:$admin_port, node=$node_id, room=$room_id, ai_id=$ai_id, ai_ssrc=$ai_ssrc, shm=$shm_path_str, shm_active=$shm_active, models=$models_loaded, backend=$backend_url, connected=$backend_connected)",
     )
 
+    let social_cmds = std.sync.Channel.new<SocialBridgeCmd>(64u64)
+    let social_snaps = std.sync.Channel.new<(u64, voice_gateway.social_client.SocialRoomSnapshot)>(4u64)
+    let social_cfg_opt = bridge_social_cfg(core)
+    let social_tenant = core.config.tenant_id.clone()
+    let social_room = core.config.room_id.clone()
+    let social_ai_id = core.config.ai_id.clone()
+    let social_ai_ssrc = core.config.ai_ssrc
+
     scope {
         let admin_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if admin_port > 0u16 {
             let t = fork {
@@ -208,11 +216,25 @@ fails { std.sys.IoError, std.Malformed } {
             .None
         }
 
+        let social_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if social_cfg_opt is .Some(_) {
+            let t = fork {
+                if social_cfg_opt is .Some(scfg) {
+                    run_social_bridge_worker(scfg.clone(), social_tenant.clone(), social_room.clone(), social_ai_id.clone(), social_ai_ssrc, social_cmds, social_snaps)
+                }
+            }
+            .Some(move t)
+        } else {
+            .None
+        }
+
         let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
         let rx_pkt = std.bytes.Bytes.with_capacity(MAX_PACKET_BYTES)
         let tok = shutdown.token()
         let last_stun_retry_ns: u64 = std.sys.Clock.now()
         let last_social_poll_ns: u64 = 0u64
+        let last_view_publish_ns: u64 = 0u64
+        let last_events_len: u64 = 0u64
+        let last_tools_len: u64 = 0u64
 
         while !tok.is_cancelled() {
             events.clear()
@@ -329,10 +351,13 @@ fails { std.sys.IoError, std.Malformed } {
                 gateway_link = move ng
             }
 
-            // 3. Periodic TenantSocialDO state sync (if --social-url configured, every 250 ms).
+            // 3. Non-blocking TenantSocialDO control-plane sync (background worker owns all HTTP I/O).
+            while social_snaps.try_recv() is .Ok((epoch, snap)) {
+                bridge_apply_social_snapshot(mut core, epoch, snap)
+            }
             if !core.config.social_url.is_empty() && now_ns >= last_social_poll_ns && (now_ns - last_social_poll_ns) >= 250000000u64 {
                 last_social_poll_ns = now_ns
-                bridge_sync_from_social_do(mut core)
+                let _ = social_cmds.try_send(.PollRoom)
             }
 
             // 4. Consume lock-free SHM ring packets from colocated SFU (zero-stall IPC).
@@ -421,17 +446,46 @@ fails { std.sys.IoError, std.Malformed } {
                 move gateway_link,
             )
 
-            // 9. Publish live observability snapshot for /health, /metrics, /events, /speakers, /tools.
-            let snap_metrics = core.metrics()
-            let events_json = encode_raw_json_array(core.signal_events)
-            let speakers_json = std.json.encode<Vec<SpeakerSnapshot>>(core.speaker_snapshots())
-            let tools_json = std.json.encode<Vec<ToolCallEntry>>(core.tool_ledger)
-            std.sync.Shared.with_mutex<BridgeSharedView, ()>(view_shared, |mut cur: BridgeSharedView| {
-                cur.metrics = move snap_metrics
-                cur.events_json = move events_json
-                cur.speakers_json = move speakers_json
-                cur.tools_json = move tools_json
-            })
+            // Flush queued TenantSocialDO events to background control-plane worker without blocking audio.
+            if !core.social_outbox.is_empty() {
+                for scmd in move std.mem.replace(mut core.social_outbox, Vec.with_capacity<SocialBridgeCmd>(16u64)) {
+                    let _ = social_cmds.try_send(move scmd)
+                }
+            }
+
+            // 9. Publish live observability snapshot at 10 Hz (dirty-gated for events/tools) instead of 500 Hz.
+            let view_now_ns = std.sys.Clock.now()
+            if last_view_publish_ns == 0u64 || (view_now_ns >= last_view_publish_ns && (view_now_ns - last_view_publish_ns) >= 100000000u64) {
+                last_view_publish_ns = view_now_ns
+                let snap_metrics = core.metrics()
+                let events_dirty = core.signal_events.len() != last_events_len
+                let tools_dirty = core.tool_ledger.len() != last_tools_len
+                let events_json: Option<str> = if events_dirty {
+                    last_events_len = core.signal_events.len()
+                    .Some(encode_raw_json_array(core.signal_events))
+                } else {
+                    .None
+                }
+                let speakers_json = std.json.encode<Vec<SpeakerSnapshot>>(core.speaker_snapshots())
+                let tools_json: Option<str> = if tools_dirty {
+                    last_tools_len = core.tool_ledger.len()
+                    .Some(std.json.encode<Vec<ToolCallEntry>>(core.tool_ledger))
+                } else {
+                    .None
+                }
+                std.sync.Shared.with_mutex<BridgeSharedView, ()>(view_shared, |mut cur: BridgeSharedView| {
+                    cur.metrics = move snap_metrics
+                    if events_json is .Some(ej) { cur.events_json = move ej }
+                    cur.speakers_json = move speakers_json
+                    if tools_json is .Some(tj) { cur.tools_json = move tj }
+                })
+            }
+        }
+
+        social_cmds.close()
+        match move social_task {
+            .Some(t) => std.tasks.Task.join_ok(move t),
+            .None => {},
         }
 
         match move admin_task {
@@ -486,4 +540,40 @@ fails { std.sys.IoError, std.Malformed } {
     std.tasks.CancelSource.close(move shutdown)
     std.sync.Shared.release_mutex(move cmd_inbox)
     std.sync.Shared.release_mutex(move view_shared)
+    (move social_cmds).release()
+    (move social_snaps).release()
+}
+
+priv fn run_social_bridge_worker(
+    scfg: voice_gateway.social_client.SocialClientConfig,
+    tenant_id: str,
+    room_id: str,
+    ai_id: str,
+    ai_ssrc: u32,
+    cmds: std.sync.Channel<SocialBridgeCmd>,
+    snaps: std.sync.Channel<(u64, voice_gateway.social_client.SocialRoomSnapshot)>,
+) needs { std.sys.Net } {
+    loop {
+        let cmd = cmds.recv() ?? break
+        match move cmd {
+            .PollRoom => {
+                let outcome = voice_gateway.social_client.get_room(scfg, tenant_id, room_id)
+                if move outcome is .Ok { epoch, room: .Some(snap), .. } {
+                    let _ = snaps.try_send((epoch, snap))
+                }
+            },
+            .Thought { turn_epoch, turn_id, text, confidence, timestamp_ms } => {
+                let _ = voice_gateway.social_client.post_ai_thought(scfg, tenant_id, room_id, ai_id, turn_epoch, turn_id, text, confidence, timestamp_ms)
+            },
+            .RaiseHand { turn_epoch, topic, confidence, raised, timestamp_ms } => {
+                let _ = voice_gateway.social_client.post_ai_raise_hand(scfg, tenant_id, room_id, ai_id, turn_epoch, topic, confidence, raised, timestamp_ms)
+            },
+            .SpeculativeBargeIn { phase, speaker_ssrc, turn_epoch, turn_id } => {
+                let _ = voice_gateway.social_client.post_ai_speculative_barge_in(scfg, tenant_id, room_id, phase, speaker_ssrc, ai_ssrc, turn_epoch, turn_id)
+            },
+            .Interrupt { interrupted_by_ssrc, turn_epoch } => {
+                let _ = voice_gateway.social_client.post_ai_interrupt(scfg, tenant_id, room_id, interrupted_by_ssrc, turn_epoch)
+            },
+        }
+    }
 }

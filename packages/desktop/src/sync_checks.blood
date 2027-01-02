@@ -4,7 +4,7 @@ namespace desktop.sync_checks
 
 priv const CHAT: str = "shared/ten_local/chn_local"
 
-priv fn exchange(origin: str, user: str, ticket: Option<desktop.Ticket>, text: str, sender: bool, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn exchange(origin: str, user: str, ticket: Option<desktop.Ticket>, text: str, sender: bool, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.tasks.Tasks, std.sys.Process, std.sys.Random, std.sys.Stdio, desktop.MacHttp } {
     let signed = ticket.clone()
     if signed is .None {
         let knocks = std.sync.Channel.new<desktop.Knock>(1)
@@ -36,12 +36,12 @@ priv fn exchange(origin: str, user: str, ticket: Option<desktop.Ticket>, text: s
     observe(updates, text, sender)
 }
 
-priv fn credential(origin: str, user: str) -> Option<desktop.Ticket> needs { std.sys.Process } {
+priv fn credential(origin: str, user: str) -> Option<desktop.Ticket> needs { std.sys.Process, desktop.MacHttp } {
     let response = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=authorization_code&code=${user}" })
     desktop.ticket_in(response.body)
 }
 
-priv fn sign_in(origin: str, user: str, commands: std.sync.Channel<desktop.SyncRequest>) -> bool needs { std.sys.Process } {
+priv fn sign_in(origin: str, user: str, commands: std.sync.Channel<desktop.SyncRequest>) -> bool needs { std.sys.Process, desktop.MacHttp } {
     let ticket = credential(origin, user) ?? return false
     select_chat(user, ticket, commands)
 }
@@ -62,7 +62,7 @@ priv fn observe(updates: std.sync.Channel<desktop.SharedView>, text: str, sent: 
     false
 }
 
-priv fn burst(origin: str, user: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+priv fn burst(origin: str, user: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Process, std.sys.Stdio, desktop.MacHttp } {
     if !sign_in(origin, user, commands) || !observe(updates, "", false) { return false }
     std.sys.Stdio.write_out(std.bytes.of_str("ready\n")) ?? return false
     let buf = std.bytes.Bytes.new()
@@ -140,7 +140,7 @@ priv fn interrupt(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails {
     false
 }
 
-priv fn model(origin: str, a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process } {
+priv fn model(origin: str, a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process, desktop.MacHttp } {
     if !observe(first, "", false) || !observe(second, "", false) { return false }
     let response = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
     let ticket = desktop.ticket_in(response.body) ?? return false
@@ -173,7 +173,7 @@ priv fn streaming(updates: std.sync.Channel<desktop.SharedView>, place: str, sta
     }
 }
 
-priv fn resources(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, peer: std.sync.Channel<desktop.SyncRequest>, remote: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+priv fn resources(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, peer: std.sync.Channel<desktop.SyncRequest>, remote: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, desktop.MacHttp } {
     let response = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
     let ticket = desktop.ticket_in(response.body) ?? return false
     let thread = ""
@@ -310,7 +310,7 @@ priv fn project_updated(updates: std.sync.Channel<desktop.SharedView>, place: st
     }
 }
 
-priv fn voice(origin: str, access: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, wire: std.sync.Channel<desktop.Wire>, events: std.sync.Channel<desktop.Frame>) -> bool needs { std.sys.Stdio, std.sys.Process } {
+priv fn voice(origin: str, access: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, wire: std.sync.Channel<desktop.Wire>, events: std.sync.Channel<desktop.Frame>) -> bool needs { std.sys.Stdio, std.sys.Process, desktop.MacHttp } {
     let created = desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants/ten_local/channels", token: access.clone(), body: "{\"name\":\"Voice\",\"slug\":\"voice\",\"kind\":\"voice\"}" })
     if created.status != 200 { return false }
     let id = desktop.text_at(desktop.parsed(created.body) ?? return false, ["id"])
@@ -341,7 +341,7 @@ priv fn voice(origin: str, access: str, commands: std.sync.Channel<desktop.SyncR
     true
 }
 
-priv fn remove_build(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+priv fn remove_build(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Process, std.sys.Stdio, desktop.MacHttp } {
     let auth = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
     let ticket = desktop.ticket_in(auth.body) ?? return false
     let path = "${origin}/api/tenants/ten_local/channels"
@@ -363,7 +363,7 @@ priv fn remove_build(origin: str, commands: std.sync.Channel<desktop.SyncRequest
     }
 }
 
-priv fn invitation(origin: str, access: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process } {
+priv fn invitation(origin: str, access: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>) -> bool needs { std.sys.Stdio, std.sys.Process, desktop.MacHttp } {
     let created = desktop.authorized(desktop.HttpCall { url: "${origin}/api/tenants", token: access.clone(), body: "{\"name\":\"Original name\",\"slug\":\"other\"}" })
     if created.status != 200 { return false }
     let id = desktop.text_at(desktop.parsed(created.body) ?? return false, ["id"])
@@ -473,7 +473,7 @@ priv fn gap(a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<deskto
     true
 }
 
-priv fn background(origin: str, ca_file: str, a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { desktop.SyncHost, std.sys.Stdio } {
+priv fn background(origin: str, ca_file: str, a: std.sync.Channel<desktop.SyncRequest>, b: std.sync.Channel<desktop.SyncRequest>, first: std.sync.Channel<desktop.SharedView>, second: std.sync.Channel<desktop.SharedView>) -> bool needs { desktop.SyncHost, std.sys.Stdio, desktop.MacHttp } {
     let auth = desktop.authorized(desktop.HttpCall { url: "${origin}/token", body: "grant_type=refresh_token&refresh_token=alice" })
     let ticket = desktop.ticket_in(auth.body) ?? return false
     let wire = std.sync.Channel.new<desktop.Wire>(4)
@@ -512,7 +512,7 @@ priv fn background(origin: str, ca_file: str, a: std.sync.Channel<desktop.SyncRe
     observe(second, text, false)
 }
 
-priv fn revoke(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, overflow: bool) -> bool needs { std.sys.Stdio, std.sys.Process } {
+priv fn revoke(origin: str, commands: std.sync.Channel<desktop.SyncRequest>, updates: std.sync.Channel<desktop.SharedView>, overflow: bool) -> bool needs { std.sys.Stdio, std.sys.Process, desktop.MacHttp } {
     let other = ""
     for action in ["downgrade-ben", "remove-ben"] {
         if overflow && action == "remove-ben" {
@@ -562,7 +562,7 @@ priv fn sign_out(user: str, commands: std.sync.Channel<desktop.SyncRequest>, upd
     }
 }
 
-priv fn credential_check(key: str, action: str, value: str = "") -> Option<str> needs { std.sys.Process, desktop.WinVault, ui.desktop.CredentialHost } {
+priv fn credential_check(key: str, action: str, value: str = "") -> Option<str> needs { std.sys.Process, desktop.WinVault, ui.desktop.CredentialHost, desktop.MacHttp } {
     if std.os.target() is .MacOs { return desktop.mac_credential(key, action, value) }
     desktop.keyring(key, action, value)
 }
@@ -585,7 +585,7 @@ pub fn main() -> u8 needs { std.sys.Env } {
         }
     }
     if args.len() == 1 && args[0] == "native-credentials" {
-        provide { std.sys.Host, desktop.MacStreams, desktop.WinVault, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
+        provide { std.sys.Host, desktop.MacStreams, desktop.MacHttp, desktop.WinVault, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
             let key = desktop.account_key("https://example.invalid", "disposable", "${std.time.wall_ns()}")
             if credential_check(key, "store", "temporary ☕") is .None { return 1 }
             let valid = credential_check(key, "lookup") == .Some("temporary ☕") &&
@@ -607,7 +607,7 @@ pub fn main() -> u8 needs { std.sys.Env } {
             if !args[i].starts_with("https://127.0.0.1:") || (std.text.parse_u64(args[i][18..]) ?? 0) == 0 { return 2 }
         }
     }
-    provide { std.sys.Host, desktop.MacStreams, desktop.WinVault, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, desktop.MacStreams, desktop.MacHttp, desktop.WinVault, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let tickets: Vec<desktop.Ticket> = []
         if staging {
             let data = std.sys.Fs.read_text("${args[1]}/tickets.json") ?? return 2

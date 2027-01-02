@@ -36,6 +36,8 @@ const DAEMON_BIN = "bwf-daemon"
 const VOICE_BIN = "voice-helper"
 const TRANSCRIBE_BIN = "transcribe-helper"
 const MIN_MACOS = "15.0"
+// The history started over on 2027-01-01, and dev apps from before it are at most build 7760 and only take a higher one.
+const BUILD_NUMBER_BASE = 10_000
 
 function requireEnv(name: string): string {
   const value = process.env[name]?.trim()
@@ -643,7 +645,8 @@ async function buildAndPublishLocked(opts: {
 
   const sha = (await $`git rev-parse HEAD`.cwd(opts.repoDir).text()).trim()
   const shortSha = sha.slice(0, 9)
-  const buildNumber = (await $`git rev-list --count HEAD`.cwd(opts.repoDir).text()).trim()
+  const commits = Number((await $`git rev-list --count HEAD`.cwd(opts.repoDir).text()).trim())
+  const buildNumber = String(BUILD_NUMBER_BASE + commits)
   const rawPkg: unknown = await Bun.file(join(opts.repoDir, "package.json")).json()
   const pkgVer =
     typeof rawPkg === "object" && rawPkg !== null && "version" in rawPkg && typeof rawPkg.version === "string"

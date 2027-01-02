@@ -25,7 +25,7 @@ buildwithfriends is software for building software. A team and AI share one chat
 
 Live at <https://buildwithfriends.dev>. Code: [services/site](../services/site).
 
-- **Order:** logo and sign-in link, headline, sentence, email form, the app, footer.
+- **Order:** logo, headline, sentence, email form, the app, footer.
 - **Headline and sentence:** one line each on desktop. Centered.
 - **The app:** 1384 px wide on a 1440 px screen. Maximum 1680 px. Side margin 28 px.
 - **Fold:** on a 1440 × 900 screen, a quarter of the app is below the first screen.

@@ -41,7 +41,7 @@ pub struct PendingFile {
 
 /// `waiting` is until the page that it was written on can send it, for a network that is off on purpose.
 pub struct Submission { id: str, place: str, session: str, text: str, delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], failed: bool = false, waiting: bool = false, created_at: i64 = 0 }
-pub struct SyncRequest { turn: u64, selection: u64 = 0, place: str = "", action: str, value: str = "", id: str = "", delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], ticket: Option<Ticket> = .None, user: str = "", emails: Vec<str> = [] }
+pub struct SyncRequest { turn: u64, selection: u64 = 0, place: str = "", action: str, value: str = "", id: str = "", delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], ticket: Option<Ticket> = .None, user: str = "", emails: Vec<str> = [], earlier: Vec<Ticket> = [] }
 @derive(Eq)
 pub struct Destination { place: str, name: str, kind: str, session: str = "", role: str = "", slug: str = "", plan: str = "", invites_paused_until: Option<u64> = .None }
 @derive(Eq)
@@ -148,6 +148,8 @@ pub struct SharedView {
     removed: bool = false
     /// No sign-in was kept for this account.
     locked: bool = false
+    /// The email that names what is kept here, when the worker found it under an earlier one.
+    kept_under: str = ""
     /// The account is in no space, and nobody invited it.
     homeless: bool = false
     expired: bool = false
@@ -247,12 +249,13 @@ fn App.clear_space(mut s: App) {
     s.remote_dirty = true
 }
 
-pub fn App.connect(mut s: App, email: str, move ticket: Option<Ticket>) {
+/// `earlier` are the other keys on this computer, for when there is none under this email.
+pub fn App.connect(mut s: App, email: str, move ticket: Option<Ticket>, move earlier: Vec<Ticket> = []) {
     s.multiplayer = Multiplayer { turn: s.multiplayer.turn + 1, gateway_start: s.gateway_turn + 1, queue: std.mem.replace(mut s.multiplayer.queue, []) }
     s.daemon_asks = []
     let user = if s.account is .Some(a) { a.user.clone() } else { "" }
     if s.account is .Some(a) { s.account = .Some(Profile { kept_under: email.clone(), ..a.clone() }) }
-    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "login", value: email.clone(), ticket: move ticket, user })
+    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "login", value: email.clone(), ticket: move ticket, user, earlier: move earlier })
     s.watch_sync()
 }
 

@@ -187,10 +187,50 @@ priv fn forget_login(logout: SyncRequest, home: SyncHome) needs { SyncHost } {
 /// With the files beside it, which can have the newest messages.
 priv fn remove_database(path: str) needs { std.sys.Fs } { for end in ["", "-wal", "-shm"] { std.sys.Fs.remove("${path}${end}") ?? () } }
 
+priv const EARLIER_RETRY_NS: u64 = 5_000_000_000
+
+pub fn sync_folder() -> str needs { std.sys.Env } { if std.sys.state_dir() is .Some(root) { "${root}/buildwithfriends/sync" } else { "" } }
+
+/// The names of the keys that go with the message databases here. Both are named after the email from the sign-in.
+pub fn kept_keys(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    if folder.len() == 0 { return [] }
+    [x.name[0..x.name.len() - 7].clone() for x in std.sys.Fs.list(folder) ?? [] if x.name.ends_with(".sqlite")]
+}
+
+priv enum EarlierLogin { Found { email: str, ticket: Ticket }, Nobody, Offline }
+
+/// Versions before `kept_under` lost the key once the primary email changed. Only bwf.chat knows whose email this is now,
+/// so a key counts when its account has this email. A key that someone else left here doesn't.
+priv fn earlier_login(gateway: Gateway, email: str, mut tickets: Vec<Ticket>) -> EarlierLogin needs { std.sys.Process, MacHttp } {
+    let offline = false
+    for t in mut tickets {
+        let person = person_in(t.access) ?? continue
+        let tokens = Tokens { access_token: t.access.clone(), refresh_token: t.refresh.clone() }
+        let answer = try gateway.list_linked_emails(mut tokens)
+        // Asking can renew the key, and the old one is worth nothing then, also when no answer comes.
+        t.access = tokens.access_token.clone()
+        t.refresh = tokens.refresh_token.clone()
+        let emails = match answer {
+            .Ok(all) => all.clone()
+            .Err(why) => {
+                if why.fault is .Offline | .Unavailable { offline = true }
+                continue
+            }
+        }
+        if emails.any({ x => std.text.lower(x.email) == std.text.lower(email) }) {
+            return .Found { email: person.1.clone(), ticket: t.clone() }
+        }
+    }
+    if offline { .Offline } else { .Nobody }
+}
+
 priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.Channel<SyncRequest>, results: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, hub: std.sync.Channel<Wire>, feeds: Vec<std.sync.Channel<Wire>>, stream: std.sync.Channel<Wire>, beside: std.sync.Channel<Wire>, frames: std.sync.Channel<Frame>) needs { SyncHost } {
     let lease = 0u64
+    // What came in while an earlier key was looked for.
+    let held = std.sync.Channel.unbounded<SyncRequest>()
+    defer { (move held).release() }
     while !std.tasks.scope_cancelled() {
-        let login = requests.recv() ?? return
+        let login = if held.try_recv().ok() is .Some(r) { r.clone() } else { requests.recv() ?? return }
         let identity = account_key(origin, issuer, login.value)
         let key = if origin == GATEWAY && issuer == BWF { identity.clone() } else { "" }
         if login.action == "logout" {
@@ -198,9 +238,33 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
             if folder.len() > 0 { remove_database("${folder}/${identity}.sqlite") }
         }
         if login.action != "login" || login.value.len() == 0 { continue }
+        let kept_under = ""
         let ticket = if login.ticket is .Some(t) { t.clone() } else {
             let saved = if key.len() > 0 { keyring(key, "lookup", "") ?? "" } else { "" }
-            let restored = std.json.decode<Ticket>(saved) ?? {
+            let found = (try std.json.decode<Ticket>(saved)).ok()
+            if found is .None && key.len() > 0 && login.user.len() == 0 {
+                let tickets = login.earlier.clone()
+                for name in kept_keys(folder) { if (try std.json.decode<Ticket>(keyring(name, "lookup", "") ?? "")).ok() is .Some(t) { tickets.push(t) } }
+                let asked = earlier_login(Gateway { url: origin.clone(), auth_url: issuer.clone() }, login.value, mut tickets)
+                while asked is .Offline && !std.tasks.scope_cancelled() {
+                    let _ = results.send(SharedView { turn: login.turn, link: .Lost, status: "Disconnected · retrying" })
+                    if requests.recv_timeout(EARLIER_RETRY_NS).ok() is .Some(r) {
+                        let other = r.turn != login.turn
+                        let _ = held.send(move r)
+                        if other { break }
+                    }
+                    asked = earlier_login(Gateway { url: origin.clone(), auth_url: issuer.clone() }, login.value, mut tickets)
+                }
+                if asked is .Offline { continue }
+                if asked is .Found { email, ticket } {
+                    found = .Some(ticket.clone())
+                    kept_under = email.clone()
+                    identity = account_key(origin, issuer, email)
+                    key = identity.clone()
+                    if std.os.target() is .MacOs { let _ = keys.send(Credential { turn: login.turn, key: key.clone(), value: std.json.encode(ticket) }) } else { let _ = keyring(key, "store", std.json.encode(ticket)) }
+                }
+            }
+            let restored = found ?? {
                 let _ = results.send(SharedView { turn: login.turn, locked: true, status: "Sign in again to connect." })
                 continue
             }
@@ -208,14 +272,14 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
         }
         let person = person_in(ticket.access) ?? continue
         // The email in the ticket can be newer than the one that the key was kept under.
-        if if login.user.len() > 0 { ticket.user != login.user } else { std.text.lower(person.1) != std.text.lower(login.value) } { continue }
+        if if kept_under.len() > 0 { false } else if login.user.len() > 0 { ticket.user != login.user } else { std.text.lower(person.1) != std.text.lower(login.value) } { continue }
         let user_id = ticket.user.clone()
         let prefix = std.sys.Random.bytes(16) ?? {
             let _ = results.send(SharedView { turn: login.turn, status: "Cannot generate secure send IDs." })
             continue
         }
         let path = "${folder}/${identity}.sqlite"
-        let worker = Worker { owner: Owner { origin: origin.clone(), issuer: issuer.clone(), key, ticket }, view: SharedView { turn: login.turn, user_id, origin: origin.clone(), db_path: path.clone(), prefix: std.text.to_hex(prefix) } }
+        let worker = Worker { owner: Owner { origin: origin.clone(), issuer: issuer.clone(), key, ticket }, view: SharedView { turn: login.turn, kept_under, user_id, origin: origin.clone(), db_path: path.clone(), prefix: std.text.to_hex(prefix) } }
         worker.owner.persist = !(std.os.target() is .MacOs) && login.ticket is .Some(_)
         if folder.len() == 0 || !private_folder(folder) {
             log_storage("make its folder", "")
@@ -250,7 +314,7 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
             let now = clock.elapsed_ns() / 1_000_000
             let request = SyncRequest { turn: login.turn, action: "" }
             let wait = worker.poll_wait_ns(now)
-            let got: Option<SyncRequest> = if wait == 0 { requests.try_recv().ok() } else { requests.recv_timeout(wait).ok() }
+            let got: Option<SyncRequest> = if held.try_recv().ok() is .Some(r) { .Some(r.clone()) } else if wait == 0 { requests.try_recv().ok() } else { requests.recv_timeout(wait).ok() }
             if got is .Some(r) {
                 if r.action == "logout" && r.turn > login.turn {
                     erase = true

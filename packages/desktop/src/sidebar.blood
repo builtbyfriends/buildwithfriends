@@ -82,11 +82,11 @@ priv fn server(mut v: ui.View<Msg>, s: App) {
     seven.sidebar_row(mut v, look, INBOX_PLACE, i18n.t(loc, .SidebarInbox), seven.SidebarRow { icon: .Inbox, open: s.place == INBOX_PLACE, unread: if s.place != INBOX_PLACE && s.inbox_has_news() { .Some(.Gray) } else { .None } }, .Go(INBOX_PLACE))
     if s.has_changes() {
         let here = s.place == CHANGES
-        seven.sidebar_row(mut v, look, "changes", i18n.t(loc, .SidebarChanges), seven.SidebarRow { icon: .PullRequest, open: here, needs: s.changes_waiting() }, if here { .Changes(.Page(.Log)) } else { .Go(CHANGES) })
+        seven.sidebar_row(mut v, look, "changes", i18n.t(loc, .SidebarChanges), s.with_people(CHANGES, seven.SidebarRow { icon: .PullRequest, open: here, needs: s.changes_waiting() }), if here { .Changes(.Page(.Log)) } else { .Go(CHANGES) })
     }
     if s.has_issues() {
         let here = s.place == ISSUES_PLACE || is_issue_place(s.place)
-        seven.sidebar_row(mut v, look, "issues", i18n.t(loc, .SidebarIssues), seven.SidebarRow { icon: .Issues, open: here, unread: if !here && s.issues_need_me() { .Some(.Orange) } else { .None } }, .Go(ISSUES_PLACE))
+        seven.sidebar_row(mut v, look, "issues", i18n.t(loc, .SidebarIssues), s.with_people(ISSUES_PLACE, seven.SidebarRow { icon: .Issues, open: here, unread: if !here && s.issues_need_me() { .Some(.Orange) } else { .None } }), .Go(ISSUES_PLACE))
     }
     let open = s.is_open("side/Projects")
     let can_create = s.active_space_id.len() > 0 && s.tokens().access_token.len() > 0
@@ -102,7 +102,7 @@ priv fn server(mut v: ui.View<Msg>, s: App) {
                 }
                 let here = s.place == place
                 let more: Option<Msg> = if can_create { .Some(.Open(.Project { id: p.id.clone(), name: p.name.clone() })) } else { .None }
-                seven.sidebar_row(mut v, look, place, p.name, seven.SidebarRow { icon: p.sign(), open: here, unread: if !here && s.project_needs_you(place) { .Some(.Orange) } else { .None } }, .Go(place.clone()), move more)
+                seven.sidebar_row(mut v, look, place, p.name, s.with_people(place, seven.SidebarRow { icon: p.sign(), open: here, unread: if !here && s.project_needs_you(place) { .Some(.Orange) } else { .None } }), .Go(place.clone()), move more)
             }
         }
     }
@@ -121,7 +121,7 @@ priv fn server(mut v: ui.View<Msg>, s: App) {
             let (unread_count, unread_mention) = s.channel_unread(ch.id)
             let unread: Option<seven.Hue> = if !here && unread_count > 0 { .Some(if unread_mention { .Orange } else { .Gray }) } else { .None }
             let more: Option<Msg> = if can_create { .Some(.Open(.Channel { id: ch.id.clone(), name: ch.name.clone(), kind: ch.kind, by: .Row })) } else { .None }
-            seven.sidebar_row(mut v, look, place, s.channel_label(ch), seven.SidebarRow { icon: .Channel, open: here, unread }, .Go(place.clone()), move more)
+            seven.sidebar_row(mut v, look, place, s.channel_label(ch), s.with_people(place, seven.SidebarRow { icon: .Channel, open: here, unread }), .Go(place.clone()), move more)
         }
     }
     let voice_open = s.is_open(channels_section(.Voice))
@@ -149,10 +149,13 @@ priv fn server(mut v: ui.View<Msg>, s: App) {
             let hue: Option<seven.Hue> = if joined || people.len() > 0 { .Some(.Green) } else { .None }
             let more: Option<Msg> = if can_create { .Some(.Open(.Channel { id: ch.id.clone(), name: ch.name.clone(), kind: ch.kind, by: .Row })) } else { .None }
             seven.sidebar_row(mut v, look, place, s.channel_label(ch), seven.SidebarRow { icon: .Voice, hue, open: here, expanded: joined || people.len() > 0, unread, note }, .Go(place.clone()), move more)
-            for i in 0..people.len() {
+            let talkers = "talkers ${ch.id}"
+            let few = people.len() > TALKERS_MOST && !has(s.people.unfolded, talkers)
+            for i in 0..(if few { SOME_NAMES } else { people.len() }) {
                 let p = people[i]
                 seven.sidebar_row(mut v, look, "voice-p-${ch.id}-${i}", p.name, seven.SidebarRow { face: .Some(s.voice_face(p)), nested: true, speech: p.speech }, .Go(place.clone()))
             }
+            if few { seven.sidebar_more(mut v, look, talkers, i18n.plural(loc, .PeopleTalkers, people.len() - SOME_NAMES), .People(.All(talkers.clone()))) }
         }
     }
     let build_open = s.is_open(channels_section(.Build))
@@ -168,7 +171,7 @@ priv fn server(mut v: ui.View<Msg>, s: App) {
             }
             let here = s.place == place
             let more: Option<Msg> = if can_create { .Some(.Open(.Channel { id: ch.id.clone(), name: ch.name.clone(), kind: ch.kind, by: .Row })) } else { .None }
-            seven.sidebar_row(mut v, look, place, s.channel_label(ch), seven.SidebarRow { icon: .Code, open: here, unread: if !here && s.project_needs_you(place) { .Some(.Orange) } else { .None } }, .Go(place.clone()), move more)
+            seven.sidebar_row(mut v, look, place, s.channel_label(ch), s.with_people(place, seven.SidebarRow { icon: .Code, open: here, unread: if !here && s.project_needs_you(place) { .Some(.Orange) } else { .None } }), .Go(place.clone()), move more)
         }
         for lb in s.local_builds {
             let place = channel_place(lb.id)

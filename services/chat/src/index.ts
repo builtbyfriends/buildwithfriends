@@ -246,7 +246,7 @@ function decodeHeaderValue(raw: string | null): string | undefined {
   }
 }
 
-const SOCIAL_SCHEMA_VERSION = "1"
+const SOCIAL_SCHEMA_VERSION = "2"
 
 export function ensureSocialDoSchema(sql: SocialEngine.SqlStorageAdapter) {
   try {
@@ -1363,7 +1363,7 @@ export class TenantSocialDO {
     const host = this.hostFor(tenantID)
     // Include the newly joined socket in the online list sent to existing members,
     // while sending the complete initial presence + voice-roster snapshot to the new socket.
-    broadcastPresence(host, { skipRecipient: server })
+    broadcastPresence(host, { userID: userID.value, skipRecipient: server })
     sendInitialSnapshot(host, server)
     return new Response(null, { status: 101, webSocket: client })
   }

@@ -40,6 +40,7 @@ pub fn App.sidebar_room(s: App, window: ui.Size) -> ui.Size { if s.edge_to_edge 
 /// or edge to edge.
 pub fn App.page_area(s: App, window: ui.Size) -> ui.Rect {
     let size = s.free(window)
+    size.w -= s.people_room(window)
     if s.edge_to_edge { return ui.Rect.new(s.column_left(), 0.0, size.w - s.column_left(), size.h) }
     if s.sidebar_hidden { return ui.Rect.new(0.0, 0.0, size.w, size.h) }
     let left = s.sidebar_width()
@@ -52,11 +53,16 @@ priv const EDGE: f32 = 16.0
 /// The width of what is in a pane.
 pub fn inner(width: f32) -> f32 { width - 2.0 * EDGE }
 
-/// The bar at the top. `first` is what brings the sidebar back.
+/// Where the bar at the top ends: at the side of the page, or before another pane.
+@derive(Copy)
+pub enum BarEnd { Page, Pane }
+
+/// The bar at the top. `first` is what brings the sidebar back. One that ends where the page does leaves room for the button
+/// of the people bar.
 @inline
-pub fn pane_bar(mut v: ui.View<Msg>, s: App, first: bool, start: |mut ui.View<Msg>| -> (), end: |mut ui.View<Msg>| -> ()) {
+pub fn pane_bar(mut v: ui.View<Msg>, s: App, first: bool, start: |mut ui.View<Msg>| -> (), end: |mut ui.View<Msg>| -> (), ends: BarEnd = .Page) {
     let hidden = first && s.sidebar_hidden
-    seven.header_bar(mut v, s.look.own, "bar", 44.0, 4.0, sides(if hidden { SIDES + WINDOW_BUTTONS } else { SIDES - 1.0 }, SIDES), s.behind()) { v =>
+    seven.header_bar(mut v, s.look.own, "bar", 44.0, 4.0, sides(if hidden { SIDES + WINDOW_BUTTONS } else { SIDES - 1.0 }, SIDES + if ends is .Page { s.look.own.corner_room } else { 0.0 }), s.behind()) { v =>
         if hidden { seven.icon_button(mut v, s.look.own, s.look.own.page, "sidebar", i18n.t(s.locale, .PaneShowSidebar), .Sidebar, .Some(.ToggleSidebar)) }
         v.row("start", ui.Box { h: .Fill, gap: 4.0, align: .Center }) { v => start(mut v) }
         end(mut v)
@@ -68,7 +74,7 @@ pub fn pane_bar(mut v: ui.View<Msg>, s: App, first: bool, start: |mut ui.View<Ms
 pub fn talk_pane(mut v: ui.View<Msg>, s: App, key: str, width: f32, first: bool, start: |mut ui.View<Msg>| -> (), end: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fill }) { v =>
         talk_body(mut v, s, s.main, width, 44.0) { v => body(mut v) }
-        pane_bar(mut v, s, first, { v => start(mut v) }, { v => end(mut v) })
+        pane_bar(mut v, s, first, { v => start(mut v) }, { v => end(mut v) }, if width >= s.page_area(v.vp()).w - 1.0 { .Page } else { .Pane })
     }
 }
 

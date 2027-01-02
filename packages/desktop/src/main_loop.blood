@@ -133,7 +133,11 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         }
         if !alive { break }
         if !headless && !state.voice_ptt.is_recording() && state.hear_voice_events(inbox) { scene.invalidate() }
-        if !headless { state.hear_cursor_events(scene, inbox, was_covered) }
+        if !headless {
+            state.hear_cursor_events(scene, inbox, was_covered)
+            if inbox.any({ ev => ev.kind != 0u32 }) { state.people.touched_at = state.now }
+            for ev in inbox { if ev.kind != 0u32 && ev.input(0.0, 0.0) is .Some(input) { state.hear_people_input(input) } }
+        }
         state.look.own.live.hear_all(mut inbox)
         let polled = std.perf.now_ns()
         frame += 1
@@ -289,6 +293,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         if state.typing_stop_at > 0 && state.now >= state.typing_stop_at {
             state.stop_typing()
         }
+        if state.follow_people(scene.vp()) { scene.invalidate() }
         if state.inbox_tick() { scene.invalidate() }
         if state.now >= state.inbox.zone_due {
             state.inbox.zone_due = state.now + ONE_HOUR
@@ -558,7 +563,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             moved = now
             scene.invalidate()
         }
-        seven.window_glass(mut window, state.look.own, !state.sidebar_hidden && !(state.gate is .Some(_)))
+        seven.window_glass(mut window, state.look.own, state.shows_ground() && !(state.gate is .Some(_)))
         // A frame that only the tools ask for doesn't count.
         let asked = scene.wants_frame_now()
         let read = !covered && state.perf.refresh(polled)
@@ -582,6 +587,9 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         if !covered && state.follow_log(scene, reel) { scene.invalidate() }
         if !covered && state.follow_spotlight(scene, reel) { scene.invalidate() }
         state.sync_cursor_page(covered)
+        state.tell_presence()
+        // A click can have hidden the bar in this very turn.
+        state.look.own.corner_room = state.people_corner()
         if !covered && state.step_cursors(scene, now, state.now) { scene.invalidate() }
         if state.sees_thread() && state.in_thread({ s => s.aim(scene) }) { scene.invalidate() }
         // Where the messages are is known only after they are laid out, so that can take another turn.

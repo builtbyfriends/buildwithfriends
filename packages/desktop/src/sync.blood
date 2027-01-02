@@ -21,7 +21,14 @@ pub struct Roster {
     ai_raised_hand: bool = false
     meta: Vec<VoiceParticipantMeta> = []
 }
-struct Listener { tenant: str, lease: u64, online: bool = false, reconnect: u64 = 0 }
+struct Listener {
+    tenant: str
+    lease: u64
+    online: bool = false
+    reconnect: u64 = 0
+    /// bwf.chat says where people are, so it also hears where this person is.
+    tells_people: bool = false
+}
 struct Background { tenant: str, due: u64 = 0 }
 struct Head { tenant: str, channel: str, epoch: str, head: u64 }
 struct Typer { channel: str, user_id: str, name: str, expires: u64 }
@@ -48,6 +55,10 @@ struct Worker {
     online: bool = false
     people: Vec<desktop.replica.Author> = []
     present: Vec<str> = []
+    whereabouts: Vec<Whereabouts> = []
+    close: Vec<Closeness> = []
+    my_place: str = ""
+    my_away: bool = false
     voice: Vec<Roster> = []
     voice_hands: Vec<VoiceAiHand> = []
     voice_thoughts: Vec<VoiceAiThought> = []
@@ -335,6 +346,8 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
                 worker.view.channels = []
             }
             if worker.view.present != worker.present { worker.view.present = worker.present.clone() }
+            if worker.view.whereabouts != worker.whereabouts { worker.view.whereabouts = worker.whereabouts.clone() }
+            if worker.view.close != worker.close { worker.view.close = worker.close.clone() }
             if worker.view.people != worker.people { worker.view.people = worker.people.clone() }
             if worker.view.voice != worker.voice { worker.view.voice = worker.voice.clone() }
             worker.typers.retain({ t => t.expires > now })
@@ -342,6 +355,8 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
             for t in worker.typers {
                 if t.channel == worker.resource && !has(typing_names, t.name) { typing_names.push(t.name.clone()) }
             }
+            let typers = [Typing { channel: t.channel.clone(), user: t.user_id.clone() } for t in worker.typers]
+            if worker.view.typers != typers { worker.view.typers = move typers }
             if worker.view.typing != typing_names { worker.view.typing = move typing_names }
             worker.cursors.retain({ c => now < c.updated_at + 6000 })
             if worker.view.cursors != worker.cursors { worker.view.cursors = worker.cursors.clone() }

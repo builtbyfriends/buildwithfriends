@@ -5,7 +5,7 @@ fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, no
     if w.develop(mut db, request, now, hub, feeds)? { return }
     let off = w.owner.network is .Offline
     if off && !has(["select", "find", "earlier", "aside", "change_open"], request.action) { return }
-    if request.action.len() > 0 && !has(["typing", "cursor_move", "cursor_leave", "cursor_page"], request.action) {
+    if request.action.len() > 0 && !has(["typing", "cursor_move", "cursor_leave", "cursor_page", "presence"], request.action) {
         w.log_sync(now, SyncLog { kind: "REQ", source: "app", detail: asked_words(request), payload: request.value.clone() })
     }
     if request.action == "select" {
@@ -21,11 +21,14 @@ fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, no
             if w.online && w.cursor_page.len() > 0 {
                 let _ = w.write_social(feeds, "{\"type\":\"cursor.page\",\"page\":null}")
             }
+            w.set_presence("${if w.my_away { "1" } else { "0" }}|", feeds)
             w.leave_voice(feeds)
             w.subscriptions_changed = true
             w.social = 0
             w.online = false
             w.present = []
+            w.whereabouts = []
+            w.close = []
             w.people = []
             w.voice = []
             w.typers = []
@@ -91,6 +94,7 @@ fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, no
         let on_str = if request.value == "1" { "true" } else { "false" }
         let _ = w.write_social(feeds, "{\"type\":\"typing.set\",\"channelID\":${std.json.encode(w.resource)},\"typing\":${on_str}}")
     }
+    if request.action == "presence" { w.set_presence(request.value, feeds) }
     if request.action == "cursor_page" {
         w.cursor_page = request.value.clone()
         w.cursors.retain({ c => w.cursor_page.len() > 0 && c.page == w.cursor_page })
@@ -242,6 +246,7 @@ fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, no
                 w.online = false
                 w.social = 0
                 w.present = []
+                w.whereabouts = []
                 w.voice = []
                 w.typers = []
                 w.cursors = []
@@ -269,7 +274,7 @@ fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, no
                 w.flush_outbox(mut db, feeds, now)?
             } else {
                 w.log_frame(now, w.socket_of(tenant), frame.text)
-                w.events(mut db, tenant, frame.text, now, mut changes)?
+                w.events(mut db, tenant, frame.text, now, feeds, mut changes)?
             }
         }
     }
@@ -413,6 +418,7 @@ fn Worker.step(mut w: Worker, mut db: bsqlite.Database, request: SyncRequest, no
         }
         let members_body = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "members", query: "members" }, "/api/tenants/${w.tenant}/members")?
         w.people = std.json.decode<Vec<desktop.replica.Author>>(members_body) ?? []
+        w.read_closeness(mut db)?
         w.hydrate_space_cache(mut db)?
         if !has(w.authorized_tenants, w.tenant) { w.authorized_tenants.push(w.tenant.clone()) }
         w.prefetch = [room.clone() for room in w.view.rooms if room.place != w.view.place && (room.kind == "text" || room.kind == "project" || room.kind == "build")]

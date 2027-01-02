@@ -170,6 +170,9 @@ pub struct SidebarRow {
     note: str = ""
     /// Someone in a call: a green ring on the face while they talk, and a sign at the end while they are muted.
     speech: Speech = .Quiet
+    /// Who is in it, at the end: a few faces over each other, and how many more there are. Their names show beside the row.
+    people: Vec<Face> = []
+    more: u64 = 0
 }
 
 pub fn sidebar_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, shape: SidebarRow, move msg: Msg, move more: Option<Msg> = .None) {
@@ -198,6 +201,10 @@ pub fn sidebar_row<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, s
                 cut_words(mut v, "label", label, kind, ink)
                 if !here && shape.note.len() > 0 { words(mut v, "note", shape.note, if look.phone { .PhoneBody } else { .Meta }, on.third) }
                 if !here && shape.needs > 0 { words(mut v, "needs", "${shape.needs}", .Figures, look.tone(.Orange).text) }
+                if shape.people.len() > 0 {
+                    let on = if shape.open { Ground { fill: look.chip, ..on } } else if over { Ground { fill: on.pressed, ..on } } else { on }
+                    faces_in_row(mut v, look, on, "people", shape.people, shape.more)
+                }
                 if !here && shape.speech is .Muted { icon(mut v, "muted", .MicOff, on.third) }
                 if !here && shape.unread is .Some(hue) { v.row("unread", tight(16.0, 0.0, sides(0.0, 4.0))) { v => disc(mut v, "dot", if hue is .Gray { on.third } else { look.tone(hue).mark }, look.fit(6.0, 8.0)) } }
             }
@@ -258,6 +265,9 @@ pub fn sidebar_name<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, 
 
 /// The field of a `sidebar_name`. `sidebar` is the id of the `sidebar` that has it in its list.
 pub fn sidebar_name_field(sidebar: ui.Id, key: str) -> ui.Id { sidebar_place(sidebar, key).child("box").child("words").child("press") }
+
+/// What of that row the pointer is on.
+pub fn sidebar_press(sidebar: ui.Id, key: str) -> ui.Id { sidebar_place(sidebar, key).child("at").child("row").child("press") }
 
 /// Where a row of the sidebar is, for a menu next to it.
 pub fn sidebar_place(sidebar: ui.Id, key: str) -> ui.Id { sidebar.child("parts").child("list").child("rows").child(key) }
@@ -343,4 +353,13 @@ pub fn alert_card<Msg>(mut v: ui.View<Msg>, look: Look, key: str, title: str, te
 /// Active/selected chip style on the sidebar.
 priv fn picked(look: Look, radius: f32) -> Press {
     Press { fill: look.chip, hover: look.chip, pressed: look.chip, line: look.card_edge, line_width: HAIRLINE, radius, shadow: look.card_shadow, ring: look.sidebar.ink, out: RING_IN }
+}
+
+/// Shows the rest of a list of nested rows.
+pub fn sidebar_more<Msg>(mut v: ui.View<Msg>, look: Look, key: str, label: str, move msg: Msg) {
+    let on = look.sidebar
+    let height = look.fit(28.0, 44.0)
+    v.row(key, ui.Box { h: .Fixed(height), pad: sides(look.fit(24.0, 28.0), 0.0) }) { v =>
+        row_of(mut v, look, "row", label, Press { hover: on.pressed, pressed: on.pressed, ring: on.ink, out: RING_IN }, height, ui.Box { align: .Center, pad: sides(look.fit(32.0, 40.0), 8.0) }, .Some(move msg)) { v, over => cut_words(mut v, "label", label, .Meta, if over { on.ink } else { on.third }) }
+    }
 }

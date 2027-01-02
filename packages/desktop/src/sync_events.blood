@@ -91,6 +91,7 @@ fn Worker.removed(mut w: Worker, mut db: bsqlite.Database, tenant: str) needs { 
         w.voice_channel = ""
         w.voice_lease = 0
         w.present = []
+        w.whereabouts = []
         w.tenant = ""
     }
     if w.view.mention.starts_with("shared/${tenant}/") { w.view.mention = ""; w.view.notice = "" }
@@ -166,7 +167,7 @@ fn Worker.check_background(mut w: Worker, mut db: bsqlite.Database, now: u64) ne
     w.alerts(tenant, "sync.heads", event)
 }
 
-fn Worker.events(mut w: Worker, mut db: bsqlite.Database, tenant: str, text: str, now: u64, mut changes: Vec<desktop.replica.Message>) needs { Server, std.sys.Fs } fails { bsqlite.Error } {
+fn Worker.events(mut w: Worker, mut db: bsqlite.Database, tenant: str, text: str, now: u64, feeds: Vec<std.sync.Channel<Wire>>, mut changes: Vec<desktop.replica.Message>) needs { Server, std.sys.Fs } fails { bsqlite.Error } {
     let json = parsed(text) ?? return
     for event in list_at(json, ["events"]) {
         let channel = text_at(event, ["channelID"])
@@ -193,6 +194,7 @@ fn Worker.events(mut w: Worker, mut db: bsqlite.Database, tenant: str, text: str
             }
             continue
         }
+        if kind == "presence.people" && json_bool_at(event, "whole") { w.answer_people(tenant, feeds) }
         if tenant != w.tenant { continue }
         if changes.len() > 0 && (kind == "chat.updated" || kind == "chat.deleted" || kind == "chat.reaction") {
             if now < w.page_due && !w.append_chat(mut db, changes)? { w.page_due = 0 }
@@ -214,6 +216,7 @@ fn Worker.events(mut w: Worker, mut db: bsqlite.Database, tenant: str, text: str
                 if w.resource.len() == 0 { w.page_due = 0 }
                 if w.online { w.view.status = "" }
             }
+            "presence.people" => w.hear_people(event)
             "sync.heads" => {
                 // A heartbeat replaces all voice rosters, but an unchanged chat
                 // head needs no extra round trip through the gateway and Postgres.

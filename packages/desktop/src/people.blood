@@ -1,0 +1,410 @@
+/// Who is in the space: where each one is, what they do, and how the bar with all of them is open.
+namespace desktop
+
+@derive(std.Json, Copy, Eq)
+pub enum PeopleBar { Open, Small, Hidden }
+
+/// What someone does, in the order of the bar.
+@derive(Copy, Eq)
+pub enum Doing { Talking, Typing, Building, Looking, Online, Private, Away, Offline }
+
+@derive(Eq)
+pub struct Person {
+    user: str
+    name: str
+    doing: Doing = .Offline
+    /// Where a button goes to them, or empty.
+    place: str = ""
+    /// What that place is called, and its sign.
+    room: str = ""
+    icon: seven.Icon = .Person
+    /// When they went away, or were last here. 0 when nobody knows.
+    since: i64 = 0
+    /// Where the place stands in the sidebar. People of one place have the same.
+    rank: u64 = 0
+    messages: u64 = 0
+}
+
+pub struct People {
+    bar: PeopleBar = .Open
+    /// How the bar comes back.
+    last: PeopleBar = .Open
+    /// In a window without room for the open bar, it lies over the page until this person is done with it.
+    over: bool = false
+    find: ui.TextField = ui.TextField {}
+    /// The long lists that show everyone.
+    unfolded: Vec<str> = []
+    /// Who is online, with this person at the end, and who isn't.
+    here: Vec<Person> = []
+    gone: Vec<Person> = []
+    /// bwf.chat said who is online.
+    known: bool = false
+    /// Who just came online, and until when that shows.
+    came: str = ""
+    came_until: i64 = 0
+    /// The names behind the faces on the link that the pointer is on, and where that link is.
+    names: str = ""
+    names_at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// The news that the lists are from, and how often there was some.
+    from: str = ""
+    heard: u64 = 0
+    space: str = ""
+    /// What bwf.chat knows about this person, and what it hears next when that stays so for a moment.
+    told: str = ""
+    wanted: str = ""
+    wanted_at: i64 = 0
+    touched_at: i64 = 0
+    /// How far to the right the pointer is, and if it is on the open bar, whose rows stay in their places then.
+    pointer: f32 = -1.0
+    held: bool = false
+}
+
+pub enum PeopleAct {
+    Toggle
+    Bar(PeopleBar)
+    Over(bool)
+    Find(ui.FieldChange)
+    FindNobody
+    /// Shows all of a long list.
+    All(str)
+    Visit(str)
+}
+
+/// From here on the bar lists places with people in them, and not each person with their place.
+pub const CROWD: u64 = 20
+/// A page gets no narrower than this next to the open bar, which lies over it instead.
+priv const PAGE_LEAST: f32 = 520.0
+/// How long nobody touches the app until this person counts as away.
+priv const AWAY_AFTER: i64 = 10 * 60_000
+/// How long this person stays on a page until the others hear of it.
+priv const PLACE_SETTLED: i64 = 400
+priv const CAME_SHOWS: i64 = 6_000
+/// How far the button in the corner is from the side of the window, in every state of the bar.
+pub const PEOPLE_BUTTON_END: f32 = 10.0
+
+pub fn App.people_act(mut s: App, move act: PeopleAct) {
+    match move act {
+        .Toggle => s.show_people(if s.people.bar is .Hidden { s.people.last } else { .Hidden })
+        .Bar(bar) => s.show_people(bar)
+        .Over(over) => {
+            if over { s.show_people(.Open) }
+            s.people.over = over
+            s.person_card = .None
+        }
+        .Find(change) => { let _ = s.people.find.apply_change(change) }
+        .FindNobody => s.people.find = ui.TextField {}
+        .All(list) => s.people.unfolded.push(move list)
+        .Visit(place) => {
+            s.person_card = .None
+            s.people.over = false
+            s.go(move place)
+        }
+    }
+}
+
+priv fn App.show_people(mut s: App, bar: PeopleBar) {
+    if !(s.people.bar is .Hidden) { s.people.last = s.people.bar }
+    s.people.bar = bar
+    s.people.over = false
+    s.person_card = .None
+    if !(bar is .Open) { s.people.find = ui.TextField {} }
+}
+
+/// Every page of a space has the bar, or its button.
+pub fn App.has_people(s: App) -> bool { s.account is .Some(_) && s.active_space_id.len() > 0 && !(s.gate is .Some(_)) && !s.stories.open }
+
+/// The page has no room beside the open bar.
+pub fn App.people_tight(s: App, window: ui.Size) -> bool {
+    s.free(window).w - if s.sidebar_hidden { 0.0 } else { s.sidebar_width() } - seven.PEOPLE_WIDTH < PAGE_LEAST
+}
+
+/// How the bar stands beside the page. Without room for it, the open bar is minimized.
+pub fn App.people_shape(s: App, window: ui.Size) -> PeopleBar { if s.people.bar is .Open && s.people_tight(window) { .Small } else { s.people.bar } }
+
+/// The open bar lies over the page.
+pub fn App.people_float(s: App, window: ui.Size) -> bool { s.has_people() && s.people.over && s.people.bar is .Open && s.people_tight(window) }
+
+/// How much of the window the bar takes from the page.
+pub fn App.people_room(s: App, window: ui.Size) -> f32 {
+    if !s.has_people() { return 0.0 }
+    match s.people_shape(window) {
+        .Open => seven.PEOPLE_WIDTH
+        .Small => seven.PEOPLE_RAIL
+        .Hidden => 0.0
+    }
+}
+
+pub fn Person.is_here(p: Person) -> bool { !(p.doing is .Offline) }
+
+/// They are at a place in the space, where others can see them.
+priv fn Person.is_in(p: Person, place: str) -> bool { (p.place == place || place == ISSUES_PLACE && is_issue_place(p.place)) && !(p.doing is .Away) }
+
+/// Everyone online but this person.
+pub fn App.others_here(s: App) -> Vec<Person> {
+    let me = s.multiplayer.view.user_id
+    [p.clone() for p in s.people.here if p.user != me]
+}
+
+/// Those online, the ones this person talks with most first.
+pub fn App.closest(s: App) -> Vec<Person> {
+    let all = s.others_here()
+    all.sort_by({ a, b => b.messages.cmp(a.messages) })
+    if s.people.came.len() > 0 && all.find_index({ p => p.user == s.people.came }) is .Some(at) {
+        let first: Vec<Person> = [all[at].clone()]
+        for p in all { if p.user != first[0].user { first.push(p.clone()) } }
+        return first
+    }
+    all
+}
+
+/// What is known about someone, online or not.
+pub fn App.who_is(s: App, user: str) -> Option<Person> {
+    if s.people.here.find_index({ p => p.user == user }) is .Some(i) { return .Some(s.people.here[i].clone()) }
+    let i = s.people.gone.find_index({ p => p.user == user })?
+    .Some(s.people.gone[i].clone())
+}
+
+/// Who else has this place open, for its link in the sidebar.
+pub fn App.people_at(s: App, place: str) -> Vec<Person> {
+    let me = s.multiplayer.view.user_id
+    [p.clone() for p in s.people.here if p.user != me && p.is_in(place)]
+}
+
+pub fn App.face_of(s: App, p: Person) -> seven.Face { if s.person(p.user) is .Some(who) { s.person_face(who) } else { s.face(p.name) } }
+
+/// What a place in the space is called, its sign, and where it stands. None for one that this person can't open.
+priv struct PersonPlace { name: str, icon: seven.Icon, rank: u64, place: str }
+
+priv fn App.spot(s: App, page: str) -> Option<PersonPlace> {
+    if page == "changes" { return if s.has_changes() { .Some(PersonPlace { name: i18n.t(s.locale, .SidebarChanges), icon: .PullRequest, rank: 5000, place: CHANGES }) } else { .None } }
+    if page == "issues" || page.starts_with("issue:") {
+        if !s.has_issues() { return .None }
+        return .Some(PersonPlace { name: i18n.t(s.locale, .SidebarIssues), icon: .Issues, rank: 6000, place: if page == "issues" { ISSUES_PLACE } else { page["issue:".len()..].clone() } })
+    }
+    if page.starts_with("project:") {
+        let at = s.server_projects.find_index({ x => x.id == page["project:".len()..] })?
+        let p = s.server_projects[at]
+        return .Some(PersonPlace { name: p.name.clone(), icon: p.sign(), rank: 4000 + at, place: project_place(p.id) })
+    }
+    if !page.starts_with("channel:") { return .None }
+    let at = s.channels.find_index({ x => x.id == page["channel:".len()..] })?
+    let ch = s.channels[at]
+    let (name, start): (str, u64) = match ch.kind { .Voice => (ch.name.clone(), 1000), .Text => ("#${ch.name}", 2000), .Build => (ch.name.clone(), 3000) }
+    .Some(PersonPlace { name, icon: channel_icon(ch.kind), rank: start + at, place: channel_place(ch.id) })
+}
+
+/// The room in which each one talks.
+priv fn App.talkers(s: App) -> Vec<(str, PersonPlace)> {
+    let all: Vec<(str, PersonPlace)> = []
+    for ch in s.channels {
+        if !(ch.kind is .Voice) { continue }
+        for p in s.voice_people(ch.id) { if !p.is_ai && s.spot("channel:${ch.id}") is .Some(spot) { all.push((p.user_id.clone(), move spot)) } }
+    }
+    all
+}
+
+priv fn App.typing_at(s: App, user: str) -> Option<PersonPlace> {
+    let typers = s.multiplayer.view.typers
+    let at = typers.find_index({ t => t.user == user })?
+    if s.spot("channel:${typers[at].channel}") is .Some(spot) { .Some(move spot) } else { s.spot("project:${typers[at].channel}") }
+}
+
+/// What the lists are made from. When it stays the same, so do they.
+priv fn App.people_news(s: App) -> str {
+    let v = s.multiplayer.view
+    let preview: u64 = if s.multiplayer.voice_preview is .Some(room) { room.people.len() + 1 } else { 0 }
+    "${s.people.held}/${s.now / 60_000}/${s.people.heard}/${s.active_space_id}/${s.voice_channel_id()}/${s.multiplayer.leaving}/${preview}/${s.channels.len()}/${s.server_projects.len()}/${v.user_id}/${i18n.t(s.locale, .PeopleTitle)}/${s.multiplayer.view.link is .Lost && s.is_slow(s.multiplayer.lost_since)}"
+}
+
+/// Takes an input of the window.
+pub fn App.hear_people_input(mut s: App, input: ui.Input) {
+    match input {
+        .Move { x, .. } => s.people.pointer = x
+        .Cancel => s.people.pointer = -1.0
+        _ => {}
+    }
+}
+
+/// Brings the lists up to date. True when the window has to draw them again.
+pub fn App.follow_people(mut s: App, window: ui.Size) -> bool {
+    let changed = false
+    s.people.held = s.people.bar is .Open && s.people.pointer >= s.free(window).w - seven.PEOPLE_WIDTH
+    if s.people.came.len() > 0 && s.now >= s.people.came_until {
+        s.people.came = ""
+        changed = true
+    }
+    if s.people.space != s.active_space_id {
+        s.people.space = s.active_space_id.clone()
+        s.people.here = []
+        s.people.gone = []
+        s.people.known = false
+        s.people.came = ""
+        s.people.unfolded = []
+        s.people.find = ui.TextField {}
+        changed = true
+    }
+    let news = s.people_news()
+    if news == s.people.from { return changed }
+    s.people.from = news
+    s.list_people()
+    true
+}
+
+priv fn App.list_people(mut s: App) {
+    let v = s.multiplayer.view
+    let known = v.user_id.len() > 0 && has(v.present, v.user_id) && !(v.link is .Lost)
+    // A short gap in the connection changes nothing, and neither does the moment before the first news.
+    if !known && !s.is_slow(s.multiplayer.lost_since) { return }
+    let talking = if known { s.talkers() } else { [] }
+    let (here, gone): (Vec<Person>, Vec<Person>) = ([], [])
+    for who in v.people {
+        let p = Person { user: who.userID.clone(), name: who.name.clone(), rank: 7000, messages: if v.close.find_index({ x => x.user == who.userID }) is .Some(i) { v.close[i].messages } else { 0 } }
+        let told = if v.whereabouts.find_index({ x => x.user == who.userID }) is .Some(i) { v.whereabouts[i].clone() } else { Whereabouts { user: who.userID.clone() } }
+        if !known || !has(v.present, who.userID) {
+            p.since = told.last_seen.to_i64()
+            gone.push(move p)
+            continue
+        }
+        p.doing = .Online
+        if talking.find_index({ x => x.0 == who.userID }) is .Some(i) {
+            p.take(.Talking, talking[i].1)
+        } else if told.away_since > 0 {
+            p.doing = .Away
+            p.rank = 9000
+            p.since = told.away_since.to_i64()
+        } else if s.typing_at(who.userID) is .Some(spot) {
+            p.take(.Typing, spot)
+        } else if told.place == PRIVATE_PLACE {
+            p.doing = .Private
+            p.rank = 8000
+        } else if s.spot(told.place) is .Some(spot) {
+            // A voice channel that is open without the call says nothing about where they are.
+            if !(spot.icon is .Voice) { p.take(if spot.icon is .Code { .Building } else { .Looking }, spot) }
+        }
+        here.push(move p)
+    }
+    let me = v.user_id
+    // No row moves away under the pointer, where a click would go to someone else.
+    let before = if s.people.held { [p.user.clone() for p in s.people.here] } else { [] }
+    here.sort_by({ a, b => (a.user == me).cmp(b.user == me).then(stood(before, a.user).cmp(stood(before, b.user))).then(a.rank.cmp(b.rank)).then(b.messages.cmp(a.messages)).then(a.name.cmp(b.name)) })
+    gone.sort_by({ a, b => b.since.cmp(a.since).then(a.name.cmp(b.name)) })
+    if s.people.known && known {
+        for p in here {
+            if p.user != me && !s.people.here.any({ x => x.user == p.user }) && s.people.gone.any({ x => x.user == p.user }) {
+                s.people.came = p.user.clone()
+                s.people.came_until = s.now + CAME_SHOWS
+            }
+        }
+    }
+    if s.people.came.len() > 0 && !here.any({ p => p.user == s.people.came }) { s.people.came = "" }
+    s.people.known = known
+    s.people.here = move here
+    s.people.gone = move gone
+}
+
+priv fn stood(before: Vec<str>, user: str) -> u64 { before.find_index({ x => x == user }) ?? before.len() }
+
+priv fn Person.take(mut p: Person, doing: Doing, spot: PersonPlace) {
+    p.doing = doing
+    p.place = spot.place.clone()
+    p.room = spot.name.clone()
+    p.icon = spot.icon
+    p.rank = spot.rank
+}
+
+/// Tells bwf.chat which page is open here and if anyone is at it, once that stays the same for a moment.
+pub fn App.tell_presence(mut s: App) {
+    if s.account is .None || s.active_space_id.len() == 0 || s.multiplayer.view.link is .Lost { return }
+    if s.people.touched_at == 0 { s.people.touched_at = s.now }
+    let place = if s.in_chat() || s.in_local_build() { PRIVATE_PLACE.clone() } else { s.cursor_page() }
+    let away = s.now - s.people.touched_at >= AWAY_AFTER && !(s.voice is .Connected { .. })
+    let value = "${if away { "1" } else { "0" }}|${place}"
+    let want = "${s.multiplayer.turn}/${s.active_space_id}/${value}"
+    if want == s.people.told { return }
+    if want != s.people.wanted {
+        s.people.wanted = want
+        s.people.wanted_at = s.now
+        return
+    }
+    if s.now - s.people.wanted_at < PLACE_SETTLED { return }
+    s.people.told = want
+    s.command("presence", value)
+}
+
+/// What someone does, in a few words.
+pub fn App.person_now(s: App, p: Person) -> str {
+    let loc = s.locale
+    let place = [("place", p.room.clone())]
+    if p.user == s.multiplayer.view.user_id { return if p.doing is .Talking { i18n.fmt(loc, .PeopleLineYouTalking, place) } else if p.room.len() > 0 { i18n.fmt(loc, .PeopleLineYouIn, place) } else { i18n.t(loc, .PeopleLineYou) } }
+    match p.doing {
+        .Talking => i18n.fmt(loc, if s.is_with(p) { .PeopleLineTalkingWithYou } else { .PeopleLineTalking }, place)
+        .Typing => i18n.fmt(loc, .PeopleLineTyping, place)
+        .Building => i18n.fmt(loc, .PeopleLineBuilding, place)
+        .Looking => i18n.fmt(loc, if s.is_with(p) { .PeopleLineWithYou } else { .PeopleLineIn }, place)
+        .Online => i18n.t(loc, .PeopleLineOnline)
+        .Private => i18n.t(loc, .PeopleLinePrivate)
+        .Away => if p.since > 0 && s.now - p.since >= 60_000 { i18n.fmt(loc, .PeopleLineAway, [("time", s.for_long(p.since))]) } else { i18n.t(loc, .PeopleLineAwayNow) }
+        .Offline => if p.since > 0 { i18n.fmt(loc, .PeopleLineLastHere, [("time", s.long_ago(p.since))]) } else { i18n.t(loc, .PeopleGroupOffline) }
+    }
+}
+
+/// This person is at the same place, so there is nowhere to go.
+pub fn App.is_with(s: App, p: Person) -> bool { if p.doing is .Talking { !(s.voice is .Failed { .. }) && p.place == channel_place(s.voice_channel_id()) } else { p.place.len() > 0 && p.place == s.place } }
+
+/// The button that goes to them, where there is one.
+pub fn App.go_to_person(s: App, p: Person) -> Option<seven.PersonGo> {
+    if p.place.len() == 0 || p.user == s.multiplayer.view.user_id || s.is_with(p) { return .None }
+    let args = [("place", p.room.clone()), ("name", p.name.clone())]
+    .Some(if p.doing is .Talking { seven.PersonGo { word: i18n.t(s.locale, .PeopleJoin), label: i18n.fmt(s.locale, .PeopleJoinPerson, args) } } else { seven.PersonGo { word: i18n.t(s.locale, .PeopleGo), label: i18n.fmt(s.locale, .PeopleGoPerson, args) } })
+}
+
+pub fn Person.presence(p: Person) -> Option<seven.Presence> { match p.doing { .Offline => .None, .Away => .Some(.Away), _ => .Some(.Online) } }
+
+/// How long something lasts: "12 min" or "3 h".
+pub fn App.for_long(s: App, since: i64) -> str {
+    let minutes = std.num.max((s.now - since) / 60_000, 1)
+    if minutes < 60 { i18n.fmt(s.locale, .PeopleTimeMinutes, [("count", std.text.show(minutes))]) } else { i18n.fmt(s.locale, .PeopleTimeHours, [("count", std.text.show(minutes / 60))]) }
+}
+
+/// When someone was last here: "20 min ago", "yesterday" or "Dec 29".
+pub fn App.long_ago(s: App, at: i64) -> str {
+    if s.now - at < 60_000 { return i18n.t(s.locale, .PeopleTimeNow) }
+    match day_name(at, s.now, s.inbox.zone) {
+        "Today" => i18n.fmt(s.locale, .PeopleTimeAgo, [("time", s.for_long(at))])
+        "Yesterday" => if s.now - at < 6 * ONE_HOUR { i18n.fmt(s.locale, .PeopleTimeAgo, [("time", s.for_long(at))]) } else { i18n.t(s.locale, .PeopleTimeYesterday) }
+        day => day.clone()
+    }
+}
+
+/// "Hannah, Marcus and 3 more are here".
+pub fn App.names_here(s: App, people: Vec<Person>) -> str {
+    let n = people.len()
+    if n == 0 { return "" }
+    let names = [p.name.clone() for p in people]
+    let most: u64 = 5
+    let said = if n == 1 { names[0].clone() } else if n > most + 1 {
+        i18n.fmt(s.locale, .PeopleNamesMore, [("names", std.text.join([x.clone() for x in names[..most]], ", ")), ("count", std.text.show(n - most))])
+    } else { i18n.fmt(s.locale, .PeopleNamesTwo, [("first", std.text.join([x.clone() for x in names[..n - 1]], ", ")), ("last", names[n - 1].clone())]) }
+    i18n.fmt(s.locale, if n == 1 { .PeopleHereOne } else { .PeopleHereOther }, [("names", said)])
+}
+
+/// Keeps the names at the link that the pointer is on. True when they are others now.
+pub fn App.follow_names(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let place = s.link_under(scene.hovered())
+    let names = if place.len() > 0 && !s.menu_open() { s.names_here(s.people_at(place)) } else { "" }
+    if scene.rect_of(seven.sidebar_place(side_bar(), link_key(place))) is .Some(at) { s.people.names_at = at }
+    if names == s.people.names { return false }
+    s.people.names = move names
+    true
+}
+
+priv fn link_key(place: str) -> str { if place == CHANGES { "changes" } else if place == ISSUES_PLACE { "issues" } else { place.clone() } }
+
+priv fn App.link_under(s: App, hovered: ui.Id) -> str {
+    if hovered.is_none() || s.people.here.len() < 2 { return "" }
+    let places = [CHANGES.clone(), ISSUES_PLACE.clone()]
+    for place in places { if hovered == seven.sidebar_press(side_bar(), link_key(place)) { return place.clone() } }
+    for ch in s.channels { if hovered == seven.sidebar_press(side_bar(), channel_place(ch.id)) { return if ch.kind is .Voice { "" } else { channel_place(ch.id) } } }
+    for p in s.server_projects { if hovered == seven.sidebar_press(side_bar(), project_place(p.id)) { return project_place(p.id) } }
+    ""
+}

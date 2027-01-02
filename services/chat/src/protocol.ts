@@ -1,6 +1,7 @@
 import { Rbac } from "@bwf/core/policy/rbac"
 import type { MemberGate } from "@bwf/core/gateway/member-gate"
 import { SocialEngine } from "@bwf/core/social/engine"
+import { SocialPeople } from "./social/people.js"
 import { SocialRecovery } from "./social/recovery.js"
 import { Attention } from "@bwf/schema/attention"
 import { Channel } from "@bwf/schema/channel"
@@ -82,6 +83,11 @@ const ClientCommand = Schema.Union([
     type: Schema.Literal("typing.set"),
     channelID: Channel.ID,
     typing: Schema.Boolean,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("presence.set"),
+    place: Schema.NullOr(Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256))),
+    away: Schema.Boolean,
   }),
   Schema.Struct({
     type: Schema.Literal("cursor.page"),
@@ -282,6 +288,9 @@ const AttachmentSchema = Schema.Struct({
   role: Tenant.Role,
   voiceChannelID: Schema.optional(Channel.ID),
   cursorPage: Schema.optional(Schema.String),
+  place: Schema.optional(Schema.String),
+  placeAt: Schema.optional(Schema.Number),
+  awaySince: Schema.optional(Schema.Number),
   paused: Schema.optional(Schema.Boolean),
 })
 const decodeAttachment = Schema.decodeUnknownOption(AttachmentSchema)
@@ -371,17 +380,21 @@ function broadcastToPage(
   })
 }
 
+/** Tells who is online and, when someone came or went, what changed about them. */
 export function broadcastPresence(
   host: SocialHost,
-  options?: { readonly skipRecipient?: SocialSocket; readonly excludeFromPresence?: SocialSocket },
+  options?: {
+    readonly userID?: User.ID
+    readonly skipRecipient?: SocialSocket
+    readonly excludeFromPresence?: SocialSocket
+  },
 ): void {
+  const attachments = allAttachments(host, options?.excludeFromPresence)
   broadcastEvents(
     host,
     [
-      {
-        type: "presence.updated",
-        onlineUserIDs: SocialEngine.onlineUsers(allAttachments(host, options?.excludeFromPresence)),
-      },
+      { type: "presence.updated", onlineUserIDs: SocialEngine.onlineUsers(attachments) },
+      ...(options?.userID ? [SocialPeople.one(host.sql, attachments, options.userID)] : []),
     ],
     options?.skipRecipient,
   )
@@ -464,6 +477,7 @@ export function sendInitialSnapshot(host: SocialHost, socket: SocialSocket): voi
       type: "presence.updated",
       onlineUserIDs: SocialEngine.onlineUsers(attachments),
     },
+    SocialPeople.everyone(host.sql, attachments),
     ...voiceRosters,
   ]
   sendEvents(socket, events)
@@ -507,41 +521,12 @@ export function notifyChannelUpdated(host: SocialHost, channel: Channel.Info): v
   broadcastEvents(host, [{ type: "channel.updated", channel }])
 }
 
-interface MutableSocketAttachment {
-  tenantID?: Tenant.ID
-  userID: User.ID
-  name: string
-  role: Tenant.Role
-  avatarURL?: string
-  voiceChannelID?: Channel.ID
-  cursorPage?: string
-  paused?: boolean
+function attachmentWithoutCursorPage({ cursorPage: _, ...actor }: SocketAttachment): SocketAttachment {
+  return actor
 }
 
-function attachmentWithoutCursorPage(actor: SocketAttachment): MutableSocketAttachment {
-  const next: MutableSocketAttachment = {
-    userID: actor.userID,
-    name: actor.name,
-    role: actor.role,
-  }
-  if (actor.tenantID !== undefined) next.tenantID = actor.tenantID
-  if (actor.avatarURL !== undefined) next.avatarURL = actor.avatarURL
-  if (actor.voiceChannelID !== undefined) next.voiceChannelID = actor.voiceChannelID
-  if (actor.paused !== undefined) next.paused = actor.paused
-  return next
-}
-
-function attachmentWithoutVoiceChannel(actor: SocketAttachment): MutableSocketAttachment {
-  const next: MutableSocketAttachment = {
-    userID: actor.userID,
-    name: actor.name,
-    role: actor.role,
-  }
-  if (actor.tenantID !== undefined) next.tenantID = actor.tenantID
-  if (actor.avatarURL !== undefined) next.avatarURL = actor.avatarURL
-  if (actor.cursorPage !== undefined) next.cursorPage = actor.cursorPage
-  if (actor.paused !== undefined) next.paused = actor.paused
-  return next
+function attachmentWithoutVoiceChannel({ voiceChannelID: _, ...actor }: SocketAttachment): SocketAttachment {
+  return actor
 }
 
 /** Drops a channel the Control Plane deleted and tells connected clients to drop it too. */
@@ -551,16 +536,7 @@ export function deleteChannel(host: SocialHost, channelID: Channel.ID): void {
     .map((socket) => {
       const attachment = readAttachment(socket)
       if (!attachment || attachment.voiceChannelID !== channelID) return false
-      const nextAttachment: MutableSocketAttachment = {
-        tenantID: attachment.tenantID,
-        userID: attachment.userID,
-        name: attachment.name,
-        role: attachment.role,
-      }
-      if (attachment.avatarURL !== undefined) nextAttachment.avatarURL = attachment.avatarURL
-      if (attachment.cursorPage !== undefined) nextAttachment.cursorPage = attachment.cursorPage
-      if (attachment.paused !== undefined) nextAttachment.paused = attachment.paused
-      socket.serializeAttachment(nextAttachment)
+      socket.serializeAttachment(attachmentWithoutVoiceChannel(attachment))
       return true
     })
     .some(Boolean)
@@ -659,6 +635,7 @@ export async function syncMemberAccess(
         type: "presence.updated",
         onlineUserIDs: SocialEngine.onlineUsers(remainingAttachments),
       },
+      SocialPeople.one(host.sql, remainingAttachments, userID),
     ]
     for (const channelID of affectedVoiceChannels) {
       const room = SocialEngine.getVoiceRoomSnapshot(host.sql, channelID)
@@ -720,6 +697,21 @@ export async function handleSocketMessage(host: SocialHost, socket: SocialSocket
       ],
       socket,
     )
+    return
+  }
+
+  if (command.type === "presence.set") {
+    const place = command.place ?? undefined
+    if (actor.place === place && (actor.awaySince !== undefined) === command.away) return
+    const { place: _place, placeAt: _placeAt, awaySince: _awaySince, ...rest } = actor
+    const now = Date.now()
+    socket.serializeAttachment({
+      ...rest,
+      placeAt: actor.place === place ? actor.placeAt : now,
+      ...(place === undefined ? null : { place }),
+      ...(command.away ? { awaySince: actor.awaySince ?? now } : null),
+    })
+    broadcastEvents(host, [SocialPeople.one(host.sql, allAttachments(host), actor.userID)])
     return
   }
 
@@ -1290,13 +1282,10 @@ export async function handleSocketClose(host: SocialHost, socket: SocialSocket):
       broadcastVoiceRoster(host, voiceChannelID, socket, left.conflict ? undefined : left.epoch)
     }
   }
-  broadcastPresence(host, { skipRecipient: socket, excludeFromPresence: socket })
-  if (actor) {
-    const stillConnected = allAttachments(host, socket).some((entry) => entry.userID === actor.userID)
-    if (!stillConnected) {
-      await host.onUserDisconnected?.(actor.userID)
-    }
-  }
+  const left = actor && !allAttachments(host, socket).some((entry) => entry.userID === actor.userID)
+  if (left) SocialEngine.markSeen(host.sql, actor.userID)
+  broadcastPresence(host, { userID: actor?.userID, skipRecipient: socket, excludeFromPresence: socket })
+  if (left) await host.onUserDisconnected?.(actor.userID)
 }
 
 function jsonError(status: number, tag: string, message: string): Response {

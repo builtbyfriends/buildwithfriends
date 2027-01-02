@@ -51,14 +51,23 @@ pub fn person_menu(mut v: ui.View<Msg>, s: App) {
     let below = card.at.y + card.at.h + 6.0
     let me = who.userID == s.multiplayer.view.user_id
     let since = if who.createdAt > 0 { i18n.fmt(loc, .PersonJoined, [("date", month_name(who.createdAt.to_i64(), s.inbox.zone))]) } else { "" }
-    let up = below + PERSON_HEIGHT > size.h && card.at.y > PERSON_HEIGHT
+    let person = s.who_is(who.userID)
+    // From the side of the window it opens towards the page.
+    let beside = card.at.x + PERSON_WIDTH + SIDES > size.w || (s.people.bar is .Open && s.has_people() && card.at.x >= size.w - seven.PEOPLE_WIDTH)
+    let left = if beside { card.at.x - PERSON_WIDTH - 12.0 } else { card.at.x }
+    let top = if beside { std.f32.max(std.f32.min(card.at.y - 4.0, size.h - PERSON_HEIGHT - SIDES), SIDES) } else { std.f32.max(below, SIDES) }
+    let up = !beside && below + PERSON_HEIGHT > size.h && card.at.y > PERSON_HEIGHT
     v.stack("person", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true }), ..ui.Box.fill() }) { v =>
         v.key(.Escape, ui.Mods {}, .Person(.Close))
         v.rect("beside", ui.Box.fill())
         v.on_click(.Person(.Close))
-        let place = if up { ui.Box { w: .Hug, h: .Fixed(card.at.y - 6.0), justify: .End, pad: insets(card.at.x, 0.0, 0.0, 0.0) } } else { ui.Box { w: .Hug, pad: insets(card.at.x, std.f32.max(below, SIDES), 0.0, 0.0) } }
+        let place = if up { ui.Box { w: .Hug, h: .Fixed(card.at.y - 6.0), justify: .End, pad: insets(left, 0.0, 0.0, 0.0) } } else { ui.Box { w: .Hug, pad: insets(left, top, 0.0, 0.0) } }
         v.col("place", place) { v => seven.base(mut v, look, "card", PERSON_WIDTH) { v =>
-            seven.person_panel(mut v, look, s.person_face(who), who.name, who.about, since)
+            let now = if person is .Some(p) && s.people.known { s.person_now(p) } else { "" }
+            seven.person_panel(mut v, look, s.person_face(who), if person is .Some(p) { p.presence() } else { .None }, seven.PersonFacts { name: who.name.clone(), now, about: who.about.clone(), since })
+            if person is .Some(p) && s.go_to_person(p) is .Some(go) {
+                seven.button(mut v, look, look.base, "visit", if p.doing is .Talking { i18n.fmt(loc, .PeopleJoinPlace, [("place", p.room.clone())]) } else { i18n.fmt(loc, .PeopleGoPlace, [("place", p.room.clone())]) }, seven.Button { size: .Large, wide: true, on_tray: true }, .Some(.People(.Visit(p.place.clone()))))
+            }
             if me { seven.button(mut v, look, look.base, "edit", i18n.t(loc, .PersonEditProfile), seven.Button { size: .Large, wide: true, on_tray: true }, .Some(.Person(.EditProfile))) } else if s.can_send(s.main) { seven.button(mut v, look, look.base, "mention", i18n.t(loc, .PersonMention), seven.Button { size: .Large, wide: true, on_tray: true }, .Some(.Person(.Mention))) }
         } }
     }

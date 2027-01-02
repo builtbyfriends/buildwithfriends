@@ -1,0 +1,245 @@
+/// Draws everyone in the space: the bar at the side of the window, and its button in the corner while it is hidden.
+namespace desktop
+
+/// How many names of a place show at first, and how many of those who are gone.
+pub const SOME_NAMES: u64 = 4
+priv const SOME_GONE: u64 = 30
+/// From here on a voice channel in the sidebar shows only a few of those who talk.
+pub const TALKERS_MOST: u64 = 8
+priv const LINK_FACES: u64 = 3
+
+/// The page stands in the window as a card, and the bar lies beside it.
+priv fn App.page_is_card(s: App) -> bool { !s.sidebar_hidden && !s.edge_to_edge }
+
+/// The ground of the window shows beside the page.
+pub fn App.shows_ground(s: App) -> bool { !s.sidebar_hidden || s.has_people() && !(s.people.bar is .Hidden) }
+
+/// The bar beside the page. `foot` is what the tools below it take.
+pub fn people_pane(mut v: ui.View<Msg>, s: App, foot: f32) {
+    if s.people_room(v.vp()) == 0.0 { return }
+    v.row("people-pane", ui.Box { w: .Fixed(s.people_room(v.vp())), h: .Fill }) { v => people_part(mut v, s, foot, s.people_shape(v.vp()) is .Small) }
+}
+
+/// What lies over the page: the open bar where it has no room beside it, or the button while there is no bar.
+pub fn people_over(mut v: ui.View<Msg>, s: App) {
+    if !s.has_people() { return }
+    let look = s.look.own
+    let size = s.free(v.vp())
+    let float = s.people_float(v.vp())
+    if !float && !(s.people.bar is .Hidden) { return }
+    if float {
+        v.stack("people-over", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true }), w: .Fixed(size.w), h: .Fixed(size.h) }) { v =>
+            v.key(.Escape, ui.Mods {}, .People(.Over(false)))
+            v.rect("beside", ui.Box.fill())
+            v.on_click(.People(.Over(false)))
+            v.row("place", ui.Box { h: .Fill, justify: .End }) { v =>
+                let style = ui.Style { bg: .Some(look.sidebar.fill), shadow_blur: look.menu_shadow.blur, shadow_dy: look.menu_shadow.dy, shadow_alpha: look.menu_shadow.alpha }
+                v.row("bar", ui.Box { w: .Fixed(seven.PEOPLE_WIDTH), h: .Fill, style: v.style(style) }) { v => people_part(mut v, s, 0.0, false) }
+            }
+        }
+        return
+    }
+    v.row("people-over", ui.Box { w: .Fixed(size.w - PEOPLE_BUTTON_END), h: .Fixed(44.0 + s.people_top()), justify: .End }) { v =>
+        v.row("corner", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: insets(0.0, s.people_top(), 0.0, 0.0) }) { v => seven.people_button(mut v, look, "people", s.people_button(), .People(.Toggle)) }
+    }
+}
+
+/// The bar of the page starts this far down.
+priv fn App.people_top(s: App) -> f32 { if s.page_is_card() { seven.PAGE_GAP } else { 0.0 } }
+
+/// How much the bar of a page leaves free for the button in the corner.
+pub fn App.people_corner(s: App) -> f32 {
+    if !s.has_people() || !(s.people.bar is .Hidden) { return 0.0 }
+    s.people_button().room() + PEOPLE_BUTTON_END + 4.0 - SIDES - s.people_top()
+}
+
+pub fn App.people_button(s: App) -> seven.PeopleButton {
+    let closest = s.closest()
+    seven.PeopleButton {
+        label: if closest.len() > 0 { "${i18n.t(s.locale, .PeopleShow)}, ${i18n.plural(s.locale, .PeopleOnlineCount, closest.len())}" } else { i18n.t(s.locale, .PeopleShow) }
+        faces: [s.face_of(p) for p in closest[..std.num.min(closest.len(), LINK_FACES)]]
+        more: closest.len() - std.num.min(closest.len(), LINK_FACES)
+        news: s.people_came()
+    }
+}
+
+/// "Tyler is here", for a moment after they came online.
+pub fn App.people_came(s: App) -> str {
+    if s.people.came.len() == 0 { return "" }
+    if s.person(s.people.came) is .Some(who) { i18n.fmt(s.locale, .PeopleCame, [("name", who.name.clone())]) } else { "" }
+}
+
+priv fn people_part(mut v: ui.View<Msg>, s: App, foot: f32, small: bool) {
+    let look = s.look.own
+    let on = look.sidebar
+    let loc = s.locale
+    let tight = s.people_tight(v.vp())
+    let widen: Msg = .People(if tight { .Over(true) } else { .Bar(.Open) })
+    v.stack("people", ui.Box.fill()) { v =>
+        // Beside a card the ground alone sets the bar apart.
+        if !s.page_is_card() { v.rect("line", ui.Box { w: .Fixed(seven.HAIRLINE), h: .Fill, style: v.style(ui.Style { bg: .Some(look.page.strong_line) }) }) }
+        if small {
+            seven.people_rail(mut v, look, "rail", s.people_top(), foot, { v => shut_button(mut v, s) }, { v => rail_faces(mut v, s, widen.clone()) }) { v =>
+                seven.icon_button(mut v, look, on, "expand", i18n.t(loc, .PeopleExpand), .ChevronLeft, .Some(widen.clone()))
+            }
+        } else {
+            seven.people_bar(mut v, look, "bar", s.people_top(), foot, { v =>
+                let crowd = s.people.here.len() > CROWD
+                v.row("title", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { v =>
+                    seven.words(mut v, "name", i18n.t(loc, .PeopleTitle), .BodyStrong, on.ink)
+                    if crowd { seven.cut_words(mut v, "count", i18n.fmt(loc, .PeopleCounted, [("online", std.text.show(s.people.here.len())), ("all", std.text.show(s.people.here.len() + s.people.gone.len()))]), .Meta, on.third) }
+                }
+                if s.can_invite() { seven.icon_button(mut v, look, on, "invite", i18n.t(loc, .SettingsSpaceInviteTitle), .PersonAdd, .Some(.Invite(.Open))) }
+                seven.icon_button(mut v, look, on, "minimize", i18n.t(loc, .PeopleMinimize), .ChevronRight, .Some(.People(if tight { .Over(false) } else { .Bar(.Small) })))
+                shut_button(mut v, s)
+            }) { v => people_list(mut v, s) }
+        }
+    }
+}
+
+priv fn shut_button(mut v: ui.View<Msg>, s: App) { seven.icon_button(mut v, s.look.own, s.look.own.sidebar, "people", i18n.t(s.locale, .PeopleHide), .Person, .Some(.People(.Toggle)), .Ghost, .Regular, true) }
+
+priv fn App.row_for(s: App, p: Person, move now: str) -> seven.PersonRow {
+    seven.PersonRow { face: s.face_of(p), presence: p.presence(), name: p.name.clone(), now, open: s.person_card is .Some(card) && card.user == p.user && card.from != ui.Id.none(), gone: !p.is_here() }
+}
+
+/// As many faces as fit, and how many more there are, which opens the bar.
+priv fn rail_faces(mut v: ui.View<Msg>, s: App, move more: Msg) {
+    let look = s.look.own
+    let people = if s.people.here.len() > CROWD { s.closest() } else { s.others_here() }
+    // Nobody is here, so at least those who were here last.
+    if people.len() == 0 { for p in s.people.gone[..std.num.min(s.people.gone.len(), LINK_FACES)] { people.push(p.clone()) } }
+    let room = s.free(v.vp()).h - 2.0 * s.people_top() - 2.0 * 44.0 - 12.0
+    let fit = std.num.max(std.f32.floor(room / seven.PERSON_TILE).to_u64(), 2)
+    let shown = if people.len() > fit { fit - 1 } else { people.len() }
+    for p in people[..shown] {
+        let from = v.scope_id().child(p.user).child("press")
+        seven.person_tile(mut v, look, p.user, s.row_for(p, s.person_now(p)), .Person(.Show { user: p.user.clone(), from }))
+    }
+    if people.len() > shown { seven.people_more(mut v, look, "more", "+${people.len() - shown}", 10.0, 28.0, move more) }
+}
+
+priv fn people_list(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    if s.people.space.len() == 0 || s.people.here.len() + s.people.gone.len() == 0 { return }
+    if !s.people.known {
+        v.col("unknown", ui.Box { pad: insets(8.0, 4.0, 8.0, 8.0) }) { v => seven.paragraph(mut v, "text", i18n.t(loc, .PeopleUnknown), .Meta, look.sidebar.second) }
+        return some_people(mut v, s, "all", s.people.gone, SOME_GONE, false)
+    }
+    let crowd = s.people.here.len() > CROWD
+    if s.people.here.len() + s.people.gone.len() > CROWD {
+        v.col("find", ui.Box { pad: insets(0.0, 2.0, 0.0, 8.0) }) { v =>
+            seven.text_field(mut v, look, look.sidebar, "field", seven.Field { label: "", hint: i18n.t(loc, .PeopleFind), icon: .Some(.Search) }, s.people.find, .None, .Some(.People(.FindNobody))) { move change => .People(.Find(move change)) }
+        }
+        let asked = std.text.lower(std.text.trim(s.people.find.value))
+        if asked.len() > 0 { return found_people(mut v, s, asked) }
+    }
+    if crowd { return people_by_place(mut v, s) }
+    for p in s.people.here { whole_row(mut v, s, p) }
+    if s.people.here.len() + s.people.gone.len() == 1 { alone(mut v, s) }
+    if s.people.gone.len() > 0 {
+        seven.people_head(mut v, look, "offline", .None, .None, i18n.t(loc, .PeopleGroupOffline), 0, .None, .None)
+        some_people(mut v, s, "gone", s.people.gone, SOME_GONE, false)
+    }
+}
+
+priv fn whole_row(mut v: ui.View<Msg>, s: App, p: Person) {
+    let from = v.scope_id().child(p.user).child("row").child("press")
+    let go = s.go_to_person(p)
+    let visit: Option<Msg> = if go is .Some(_) { .Some(.People(.Visit(p.place.clone()))) } else { .None }
+    seven.person_row(mut v, s.look.own, p.user, s.row_for(p, s.person_now(p)), go, .Person(.Show { user: p.user.clone(), from }), move visit)
+}
+
+/// The names of a place, or of those who are gone. A long list starts with a few of them.
+priv fn some_people(mut v: ui.View<Msg>, s: App, key: str, people: Vec<Person>, most: u64, named: bool) {
+    // A button that shows one more name takes as much room as that name.
+    let shown = if people.len() > most + 1 && !has(s.people.unfolded, key) { most } else { people.len() }
+    for p in people[..shown] {
+        let from = v.scope_id().child(p.user).child("row").child("press")
+        seven.person_line(mut v, s.look.own, p.user, s.row_for(p, s.brief(p, named)), .Person(.Show { user: p.user.clone(), from }))
+    }
+    if people.len() > shown { seven.people_more(mut v, s.look.own, "more ${key}", i18n.plural(s.locale, .PeopleMore, people.len() - shown), 42.0, 28.0, .People(.All(key.clone()))) }
+}
+
+/// What someone does, where the place already stands above them.
+priv fn App.brief(s: App, p: Person, named: bool) -> str {
+    if named && p.user == s.multiplayer.view.user_id { return i18n.t(s.locale, .PeopleLineYou) }
+    match p.doing {
+        .Typing => i18n.t(s.locale, .PeopleBriefTyping)
+        .Away => if p.since > 0 { s.for_long(p.since) } else { "" }
+        .Offline => if p.since > 0 { s.long_ago(p.since) } else { "" }
+        _ => ""
+    }
+}
+
+priv fn people_by_place(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let ranks: Vec<u64> = []
+    for p in s.people.here { if ranks.find_index({ r => r == p.rank }) is .None { ranks.push(p.rank) } }
+    ranks.sort()
+    for rank in ranks {
+        let people = [p.clone() for p in s.people.here if p.rank == rank]
+        let first = people[0]
+        let key = "place ${rank}"
+        if first.room.len() == 0 {
+            let name = match first.doing { .Private => i18n.t(loc, .PeopleLinePrivate), .Away => i18n.t(loc, .PeopleGroupAway), _ => i18n.t(loc, .PeopleGroupOnline) }
+            seven.people_head(mut v, look, key, .None, .None, name, people.len(), .None, .None)
+        } else {
+            let here = people.any({ p => p.user == s.multiplayer.view.user_id }) || s.is_with(first)
+            let args = [("place", first.room.clone())]
+            // Each of them can have another issue open.
+            let place = if is_issue_place(first.place) { ISSUES_PLACE.clone() } else { first.place.clone() }
+            let go: Option<seven.PersonGo> = if here { .None } else if first.doing is .Talking { .Some(seven.PersonGo { word: i18n.t(loc, .PeopleJoin), label: i18n.fmt(loc, .PeopleJoinPlace, args) }) } else { .Some(seven.PersonGo { word: i18n.t(loc, .PeopleGo), label: i18n.fmt(loc, .PeopleGoPlace, args) }) }
+            let visit: Option<Msg> = if here { .None } else { .Some(.People(.Visit(move place))) }
+            let plain = if first.room.starts_with("#") { first.room[1..].clone() } else { first.room.clone() }
+            seven.people_head(mut v, look, key, .Some(first.icon), if first.doing is .Talking { .Some(.Green) } else { .None }, plain, people.len(), go, move visit)
+        }
+        some_people(mut v, s, key, people, SOME_NAMES, true)
+        gap(mut v, "after ${key}", 8.0)
+    }
+    if s.people.gone.len() > 0 {
+        seven.people_head(mut v, look, "offline", .None, .None, i18n.t(loc, .PeopleGroupOffline), s.people.gone.len(), .None, .None)
+        some_people(mut v, s, "gone", s.people.gone, SOME_NAMES, false)
+    }
+}
+
+priv fn found_people(mut v: ui.View<Msg>, s: App, asked: str) {
+    let here = [p.clone() for p in s.people.here if is_called(p.name, asked)]
+    let gone = [p.clone() for p in s.people.gone if is_called(p.name, asked)]
+    if here.len() + gone.len() == 0 {
+        v.row("nobody", bar(32.0, 0.0, sides(8.0, 8.0))) { v => seven.words(mut v, "text", i18n.t(s.locale, .PeopleNobody), .Meta, s.look.own.sidebar.third) }
+        return
+    }
+    for p in here[..std.num.min(here.len(), SOME_GONE)] { whole_row(mut v, s, p) }
+    some_people(mut v, s, "found", gone, SOME_GONE, false)
+}
+
+/// One of their names starts with this.
+priv fn is_called(name: str, asked: str) -> bool {
+    let low = std.text.lower(name)
+    low.starts_with(asked) || std.text.contains(low, " ${asked}")
+}
+
+/// Nobody else is in the space yet.
+priv fn alone(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let on = look.sidebar
+    let loc = s.locale
+    v.col("alone", ui.Box { gap: 4.0, pad: insets(8.0, 16.0, 8.0, 0.0) }) { v =>
+        seven.words(mut v, "title", i18n.t(loc, .PeopleSoloTitle), .BodyStrong, on.ink)
+        if !s.can_invite() { return }
+        seven.paragraph(mut v, "text", i18n.fmt(loc, .PeopleSoloText, [("space", s.server_name())]), .Meta, on.second)
+        gap(mut v, "before", 8.0)
+        seven.button(mut v, look, on, "invite", i18n.t(loc, .SettingsSpaceInviteTitle), seven.Button { icon: .Some(.PersonAdd) }, .Some(.Invite(.Open)))
+    }
+}
+
+/// The faces at the end of a link in the sidebar: a few of those who are there, and how many more.
+pub fn App.with_people(s: App, place: str, move row: seven.SidebarRow) -> seven.SidebarRow {
+    let people = s.people_at(place)
+    if people.len() == 0 { return row }
+    let shown = std.num.min(people.len(), LINK_FACES)
+    seven.SidebarRow { people: [s.face_of(p) for p in people[..shown]], more: people.len() - shown, ..row }
+}

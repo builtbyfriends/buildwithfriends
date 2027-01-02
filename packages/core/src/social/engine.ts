@@ -12,6 +12,9 @@ export interface ConnectionAttachment {
   readonly avatarURL?: string
   readonly role: Tenant.Role
   readonly voiceChannelID?: Channel.ID
+  readonly place?: string
+  readonly placeAt?: number
+  readonly awaySince?: number
 }
 
 export type SqlStorageValue = ArrayBuffer | string | number | null
@@ -429,6 +432,12 @@ export function migrateSocialSchema(sql: SqlStorageAdapter): void {
     )
   `)
   sql.exec(`
+    CREATE TABLE IF NOT EXISTS social_last_seen (
+      user_id TEXT PRIMARY KEY,
+      seen_at INTEGER NOT NULL
+    )
+  `)
+  sql.exec(`
     CREATE TABLE IF NOT EXISTS social_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -568,6 +577,33 @@ export function upsertMember(
 
 export function removeMember(sql: SqlStorageAdapter, userID: User.ID): void {
   sql.exec(`DELETE FROM social_member WHERE user_id = ?`, userID)
+  sql.exec(`DELETE FROM social_last_seen WHERE user_id = ?`, userID)
+}
+
+/** Keeps when the last connection of a member closed. */
+export function markSeen(sql: SqlStorageAdapter, userID: User.ID, now = Date.now()): void {
+  if (!isMember(sql, userID)) return
+  sql.exec(
+    `INSERT INTO social_last_seen (user_id, seen_at) VALUES (?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET seen_at = excluded.seen_at`,
+    userID,
+    now,
+  )
+}
+
+export function lastSeen(sql: SqlStorageAdapter, userID: User.ID): number | undefined {
+  return sql
+    .exec<{ readonly seen_at: number }>(`SELECT seen_at FROM social_last_seen WHERE user_id = ? LIMIT 1`, userID)
+    .toArray()[0]?.seen_at
+}
+
+export function listLastSeen(
+  sql: SqlStorageAdapter,
+): ReadonlyArray<{ readonly userID: User.ID; readonly seenAt: number }> {
+  return sql
+    .exec<{ readonly user_id: string; readonly seen_at: number }>(`SELECT user_id, seen_at FROM social_last_seen`)
+    .toArray()
+    .map((row) => ({ userID: User.ID.make(row.user_id), seenAt: row.seen_at }))
 }
 
 export function isMember(sql: SqlStorageAdapter, userID: User.ID): boolean {

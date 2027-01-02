@@ -189,6 +189,17 @@ export const VoiceParticipantMeta = Schema.Struct({
 }).annotate({ identifier: "Bwf.Channel.VoiceParticipantMeta" })
 export type VoiceParticipantMeta = typeof VoiceParticipantMeta.Type
 
+export const PersonPresence = Schema.Struct({
+  userID: User.ID,
+  online: Schema.Boolean,
+  /** The page that they have open, as in `cursor.page`, or "private" for one that only they see. */
+  place: optional(Schema.String),
+  /** Since when nobody touches the app. */
+  awaySince: optional(Schema.Number),
+  lastSeen: optional(Schema.Number),
+}).annotate({ identifier: "Bwf.Channel.PersonPresence" })
+export type PersonPresence = typeof PersonPresence.Type
+
 export const SocialEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("inventory.changed") }),
   Schema.Struct({ type: Schema.Literal("linear.changed") }),
@@ -232,6 +243,12 @@ export const SocialEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("presence.updated"),
     onlineUserIDs: Schema.Array(User.ID),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("presence.people"),
+    /** It takes the place of everything known before. Otherwise only these people changed. */
+    whole: Schema.Boolean,
+    people: Schema.Array(PersonPresence),
   }),
   Schema.Struct({
     type: Schema.Literal("typing.updated"),

@@ -1,0 +1,78 @@
+/// Where everyone in the open space is, as bwf.chat tells it, and where this person is, as the app tells bwf.chat.
+namespace desktop
+
+/// A page that only the person who has it open sees.
+pub const PRIVATE_PLACE: str = "private"
+
+@derive(Eq)
+pub struct Whereabouts {
+    user: str
+    online: bool = false
+    /// The page that they have open, as in `App.cursor_page`, or `PRIVATE_PLACE`. Empty when they say nothing.
+    place: str = ""
+    /// Since when nobody touches their app, or 0.
+    away_since: u64 = 0
+    last_seen: u64 = 0
+}
+
+@derive(Eq)
+pub struct Typing { channel: str, user: str }
+
+/// How much someone writes in the channels where this person writes too.
+@derive(Eq)
+pub struct Closeness { user: str, messages: u64 }
+
+fn Worker.hear_people(mut w: Worker, event: std.json.Value) {
+    let whole = json_bool_at(event, "whole")
+    if whole { w.whereabouts = [] }
+    for x in list_at(event, ["people"]) {
+        let user = text_at(x, ["userID"])
+        if user.len() == 0 { continue }
+        if !whole { w.whereabouts.retain({ y => y.user != user }) }
+        w.whereabouts.push(Whereabouts { user, online: json_bool_at(x, "online"), place: text_at(x, ["place"]), away_since: number_at(x, "awaySince"), last_seen: number_at(x, "lastSeen") })
+    }
+}
+
+/// An older bwf.chat never says where people are, and doesn’t understand the answer.
+fn Worker.answer_people(mut w: Worker, tenant: str, feeds: Vec<std.sync.Channel<Wire>>) {
+    let i = w.listeners.find_index({ x => x.tenant == tenant }) ?? return
+    w.listeners[i].tells_people = true
+    w.tell_presence(feeds, .Some(tenant.clone()))
+}
+
+/// `value` is "1" or "0" for away or not, and the place after a bar.
+fn Worker.set_presence(mut w: Worker, value: str, feeds: Vec<std.sync.Channel<Wire>>) {
+    if value.len() < 2 { return }
+    let away = value.starts_with("1")
+    let only: Option<str> = if away == w.my_away { .Some(w.tenant.clone()) } else { .None }
+    w.my_away = away
+    w.my_place = value[2..].clone()
+    w.tell_presence(feeds, only)
+}
+
+/// Every space hears if this person is away. Only the open one hears their place.
+priv fn Worker.tell_presence(w: Worker, feeds: Vec<std.sync.Channel<Wire>>, only: Option<str>) {
+    for i in 0..w.listeners.len() {
+        let x = w.listeners[i]
+        if !x.online || !x.tells_people || only is .Some(tenant) && x.tenant != tenant { continue }
+        let place = if x.tenant == w.tenant && w.my_place.len() > 0 { std.json.encode(w.my_place) } else { "null" }
+        let _ = feeds[i].try_send(.Write { lease: x.lease, text: "{\"type\":\"presence.set\",\"place\":${place},\"away\":${if w.my_away { "true" } else { "false" }}}" })
+    }
+}
+
+/// Those this person talks with, from the last messages that the app keeps.
+fn Worker.read_closeness(mut w: Worker, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let me = w.owner.ticket.user
+    let rows = db.query_params("SELECT channel,author_id FROM chat_messages WHERE origin=? AND account=? AND tenant=? ORDER BY created_at DESC LIMIT 500", [bsqlite.OwnedVal.text(w.owner.origin), .text(me), .text(w.tenant)])?
+    let (written, mine): (Vec<(str, str)>, Vec<str>) = ([], [])
+    for i in 0..rows.len() {
+        let (channel, author) = (if rows.cell(i, 0) is .Some(x) { x.as_str() ?? "" } else { "" }, if rows.cell(i, 1) is .Some(x) { x.as_str() ?? "" } else { "" })
+        if author == me { if !has(mine, channel) { mine.push(channel) } } else { written.push((channel, author)) }
+    }
+    let close: Vec<Closeness> = []
+    for (channel, author) in written {
+        if !has(mine, channel) { continue }
+        if close.find_index({ x => x.user == author }) is .Some(i) { close[i].messages += 1 } else { close.push(Closeness { user: author.clone(), messages: 1 }) }
+    }
+    w.close = move close
+}

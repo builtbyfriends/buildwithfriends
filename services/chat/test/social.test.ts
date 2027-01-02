@@ -510,6 +510,7 @@ describe("@bwf/chat", () => {
       { type: "sync.heads" },
       { type: "read.state" },
       { type: "presence.updated", onlineUserIDs: ["usr_alice1", "usr_bob1"] },
+      { type: "presence.people", whole: true },
       { type: "voice.roster", participants: [{ userID: bob }] },
     ])
     await syncMemberAccess(host, bob, "viewer")
@@ -519,6 +520,7 @@ describe("@bwf/chat", () => {
     await syncMemberAccess(host, bob, null, "prepare")
     expect(parseLastBatch(aliceSocket).events).toMatchObject([
       { type: "presence.updated", onlineUserIDs: ["usr_alice1"] },
+      { type: "presence.people", whole: false, people: [{ userID: "usr_bob1", online: false }] },
       { type: "voice.roster", channelID: voiceChannel, participants: [], floorState: "idle", aiRaisedHand: false },
     ])
     const count = SocialEngine.listRecentMessages(sql, textChannel).length
@@ -1392,8 +1394,68 @@ describe("@bwf/chat", () => {
     expect(SocialEngine.getVoiceMember(sql, channelID, "usr_carol1")).toBeUndefined()
   })
 
+  test("everyone learns where a person is, when they are away and when they were last here", async () => {
+    const sql = sqliteAdapter()
+    SocialEngine.migrateSocialSchema(sql)
+    const sockets: Array<ReturnType<typeof makeSocket>> = []
+    const host: SocialHost = {
+      tenantID: Tenant.ID.make("ten_people1"),
+      sql,
+      getSockets: () => sockets,
+      dispatchAgentPrompt: async () => {},
+    }
+    const [alice, bob] = [User.ID.make("usr_alice1"), User.ID.make("usr_bob1")]
+    SocialEngine.upsertMember(sql, bob, "member")
+    const aliceSocket = makeSocket({ userID: alice, name: "Alice", role: "member" })
+    const laptop = makeSocket({ userID: bob, name: "Bob", role: "member" })
+    const phone = makeSocket({ userID: bob, name: "Bob", role: "member" })
+    sockets.push(aliceSocket, laptop, phone)
+    const say = (socket: SocialSocket, place: string | null, away = false) =>
+      handleSocketMessage(host, socket, JSON.stringify({ type: "presence.set", place, away }))
+    const told = () => parseLastBatch(aliceSocket).events.find((event) => event.type === "presence.people")
+
+    await say(laptop, "channel:ch_1")
+    expect(told()).toEqual({
+      type: "presence.people",
+      whole: false,
+      people: [{ userID: bob, online: true, place: "channel:ch_1" }],
+    })
+    // Nothing new, so nothing is sent. What is too long is refused.
+    const quiet = aliceSocket.received.length
+    await say(laptop, "channel:ch_1")
+    await say(laptop, "x".repeat(257))
+    expect(aliceSocket.received).toHaveLength(quiet)
+
+    // A cursor or a voice room doesn't lose the place.
+    await handleSocketMessage(host, laptop, JSON.stringify({ type: "cursor.page", page: "issues" }))
+    await handleSocketMessage(host, laptop, JSON.stringify({ type: "cursor.page", page: null }))
+    await handleSocketMessage(host, laptop, JSON.stringify({ type: "voice.join", channelID: "chn_voice1" }))
+    await handleSocketMessage(host, laptop, JSON.stringify({ type: "voice.leave" }))
+
+    // Away at one of two windows is still here. Away at both is away.
+    await say(phone, null, true)
+    expect(told()).toMatchObject({ people: [{ userID: bob, online: true, place: "channel:ch_1" }] })
+    await say(laptop, "channel:ch_1", true)
+    expect(told()).toMatchObject({ people: [{ online: true, awaySince: expect.any(Number) }] })
+
+    sockets.splice(sockets.indexOf(phone), 1)
+    await handleSocketClose(host, phone)
+    expect(told()).toMatchObject({ people: [{ userID: bob, online: true }] })
+    sockets.splice(sockets.indexOf(laptop), 1)
+    await handleSocketClose(host, laptop)
+    const gone = { userID: bob, online: false, lastSeen: expect.any(Number) }
+    expect(told()).toMatchObject({ whole: false, people: [gone] })
+
+    sendInitialSnapshot(host, aliceSocket)
+    expect(told()).toMatchObject({ whole: true, people: [{ userID: alice, online: true }, gone] })
+    await syncMemberAccess(host, bob, null)
+    sendInitialSnapshot(host, aliceSocket)
+    expect(told()).toEqual({ type: "presence.people", whole: true, people: [{ userID: alice, online: true }] })
+  })
+
   test("cursor events fan out only to peers on the same page and clean up on switch or close", async () => {
     const sql = sqliteAdapter()
+    SocialEngine.migrateSocialSchema(sql)
     const tenantID = Tenant.ID.make("ten_cursor1")
     const sockets: Array<ReturnType<typeof makeSocket>> = []
     const host: SocialHost = {

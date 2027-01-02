@@ -36,6 +36,7 @@ Multiplayer workspace for talking, building with agents, and hosting live apps. 
 ## CLI
 
 - **Setup:** `sh script/setup.sh` (`bwf setup`) updates a macOS/Linux machine; `sh script/validate.sh` (`bwf validate`) checks it.
+- **Staging:** `bwf staging setup` (`bwf staging -h`, [open-games](docs/open-games-staging.md)) seeds/resets `open-games` with backdated history & live agent personas.
 - **`bwf`:** Run `bwf --help` (or read `bwf-tooling` skill) for subcommands (`--json` for structured output). External plugins register via `bwf plugin add <name> <path>` or `bwf-<name>` on `PATH` (built-ins always win).
 - **Shell:** Prefer `bgrep`, `bfd`, `bjq`, `btoml`, `blood-sd`, `bdiff`, `bbat`, `blood-loc`, `bsqlite` over `rg`/`fd`/`jq`/`sed` when on `PATH`.
 - **Blood:** `blood map <dir> --docs`, `blood show --sig --callers <sym>`, `blood guide <topic>`, `blood pkg search <kw>`, `blood profile`, `blood lint --dead`, `blood rewrite`.

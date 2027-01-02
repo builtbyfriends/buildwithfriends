@@ -46,6 +46,7 @@ import { handleLinearRoute } from "./linear-routes.js"
 import { handleMcpInternalRoute } from "./mcp-routes.js"
 import { decodeStoredReply, handleOutboundRoute } from "./outbound-routes.js"
 import { handleProjectInternalRoute, handleProjectPublicRoute } from "./project-routes.js"
+import { handleStagingRoute } from "./staging-routes.js"
 import type {
   ProjectChangedResource,
   ProjectRouteHooks,
@@ -1147,6 +1148,20 @@ export class TenantSocialDO {
 
     const projectPublic = await handleProjectPublicRoute(this.sql, request, url.pathname, hooks)
     if (projectPublic) return projectPublic
+
+    const stagingResponse = await handleStagingRoute(this.sql, tenantID, request, url.pathname, actorRole, {
+      broadcastReset: () => {
+        broadcastEvents(this.hostFor(tenantID), [{ type: "inventory.changed" }])
+        this.broadcastIssuesChanged(IssueStore.getHeadSeq(this.sql))
+      },
+      broadcastIssuesChanged: (syncSeq) => {
+        this.broadcastIssuesChanged(syncSeq)
+      },
+      broadcastProjectChanged: (projectID, resource) => {
+        this.broadcastProjectChanged(projectID, resource)
+      },
+    })
+    if (stagingResponse) return stagingResponse
 
     if (request.method === "POST" && url.pathname === "/internal/channels") {
       const rawBody = await request.text()

@@ -1843,9 +1843,11 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
             request.method === "POST" &&
             (/^\/projects\/[^/]+\/steer$/u.test(route.targetPath) ||
               /^\/projects\/[^/]+\/threads\/[^/]+\/steer$/u.test(route.targetPath))
+          const isStagingRoute =
+            request.method === "POST" && (route.targetPath === "/staging/reset" || route.targetPath === "/staging/seed")
           const requiredAction: Rbac.Action = isProjectSteerRoute
             ? "agent.prompt"
-            : isLinearSetup
+            : isLinearSetup || isStagingRoute
               ? "tenant.manage"
               : (project && request.method !== "GET") ||
                   isMediaUploadRoute ||
@@ -1865,6 +1867,7 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
             isLeaveRoute ||
             isMediaUploadRoute ||
             isLinearSetup ||
+            isStagingRoute ||
             isOutboundRoute ||
             isHandoffRoute ||
             isUpsertRoute ||
@@ -1872,6 +1875,20 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
             isProjectMemoryWrite ||
             isProjectSteerRoute
           const member = yield* authorizeEdge(user.id, route.tenantID, requiredAction, bypassCache)
+          if (isStagingRoute) {
+            if (member.role !== "owner") {
+              return jsonError(403, "Bwf.ForbiddenError", "Only space owners may run staging seed or reset.")
+            }
+            const membership = yield* store.getMembership(route.tenantID, user.id)
+            const slug = membership?.tenant.slug
+            if (!slug || (slug !== "open-games" && !slug.startsWith("staging-"))) {
+              return jsonError(
+                403,
+                "Bwf.ForbiddenError",
+                "Staging seed/reset is only enabled for open-games or staging-* spaces.",
+              )
+            }
+          }
           const role = member.role
           const actor = as(user, member)
           if ((inventory || isSearch || projectWindow || heads) && (isWebSocketUpgrade || request.method !== "GET")) {

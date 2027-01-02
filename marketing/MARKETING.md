@@ -40,7 +40,7 @@ Approved 2027-01-01. Not built. Mockups: <https://claude.ai/artifact/B9k6tdXsrHU
 
 ## Example data
 
-For the marketing page, its screenshots, and its mockups.
+For the marketing page, its screenshots, and its mockups. Run `bwf staging setup` (`bwf staging -h`, [open-games-staging.md](../docs/open-games-staging.md)) to seed, reset, or drive live multiplayer personas in `open-games`.
 
 - **Space:** Open Games
 - **Users:** Zack (signed in, writes first), Joe, Louis. Joe and Louis are in the Standup voice channel. Initials as pictures. No last names or email addresses.

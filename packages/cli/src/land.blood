@@ -157,6 +157,25 @@ priv fn parse_proof_trailers_json(commit_body: str) -> Vec<str> {
     out
 }
 
+/// True when a checked changelog entry has evidence that is still a file here. It is uploaded once the checks pass.
+priv fn has_proof_file(entry: str) -> bool {
+    for line in std.text.split(entry, "\n") {
+        let key = try { std.text.split_once(line.trim(), ": ")? } catch { std.NotFound { .. } => continue }
+        if key.before != "Tried" { continue }
+        if (try std.text.split_once(key.after, "|")) is .Ok(pair) {
+            let evidence = pair.after.trim()
+            if evidence.len() > 0 && !evidence.starts_with("https://") && !evidence.starts_with("http://") { return true }
+        }
+    }
+    false
+}
+
+test "evidence on this machine counts as proof, and a link elsewhere does not" {
+    assert has_proof_file("Title: A door\nTried: Opened it | /tmp/door.mp4")
+    assert !has_proof_file("Title: A door\nTried: Opened it | https://example.com/door.mp4")
+    assert !has_proof_file("Title: A door\nNow: It opens | /tmp/door.png")
+}
+
 /// Why this lands, from the changelog entry in a commit's message, or the subject when it has none.
 fn reason_of(message: str) -> str {
     for line in message.lines() {
@@ -681,7 +700,7 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
 
     let proof_files = flag_values(args, "--proof")
     if !dry_run && needs_proof_for_paths(touched.touched_paths.view_of()) && proof_files.is_empty()
-        && parse_proof_trailers_json(git_text(root, ["log", "--pretty=%B", "origin/main..HEAD"])).is_empty()
+        && parse_proof_trailers_json(git_text(root, ["log", "--pretty=%B", "origin/main..HEAD"])).is_empty() && !has_proof_file(entry_said)
     {
         return landing.refuse(refusal(2, "no_proof", i18n.t(locale, .CliLandErrorNoProof)))
     }

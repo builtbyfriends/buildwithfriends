@@ -1,4 +1,5 @@
 import { IssueStore } from "./issue/store.js"
+import { LinearStore } from "./linear/store.js"
 import { Rbac } from "@bwf/core/policy/rbac"
 import type { SocialEngine } from "@bwf/core/social/engine"
 import { Issue } from "@bwf/schema/issue"
@@ -555,6 +556,10 @@ export async function handleIssuePublicRoute(
   if (request.method === "POST" && pathname === "/issues/reset") {
     if (!Rbac.allows(roleOpt.value, "tenant.manage")) {
       return json(403, { _tag: "Bwf.ForbiddenError", message: "Only space owners and admins can reset issues." })
+    }
+    LinearStore.migrate(sql)
+    if (LinearStore.connection(sql) !== undefined) {
+      return json(409, { message: "Linear sync blocks resetting issue keys. Disconnect Linear first." })
     }
     const res = IssueStore.purgeArchivedAndResetKeys(sql, hooks.keyPrefix ?? "BWF")
     hooks.notifyIssuesChanged?.(res.syncSeq)

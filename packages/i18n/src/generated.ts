@@ -1776,6 +1776,7 @@ export const EN_DICT = {
   "settings.space.people.you": "You",
   "settings.space.reset_issues.action": "Reset issues",
   "settings.space.reset_issues.description": "Permanently delete archived issues and renumber remaining issues from 1",
+  "settings.space.reset_issues.linear_blocked": "Linear sync blocks this. Disconnect Linear first.",
   "settings.space.reset_issues.title": "Reset issue keys",
   "settings.space.sources.heading": "Code sources",
   "settings.voice.ai.barge_in.balanced": "Balanced",
@@ -3863,6 +3864,7 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "settings.space.reset_issues.action": "Reset issues",
     "settings.space.reset_issues.description":
       "Permanently delete archived issues and renumber remaining issues from 1",
+    "settings.space.reset_issues.linear_blocked": "Linear sync blocks this. Disconnect Linear first.",
     "settings.space.reset_issues.title": "Reset issue keys",
     "settings.space.sources.heading": "Code sources",
     "settings.voice.ai.barge_in.balanced": "Balanced",
@@ -5934,6 +5936,8 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "settings.space.reset_issues.action": "Restablecer incidencias",
     "settings.space.reset_issues.description":
       "Elimina permanentemente las incidencias archivadas y renumera las restantes desde 1",
+    "settings.space.reset_issues.linear_blocked":
+      "La sincronización con Linear bloquea esto. Desconecta Linear primero.",
     "settings.space.reset_issues.title": "Restablecer claves de incidencias",
     "settings.space.sources.heading": "Fuentes de código",
     "settings.voice.ai.barge_in.balanced": "Equilibrado",
@@ -8070,6 +8074,8 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "settings.space.reset_issues.action": "[Ŕéšéţ îššûéš öñé]",
     "settings.space.reset_issues.description":
       "[Ƥéŕɱåñéñţļý ðéļéţé åŕçĥîṽéð îššûéš åñð ŕéñûɱƀéŕ ŕéɱåîñîñĝ îššûéš ƒŕöɱ 1 öñé ţŵö ţĥŕéé ƒöûŕ ƒîṽé]",
+    "settings.space.reset_issues.linear_blocked":
+      "[Ļîñéåŕ šýñç ƀļöçķš ţĥîš. Ðîšçöññéçţ Ļîñéåŕ ƒîŕšţ. öñé ţŵö ţĥŕéé ƒö]",
     "settings.space.reset_issues.title": "[Ŕéšéţ îššûé ķéýš öñé ţ]",
     "settings.space.sources.heading": "[Çöðé šöûŕçéš öñé]",
     "settings.voice.ai.barge_in.balanced": "[Ɓåļåñçéð öñ]",
@@ -10130,6 +10136,7 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "settings.space.reset_issues.action": "‮Reset issues‬",
     "settings.space.reset_issues.description":
       "‮Permanently delete archived issues and renumber remaining issues from 1‬",
+    "settings.space.reset_issues.linear_blocked": "‮Linear sync blocks this. Disconnect Linear first.‬",
     "settings.space.reset_issues.title": "‮Reset issue keys‬",
     "settings.space.sources.heading": "‮Code sources‬",
     "settings.voice.ai.barge_in.balanced": "‮Balanced‬",

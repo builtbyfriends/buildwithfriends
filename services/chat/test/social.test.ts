@@ -1520,6 +1520,7 @@ describe("@bwf/chat", () => {
     IssueStore.deleteIssue(sql, b.issue.id, { mode: "archive", expectedVersion: b.issue.version, now: 501 })
 
     const { handleIssuePublicRoute } = await import("../src/issue-routes.js")
+    const { LinearStore } = await import("../src/linear/store.js")
     const resetURL = new URL("https://social.internal/issues/reset")
     const forbidden = await handleIssuePublicRoute(
       sql,
@@ -1531,6 +1532,37 @@ describe("@bwf/chat", () => {
       { keyPrefix: "BWF" },
     )
     expect(forbidden?.status).toBe(403)
+
+    LinearStore.migrate(sql)
+    LinearStore.saveConnection(sql, {
+      authorization: "lin_api_test",
+      workspaceID: "org_1",
+      workspace: "Build Lab",
+      workspaceURL: "https://linear.app/build-lab",
+      state: "connected",
+      team: { id: "team_1", key: "BWF", name: "BWF" },
+      connectedAt: 550,
+      sendExisting: false,
+      imported: 0,
+      total: 0,
+      pulledAt: 0,
+      pushedSeq: 0,
+      projectsChanged: false,
+      membersReadAt: 0,
+      opened: [],
+      failures: 0,
+    })
+    const linearBlocked = await handleIssuePublicRoute(
+      sql,
+      new Request(resetURL, {
+        method: "POST",
+        headers: { "x-bwf-tenant-role": "owner" },
+      }),
+      resetURL,
+      { keyPrefix: "BWF" },
+    )
+    expect(linearBlocked?.status).toBe(409)
+    LinearStore.disconnect(sql)
 
     let notifiedSeq = 0
     const res = await handleIssuePublicRoute(

@@ -1305,6 +1305,86 @@ export function reserveKeys(sql: SocialEngine.SqlStorageAdapter, prefix: string,
   )
 }
 
+/**
+ * Permanently deletes all archived issues, renumbers remaining active issues with `prefix`
+ * sequentially from 1, and resets the prefix counter to match.
+ */
+export function purgeArchivedAndResetKeys(
+  sql: SocialEngine.SqlStorageAdapter,
+  prefix: string,
+  now = Date.now(),
+): {
+  readonly ok: true
+  readonly purgedCount: number
+  readonly renumberedCount: number
+  readonly nextSeq: number
+  readonly syncSeq: number
+} {
+  const norm = deriveKeyPrefix(prefix)
+  return withTransaction(sql, () => {
+    const syncSeq = nextSyncSeq(sql)
+    const archived = sql.exec<{ readonly id: string }>(`SELECT id FROM issue WHERE archived_at IS NOT NULL`).toArray()
+    const archivedIDs = archived.map((row) => row.id)
+
+    if (archivedIDs.length > 0) {
+      const encoded = JSON.stringify(archivedIDs)
+      sql.exec(
+        `UPDATE issue SET parent_issue_id = NULL WHERE parent_issue_id IN (SELECT value FROM json_each(?))`,
+        encoded,
+      )
+      sql.exec(`DELETE FROM issue_label_link WHERE issue_id IN (SELECT value FROM json_each(?))`, encoded)
+      sql.exec(`DELETE FROM issue_comment WHERE issue_id IN (SELECT value FROM json_each(?))`, encoded)
+      sql.exec(`DELETE FROM issue_key_alias WHERE issue_id IN (SELECT value FROM json_each(?))`, encoded)
+      sql.exec(`DELETE FROM issue WHERE id IN (SELECT value FROM json_each(?))`, encoded)
+      for (const id of archivedIDs) {
+        sql.exec(
+          `INSERT OR REPLACE INTO issue_tombstone (issue_id, sync_seq, deleted_at) VALUES (?, ?, ?)`,
+          id,
+          syncSeq,
+          now,
+        )
+      }
+    }
+
+    sql.exec(`DELETE FROM issue_key_alias WHERE key LIKE ?`, `${norm}-%`)
+
+    const active = sql
+      .exec<{ readonly id: string; readonly key: string }>(
+        `SELECT id, key FROM issue WHERE archived_at IS NULL AND key LIKE ? ORDER BY created_at ASC, id ASC`,
+        `${norm}-%`,
+      )
+      .toArray()
+
+    for (const row of active) {
+      sql.exec(`UPDATE issue SET key = ? WHERE id = ?`, `__rekey_${row.id}`, row.id)
+    }
+    for (const [index, row] of active.entries()) {
+      sql.exec(
+        `UPDATE issue SET key = ?, version = version + 1, sync_seq = ?, updated_at = ? WHERE id = ?`,
+        `${norm}-${index + 1}`,
+        syncSeq,
+        now,
+        row.id,
+      )
+    }
+
+    sql.exec(
+      `INSERT INTO issue_counter (prefix, next_seq) VALUES (?, ?)
+       ON CONFLICT(prefix) DO UPDATE SET next_seq = excluded.next_seq`,
+      norm,
+      active.length,
+    )
+
+    return {
+      ok: true,
+      purgedCount: archivedIDs.length,
+      renumberedCount: active.length,
+      nextSeq: active.length,
+      syncSeq,
+    }
+  })
+}
+
 export function createComment(
   sql: SocialEngine.SqlStorageAdapter,
   idOrKey: string,

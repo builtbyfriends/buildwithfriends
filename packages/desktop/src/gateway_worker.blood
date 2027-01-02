@@ -40,6 +40,13 @@ pub fn Gateway.leave_space(g: Gateway, mut tokens: Tokens, tenant_id: str, user_
     let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/members/${escaped(user_id)}" })?
 }
 
+/// Permanently deletes archived issues and renumbers remaining issues from 1 (`POST /t/:tenantID/social/issues/reset`).
+pub fn Gateway.reset_issues(g: Gateway, mut tokens: Tokens, tenant_id: str) -> (u64, u64) needs { std.sys.Process, MacHttp } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/t/${escaped(tenant_id)}/social/issues/reset", body: "{}" })?
+    let .Some(v) = parsed(answer.body) else { return (0, 0) }
+    (number_at(v, "purgedCount"), number_at(v, "renumberedCount"))
+}
+
 /// Gives a project another name (`PATCH /api/tenants/:tenantID/projects/:projectID`).
 pub fn Gateway.rename_project(g: Gateway, mut tokens: Tokens, tenant_id: str, project_id: str, name: str) -> ProjectInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}/projects/${escaped(project_id)}", body: "{\"name\":${std.json.encode(name)}}" })?
@@ -234,6 +241,16 @@ pub fn gateway_worker(gateway: Gateway, requests: std.sync.Channel<GatewayAsk>, 
                 let news: GatewayNews = try {
                     gateway.leave_space(mut current, tenant_id, user_id)?
                     .SpaceLeft { id: tenant_id.clone(), name: name.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ResetIssues { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    let (purged, renumbered) = gateway.reset_issues(mut current, tenant_id)?
+                    .IssuesReset { tenant_id: tenant_id.clone(), purged, renumbered }
                 } catch {
                     GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
                 }

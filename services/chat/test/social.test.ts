@@ -1505,4 +1505,69 @@ describe("@bwf/chat", () => {
       { id: "lbl222bbb", name: "bug (lbl222)" },
     ])
   })
+
+  test("POST /issues/reset requires tenant.manage, purges archived issues, renumbers active keys from 1, and resets counter", async () => {
+    const sql = sqliteAdapter()
+    IssueStore.migrateIssueSchema(sql)
+
+    const a = IssueStore.createIssue(sql, { title: "Old 1", keyPrefix: "BWF", now: 100 })
+    const b = IssueStore.createIssue(sql, { title: "Old 2", keyPrefix: "BWF", now: 200 })
+    const c = IssueStore.createIssue(sql, { title: "Keep 1", keyPrefix: "BWF", now: 300 })
+    const d = IssueStore.createIssue(sql, { title: "Keep 2", keyPrefix: "BWF", now: 400 })
+    if (!a.ok || !b.ok || !c.ok || !d.ok) throw new Error("expected creates to succeed")
+
+    IssueStore.deleteIssue(sql, a.issue.id, { mode: "archive", expectedVersion: a.issue.version, now: 500 })
+    IssueStore.deleteIssue(sql, b.issue.id, { mode: "archive", expectedVersion: b.issue.version, now: 501 })
+
+    const { handleIssuePublicRoute } = await import("../src/issue-routes.js")
+    const resetURL = new URL("https://social.internal/issues/reset")
+    const forbidden = await handleIssuePublicRoute(
+      sql,
+      new Request(resetURL, {
+        method: "POST",
+        headers: { "x-bwf-tenant-role": "member" },
+      }),
+      resetURL,
+      { keyPrefix: "BWF" },
+    )
+    expect(forbidden?.status).toBe(403)
+
+    let notifiedSeq = 0
+    const res = await handleIssuePublicRoute(
+      sql,
+      new Request(resetURL, {
+        method: "POST",
+        headers: { "x-bwf-tenant-role": "owner" },
+      }),
+      resetURL,
+      {
+        keyPrefix: "BWF",
+        notifyIssuesChanged: (seq) => {
+          notifiedSeq = seq
+        },
+      },
+    )
+    expect(res?.status).toBe(200)
+    const body = await res?.json()
+    expect(body).toMatchObject({
+      ok: true,
+      purgedCount: 2,
+      renumberedCount: 2,
+      nextSeq: 2,
+      syncSeq: notifiedSeq,
+    })
+    expect(notifiedSeq).toBeGreaterThan(0)
+
+    const listed = IssueStore.listIssues(sql, { includeArchived: true })
+    expect(
+      listed.issues.map((i) => ({ key: i.key, title: i.title })).sort((x, y) => x.key.localeCompare(y.key)),
+    ).toEqual([
+      { key: "BWF-1", title: "Keep 1" },
+      { key: "BWF-2", title: "Keep 2" },
+    ])
+
+    const next = IssueStore.createIssue(sql, { title: "Next after reset", keyPrefix: "BWF", now: 600 })
+    if (!next.ok) throw new Error("expected next create to succeed")
+    expect(next.issue.key).toBe("BWF-3")
+  })
 })

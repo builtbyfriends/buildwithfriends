@@ -552,6 +552,15 @@ export async function handleIssuePublicRoute(
     return json(200, { issues: res.issues, syncSeq: res.syncSeq })
   }
 
+  if (request.method === "POST" && pathname === "/issues/reset") {
+    if (!Rbac.allows(roleOpt.value, "tenant.manage")) {
+      return json(403, { _tag: "Bwf.ForbiddenError", message: "Only space owners and admins can reset issues." })
+    }
+    const res = IssueStore.purgeArchivedAndResetKeys(sql, hooks.keyPrefix ?? "BWF")
+    hooks.notifyIssuesChanged?.(res.syncSeq)
+    return json(200, res)
+  }
+
   if (parts.length === 1) {
     const idOrKey = decodeURIComponent(parts[0])
     if (request.method === "PATCH") {

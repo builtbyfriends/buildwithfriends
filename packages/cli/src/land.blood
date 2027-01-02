@@ -233,6 +233,12 @@ enum MainState {
     Unread
 }
 
+/// The commit on main that a landing sits on. Braid parks a landing that names any other parent, so `HEAD^` won't do for several commits.
+fn landing_base(root: str) -> str needs { std.sys.Process } {
+    let base = git_text(root, ["merge-base", "origin/main", "HEAD"]).trim()
+    if base.is_empty() { git_text(root, ["rev-parse", "HEAD^"]).trim() } else { base }
+}
+
 /// From the exit codes of `git merge-base --is-ancestor`, both ways. Any but 0 and 1 is an error of Git's.
 fn main_state(commit_in_main: u8, main_in_commit: u8) -> MainState {
     if commit_in_main == 0 { return .HasIt }
@@ -772,9 +778,7 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
                 }
             }
         }
-        let parent_sha = git_text(root, ["rev-parse", "HEAD^"]).trim()
-        let base = git_text(root, ["merge-base", "origin/main", "HEAD"]).trim()
-        let base_sha = if base.is_empty() { parent_sha.clone() } else { base }
+        let base_sha = landing_base(root)
         let receipts: Vec<str> = []
         for (chk_name, chk_cmd, took) in passed_checks {
             receipts.push(make_receipt_json(ReceiptInput {
@@ -804,7 +808,7 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
         let payload = json_obj([
             ("id", json_str(bundle_id)),
             ("commitSha", json_str(commit_sha)),
-            ("parentSha", json_str(parent_sha)),
+            ("parentSha", json_str(base_sha)),
             ("treeSha", json_str(tree_sha)),
             ("baseTestSuiteSha", json_str(base_sha)),
             ("domain", json_str(domain)),
@@ -1001,4 +1005,25 @@ test "main_state_from_refs reads refs/heads/main without GitHub" {
     let (s3, m3) = main_state_from_refs("{\"refs\":[]}", sha)
     assert s3 is .Unread
     std.test.assert_eq("empty refs", m3, "")
+}
+
+/// An empty commit, for a test.
+priv fn commit_nothing(root: str, message: str) needs { std.sys.Process } {
+    let _ = run_capture("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", message.clone()], root)
+}
+
+test "several commits land on top of main, not on each other" {
+    provide { std.sys.Host } {
+        let root = temp_dir() ?? ""
+        assert !root.is_empty()
+        let _ = run_capture("git", ["init", "-q"], root)
+        commit_nothing(root, "main")
+        let main = git_text(root, ["rev-parse", "HEAD"]).trim()
+        let _ = run_capture("git", ["update-ref", "refs/remotes/origin/main", main.clone()], root)
+        commit_nothing(root, "one")
+        std.test.assert_eq("one commit", landing_base(root), main)
+        commit_nothing(root, "two")
+        std.test.assert_eq("two commits", landing_base(root), main)
+        let _ = run_capture("rm", ["-rf", root.clone()], "")
+    }
 }

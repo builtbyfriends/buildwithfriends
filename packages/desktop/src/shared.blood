@@ -39,7 +39,7 @@ pub struct PendingFile {
 
 /// `waiting` is until the page that it was written on can send it, for a network that is off on purpose.
 pub struct Submission { id: str, place: str, session: str, text: str, delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], failed: bool = false, waiting: bool = false }
-pub struct SyncRequest { turn: u64, selection: u64 = 0, place: str = "", action: str, value: str = "", id: str = "", delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], ticket: Option<Ticket> = .None }
+pub struct SyncRequest { turn: u64, selection: u64 = 0, place: str = "", action: str, value: str = "", id: str = "", delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], ticket: Option<Ticket> = .None, user: str = "", emails: Vec<str> = [] }
 @derive(Eq)
 pub struct Destination { place: str, name: str, kind: str, session: str = "", role: str = "", slug: str = "", plan: str = "" }
 @derive(Eq)
@@ -242,11 +242,25 @@ fn App.clear_space(mut s: App) {
 pub fn App.connect(mut s: App, email: str, move ticket: Option<Ticket>) {
     s.multiplayer = Multiplayer { turn: s.multiplayer.turn + 1, gateway_start: s.gateway_turn + 1, queue: std.mem.replace(mut s.multiplayer.queue, []) }
     s.daemon_asks = []
-    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "login", value: email.clone(), ticket: move ticket })
+    let user = if s.account is .Some(a) { a.user.clone() } else { "" }
+    if s.account is .Some(a) { s.account = .Some(Profile { kept_under: email.clone(), ..a.clone() }) }
+    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "login", value: email.clone(), ticket: move ticket, user })
     s.watch_sync()
 }
 
+/// What signing out takes away from this computer. An older version can have kept a key under any of the emails.
+priv fn App.logout_request(s: App) -> SyncRequest {
+    let (value, user) = if s.account is .Some(a) { (a.kept_name(), a.user.clone()) } else { ("", "") }
+    let emails: Vec<str> = [value.clone(), s.primary_email(), s.email()]
+    for x in s.account_link.emails { emails.push(x.email.clone()) }
+    if s.profiles.info is .Some(info) { for x in info.spaces { emails.push(x.email.clone()) } }
+    let each: Vec<str> = []
+    for x in emails { if x.len() > 0 && !has(each, x) { each.push(x.clone()) } }
+    SyncRequest { turn: s.multiplayer.turn + 1, action: "logout", value, user, emails: each }
+}
+
 pub fn App.disconnect(mut s: App) {
+    let logout = s.logout_request()
     s.side = Talk {}
     s.multiplayer = Multiplayer { turn: s.multiplayer.turn + 1 }
     s.daemon_asks = []
@@ -262,7 +276,7 @@ pub fn App.disconnect(mut s: App) {
     s.inbox = Inbox { zone: s.inbox.zone, zone_due: s.inbox.zone_due }
     s.spotlights = Spotlights {}
     s.clear_space()
-    s.multiplayer.queue.push(SyncRequest { turn: s.multiplayer.turn, action: "logout", value: s.email() })
+    s.multiplayer.queue.push(move logout)
     s.hush()
 }
 

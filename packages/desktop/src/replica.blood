@@ -205,6 +205,17 @@ pub fn forget(mut db: bsqlite.Database, scope: ForgetScope) needs { std.sys.Fs }
     purge(mut db, scope.origin, scope.user, [Removal { tenant: scope.tenant.clone(), resource: scope.resource.clone() }])?
 }
 
+/// Whether this database keeps anything of the account.
+pub fn holds(path: str, origin: str, user: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if user.len() == 0 { return false }
+    let db = bsqlite.Database.open_rw(path)?
+    defer { bsqlite.Database.close(move db) }
+    for table in ["documents", "chat_cursors", "chat_messages", "pending_outbox"] {
+        if db.query_params("SELECT 1 FROM ${table} WHERE origin=? AND account=? LIMIT 1", [bsqlite.OwnedVal.text(origin), .text(user)])?.len() > 0 { return true }
+    }
+    false
+}
+
 priv struct Removal { tenant: str, resource: str }
 
 priv fn delete_removals(mut db: bsqlite.Database, origin: str, user: str, removals: Vec<Removal>) needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -160,6 +160,22 @@ pub fn sync_work(origin: str, issuer: str, folder: str, requests: std.sync.Chann
     (move beside).release()
 }
 
+/// The servers and the folder of the sync, with the path of the open database.
+priv struct SyncHome { origin: str, issuer: str, folder: str, open: str = "" }
+
+/// Signing out leaves neither keys nor messages of the account here, whatever email they were kept under. The open database goes when it is closed.
+priv fn forget_login(logout: SyncRequest, home: SyncHome) needs { SyncHost } {
+    if home.origin == GATEWAY && home.issuer == BWF { for email in logout.emails { let _ = keyring(account_key(home.origin, home.issuer, email), "clear", "") } }
+    if home.folder.len() == 0 { return }
+    for x in std.sys.Fs.list(home.folder) ?? [] {
+        let path = "${home.folder}/${x.name}"
+        if x.name.ends_with(".sqlite") && path != home.open && (desktop.replica.holds(path, home.origin, logout.user) ?? false) { remove_database(path) }
+    }
+}
+
+/// With the files beside it, which can have the newest messages.
+priv fn remove_database(path: str) needs { std.sys.Fs } { for end in ["", "-wal", "-shm"] { std.sys.Fs.remove("${path}${end}") ?? () } }
+
 priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.Channel<SyncRequest>, results: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, hub: std.sync.Channel<Wire>, feeds: Vec<std.sync.Channel<Wire>>, stream: std.sync.Channel<Wire>, beside: std.sync.Channel<Wire>, frames: std.sync.Channel<Frame>) needs { SyncHost } {
     let lease = 0u64
     while !std.tasks.scope_cancelled() {
@@ -167,8 +183,8 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
         let identity = account_key(origin, issuer, login.value)
         let key = if origin == GATEWAY && issuer == BWF { identity.clone() } else { "" }
         if login.action == "logout" {
-            if key.len() > 0 { let _ = keyring(key, "clear", "") }
-            if folder.len() > 0 { std.sys.Fs.remove("${folder}/${identity}.sqlite") ?? () }
+            forget_login(login, SyncHome { origin: origin.clone(), issuer: issuer.clone(), folder: folder.clone() })
+            if folder.len() > 0 { remove_database("${folder}/${identity}.sqlite") }
         }
         if login.action != "login" || login.value.len() == 0 { continue }
         let ticket = if login.ticket is .Some(t) { t.clone() } else {
@@ -180,7 +196,8 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
             restored
         }
         let person = person_in(ticket.access) ?? continue
-        if std.text.lower(person.1) != std.text.lower(login.value) { continue }
+        // The email in the ticket can be newer than the one that the key was kept under.
+        if if login.user.len() > 0 { ticket.user != login.user } else { std.text.lower(person.1) != std.text.lower(login.value) } { continue }
         let user_id = ticket.user.clone()
         let prefix = std.sys.Random.bytes(16) ?? {
             let _ = results.send(SharedView { turn: login.turn, status: "Cannot generate secure send IDs." })
@@ -202,7 +219,7 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
         let erase = false
         defer {
             bsqlite.Database.close(move db)
-            if erase { std.sys.Fs.remove(path) ?? () }
+            if erase { remove_database(path) }
         }
         desktop.replica.setup(mut db) catch { why => {
             log_storage("make the tables", "${why}")
@@ -222,9 +239,10 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
             let now = clock.elapsed_ns() / 1_000_000
             let request = SyncRequest { turn: login.turn, action: "" }
             if requests.recv_timeout(40_000_000) is .Ok(r) {
-                if r.action == "logout" && r.turn > login.turn && std.text.lower(r.value) == std.text.lower(login.value) {
+                if r.action == "logout" && r.turn > login.turn {
                     erase = true
-                    if worker.owner.key.len() > 0 { let _ = keyring(worker.owner.key, "clear", "") }
+                    // The id is missing when an older version signed in and the app never connected since.
+                    forget_login(SyncRequest { user: worker.owner.ticket.user.clone(), ..r }, SyncHome { origin: origin.clone(), issuer: issuer.clone(), folder: folder.clone(), open: path.clone() })
                     desktop.replica.forget(mut db, desktop.replica.ForgetScope { origin: origin.clone(), user: worker.owner.ticket.user.clone() }) ?? ()
                     break
                 }

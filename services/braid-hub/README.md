@@ -4,17 +4,17 @@ A page to watch what Braid runs, and an API for the agents that ask about it. On
 
 - **Runs:** what runs now with its live log, the locks, every earlier run with its jobs and steps, and a button to start a workflow.
 - **Changes:** what needs a person, what is on its way to `main`, and what is open, each with its checks and its diff.
-- **Files:** the code at the head of `main`.
+- **Source:** the code, as `packages/source` shows it in the app: browse, search, go back in time, and see who wrote a line and why. An address keeps the file, the version and the lines.
 - **Agents:** the keys that agents use. A new key is shown once, because the hub only keeps its hash.
 
 ## Layout
 
-| Folder | What it is                                                                                 |
-| ------ | ------------------------------------------------------------------------------------------ |
-| `src`  | The server: settings, keys, readers of runs and changes, the API                           |
-| `wire` | The types and words that the server and the pages share                                    |
-| `app`  | The pages, which run in the browser as WebAssembly                                         |
-| `web`  | The styles, with the values of `packages/seven`, and the browser half of the web framework |
+| Folder | What it is                                                                                                                     |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `src`  | The server: settings, keys, readers of runs and changes, the API                                                               |
+| `wire` | The types and words that the server and the pages share                                                                        |
+| `app`  | The pages, which run in the browser as WebAssembly. Source keeps its state in `packages/source`, and `source_*.blood` draws it |
+| `web`  | The styles, with the values of `packages/seven`, and the browser half of the web framework                                     |
 
 `web/dom.js` is `blood-dom.min.js` from [blood-web](https://github.com/anomalyco/blood-web) at the revision that `package.blood` pins. `web/dom.LICENSE` is its license. Replace both files when the revision changes.
 

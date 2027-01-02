@@ -17,8 +17,12 @@ The package asks for nothing itself. It keeps the state, draws it, and says what
 | `state.blood` | What is open, asked and kept, and what each act does          |
 | `prose.blood` | The text of a Markdown file, without the HTML around it       |
 | `note.blood`  | Picked lines, who wrote them, the question, and what is drawn |
+| `place.blood` | What is open as an address, and what a web page needs         |
 | `view.blood`  | The list next to the page, and both bars                      |
 | `page.blood`  | A folder, a file and the note                                 |
+
+Braid Hub shows the same page on the web (`services/braid-hub/app/source_*.blood`). It draws its own elements and uses the state from here: `Source.place`
+and `Source.visit` for addresses, `Source.hand` for the mouse on lines, and `Source.in_view` in place of `Source.settle`.
 
 The gateway reads GitHub in `packages/core/src/github/source.ts`, for repos that the space chose in Settings, GitHub. Everything that is asked by commit never changes,
 so it is asked once.

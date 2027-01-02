@@ -8,14 +8,16 @@ priv const ROUTE_RUN: u32 = 6
 priv const ROUTE_LOG: u32 = 7
 priv const ROUTE_CHANGES: u32 = 8
 priv const ROUTE_CHANGE: u32 = 9
-priv const ROUTE_TREE: u32 = 10
-priv const ROUTE_FILE: u32 = 11
+priv const ROUTE_SOURCE_REPOS: u32 = 10
+priv const ROUTE_SOURCE: u32 = 11
 priv const ROUTE_AGENTS: u32 = 12
 priv const ROUTE_NEW_AGENT: u32 = 13
 priv const ROUTE_REVOKE: u32 = 14
 priv const ROUTE_START: u32 = 15
 priv const ROUTE_SIGN_IN: u32 = 16
 priv const ROUTE_SIGN_OUT: u32 = 17
+/// For a repo that is named by one word, not as on GitHub.
+priv const ROUTE_SOURCE_SHORT: u32 = 18
 
 /// Each pattern needs an id of its own, so these count up from here.
 priv const ROUTE_PAGE: u32 = 100
@@ -99,8 +101,9 @@ pub layer HubApp(site: Site): http.App {
         b.add_with_plan(.Get, "/ui/log", ROUTE_LOG, work)?
         b.add_with_plan(.Get, "/ui/changes", ROUTE_CHANGES, work)?
         b.add_with_plan(.Get, "/ui/change", ROUTE_CHANGE, work)?
-        b.add_with_plan(.Get, "/ui/tree", ROUTE_TREE, work)?
-        b.add_with_plan(.Get, "/ui/file", ROUTE_FILE, work)?
+        b.add_with_plan(.Get, "/ui/source", ROUTE_SOURCE_REPOS, work)?
+        b.add_with_plan(.Get, "/ui/source/{owner}/{repo}/{what}", ROUTE_SOURCE, work)?
+        b.add_with_plan(.Get, "/ui/source/{repo}/{what}", ROUTE_SOURCE_SHORT, work)?
         b.add_with_plan(.Get, "/ui/agents", ROUTE_AGENTS, work)?
         b.add_with_plan(.Post, "/ui/agents", ROUTE_NEW_AGENT, work)?
         b.add_with_plan(.Post, "/ui/agents/revoke", ROUTE_REVOKE, work)?
@@ -223,6 +226,7 @@ priv fn answer_page(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>
             })
             let .Some(now) = world else { return guarded(http.Response.no_content()) }
             now.person = config.person.clone()
+            now.address = config.url.clone()
             now.sign_out = if way == "access" { "${config.url}/cdn-cgi/access/logout" } else { "" }
             json_answer(200, std.json.encode(now))
         }
@@ -234,15 +238,16 @@ priv fn answer_page(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>
         ROUTE_CHANGES => json_answer(200, board.with_mutex(|mut b| std.json.encode(braid_hub.wire.ChangeList { version: b.changes_version, changes: [c.brief() for c in b.changes] })))
         ROUTE_CHANGE => {
             let (change, diff) = change_named(config, board, query.get("id") ?? "")?
+            let (title, body) = for_people(change.title, change.body)
+            change.title = title
+            change.body = body
             json_answer(200, std.json.encode(braid_hub.wire.ChangeCode { change, diff }))
         }
-        ROUTE_TREE => {
-            let (git, sha) = head_of(config, board, query.get("repo") ?? "")?
-            json_answer(200, std.json.encode(tree_of(git, query.get("repo") ?? "", sha)))
-        }
-        ROUTE_FILE => {
-            let (git, sha) = head_of(config, board, query.get("repo") ?? "")?
-            json_answer(200, std.json.encode(file_of(git, sha, query.get("path") ?? "")))
+        ROUTE_SOURCE_REPOS => json_answer(200, source_repos(config))
+        ROUTE_SOURCE | ROUTE_SOURCE_SHORT => {
+            let parts = std.text.split(std.text.strip_prefix(std.text.from_utf8_lossy(req.path()), "/ui/source/") ?? "", "/")
+            let what = parts.pop() ?? ""
+            json_answer(200, source_of(config, board, std.text.join(parts, "/"), what, query)?)
         }
         ROUTE_AGENTS => json_answer(200, std.json.encode(braid_hub.wire.AgentList { agents: agents_in(config.data) ?? [] }))
         ROUTE_NEW_AGENT => {

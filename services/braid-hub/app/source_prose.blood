@@ -1,0 +1,74 @@
+/// Markdown from a repo as a page. `seven` reads it, as in the app.
+namespace braid_hub.app
+
+fn draw_blocks(s: State, blocks: [seven.Block], mut v: web.View<Msg>) {
+    v.div(web.Attrs { class: "markdown" }) { v => for block in blocks { draw_block(s, block, mut v) } }
+}
+
+priv fn draw_block(s: State, block: seven.Block, mut v: web.View<Msg>) {
+    match block {
+        .Text { spans } => v.p { v => draw_spans(s, spans, mut v) }
+        .Heading { level, spans } => v.el(match level { 1 => "h2", 2 => "h3", _ => "h4" }) { v => draw_spans(s, spans, mut v) }
+        .List { points, loose } => v.el("ul", web.Attrs { class: if loose { "loose" } else { "" } }) { v =>
+            for point in points {
+                v.li { v =>
+                    v.span(web.Attrs { class: "mark" }) { v => if point.task is .Some(done) { draw_task(done, mut v) } else { v.text(if point.mark.is_empty() { "•" } else { point.mark.clone() }) } }
+                    draw_blocks(s, point.blocks, mut v)
+                }
+            }
+        }
+        .Quote { blocks } => v.el("blockquote") { v => draw_blocks(s, blocks, mut v) }
+        .Code { code } => draw_sample(code.text, mut v)
+        .Table { columns, rows } => v.div(web.Attrs { class: "table", tab: .Yes }) { v => v.el("table") { v =>
+            v.el("thead") { v => v.el("tr") { v => for column in columns { v.el("th") { v =>
+                side(column.side, mut v)
+                draw_spans(s, column.title, mut v)
+            } } } }
+            v.el("tbody") { v => for row in rows { v.el("tr") { v => for i in 0..row.len() { v.el("td") { v =>
+                if i < columns.len() { side(columns[i].side, mut v) }
+                draw_spans(s, row[i], mut v)
+            } } } } }
+        } }
+        .Drawing { diagram } => v.div(web.Attrs { class: "drawing", role: "img", label: diagram.kind(.En) }) { v => v.html(web.Html.trusted(diagram.svg({ name => "var(--$name)" }))) }
+        // The app sets them, and a page on the web would need the font for it.
+        .Formula { formula } => draw_sample(formula.source, mut v)
+        .Coming { .. } => ()
+        .Rule => v.leaf("hr")
+    }
+}
+
+priv fn draw_sample(text: str, mut v: web.View<Msg>) { v.pre(web.Attrs { class: "sunk", tab: .Yes }) { v => v.code { v => v.text(text) } } }
+
+priv fn draw_task(done: bool, mut v: web.View<Msg>) {
+    v.el("input", web.Attrs { disabled: true, label: if done { "Done" } else { "Not done" } }) { v =>
+        v.attr("type", "checkbox")
+        if done { v.attr("checked", "") }
+    }
+}
+
+priv fn side(which: seven.Side, mut v: web.View<Msg>) {
+    match which {
+        .Start => ()
+        .Middle => v.attr("style", "text-align:center")
+        .End => v.attr("style", "text-align:right")
+    }
+}
+
+priv fn draw_spans(s: State, spans: [seven.Span], mut v: web.View<Msg>) {
+    for span in spans {
+        let class = match span.mark { .Strong => "bold", .Code | .Formula => "code", _ => if span.heavy { "bold" } else { "" } }
+        if span.slanted { class = "$class slanted" }
+        if span.struck { class = "$class struck" }
+        let target = if span.mark is .Link { s.source.target(span.url) } else { source.Target.Nowhere }
+        let linked = "link $class"
+        match target {
+            .Web(url) => v.link(url, web.Attrs { class: linked }) { v =>
+                v.attr("target", "_blank")
+                v.attr("rel", "noopener noreferrer")
+                v.text(span.text)
+            }
+            .Inside(path) => v.link(s.link_to(path), web.Attrs { class: linked }) { v => v.text(span.text) }
+            .Nowhere => if class.is_empty() { v.text(span.text) } else { words(class, span.text, mut v) }
+        }
+    }
+}

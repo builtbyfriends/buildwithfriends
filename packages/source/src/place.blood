@@ -1,0 +1,166 @@
+/// What is open, for an app that gives it an address, and the way back there.
+namespace source
+
+/// The lines that someone picked.
+@derive(Copy, Eq)
+pub enum Picked {
+    Nothing
+    /// The function around this line, as a click on it picks.
+    Around(u64)
+    Lines(u64, u64)
+}
+
+pub struct Place {
+    repo: str
+    /// The landing after which it is shown, or none for how it is now.
+    past: Option<Landing> = .None
+    /// A file or a folder, or nothing for the top.
+    path: str = ""
+    picked: Picked = .Nothing
+}
+
+pub fn Source.place(s: Source) -> Place {
+    let place = Place { repo: s.repo.clone(), past: s.past.clone() }
+    if s.folder is .Some(folder) { place.path = folder.path.clone() }
+    if s.file is .Some(file) {
+        place.path = file.path.clone()
+        if s.note is .Some(note) {
+            let around = if file.function_at(note.line, note.line) is .Some(block) { block.from == note.from && block.to == note.to } else { false }
+            place.picked = if around { .Around(note.line) } else { .Lines(note.from, note.to) }
+        }
+    }
+    // They wait until the file is there.
+    if s.wanted is .Some((path, picked)) && path == place.path { place.picked = picked }
+    place
+}
+
+/// Goes to a place from an address. What isn't there any more opens the folder around it.
+pub fn Source.visit(mut s: Source, move place: Place) -> Vec<Deed> {
+    let deeds: Vec<Deed> = []
+    let Place { repo, past, path, picked } = move place
+    s.wanted = .None
+    let past_sha = if past is .Some(x) { x.sha.clone() } else { "" }
+    if repo != s.repo {
+        s.enter(mut deeds, repo, past, path.clone())
+    } else if past_sha != s.past_sha() {
+        s.go_back(mut deeds, past, path.clone(), false)
+    } else if s.tree is .None {
+        s.close_file()
+        // The tree that comes opens it.
+        s.folder = .Some(Folder { path: path.clone() })
+    } else if !(s.file is .Some(file) && file.path == path) && !(s.folder is .Some(folder) && folder.path == path) { s.show(mut deeds, path, "", "") }
+    if picked is .Nothing {
+        s.close_note()
+        return deeds
+    }
+    s.wanted = .Some((path, picked))
+    s.pick_wanted()
+    deeds
+}
+
+/// Picks the lines that an address names, once the file is there.
+fn Source.pick_wanted(mut s: Source) {
+    let .Some((path, picked)) = s.wanted else { return }
+    if !(s.file is .Some(file) && file.path == path && file.kind is .Some(_)) { return }
+    s.wanted = .None
+    // A note would take a row of its own.
+    s.close_note()
+    let .Some(file) = std.mem.replace(mut s.file, .None) else { return }
+    let (from, to) = match picked { .Nothing => (0u64, 0u64), .Around(line) => (line, line), .Lines(from, to) => (from, to) }
+    let is_there = from > 0 && from <= to && to <= file.lines
+    let around: Option<Block> = if is_there && picked is .Around(_) { file.function_at(to, 0) } else { .None }
+    s.file = .Some(OpenFile { prose: file.prose && !is_there, ..file })
+    if !is_there { return }
+    s.pick_lines(around ?? Block { from, to, name: "" }, to)
+    s.seek = .Jump
+}
+
+// -- For an app that draws the page itself ---------------------------------------------------
+
+/// Where a link in a text leads.
+pub enum Target {
+    Nowhere
+    /// A file or a folder of this repository.
+    Inside(str)
+    Web(str)
+}
+
+pub fn Source.target(s: Source, link: str) -> Target {
+    if link.starts_with("http://") || link.starts_with("https://") || link.starts_with("mailto:") { return .Web(link.clone()) }
+    if link.starts_with("#") { return .Nowhere }
+    let here = if s.file is .Some(file) { folder_of(file.path) } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+    let path = resolved(here, link)
+    if s.tree is .Some(tree) && tree.find(path) is .Some(_) { .Inside(path) } else { .Nowhere }
+}
+
+/// The same as `Act.Write`, for a field that gives all of its text.
+pub fn Source.search_for(mut s: Source, words: str) {
+    s.query.set(words)
+    s.typed = s.now
+    s.list_again()
+}
+
+/// When `follow` has something to do, for a clock that doesn't run all the time.
+pub fn Source.due_at(s: Source) -> i64 { s.typed + PAUSE }
+
+/// What has to come into view now: what is open in the list, and the note. Each is said once, but the
+/// note again when its words have come, because it is taller then.
+pub fn Source.in_view(mut s: Source) -> (bool, bool) {
+    let list = s.reveal && s.tree is .Some(_)
+    let note = s.note is .Some(_) && !(s.seek is .Nothing)
+    if list { s.reveal = false }
+    let waits = if s.file is .Some(file) { !file.known } else { true }
+    if note && (!waits || !s.trouble({ ask => ask is .Origins { .. } }).is_empty()) { s.seek = .Nothing }
+    (list, note)
+}
+
+/// What a hand does on the lines, by their numbers.
+@derive(Copy, Eq)
+pub enum Hand {
+    /// On the code of a line, which picks the function around it.
+    Click(u64)
+    /// Down on a number. From there on it picks lines.
+    Press(u64)
+    Reach(u64)
+    LetGo
+    Drop
+}
+
+/// True when that changed something.
+pub fn Source.hand(mut s: Source, hand: Hand) -> bool {
+    if s.press is .None && !(hand is .Click(_) || hand is .Press(_)) { return false }
+    let deeds: Vec<Deed> = []
+    match hand {
+        .Click(line) => {
+            s.press = .Some(s.pick_at(line, .Letter))
+            s.code_act(mut deeds, seven.CodeAct { block: ui.Id.none(), does: .Release })
+        }
+        .Press(line) => s.press = .Some(s.pick_at(line, .Line))
+        .Reach(line) => s.code_act(mut deeds, seven.CodeAct { block: ui.Id.none(), does: .Reach(seven.CodePlace { row: s.row_of(line), at: 0 }) })
+        .LetGo => s.code_act(mut deeds, seven.CodeAct { block: ui.Id.none(), does: .Release })
+        .Drop => s.press = .None
+    }
+    true
+}
+
+priv fn Source.pick_at(s: Source, line: u64, grain: seven.CodeGrain) -> seven.CodePick {
+    let place = seven.CodePlace { row: s.row_of(line), at: 0 }
+    seven.CodePick { block: ui.Id.none(), hand: ui.Id.none(), grain, from: place, to: place }
+}
+
+/// The row of a line, from 1. The note has one of its own.
+priv fn Source.row_of(s: Source, line: u64) -> u64 { if s.note is .Some(note) { note.row(line) } else { line - 1 } }
+
+pub fn Source.line_at(s: Source, line: u64) -> Option<seven.CodeLine> {
+    let .Some(file) = s.file else { return .None }
+    let row = s.row_of(line)
+    if row < file.code.rows.len() && file.code.rows[row] is .Line(one) { .Some(one.clone()) } else { .None }
+}
+
+/// The lines that a hand picks at this moment.
+pub fn Source.held(s: Source) -> Option<(u64, u64)> {
+    let .Some(pick) = s.press else { return .None }
+    let .Some(file) = s.file else { return .None }
+    let (a, b) = (file.line_at(pick.from.row), file.line_at(pick.to.row))
+    .Some((std.num.min(a, b), std.num.max(a, b)))
+}

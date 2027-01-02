@@ -1,0 +1,80 @@
+namespace source
+
+priv fn landing(sha: str) -> Landing { Landing { sha: sha.clone(), change: sha.clone(), title: "A change", asked: "", who: "", reason: "", author: "Ada", landed_at: 0 } }
+
+/// Answers what was asked with a repo of two files.
+priv fn answer(mut s: Source, move deeds: Vec<Deed>) {
+    for deed in move deeds {
+        let .Fetch(ask) = deed else { continue }
+        let more = match ask {
+            .Tree { .. } => s.hear(ask, .Tree { sha: "aa", files: [File { path: "src/a.ts", size: 60 }, File { path: "b.ts", size: 5 }], cut: false })
+            .Text { .. } => s.hear(ask, .Text { kind: .Text, size: 60, text: "const a = 1\n\nfunction add(b: number) {\n  const c = a + b\n  return c\n}\n" })
+            .Origins { .. } => s.hear(ask, .Origins { landings: [landing("aa")], spans: [Span { from: 1, to: 6, landing: 0 }] })
+            _ => s.miss(ask, "Not in this test.")
+        }
+        answer(mut s, move more)
+    }
+}
+
+priv fn go(mut s: Source, path: str, picked: Picked) {
+    let deeds = s.visit(Place { repo: "o/r", path: path.clone(), picked })
+    answer(mut s, move deeds)
+    let more = s.follow(1)
+    answer(mut s, move more)
+}
+
+test "an address opens the file with its lines, and is the same again" {
+    let s = Source {}
+    go(mut s, "src/a.ts", .Lines(1, 4))
+    assert s.place().path == "src/a.ts" && s.place().picked == .Lines(1, 4)
+    go(mut s, "src/a.ts", .Around(4))
+    assert s.place().picked == .Around(4) && s.note is .Some(note) && note.from == 3 && note.to == 6
+    go(mut s, "src/a.ts", .Nothing)
+    assert s.place().picked == .Nothing && s.note is .None
+}
+
+test "lines that aren't there pick nothing, and a file that is gone opens its folder" {
+    let s = Source {}
+    go(mut s, "src/a.ts", .Lines(5, 400))
+    assert s.place().path == "src/a.ts" && s.place().picked == .Nothing
+    go(mut s, "src/gone.ts", .Around(2))
+    assert s.place().path == "src" && s.place().picked == .Nothing
+}
+
+test "a hand picks a function with a click, and lines over their numbers, also past the note" {
+    let s = Source {}
+    go(mut s, "src/a.ts", .Nothing)
+    assert s.hand(.Click(5)) && s.place().picked == .Around(5)
+    assert s.hand(.Press(2)) && s.hand(.Reach(6)) && s.held() is .Some((2, 6)) && s.hand(.LetGo)
+    assert s.place().picked == .Lines(2, 6) && !s.hand(.LetGo)
+    assert s.line_at(6) is .Some(line) && line.new == 6
+}
+
+test "the note comes into view again once its words are there" {
+    let s = Source {}
+    go(mut s, "src/a.ts", .Around(4))
+    assert s.in_view().1 && !s.in_view().1
+}
+
+test "links lead into the repo, out to the web, or nowhere" {
+    let s = Source {}
+    go(mut s, "src/a.ts", .Nothing)
+    assert s.target("../b.ts") is .Inside(path) && path == "b.ts"
+    assert s.target("https://example.com") is .Web(_) && s.target("javascript:alert(1)") is .Nowhere && s.target("gone.ts") is .Nowhere
+}
+
+test "found words are marked where they are, also after letters that change their length" {
+    assert found_in("let Needle = 1", "needle") is .Some((4, 10))
+    assert found_in("İİ needle é", "NEEDLE") is .Some((5, 11)) && found_in("\u{212A}é needle", "needle") is .Some((6, 12))
+    assert found_in("nothing", "needle") is .None && found_in("x needle", "needle") is .Some((2, 8))
+}
+
+test "a slow answer for a file that was left doesn't hold up the next one" {
+    let s = Source {}
+    answer(mut s, s.visit(Place { repo: "o/r" }))
+    answer(mut s, s.follow(1))
+    let first = s.visit(Place { repo: "o/r", path: "src/a.ts" })
+    assert first.any({ x => x is .Fetch(.Text { path, .. }) && path == "src/a.ts" })
+    let next = s.visit(Place { repo: "o/r", path: "b.ts" })
+    assert next.any({ x => x is .Fetch(.Text { path, .. }) && path == "b.ts" })
+}

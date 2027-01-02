@@ -19,5 +19,5 @@ hub=services/braid-hub
 out=${1:-$hub/web/dist}
 mkdir -p "$out"
 blood build braid_hub.app.bw_call -o "$out/hub.wasm" --emit cdylib --target wasm32-unknown-unknown --opt z
-cp "$hub/web/hub.css" "$hub/web/chevron.svg" "$hub/web/blood-boot.min.js" "$hub/web/blood-net.min.js" "$hub/web/blood-tap.min.js" "$out/"
+cp "$hub/web/hub.css" "$hub/web/chevron.svg" "$hub/web/link.svg" "$hub/web/blood-boot.min.js" "$hub/web/blood-net.min.js" "$hub/web/blood-tap.min.js" "$out/"
 for font in Inter-Regular Inter-Medium Inter-SemiBold Inter-Figures JetBrainsMono-Plain; do cp "packages/seven/fonts/$font.ttf" "$out/"; done

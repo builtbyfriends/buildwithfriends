@@ -2,15 +2,19 @@
 namespace braid_hub.app
 
 @derive(Copy, Eq, Show)
-pub enum Page { Runs, Changes, Files, Agents, Lost }
+pub enum Page { Runs, Changes, Source, Agents, Lost }
 
 @derive(Eq)
 pub struct Place {
     pub page: Page
     /// The open run, change or repo.
     pub id: str
-    /// The open file.
-    pub path: str
+    /// The open file or folder.
+    pub path: str = ""
+    /// The commit whose version shows, or empty for how it is now.
+    pub at: str = ""
+    /// The lines that are picked in the file.
+    pub picked: source.Picked = .Nothing
 }
 
 impl web.Route for Place {
@@ -18,7 +22,7 @@ impl web.Route for Place {
     fn href(p: Self) -> str { p.address() }
 }
 
-pub fn Place.of(page: Page, id: str) -> Place { Place { page, id: id.clone(), path: "" } }
+pub fn Place.of(page: Page, id: str) -> Place { Place { page, id: id.clone() } }
 
 pub fn Place.read(address: str) -> Place {
     let (path, query) = match try std.text.split_once(address, "?") {
@@ -28,16 +32,34 @@ pub fn Place.read(address: str) -> Place {
     let parts = [web.percent_decode(part, false) for part in std.text.split(path, "/") if !part.is_empty()]
     if parts.is_empty() { return Place.of(.Runs, "") }
     let id = if parts.len() > 1 { parts[1].clone() } else { "" }
-    let page: Page = match parts[0] { "runs" => .Runs, "changes" => .Changes, "code" => .Files, "agents" => .Agents, _ => .Lost }
-    Place { page, id, path: web.Form.from_urlencoded(query).get("path") ?? "" }
+    let page: Page = match parts[0] { "runs" => .Runs, "changes" => .Changes, "code" => .Source, "agents" => .Agents, _ => .Lost }
+    let form = web.Form.from_urlencoded(query)
+    Place { page, id, path: form.get("path") ?? "", at: form.get("at") ?? "", picked: read_lines(form.get("lines") ?? "", form.get("line") ?? "") }
 }
 
 pub fn Place.address(p: Place) -> str {
     let base = p.page.address()
     let open = if p.id.is_empty() { base } else { "$base/${braid_hub.wire.percent_encode(p.id)}" }
-    if p.path.is_empty() { open } else { "$open?path=${braid_hub.wire.percent_encode(p.path)}" }
+    let query: Vec<str> = []
+    if !p.path.is_empty() { query.push("path=${braid_hub.wire.percent_encode(p.path)}") }
+    if !p.at.is_empty() { query.push("at=${braid_hub.wire.percent_encode(p.at)}") }
+    match p.picked {
+        .Nothing => ()
+        .Around(line) => query.push("line=$line")
+        .Lines(from, to) => query.push("lines=$from-$to")
+    }
+    if query.is_empty() { open } else { "$open?${std.text.join(query, "&")}" }
 }
 
-pub fn Page.address(p: Page) -> str { match p { .Runs | .Lost => "/runs", .Changes => "/changes", .Files => "/code", .Agents => "/agents" } }
+/// "17-20" are those lines, and a line alone stands for the function around it.
+priv fn read_lines(lines: str, line: str) -> source.Picked {
+    let ends = std.text.split(lines, "-")
+    let from = std.text.parse_u64(ends[0]) ?? 0
+    if from > 0 { return .Lines(from, if ends.len() > 1 { std.text.parse_u64(ends[1]) ?? from } else { from }) }
+    let at = std.text.parse_u64(line) ?? 0
+    if at > 0 { .Around(at) } else { .Nothing }
+}
 
-pub fn Page.name(p: Page) -> str { match p { .Runs => "Runs", .Changes => "Changes", .Files => "Files", .Agents => "Agents", .Lost => "Not found" } }
+pub fn Page.address(p: Page) -> str { match p { .Runs | .Lost => "/runs", .Changes => "/changes", .Source => "/code", .Agents => "/agents" } }
+
+pub fn Page.name(p: Page) -> str { match p { .Runs => "Runs", .Changes => "Changes", .Source => "Source", .Agents => "Agents", .Lost => "Not found" } }

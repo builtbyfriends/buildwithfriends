@@ -1,0 +1,58 @@
+/// The keys that agents have.
+namespace braid_hub.app
+
+pub fn draw_agents(s: State, mut v: web.View<Msg>) {
+    v.div(web.Attrs { class: "title" }) { v => v.h1 { v => v.text("Agents") } }
+    v.p(web.Attrs { class: "quiet" }) { v =>
+        v.text("With a key, an agent can read runs, logs, changes and repos through /api. These keys can't change anything.")
+    }
+    if s.new_key is .Some(made) {
+        v.div(web.Attrs { class: "tray made" }) { v =>
+            v.div(web.Attrs { class: "card" }) { v =>
+                words("strong", "The key of ${made.name}", mut v)
+                v.p { v => v.text("Copy it now. The hub doesn't keep it, so this is the only time it shows.") }
+                v.div(web.Attrs { class: "line" }) { v =>
+                    words("code sunk cut grow", made.key, mut v)
+                    v.el("button", web.Attrs { class: "button solid" }) { v =>
+                        v.attr("type", "button")
+                        v.tap(.Copy { text: made.key.clone(), done: "Copied" })
+                        v.text("Copy")
+                    }
+                    button("", "Done", .CloseKey, mut v)
+                }
+            }
+        }
+    }
+    v.form("new-agent", "/ui/agents", { move form => .AddAgent(move form) }) { v =>
+        v.class("line")
+        v.el("input", web.Attrs { id: "agent-name", label: "Name of the agent" }) { v =>
+            v.attr("name", "name")
+            v.attr("placeholder", "Name of the agent")
+            v.attr("autocomplete", "off")
+            v.value(s.agent_name)
+            v.on(web.INPUT) { ev => .Some(.AgentName(ev.value.clone())) }
+        }
+        v.submit("Make a key", web.Attrs { class: "button" })
+    }
+    if !s.agent_problem.is_empty() {
+        v.p(web.Attrs { class: "wrong", role: "alert" }) { v => v.text(s.agent_problem) }
+    }
+    let .Some(agents) = s.agents else { return busy("Loading", mut v) }
+    if agents.is_empty() { return empty("No agent has a key yet.", mut v) }
+    v.div(web.Attrs { class: "rows" }) { v =>
+        for i in 0..agents.len() {
+            let one = agents[i]
+            v.div(web.Attrs { class: if one.revoked { "row faint" } else { "row" }, key: one.name }) { v =>
+                icon(.Agents, mut v)
+                words("cut main", one.name, mut v)
+                words("third", if one.revoked { "Revoked" } else if one.reads_only { "Reads only" } else { "Reads and lands" }, mut v)
+                if one.revoked { return }
+                if s.revoking == one.name {
+                    words("second", "It stops working at once.", mut v)
+                    button("small", "Keep", .KeepAgent, mut v)
+                    button("small danger", "Revoke", .Revoke, mut v)
+                } else { button("small ghost", "Revoke…", .AskRevoke(i), mut v) }
+            }
+        }
+    }
+}

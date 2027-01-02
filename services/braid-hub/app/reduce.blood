@@ -5,6 +5,7 @@ pub const FIRST_RUNS: u64 = 40
 priv const TICK_MS: i64 = 1000
 priv const SLOW_TICK_MS: i64 = 5000
 priv const SETTLE_MS: i64 = 600
+priv const FIND_MS: i64 = 350
 /// The most text of one log that the page keeps.
 priv const MOST_TEXT: u64 = 4_000_000
 
@@ -14,7 +15,16 @@ pub enum Msg {
     Tick
     Settled
     Answered(web.RequestId, Result<web.Response, web.NetError>)
-    GoFolder(u64, u64)
+    Source(source.Act)
+    /// What someone types to find a file or code.
+    Find(str)
+    FindDue(i64)
+    Down(f32, f32)
+    ClickLine(u64, f32, f32)
+    /// The second click of a double one, which picks a word, let go of the lines again.
+    KeepLine(u64)
+    Hand(source.Hand)
+    ByKeys
     Turn(Fold)
     PickFlow(u64)
     OnlyFlow(str)
@@ -43,7 +53,8 @@ pub fn init(move _props: ()) -> State { State.open() }
 
 pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     s.now = if env.now_ms > 0 { env.now_ms.to_u64() } else { 0 }
-    let address = if env.query.is_empty() { env.path.clone() } else { "${env.path}?${env.query}" }
+    // The query comes with its question mark.
+    let address = "${env.path}${env.query}"
     let place = Place.read(address)
     if place.page != .Lost && env.path == "/" {
         c.navigate(place.address(), web.NavigateOptions { replace: true })
@@ -60,6 +71,11 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
         let wait = if s.misses > 3 { SLOW_TICK_MS } else { TICK_MS }
         sub.every("tick", std.time.millis(wait), .Tick)
     }
+    if s.place.page == .Source && s.source.is_due() {
+        let due = s.source.due_at()
+        sub.after("find/${s.source.query.value}", std.time.millis(FIND_MS), .FindDue(due))
+    }
+    if s.place.page == .Source && s.source.note is .Some(_) { sub.shortcut("Escape", .Source(.CloseNote)) }
     if s.start is .Some(form) && form.fresh {
         sub.after("settled", std.time.millis(SETTLE_MS), .Settled)
     }
@@ -73,7 +89,7 @@ priv fn fetch_once(mut slot: Option<web.RequestId>, move req: web.Request, mut c
     slot = .Some(c.fetch(move req))
 }
 
-priv fn fetch_anew(mut slot: Option<web.RequestId>, move req: web.Request, mut c: web.Cmds<Msg>) {
+fn fetch_anew(mut slot: Option<web.RequestId>, move req: web.Request, mut c: web.Cmds<Msg>) {
     if slot is .Some(old) { c.abort(old) }
     slot = .Some(c.fetch(move req))
 }
@@ -94,6 +110,7 @@ priv fn visit(mut s: State, move place: Place, mut c: web.Cmds<Msg>) {
         s.turned = []
         s.start = .None
     }
+    if s.place.page != .Source { s.source.rest() }
     if s.entry == .In { load(mut s, same, mut c) }
 }
 
@@ -113,35 +130,10 @@ priv fn load(mut s: State, same: bool, mut c: web.Cmds<Msg>) {
             s.patch = []
             if !s.place.id.is_empty() { fetch_anew(mut s.reqs.change, web.Request.get("/ui/change?id=$id"), mut c) }
         }
-        .Files => load_files(mut s, mut c)
+        .Source => open_source(mut s, mut c)
         .Agents => fetch_once(mut s.reqs.agents, web.Request.get("/ui/agents"), mut c)
         .Lost => ()
     }
-}
-
-priv fn load_files(mut s: State, mut c: web.Cmds<Msg>) {
-    // The hub reads the repos after it starts.
-    if s.is_reading() { return }
-    if s.place.id.is_empty() {
-        s.place.id = s.repos[0].name.clone()
-        c.navigate(s.place.address(), web.NavigateOptions { replace: true })
-    }
-    let repo = braid_hub.wire.percent_encode(s.place.id)
-    if !(s.tree is .Some(tree) && tree.repo == s.place.id) {
-        s.tree = .None
-        s.folders = []
-        fetch_anew(mut s.reqs.tree, web.Request.get("/ui/tree?repo=$repo"), mut c)
-    }
-    if s.file is .Some(file) && file.path == s.place.path && s.tree is .Some(_) { return }
-    s.file = .None
-    if s.place.path.is_empty() { return }
-    // The folders around the open file are open too.
-    for i in 0..s.place.path.len() {
-        if s.place.path.byte(i) != 47 { continue }
-        let folder = s.place.path[..i].clone()
-        if !s.folders.contains(folder) { s.folders.push(folder) }
-    }
-    fetch_anew(mut s.reqs.file, web.Request.get("/ui/file?repo=$repo&path=${braid_hub.wire.percent_encode(s.place.path)}"), mut c)
 }
 
 priv fn close_log(mut s: State, mut c: web.Cmds<Msg>) {
@@ -218,6 +210,7 @@ priv fn take_world(mut s: State, body: str, mut c: web.Cmds<Msg>) -> bool {
     s.changes_wanted = world.changes_version
     s.person = world.person.clone()
     s.sign_out = world.sign_out.clone()
+    s.address = world.address.clone()
     s.repos = world.repos.clone()
     s.live = world.live.clone()
     s.locks = world.locks.clone()
@@ -234,7 +227,7 @@ priv fn take_world(mut s: State, body: str, mut c: web.Cmds<Msg>) -> bool {
     } else if ran && s.place.page == .Runs && !s.place.id.is_empty() {
         fetch_once(mut s.reqs.run, web.Request.get("/ui/run?id=${braid_hub.wire.percent_encode(s.place.id)}"), mut c)
     }
-    if s.place.page == .Files && s.tree is .None && s.problem.is_empty() { load_files(mut s, mut c) }
+    if s.place.page == .Source && s.source.repo.is_empty() && s.problem.is_empty() && s.reqs.landing is .None { open_source(mut s, mut c) }
     follow_start(mut s, mut c)
     true
 }
@@ -258,7 +251,7 @@ priv fn follow_start(mut s: State, mut c: web.Cmds<Msg>) {
 }
 
 /// What the hub said was wrong.
-priv fn problem_from_body(status: u16, body: str) -> str {
+fn problem_from_body(status: u16, body: str) -> str {
     let said = std.json.decode<braid_hub.wire.Problem>(body) ?? return "The hub answered $status"
     said.error.clone()
 }
@@ -271,13 +264,16 @@ priv fn problem_in(res: Result<web.Response, web.NetError>) -> str {
     }
 }
 
-priv fn status_of(res: Result<web.Response, web.NetError>) -> Option<(u16, str)> {
+fn status_of(res: Result<web.Response, web.NetError>) -> Option<(u16, str)> {
     match res {
         .Ok(reply) => .Some((reply.status, reply.text()))
         .Err(.Status(code, body)) => .Some((code, std.text.from_utf8_lossy(body)))
         .Err(_) => .None
     }
 }
+
+/// The hub doesn't know who this is any more.
+priv fn is_denied(res: Result<web.Response, web.NetError>) -> bool { status_of(res) is .Some((401, _)) }
 
 priv fn take_slot(mut slot: Option<web.RequestId>, id: web.RequestId) -> bool {
     if slot is .Some(cur) && cur == id {
@@ -292,15 +288,14 @@ priv fn answered(mut s: State, id: web.RequestId, res: Result<web.Response, web.
     let is_log = !is_state && !is_run && take_slot(mut s.reqs.log, id)
     let is_changes = !is_state && !is_run && !is_log && take_slot(mut s.reqs.changes, id)
     let is_change = !is_state && !is_run && !is_log && !is_changes && take_slot(mut s.reqs.change, id)
-    let is_tree = !is_state && !is_run && !is_log && !is_changes && !is_change && take_slot(mut s.reqs.tree, id)
-    let is_file = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && take_slot(mut s.reqs.file, id)
-    let is_agents = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && !is_file && take_slot(mut s.reqs.agents, id)
-    let is_new_agent = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && !is_file && !is_agents && take_slot(mut s.reqs.new_agent, id)
-    let is_revoke = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && !is_file && !is_agents && !is_new_agent && take_slot(mut s.reqs.revoke, id)
-    let is_start = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && !is_file && !is_agents && !is_new_agent && !is_revoke && take_slot(mut s.reqs.start, id)
-    let is_sign_in = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && !is_file && !is_agents && !is_new_agent && !is_revoke && !is_start && take_slot(mut s.reqs.sign_in, id)
+    let is_landing = !is_state && !is_run && !is_log && !is_changes && !is_change && take_slot(mut s.reqs.landing, id)
+    let is_agents = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_landing && take_slot(mut s.reqs.agents, id)
+    let is_new_agent = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_landing && !is_agents && take_slot(mut s.reqs.new_agent, id)
+    let is_revoke = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_landing && !is_agents && !is_new_agent && take_slot(mut s.reqs.revoke, id)
+    let is_start = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_landing && !is_agents && !is_new_agent && !is_revoke && take_slot(mut s.reqs.start, id)
+    let is_sign_in = !is_state && !is_run && !is_log && !is_changes && !is_change && !is_landing && !is_agents && !is_new_agent && !is_revoke && !is_start && take_slot(mut s.reqs.sign_in, id)
 
-    if !is_state && !is_run && !is_log && !is_changes && !is_change && !is_tree && !is_file && !is_agents && !is_new_agent && !is_revoke && !is_start && !is_sign_in {
+    if !is_state && !is_run && !is_log && !is_changes && !is_change && !is_landing && !is_agents && !is_new_agent && !is_revoke && !is_start && !is_sign_in {
         return false
     }
 
@@ -363,25 +358,14 @@ priv fn answered(mut s: State, id: web.RequestId, res: Result<web.Response, web.
             return true
         }
         let code = std.json.decode<braid_hub.wire.ChangeCode>(body) ?? return false
-        if code.change.id != s.place.id { return false }
+        // An address may have its commit instead.
+        if code.change.id != s.place.id && code.change.commit != s.place.id { return false }
         s.patch = read_patch(code.diff)
         s.change = .Some(code.change.clone())
         return true
     }
-    if is_tree {
-        if !good {
-            s.problem = problem_from_body(status, body)
-            return true
-        }
-        s.tree = .Some(std.json.decode<braid_hub.wire.Tree>(body) ?? return false)
-        return true
-    }
-    if is_file {
-        if !good {
-            s.problem = problem_from_body(status, body)
-            return true
-        }
-        s.file = .Some(std.json.decode<braid_hub.wire.File>(body) ?? return false)
+    if is_landing {
+        take_landing(mut s, status, body, mut c)
         return true
     }
     if is_agents {
@@ -425,6 +409,7 @@ priv fn answered(mut s: State, id: web.RequestId, res: Result<web.Response, web.
         s.version = 0
         s.runs_version = 0
         s.loaded = false
+        s.source = source.Source {}
         s.entry = .Asking
         fetch_state(mut s, 0, 0, mut c)
         return true
@@ -463,6 +448,11 @@ priv fn open_start(mut s: State, again: bool, mut c: web.Cmds<Msg>) {
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     let changed = match move msg {
         .Routed(place) => {
+            // The page gave itself this address, or its list was over it.
+            if place.page == .Source && place == s.place && s.loaded {
+                act_source(mut s, .Drawer(false), mut c)
+                return
+            }
             visit(mut s, move place, mut c)
             true
         }
@@ -482,6 +472,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if s.entry != .Out {
                 fetch_state(mut s, s.version, s.runs_version, mut c)
                 if s.place.page == .Runs && !s.place.id.is_empty() { follow_log(mut s, mut c) }
+                follow_source(mut s, s.now.to_i64(), mut c)
             }
             s.is_busy() || before / 60_000 != s.now / 60_000
         }
@@ -489,13 +480,30 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if s.start is .Some(form) { s.start = .Some(StartForm { fresh: false, ..form.clone() }) }
             true
         }
-        .Answered(id, res) => answered(mut s, id, res, mut c)
-        .GoFolder(i, depth) => {
-            let .Some(tree) = s.tree else { return }
-            let folder = folder_of(tree.paths[i], depth)
-            if s.folders.contains(folder) { s.folders.retain({ one => one != folder }) } else { s.folders.push(folder) }
+        .Answered(id, res) => if !is_denied(res) && hear_source(mut s, id, res, mut c) { true } else { answered(mut s, id, res, mut c) }
+        .Source(act) => {
+            act_source(mut s, move act, mut c)
             true
         }
+        .Find(words) => {
+            s.source.search_for(words)
+            true
+        }
+        .FindDue(due) => {
+            follow_source(mut s, due, mut c)
+            true
+        }
+        .Down(x, y) => {
+            s.pointer = (x, y)
+            false
+        }
+        .ClickLine(line, x, y) => click_line(mut s, line, x, y, mut c)
+        .KeepLine(line) => if s.source.note is .None { hand_source(mut s, .Click(line), mut c) } else { false }
+        .ByKeys => {
+            s.by_keys = true
+            true
+        }
+        .Hand(hand) => hand_source(mut s, hand, mut c)
         .Turn(fold) => {
             s.turn(fold)
             true
@@ -609,15 +617,4 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         }
     }
     if changed { s.rev += 1 } else { c.skip_draw() }
-}
-
-/// The first `depth` folders of a path.
-pub fn folder_of(path: str, depth: u64) -> str {
-    let left = depth
-    for i in 0..path.len() {
-        if path.byte(i) != 47 { continue }
-        left -= 1
-        if left == 0 { return path[..i].clone() }
-    }
-    path.clone()
 }

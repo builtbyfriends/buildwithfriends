@@ -1,0 +1,159 @@
+/// Source in the browser: `packages/source` knows what is open and what to ask for. This sends its questions, and keeps the address
+/// of the page and what is open the same.
+namespace braid_hub.app
+
+/// The repos have another name here, which is short.
+priv fn State.name_here(s: State, full: str) -> str {
+    for one in s.repos { if one.full_name == full { return one.name.clone() } }
+    full.clone()
+}
+
+fn State.repo_here(s: State) -> Option<braid_hub.wire.Repo> {
+    for one in s.repos { if one.name == s.place.id { return .Some(one.clone()) } }
+    .None
+}
+
+/// Opens what the address names.
+fn open_source(mut s: State, mut c: web.Cmds<Msg>) {
+    // The hub reads the repos after it starts.
+    if s.is_reading() { return }
+    if s.place.id.is_empty() {
+        s.place.id = s.repos[0].name.clone()
+        c.navigate(s.place.address(), web.NavigateOptions { replace: true })
+    }
+    let .Some(repo) = s.repo_here() else {
+        s.problem = "There is no such repo."
+        return
+    }
+    if repo.head.is_empty() { return }
+    let past: Option<source.Landing> = .None
+    if !s.place.at.is_empty() && !repo.head.starts_with(s.place.at) {
+        past = s.landing_at(s.place.at)
+        if past is .None {
+            let url = "/ui/source/${repo.full_name}/landing?at=${braid_hub.wire.percent_encode(s.place.at)}"
+            fetch_anew(mut s.reqs.landing, web.Request.get(url), mut c)
+            return
+        }
+    }
+    if s.reqs.landing is .Some(old) {
+        c.abort(old)
+        s.reqs.landing = .None
+    }
+    let to = source.Place { repo: repo.full_name.clone(), past, path: s.place.path.clone(), picked: s.place.picked }
+    run_source(mut s, s.source.visit(move to), mut c)
+    follow_source(mut s, s.now.to_i64(), mut c)
+    after_source(mut s, false, mut c)
+}
+
+/// The landing that an address names, if it is here already.
+priv fn State.landing_at(s: State, at: str) -> Option<source.Landing> {
+    if s.source.past is .Some(past) && past.sha.starts_with(at) { return .Some(past.clone()) }
+    for one in s.source.landings ?? [] { if one.sha.starts_with(at) { return .Some(one.clone()) } }
+    if s.landing is .Some(one) && one.sha.starts_with(at) { return .Some(one.clone()) }
+    .None
+}
+
+fn take_landing(mut s: State, status: u16, body: str, mut c: web.Cmds<Msg>) {
+    // Someone can be on another page by now.
+    if s.place.page != .Source { return }
+    if status != 200 {
+        s.problem = problem_from_body(status, body)
+        return
+    }
+    let ask: source.Ask = .Landings { repo: "", path: "" }
+    if ask.read(body) is .Some(.Landings(all)) && all.len() > 0 {
+        s.landing = .Some(all[0].clone())
+        if s.landing_at(s.place.at) is .Some(_) { return open_source(mut s, mut c) }
+    }
+    s.problem = "This version isn't in the repo."
+}
+
+priv fn run_source(mut s: State, move deeds: Vec<source.Deed>, mut c: web.Cmds<Msg>) {
+    for deed in move deeds {
+        match move deed {
+            .Fetch(ask) => {
+                let id = c.fetch(web.Request.get("/ui/${ask.route()}"))
+                s.reqs.source.push((id, ask))
+            }
+            .Visit(url) => c.load(url)
+            // Links of the page do the others, and there is no chat here.
+            .Change(_) | .Copy(_) | .Chat(_) => ()
+        }
+    }
+}
+
+/// Looks for what is new, and searches the code once someone stops typing.
+fn follow_source(mut s: State, now: i64, mut c: web.Cmds<Msg>) {
+    if s.place.page != .Source || s.source.repo.is_empty() || s.entry != .In { return }
+    let deeds = s.source.follow(now)
+    run_source(mut s, move deeds, mut c)
+}
+
+fn act_source(mut s: State, move act: source.Act, mut c: web.Cmds<Msg>) {
+    let deeds = s.source.act(move act)
+    run_source(mut s, move deeds, mut c)
+    after_source(mut s, true, mut c)
+}
+
+/// True when the answer was for Source.
+fn hear_source(mut s: State, id: web.RequestId, res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) -> bool {
+    let .Some(at) = s.reqs.source.find_index({ one => one.0 == id }) else { return false }
+    let ask = s.reqs.source[at].1.clone()
+    s.reqs.source.retain({ one => one.0 != id })
+    let deeds = match status_of(res) {
+        .None => s.source.miss(ask, "The hub didn't answer.")
+        .Some((200, body)) => match ask.read(body) {
+            .Some(answer) => s.source.hear(ask, answer)
+            .None => s.source.miss(ask, "The hub was updated. Reload the page")
+        }
+        .Some((status, body)) => s.source.miss(ask, problem_from_body(status, body))
+    }
+    run_source(mut s, move deeds, mut c)
+    after_source(mut s, false, mut c)
+    true
+}
+
+/// Gives what is open its address, and brings it into view. Someone can go back from what they opened, but not from each line.
+priv fn after_source(mut s: State, by_hand: bool, mut c: web.Cmds<Msg>) {
+    if s.place.page != .Source || s.reqs.landing is .Some(_) { return }
+    let open = s.source.place()
+    if open.repo.is_empty() { return }
+    let at = if open.past is .Some(past) { past.sha.clone() } else { "" }
+    let to = Place { page: .Source, id: s.name_here(open.repo), path: open.path.clone(), at, picked: open.picked }
+    if to != s.place {
+        let other = to.id != s.place.id || to.path != s.place.path || to.at != s.place.at
+        c.navigate(to.address(), web.NavigateOptions { replace: !by_hand || !other })
+        s.place = move to
+    }
+    let (list, note) = s.source.in_view()
+    if list {
+        s.by_keys = false
+        c.focus(web.Id.root().child(row_key(s.place.path)))
+    }
+    if note && s.source.file is .Some(file) { c.focus(web.Id.root().child(sheet_key(file)).child(note_key(file))) }
+}
+
+/// The address of something in the repo that is open, at the version that is open.
+fn State.link_to(s: State, path: str) -> str { Place { path: path.clone(), picked: .Nothing, ..s.place.clone() }.address() }
+
+/// What is open as it is now and will stay, for someone else.
+fn State.lasting_link(s: State) -> str {
+    let sha = if s.source.file is .Some(file) && !file.sha.is_empty() { file.sha.clone() } else { s.source.sha() }
+    "${s.address}${Place { at: sha, ..s.place.clone() }.address()}"
+}
+
+// -- Picking lines ---------------------------------------------------------------------------
+
+/// A hand that moved this far picked text, and didn't click.
+priv const STILL: f32 = 4.0
+
+fn click_line(mut s: State, line: u64, x: f32, y: f32, mut c: web.Cmds<Msg>) -> bool {
+    if (x - s.pointer.0).abs() > STILL || (y - s.pointer.1).abs() > STILL { return false }
+    hand_source(mut s, .Click(line), mut c)
+}
+
+fn hand_source(mut s: State, hand: source.Hand, mut c: web.Cmds<Msg>) -> bool {
+    let changed = s.source.hand(hand)
+    if changed { after_source(mut s, true, mut c) }
+    changed
+}

@@ -1,0 +1,229 @@
+/// What is open in Source: a folder with what is in it, or a file with a note about some of its lines.
+namespace braid_hub.app
+
+fn draw_open(s: State, mut v: web.View<Msg>) { if s.source.file is .Some(file) { draw_file(s, file, mut v) } else if s.source.folder is .Some(folder) { draw_folder(s, folder, mut v) } }
+
+priv fn draw_folder(s: State, folder: source.Folder, mut v: web.View<Msg>) {
+    let .Some(tree) = s.source.tree else { return }
+    let .Some(at) = tree.find(folder.path) else { return }
+    let name = "folder/${folder.path}"
+    v.div(web.Attrs { class: "sheet", key: name, tab: .Yes }) { v => v.div(web.Attrs { class: "text" }) { v =>
+        v.header { v =>
+            v.h1 { v => v.text(if folder.path.is_empty() { source.name_of(s.source.repo) } else { tree.nodes[at].name.clone() }) }
+            v.p(web.Attrs { class: "third" }) { v => v.text(i18n.plural(.En, .SourceFolderFiles, tree.nodes[at].files)) }
+            if s.source.past is .Some(past) { v.p(web.Attrs { class: "second" }) { v => v.text(i18n.fmt(.En, .SourceBarAsOf, [("title", past.title.clone())])) } }
+        }
+        let why = s.source.trouble({ ask => ask is .Parts { .. } })
+        if !why.is_empty() { trouble_here(why, mut v) }
+        v.div(web.Attrs { class: "panel parts" }) { v =>
+            for kid in tree.nodes[at].kids {
+                let node = tree.nodes[kid]
+                v.link(s.link_to(node.path), web.Attrs { class: "part", key: node.name }) { v =>
+                    icon(if node.folder { .Folder } else { .File }, mut v)
+                    words("cut ink", node.name, mut v)
+                    if folder.parts.find_index({ one => one.name == node.name }) is .Some(i) {
+                        let landing = folder.parts[i].landing
+                        words("cut last", landing.title, mut v)
+                        words("figures", s.when(landing), mut v)
+                    }
+                }
+            }
+        }
+        if folder.text.blocks.len() > 0 { v.div(web.Attrs { class: "panel readme" }) { v => draw_blocks(s, folder.text.blocks, mut v) } }
+    } }
+}
+
+// -- A file ----------------------------------------------------------------------------------
+
+/// Every file begins at its start.
+fn sheet_key(file: source.OpenFile) -> str { "file/${file.path}/${file.prose}" }
+
+priv fn draw_file(s: State, file: source.OpenFile, mut v: web.View<Msg>) {
+    let name = sheet_key(file)
+    v.div(web.Attrs { class: "sheet", key: name, tab: .Yes }) { v =>
+        draw_about(s, file, mut v)
+        let .Some(kind) = file.kind else {
+            v.div(web.Attrs { class: "missing" }) { v =>
+                let why = s.source.trouble({ ask => ask is .Text { .. } || ask is .Tree { .. } })
+                if why.is_empty() { slow("", mut v) } else { trouble_here(why, mut v) }
+            }
+            return
+        }
+        let missing = match kind {
+            .Binary => say(.SourceFileBinary)
+            .Large => i18n.fmt(.En, .SourceFileLarge, [("size", source.size_of(file.size))])
+            .Text => if file.size == 0 { say(.SourceFileEmpty) } else { "" }
+        }
+        if !missing.is_empty() { return v.p(web.Attrs { class: "missing message second" }) { v => v.text(missing) } }
+        if file.prose { return v.div(web.Attrs { class: "text" }) { v => draw_blocks(s, file.text.blocks, mut v) } }
+        draw_listing(s, file, mut v)
+    }
+}
+
+/// How long it is, and what landed in it last.
+priv fn draw_about(s: State, file: source.OpenFile, mut v: web.View<Msg>) {
+    v.div(web.Attrs { class: "about" }) { v =>
+        words("third grow", if file.kind is .Some(.Text) { i18n.plural(.En, .SourceFileLines, file.lines) } else { "" }, mut v)
+        let last: Option<source.Landing> = .None
+        for one in file.landings { if last is .None || last is .Some(other) && one.landed_at > other.landed_at { last = .Some(one.clone()) } }
+        if last is .Some(one) {
+            act_button("button ghost", .List(.Landings), mut v) { v =>
+                v.attr("title", one.title)
+                icon(.Clock, mut v)
+                words("cut", one.title, mut v)
+                words("figures third", s.when(one), mut v)
+            }
+        }
+    }
+}
+
+/// So many lines are drawn together, and again only when something in them changes.
+priv const BLOCK: u64 = 50
+/// The names of these blocks start here. The other pages have the numbers below it.
+priv const FIRST_BLOCK: u64 = 100
+
+/// What stands out among the lines.
+@derive(Copy)
+priv struct Lit { from: u64 = 0, to: u64 = 0, line: u64 = 0, hit_from: u64 = 0, hit_to: u64 = 0 }
+
+priv fn State.lit(s: State, file: source.OpenFile) -> Lit {
+    if s.source.held() is .Some((from, to)) { return Lit { from, to } }
+    let .Some(note) = s.source.note else { return Lit {} }
+    let lit = Lit { from: note.from, to: note.to }
+    if file.words.len() > 0 && note.from == note.to && s.source.line_at(note.from) is .Some(line) {
+        if source.found_in(line.text, file.words) is .Some((from, to)) {
+            lit.line = note.from
+            lit.hit_from = from
+            lit.hit_to = to
+        }
+    }
+    lit
+}
+
+priv fn mixed(a: u64, b: u64) -> u64 { web.wire_mix(a, b) }
+
+priv fn mixed_text(a: u64, text: str) -> u64 { web.Id.from_bits(a).child(text).raw() }
+
+priv fn draw_listing(s: State, file: source.OpenFile, mut v: web.View<Msg>) {
+    let lit = s.lit(file)
+    let same = mixed_text(mixed_text(mixed_text(1, s.source.repo), file.sha), file.path)
+    let open = s.source.note_line()
+    v.div(web.Attrs { class: if s.source.press is .Some(_) { "listing picking" } else { "listing" } }) { v =>
+        v.on(web.POINTER_DOWN) { ev => if ev.button == 0 { .Some(.Down(ev.x, ev.y)) } else { .None } }
+        let first = 1u64
+        while first <= file.lines {
+            let last = std.num.min(first + BLOCK - 1, file.lines)
+            // The note parts the lines above it from those below.
+            let parts: Vec<(u64, u64)> = if open >= first && open < last { [(first, open), (open + 1, last)] } else { [(first, last)] }
+            for (from, to) in parts {
+                let rev = mixed(mixed(same, from), to)
+                let (a, b) = (std.num.max(lit.from, from), std.num.min(lit.to, to))
+                if a <= b && a > 0 { rev = mixed(mixed(rev, a), b) }
+                if lit.line >= from && lit.line <= to { rev = mixed(mixed(rev, lit.hit_from), lit.hit_to) }
+                v.memo(FIRST_BLOCK + from, rev) { v => v.div(web.Attrs { class: "block" }) { v =>
+                    v.attr("style", "--lines:${to - from + 1}")
+                    for n in from..to + 1 { if s.source.line_at(n) is .Some(line) { draw_line(line, n, lit, mut v) } }
+                } }
+                if to == open && s.source.note is .Some(note) { draw_remark(s, file, note, mut v) }
+            }
+            first = last + 1
+        }
+    }
+}
+
+priv fn draw_line(line: seven.CodeLine, n: u64, lit: Lit, mut v: web.View<Msg>) {
+    v.div(web.Attrs { class: if n >= lit.from && n <= lit.to { "code-line lit" } else { "code-line" } }) { v =>
+        v.span(web.Attrs { class: "number" }) { v =>
+            v.on(web.POINTER_DOWN) { ev => if ev.button == 0 { .Some(.Hand(.Press(n))) } else { .None } }
+            v.on(web.POINTER_ENTER) { _ => .Some(.Hand(.Reach(n))) }
+            v.text("$n")
+        }
+        v.code { v =>
+            v.on(web.CLICK) { ev => .Some(.ClickLine(n, ev.x, ev.y)) }
+            v.on_double_click(.KeepLine(n))
+            let at = 0u64
+            for bit in line.bits {
+                if bit.from > at { draw_bit(line.text, at, bit.from, "", n, lit, mut v) }
+                let class = match bit.shade { .Plain => "", .Quiet => "p", .Comment => "c", .Keyword => "k", .Text => "s", .Number => "n", .Type => "t", .Function => "f" }
+                draw_bit(line.text, std.num.max(bit.from, at), bit.to, class, n, lit, mut v)
+                at = std.num.max(at, bit.to)
+            }
+            draw_bit(line.text, at, line.text.len(), "", n, lit, mut v)
+            // So that the line has a height, and is copied with its end.
+            v.text("\n")
+        }
+    }
+}
+
+/// Words that were searched for are marked, also across what has another color.
+priv fn draw_bit(text: str, from: u64, to: u64, class: str, n: u64, lit: Lit, mut v: web.View<Msg>) {
+    let ends: Vec<u64> = if n == lit.line { [from, std.num.clamp(lit.hit_from, from, to), std.num.clamp(lit.hit_to, from, to), to] } else { [from, to] }
+    for i in 0..ends.len() - 1 {
+        let (a, b) = (ends[i], ends[i + 1])
+        if a >= b { continue }
+        let piece = text[a..b].clone()
+        if ends.len() > 2 && i == 1 { words("hit $class", piece, mut v) } else if class.is_empty() { v.text(piece) } else { words(class, piece, mut v) }
+    }
+}
+
+// -- The note --------------------------------------------------------------------------------
+
+/// A new one once its words have come, because a browser brings nothing into view that has the focus already.
+fn note_key(file: source.OpenFile) -> str { if file.known { "note" } else { "note-waits" } }
+
+priv fn draw_remark(s: State, file: source.OpenFile, note: source.Note, mut v: web.View<Msg>) {
+    v.aside(web.Attrs { class: "panel remark", key: note_key(file), tab: .Skip, label: "Who wrote this, and why" }) { v =>
+        if note.writers.is_empty() {
+            v.div(web.Attrs { class: "remark-top" }) { v =>
+                let why = s.source.trouble({ ask => ask is .Origins { .. } })
+                if !why.is_empty() {
+                    words("cut second", why, mut v)
+                    act_button("button ghost small", .Retry, mut v) { v => v.text(say(.SourceTroubleAgain)) }
+                } else if !file.known {
+                    sign(.Working, "", mut v)
+                    words("second", say(.SourceNoteLooking), mut v)
+                }
+                words("grow", "", mut v)
+                sign_button("", say(.SourceNoteClose), .Close, .CloseNote, mut v)
+            }
+            return
+        }
+        let (at, lines) = note.writers[note.writer]
+        let one = file.landings[at]
+        v.div(web.Attrs { class: "remark-top" }) { v =>
+            words("cut strong", one.title, mut v)
+            words("small third", s.when(one), mut v)
+            words("grow", "", mut v)
+            v.link(Place.of(.Changes, one.change).address(), web.Attrs { class: "button ghost small ink" }) { v => v.text(say(.SourceNoteOpen)) }
+            sign_button("", say(.SourceNoteClose), .Close, .CloseNote, mut v)
+        }
+        if !one.asked.is_empty() {
+            v.el("blockquote") { v =>
+                v.p(web.Attrs { class: "message" }) { v => v.text(one.asked) }
+                if !one.who.is_empty() { words("small third", one.who, mut v) }
+            }
+        }
+        if !note.reason.is_empty() {
+            let more = note.reason.len() > source.FIRST
+            draw_blocks(s, if more && !note.whole { note.reason[..source.FIRST].to_vec() } else { note.reason.clone() }, mut v)
+            if more { act_button("more", .Reason(!note.whole), mut v) { v => v.text(say(if note.whole { .SourceNoteLess } else { .SourceNoteMore })) } }
+        } else if one.asked.is_empty() { words("third", say(.SourceNoteNoReason), mut v) }
+        let all = note.to - note.from + 1
+        let wrote = if lines >= all { i18n.plural(.En, .SourceNoteAllLines, all) } else { i18n.fmt(.En, .SourceNoteSomeLines, [("some", "$lines"), ("count", "$all")]) }
+        words("small third", if one.author.is_empty() { wrote } else { "${one.author} · $wrote" }, mut v)
+        if note.writers.len() > 1 {
+            v.div(web.Attrs { class: "others" }) { v =>
+                for i in 0..std.num.min(note.writers.len(), source.MOST_WRITERS) {
+                    if i == note.writer { continue }
+                    let (other, count) = note.writers[i]
+                    act_button("leaf", .Writer(i), mut v) { v =>
+                        icon(.Clock, mut v)
+                        words("cut grow", file.landings[other].title, mut v)
+                        words("small third", i18n.plural(.En, .SourceFileLines, count), mut v)
+                        words("small third", s.when(file.landings[other]), mut v)
+                    }
+                }
+            }
+        }
+    }
+}

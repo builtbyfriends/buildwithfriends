@@ -1,0 +1,257 @@
+/// The page of Source: the files at one side, and what is open at the other. It looks as `packages/source` draws it in the app.
+namespace braid_hub.app
+
+fn say(key: i18n.Key) -> str { i18n.t(.En, key) }
+
+fn State.when(s: State, landing: source.Landing) -> str { braid_hub.wire.ago(s.now, landing.landed_at.to_u64()) }
+
+fn act_button(class: str, move act: source.Act, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.el("button", web.Attrs { class }) { v =>
+        v.attr("type", "button")
+        v.on_click(.Source(act.clone()))
+        body(mut v)
+    }
+}
+
+/// A button that only has a sign, and says what it does while the pointer rests on it.
+fn sign_button(class: str, label: str, glyph: Glyph, move act: source.Act, mut v: web.View<Msg>) {
+    let all = "button ghost square $class"
+    v.el("button", web.Attrs { class: all, label, title: label }) { v =>
+        v.attr("type", "button")
+        v.on_click(.Source(act.clone()))
+        icon(glyph, mut v)
+    }
+}
+
+/// It only shows once the answer takes long.
+fn slow(text: str, mut v: web.View<Msg>) {
+    v.p(web.Attrs { class: "wait late", role: "status" }) { v =>
+        sign(.Working, "", mut v)
+        v.text(text)
+    }
+}
+
+fn trouble_here(why: str, mut v: web.View<Msg>) {
+    v.div(web.Attrs { class: "trouble", role: "alert" }) { v =>
+        v.p { v => v.text(why) }
+        act_button("button small", .Retry, mut v) { v => v.text(say(.SourceTroubleAgain)) }
+    }
+}
+
+pub fn draw_source(s: State, mut v: web.View<Msg>) {
+    let why = if s.repo_here() is .Some(repo) && repo.head.is_empty() { repo.problem.clone() } else { "" }
+    if !s.problem.is_empty() || !why.is_empty() {
+        v.div(web.Attrs { class: "nothing" }) { v => if why.is_empty() { trouble(s.problem, mut v) } else { empty(why, mut v) } }
+        return
+    }
+    if s.source.repo.is_empty() {
+        v.div(web.Attrs { class: "nothing" }) { v => slow("Loading", mut v) }
+        return
+    }
+    v.div(web.Attrs { class: if s.source.drawer { "source drawer" } else { "source" } }) { v =>
+        v.section(web.Attrs { class: "shelf", label: say(.SourceBarFiles) }) { v =>
+            v.div(web.Attrs { class: "top" }) { v => draw_list_bar(s, mut v) }
+            match s.source.listing {
+                .Repos => draw_repos(s, mut v)
+                .Landings => draw_landings(s, mut v)
+                .Files => draw_finder(s, mut v)
+            }
+        }
+        v.section(web.Attrs { class: "reader", label: if s.place.path.is_empty() { s.place.id } else { s.place.path } }) { v =>
+            v.div(web.Attrs { class: "top" }) { v => draw_page_bar(s, mut v) }
+            draw_open(s, mut v)
+        }
+    }
+}
+
+// -- The list --------------------------------------------------------------------------------
+
+priv fn draw_list_bar(s: State, mut v: web.View<Msg>) {
+    if s.source.listing is .Files {
+        v.link(s.link_to(""), web.Attrs { class: if s.place.path.is_empty() { "crumb strong" } else { "crumb strong second" } }) { v => v.text(source.name_of(s.source.repo)) }
+        if s.repos.len() > 1 { sign_button("down", say(.SourceColumnRepos), .Chevron, .List(.Repos), mut v) }
+        words("grow", "", mut v)
+        let label = if s.source.past is .Some(past) { s.when(past) } else { say(.SourceColumnNow) }
+        act_button(if s.source.past is .Some(_) { "button" } else { "button ghost ink" }, .List(.Landings), mut v) { v =>
+            icon(.Clock, mut v)
+            v.text(label)
+        }
+    } else {
+        act_button("button ghost ink", .List(.Files), mut v) { v =>
+            icon(.Back, mut v)
+            v.text(say(.SourceBarFiles))
+        }
+        words("grow", "", mut v)
+    }
+    sign_button("narrow", say(.SourceNoteClose), .Close, .Drawer(false), mut v)
+}
+
+priv fn draw_finder(s: State, mut v: web.View<Msg>) {
+    let words_here = s.source.query.value
+    v.div(web.Attrs { class: "find" }) { v =>
+        icon(.Search, mut v)
+        v.el("input", web.Attrs { id: "find", label: say(.SourceColumnSearch), disabled: s.source.tree is .None }) { v =>
+            v.attr("placeholder", say(.SourceColumnSearch))
+            v.attr("autocomplete", "off")
+            v.attr("spellcheck", "false")
+            v.value(words_here)
+            v.on(web.INPUT) { ev => .Some(.Find(ev.value.clone())) }
+            v.on(web.KEY_DOWN) { ev => if ev.composing { .None } else if ev.key == "Enter" { .Some(.Source(.TakeFirst)) } else if ev.key == "Escape" { .Some(.Source(.ClearSearch)) } else { .None } }
+        }
+        if !words_here.is_empty() { sign_button("clear", "Clear", .Close, .ClearSearch, mut v) }
+    }
+    if std.text.trim(words_here).is_empty() { draw_tree(s, mut v) } else { draw_results(s, mut v) }
+}
+
+/// The name of a row in the list, to bring it into view.
+fn row_key(path: str) -> str { "row/$path" }
+
+priv fn draw_tree(s: State, mut v: web.View<Msg>) {
+    v.nav(web.Attrs { class: if s.by_keys { "list" } else { "list by-hand" }, label: say(.SourceBarFiles) }) { v =>
+        // The row that is brought into view gets the focus, and only shows that to someone who uses the keyboard.
+        v.on(web.KEY_UP) { _ => if s.by_keys { .None } else { .Some(.ByKeys) } }
+        let .Some(tree) = s.source.tree else {
+            let why = s.source.trouble({ ask => ask is .Tree { .. } || ask is .Repos })
+            if why.is_empty() { slow("", mut v) } else { trouble_here(why, mut v) }
+            return
+        }
+        for at in s.source.rows {
+            let node = tree.nodes[at]
+            let here = node.path == s.place.path
+            if node.folder {
+                let open = s.source.open.contains(node.path)
+                v.el("button", web.Attrs { class: if here { "leaf here" } else { "leaf" }, key: row_key(node.path), title: node.name }) { v =>
+                    v.attr("type", "button")
+                    v.attr("style", "--depth:${node.depth}")
+                    v.aria(.Expanded(open))
+                    v.on_click(.Source(.Turn(node.path.clone())))
+                    icon(.Chevron, mut v)
+                    words("cut", node.name, mut v)
+                }
+                continue
+            }
+            v.link(s.link_to(node.path), web.Attrs { class: "leaf", key: row_key(node.path), title: node.name }) { v =>
+                v.attr("style", "--depth:${node.depth}")
+                if here { v.aria(.Current("page")) }
+                icon(.File, mut v)
+                words("cut", node.name, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_found(s: State, path: str, mut v: web.View<Msg>) {
+    let folder = source.folder_of(path)
+    let key = "found/$path"
+    v.link(s.link_to(path), web.Attrs { class: "leaf found", key, title: path }) { v =>
+        if path == s.place.path { v.aria(.Current("page")) }
+        icon(.File, mut v)
+        v.span(web.Attrs { class: "pair" }) { v =>
+            words("cut ink", source.name_of(path), mut v)
+            if !folder.is_empty() { words("cut small", folder, mut v) }
+        }
+    }
+}
+
+priv fn draw_results(s: State, mut v: web.View<Msg>) {
+    let what = std.text.trim(s.source.query.value).clone()
+    let none = i18n.fmt(.En, .SourceSearchNone, [("words", what.clone())])
+    v.div(web.Attrs { class: "list" }) { v =>
+        let some = s.source.found.len() > 0
+        if some && s.source.tree is .Some(tree) {
+            v.h2 { v => v.text(say(.SourceSearchFiles)) }
+            for at in s.source.found { draw_found(s, tree.nodes[at].path, mut v) }
+        }
+        if !source.can_search(what) {
+            if !some { empty(none, mut v) }
+            return
+        }
+        if s.source.past is .Some(_) { return empty(say(.SourceSearchCodeNow), mut v) }
+        let why = s.source.trouble({ ask => ask is .Search { .. } })
+        if !why.is_empty() { return trouble_here(why, mut v) }
+        let .Some(matches) = s.source.matches else { return slow(say(.SourceSearchLooking), mut v) }
+        if matches.count({ one => one.fragments.len() > 0 }) == 0 {
+            if !some { empty(none, mut v) }
+            return
+        }
+        v.h2 { v => v.text(say(.SourceSearchCode)) }
+        for one in matches {
+            if one.fragments.is_empty() { continue }
+            act_button("leaf", .OpenAt(one.path.clone(), one.fragments[0].clone()), mut v) { v =>
+                v.attr("title", one.path)
+                icon(.File, mut v)
+                words("cut", source.name_of(one.path), mut v)
+            }
+            for piece in one.fragments {
+                let here = one.path == s.place.path && s.source.file is .Some(file) && file.sought == piece
+                act_button(if here { "leaf line here" } else { "leaf line" }, .OpenAt(one.path.clone(), piece.clone()), mut v) { v => words("cut code", source.line_with(piece, what), mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_landings(s: State, mut v: web.View<Msg>) {
+    if s.source.file is .Some(_) {
+        v.div(web.Attrs { class: "either", role: "group" }) { v =>
+            for whole in [false, true] {
+                act_button("half", .Whole(whole), mut v) { v =>
+                    v.aria(.Pressed(s.source.whole == whole))
+                    v.text(say(if whole { .SourceLandingsAll } else { .SourceLandingsFile }))
+                }
+            }
+        }
+    }
+    v.div(web.Attrs { class: "list" }) { v =>
+        act_button(if s.source.past is .None { "leaf here" } else { "leaf" }, .Past(.None), mut v) { v => words("cut ink", say(.SourceColumnNow), mut v) }
+        let why = s.source.trouble({ ask => ask is .Landings { .. } })
+        if !why.is_empty() { return trouble_here(why, mut v) }
+        let .Some(all) = s.source.landings else { return slow("", mut v) }
+        if all.is_empty() { empty(say(.SourceLandingsNone), mut v) }
+        for one in all {
+            let here = s.source.past is .Some(past) && past.sha == one.sha
+            act_button(if here { "leaf found here" } else { "leaf found" }, .Past(.Some(one.clone())), mut v) { v =>
+                v.attr("title", one.title)
+                v.span(web.Attrs { class: "pair" }) { v =>
+                    words("cut ink", one.title, mut v)
+                    words("cut small", "${s.when(one)} · ${one.author}", mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_repos(s: State, mut v: web.View<Msg>) {
+    v.nav(web.Attrs { class: "list", label: say(.SourceColumnRepos) }) { v =>
+        for one in s.source.repos ?? [] {
+            act_button(if one.name == s.source.repo { "leaf here" } else { "leaf" }, .Repo(one.name.clone()), mut v) { v =>
+                icon(if one.hidden { .Lock } else { .Book }, mut v)
+                words("cut ink", one.name, mut v)
+            }
+        }
+    }
+}
+
+// -- The bar of the page ---------------------------------------------------------------------
+
+priv fn draw_page_bar(s: State, mut v: web.View<Msg>) {
+    sign_button("narrow", say(.SourceBarFiles), .List, .Drawer(true), mut v)
+    v.nav(web.Attrs { class: "crumbs", label: "Path" }) { v =>
+        if s.place.path.is_empty() { return words("last strong", source.name_of(s.source.repo), mut v) }
+        let parts = std.text.split(s.place.path, "/")
+        for i in 0..parts.len() - 1 {
+            v.link(s.link_to(std.text.join(parts[..i + 1].to_vec(), "/")), web.Attrs { class: "crumb second cut" }) { v => v.text(parts[i]) }
+            words("third", "/", mut v)
+        }
+        words("last strong cut", parts[parts.len() - 1], mut v)
+        if s.source.note is .Some(note) && !note.name.is_empty() { words("code second cut", note.name, mut v) }
+    }
+    if s.source.past is .Some(_) { act_button("button small", .Past(.None), mut v) { v => v.text(say(.SourceBarBackToNow)) } }
+    if s.source.file is .Some(file) && file.text.blocks.len() > 0 { sign_button("", say(if file.prose { .SourceBarShowCode } else { .SourceBarShowText }), if file.prose { .Code } else { .Book }, .Prose(!file.prose), mut v) }
+    if !s.source.sha().is_empty() {
+        v.el("button", web.Attrs { class: "button ghost copy-link", title: say(.SourceBarCopyLink) }) { v =>
+            v.attr("type", "button")
+            v.tap(.Copy { text: s.lasting_link(), done: say(.SourceBarLinkCopied) })
+            v.text(say(.SourceBarCopyLink))
+        }
+    }
+}

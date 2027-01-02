@@ -139,7 +139,6 @@ pub struct Source {
     searched: str = ""
     matches: Option<Vec<Match>> = .None
     typed: i64 = 0
-    /// Asked, and not answered yet.
     /// Asked for, and not answered yet.
     waits: Vec<Ask> = []
     /// Of those, what the server hasn't got yet.
@@ -159,10 +158,12 @@ pub struct Source {
     wide: f32 = 0.0
     /// What was opened may be out of sight among the files.
     reveal: bool = false
+    /// The lines to pick in this file once it is there.
+    wanted: Option<(str, Picked)> = .None
 }
 
 /// Code is searched once someone stops typing for this long.
-priv const PAUSE: i64 = 350
+const PAUSE: i64 = 350
 /// How often it looks for something new that landed.
 priv const AGAIN: i64 = 60_000
 priv const MOST_KEPT: u64 = 24
@@ -191,7 +192,7 @@ pub fn Source.follow(mut s: Source, now: i64) -> Vec<Deed> {
 }
 
 /// The server takes from 2 to 200 characters. Without these signs, because GitHub doesn't look for them.
-fn can_search(words: str) -> bool {
+pub fn can_search(words: str) -> bool {
     let n = 0u64
     let at = 0u64
     while at < words.len() {
@@ -229,7 +230,8 @@ priv fn Source.send_next(mut s: Source, mut deeds: Vec<Deed>) {
     let gone = [ask.clone() for ask in s.queue if !s.needs(ask)]
     s.queue.retain({ x => !gone.contains(x) })
     s.waits.retain({ x => !gone.contains(x) })
-    if s.queue.len() == 0 || s.waits.len() > s.queue.len() { return }
+    // One at a time, but what nobody needs any more holds up nothing.
+    if s.queue.len() == 0 || s.waits.any({ x => !s.queue.contains(x) && s.needs(x) }) { return }
     let at = s.queue.find_index({ x => !(x is .Origins { .. }) }) ?? 0
     let ask = s.queue[at].clone()
     s.queue.retain({ x => x != ask })
@@ -295,7 +297,7 @@ priv fn Source.take(mut s: Source, mut deeds: Vec<Deed>, ask: Ask, move answer: 
             if gone {
                 let first = if repos.len() > 0 { repos[0].name.clone() } else { "" }
                 s.repos = .Some(repos)
-                s.enter(mut deeds, first)
+                s.enter(mut deeds, first, .None, "")
             } else { s.repos = .Some(repos) }
         }
         .Tree { sha, files, cut } => {
@@ -332,20 +334,20 @@ priv const PATIENCE: i64 = 2_000
 fn Source.is_slow(s: Source) -> bool { s.now - s.waits_at >= PATIENCE }
 
 /// Why this can't be shown, or nothing.
-fn Source.trouble(s: Source, is_it: |Ask| -> bool) -> str {
+pub fn Source.trouble(s: Source, is_it: |Ask| -> bool) -> str {
     if s.failed.find_index({ x => is_it(x.0) && s.needs(x.0) }) is .Some(at) { s.failed[at].1.clone() } else { "" }
 }
 
 // -- Going places ----------------------------------------------------------------------------
 
 /// The commit that is shown, once it is known.
-fn Source.sha(s: Source) -> str { if s.tree is .Some(tree) { tree.sha.clone() } else { s.past_sha() } }
+pub fn Source.sha(s: Source) -> str { if s.tree is .Some(tree) { tree.sha.clone() } else { s.past_sha() } }
 
-priv fn Source.past_sha(s: Source) -> str { if s.past is .Some(past) { past.sha.clone() } else { "" } }
+fn Source.past_sha(s: Source) -> str { if s.past is .Some(past) { past.sha.clone() } else { "" } }
 
-priv fn Source.enter(mut s: Source, mut deeds: Vec<Deed>, move repo: str) {
+fn Source.enter(mut s: Source, mut deeds: Vec<Deed>, move repo: str, move past: Option<Landing>, move path: str) {
     s.repo = move repo
-    s.past = .None
+    s.past = move past
     s.tree = .None
     s.open = []
     s.rows = []
@@ -356,18 +358,18 @@ priv fn Source.enter(mut s: Source, mut deeds: Vec<Deed>, move repo: str) {
     s.searched = ""
     s.matches = .None
     s.close_file()
-    s.folder = .Some(Folder { path: "" })
-    if s.repo.len() > 0 { s.want(mut deeds, .Tree { repo: s.repo.clone(), at: "" }) }
+    s.folder = .Some(Folder { path })
+    if s.repo.len() > 0 { s.want(mut deeds, .Tree { repo: s.repo.clone(), at: s.past_sha() }) }
 }
 
-priv fn Source.close_file(mut s: Source) {
+fn Source.close_file(mut s: Source) {
     s.file = .None
     s.note = .None
     s.press = .None
     s.seek = .Nothing
 }
 
-priv fn Source.list_again(mut s: Source) {
+fn Source.list_again(mut s: Source) {
     s.rows = if s.tree is .Some(tree) { tree.rows(s.open) } else { [] }
     s.found = if s.tree is .Some(tree) { tree.search(s.query.value) } else { [] }
 }
@@ -383,7 +385,7 @@ priv fn Source.point_at(mut s: Source, path: str) {
     s.list_again()
 }
 
-priv fn Source.show(mut s: Source, mut deeds: Vec<Deed>, path: str, words: str, lines: str) {
+fn Source.show(mut s: Source, mut deeds: Vec<Deed>, path: str, words: str, lines: str) {
     s.drawer = false
     let .Some(tree) = s.tree else { return }
     let node = tree.find(path)
@@ -434,8 +436,9 @@ priv fn Source.read_file(mut s: Source, kind: Kind, size: u64, text: str) {
     let name = name_of(file.path)
     let language = extension_of(name)
     let code = seven.Code.file(language, text.clone())
-    let prose = language == "md" && file.words.len() == 0
+    let prose = language == "md" && file.words.len() == 0 && s.wanted is .None
     s.file = .Some(OpenFile { kind: .Some(kind), size, lines: code.rows.len(), text: if language == "md" { Prose.read(text) } else { Prose {} }, prose, code, ..file })
+    s.pick_wanted()
     s.seek_words()
 }
 
@@ -451,7 +454,7 @@ pub fn Source.act(mut s: Source, move act: Act) -> Vec<Deed> {
     match move act {
         .Repo(name) => {
             s.listing = .Files
-            if name != s.repo { s.enter(mut deeds, name) }
+            if name != s.repo { s.enter(mut deeds, name, .None, "") }
         }
         .Home => {
             s.drawer = false
@@ -471,7 +474,10 @@ pub fn Source.act(mut s: Source, move act: Act) -> Vec<Deed> {
             s.whole = whole
             s.want_landings(mut deeds)
         }
-        .Past(past) => s.go_back(mut deeds, move past)
+        .Past(past) => {
+            let path = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+            s.go_back(mut deeds, move past, path, s.file is .Some(_))
+        }
         .Write(change) => {
             let _ = s.query.apply_change(change)
             s.typed = s.now
@@ -519,9 +525,7 @@ pub fn Source.act(mut s: Source, move act: Act) -> Vec<Deed> {
     deeds
 }
 
-priv fn Source.go_back(mut s: Source, mut deeds: Vec<Deed>, move past: Option<Landing>) {
-    let path = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
-    let is_file = s.file is .Some(_)
+fn Source.go_back(mut s: Source, mut deeds: Vec<Deed>, move past: Option<Landing>, move path: str, is_file: bool) {
     s.past = move past
     s.tree = .None
     s.close_file()
@@ -537,13 +541,11 @@ priv fn Source.go_back(mut s: Source, mut deeds: Vec<Deed>, move past: Option<La
 }
 
 priv fn Source.follow_link(mut s: Source, mut deeds: Vec<Deed>, link: str) {
-    if link.starts_with("http://") || link.starts_with("https://") || link.starts_with("mailto:") {
-        deeds.push(.Visit(link.clone()))
-        return
+    match s.target(link) {
+        .Web(url) => deeds.push(.Visit(url))
+        .Inside(path) => s.show(mut deeds, path, "", "")
+        .Nowhere => ()
     }
-    let here = if s.file is .Some(file) { folder_of(file.path) } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
-    let path = resolved(here, link)
-    if s.tree is .Some(tree) && tree.find(path) is .Some(_) { s.show(mut deeds, path, "", "") }
 }
 
 /// What is open, on GitHub, as it is now and will stay.

@@ -21,8 +21,10 @@ if [ -n "${BRAID_PUBLIC_REPOS:-}" ]; then
     name="${slug##*/}"
     git_dir="${REPOS_DIR}/${name}.git"
     if [ ! -d "${git_dir}" ]; then
-      git clone --bare --single-branch --depth 50 "https://github.com/${slug}.git" "${git_dir}" 2>&1 || continue
+      git clone --bare --single-branch "https://github.com/${slug}.git" "${git_dir}" 2>&1 || continue
     fi
+    # Who wrote a line is only known with the whole history.
+    if [ -f "${git_dir}/shallow" ]; then git --git-dir="${git_dir}" fetch --quiet --no-tags --unshallow origin 2>&1 || true; fi
     train="${REPOS_DIR}/${name}.train.json"
     printf '{"trunk":"%s"}\n' "$(git --git-dir="${git_dir}" symbolic-ref --short HEAD)" > "${train}"
     item="{\"name\":\"${name}\",\"shared\":\"${slug}\",\"git\":\"${git_dir}\",\"train\":\"${train}\",\"fetch\":30}"

@@ -79,7 +79,7 @@ priv fn Diagram.fit(d: Diagram, width: f32) -> (mermaid.Scene, f32) {
 }
 
 /// What it is, for a screen reader.
-fn Diagram.kind(d: Diagram, locale: i18n.Locale = .En) -> str {
+pub fn Diagram.kind(d: Diagram, locale: i18n.Locale = .En) -> str {
     i18n.t(locale, match d.wide.kind {
         .Flowchart => .UiMarkdownDiagramFlowchart
         .Sequence => .UiMarkdownDiagramSequence
@@ -308,4 +308,38 @@ impl mermaid.TextMeasure for Ruler {
         }
         mermaid.TextBox { w: wide, h: lines * font.size_pt * 1.4, wrapped: lines > 1.0 }
     }
+}
+
+/// The drawing as SVG, for a page on the web. `paint` names a color of the library there, such as "ink".
+pub fn Diagram.svg(d: Diagram, paint: |str| -> str) -> str {
+    let scene = d.wide.clone()
+    // SVG can't hold these numbers, so each one is a color that nobody uses until the name takes its place.
+    for i in 0..scene.fills.len() {
+        scene.fills[i] = match scene.fills[i] {
+            .Rect { x, y, w, h, radius, corners, color, layer } => .Rect { x, y, w, h, radius, corners, color: stand_in(color), layer }
+            .Tris { from, len, color, layer } => .Tris { from, len, color: stand_in(color), layer }
+        }
+    }
+    for i in 0..scene.strokes.len() { scene.strokes[i].color = stand_in(scene.strokes[i].color) }
+    for i in 0..scene.labels.len() { scene.labels[i].color = stand_in(scene.labels[i].color) }
+    let out = mermaid.to_svg_bare(scene, plan(0.0))
+    let names = ["ink", "second", "card", "pressed", "third", "third", "hover", "strong-line", "dark-ink", "light-ink"]
+    for n in 0..names.len() { out = std.text.replace(out, stand_in_name(n + 1), paint(names[n])) }
+    for n in 0..SLICES.len() {
+        let name = match SLICES[n] { .Blue => "blue", .Green => "green", .Orange => "orange", .Purple => "purple", .Cyan => "cyan", .Red => "red", .Yellow => "yellow", _ => "magenta" }
+        out = std.text.replace(out, stand_in_name(SLICE.to_u64() + n), paint(name))
+    }
+    out
+}
+
+priv fn stand_in(c: color.Rgba) -> color.Rgba {
+    if !(c.r < 0.0) { return c }
+    let n = (-c.r).to_i32()
+    let slice = if n >= SLICE { SLICE + (n - SLICE) % SLICES.len().to_i32() } else { n }
+    color.Rgba { r: color.from_srgb_u8(1), g: color.from_srgb_u8(254), b: color.from_srgb_u8(slice.to_u8()), a: c.a }
+}
+
+priv fn stand_in_name(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    "#01fe${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}"
 }

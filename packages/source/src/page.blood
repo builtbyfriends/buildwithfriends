@@ -48,7 +48,7 @@ fn text_of<M>(mut v: ui.View<M>, look: seven.Look, on: seven.Ground, blocks: [se
 // -- A file ----------------------------------------------------------------------------------
 
 /// Such as "1.2 MB".
-priv fn size_of(bytes: u64) -> str { if bytes < 1_000_000 { "${std.num.max(bytes / 1000, 1)} KB" } else { "${bytes / 1_000_000}.${bytes / 100_000 % 10} MB" } }
+pub fn size_of(bytes: u64) -> str { if bytes < 1_000_000 { "${std.num.max(bytes / 1000, 1)} KB" } else { "${bytes / 1_000_000}.${bytes / 100_000 % 10} MB" } }
 
 priv fn file_page<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, file: OpenFile, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
     let on = look.page
@@ -88,16 +88,34 @@ priv fn file_page<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Lo
 }
 
 /// The row of a line. The note takes one of its own.
-priv fn Note.row(note: Note, line: u64) -> u64 { if line > note.line { line } else { line - 1 } }
+fn Note.row(note: Note, line: u64) -> u64 { if line > note.line { line } else { line - 1 } }
+
+/// Where a line has these words, in any case. Some letters take more or less room in lowercase than in the line.
+pub fn found_in(line: str, words: str) -> Option<(u64, u64)> {
+    let low = ""
+    // Where in the line each byte of `low` comes from.
+    let origins: Vec<u64> = []
+    let at = 0u64
+    while at < line.len() {
+        let end = at + 1
+        while !line.is_char_boundary(end) { end += 1 }
+        let letter = std.text.lower(line[at..end])
+        for _ in 0..letter.len() { origins.push(at) }
+        low.push(letter)
+        at = end
+    }
+    origins.push(line.len())
+    let wanted = std.text.lower(words)
+    let .Ok(start) = (try std.text.find(low, wanted)) else { return .None }
+    .Some((origins[start], origins[start + wanted.len()]))
+}
 
 /// The lines that the note is about, and the words of the search that led here.
 priv fn marks_of(s: Source, file: OpenFile) -> seven.CodeMarks {
     let Option.Some(note) = s.note else { return seven.CodeMarks { seen: .Some((s.seen.from, s.seen.to)) } }
     let hits: Vec<seven.CodeHit> = []
     if file.words.len() > 0 && note.from == note.to {
-        let (text, words) = (std.text.lower(file.text_of(note.from, note.line)), std.text.lower(file.words))
-        let at = std.text.find(text, words) ?? text.len()
-        if at < text.len() { hits.push(seven.CodeHit { row: note.row(note.from), from: at, to: at + words.len() }) }
+        if found_in(file.text_of(note.from, note.line), file.words) is .Some((from, to)) { hits.push(seven.CodeHit { row: note.row(note.from), from, to }) }
     }
     seven.CodeMarks { hits, lit: .Some((note.row(note.from), note.row(note.to))), seen: .Some((s.seen.from, s.seen.to)) }
 }
@@ -130,8 +148,8 @@ priv fn short(text: str, most: u64) -> str {
 // -- The note --------------------------------------------------------------------------------
 
 /// So much of a reason says enough at first.
-priv const FIRST: u64 = 2
-priv const MOST_WRITERS: u64 = 4
+pub const FIRST: u64 = 2
+pub const MOST_WRITERS: u64 = 4
 
 priv fn note_card<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, file: OpenFile, note: Note, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
     let on = look.card

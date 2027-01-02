@@ -26,10 +26,12 @@ ENV PATH="/opt/blood:${PATH}"
 
 WORKDIR /src
 COPY packages/disci/wire ./packages/disci/wire
-COPY packages/seven/fonts ./packages/seven/fonts
+COPY packages/i18n/blood ./packages/i18n/blood
+COPY packages/seven ./packages/seven
+COPY packages/source ./packages/source
 COPY services/braid-hub ./services/braid-hub
 
-RUN printf 'Workspace {\n  toolchain: "%s"\n  members: ["packages/disci/wire", "services/braid-hub", "services/braid-hub/app", "services/braid-hub/wire"]\n  grants: [\n    Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }\n    Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }\n    Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }\n  ]\n}\n' "${BLOOD_VERSION}" > workspace.blood \
+RUN printf 'Workspace {\n  toolchain: "%s"\n  members: ["packages/disci/wire", "packages/i18n/blood", "packages/seven", "packages/source", "services/braid-hub", "services/braid-hub/app", "services/braid-hub/wire"]\n  grants: [\n    Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }\n    Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }\n    Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }\n  ]\n}\n' "${BLOOD_VERSION}" > workspace.blood \
     && blood pkg lock \
     && bash services/braid-hub/tools/build.sh /out/web \
     && blood check braid_hub \

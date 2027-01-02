@@ -1,0 +1,267 @@
+/// The code of a repo for the page that reads it: its files, what wrote each line and why, and how it was before. It answers what
+/// `source.Ask` asks, in the words that the gateway uses for the app, and reads all of it from Git.
+namespace braid_hub
+
+priv const MOST_SHOWN: u64 = 400_000
+/// A path is only that file, also with a "*" or "[id]" in its name.
+priv const PLAIN_PATHS: str = "--literal-pathspecs"
+priv const MOST_REASON: u64 = 4_000
+priv const MOST_LANDINGS: u64 = 50
+priv const MOST_MATCHES: u64 = 30
+/// Each of them can be a look through the whole history.
+priv const MOST_PARTS: u64 = 60
+/// What changed the parts of a folder last is mostly among so many commits, which one look finds.
+priv const AT_ONCE: u64 = 300
+/// So much of a line that a search found is shown, and so much of that is before the words.
+priv const MOST_FRAGMENT: u64 = 200
+priv const BEFORE_WORDS: u64 = 40
+/// Commits that are named in one command.
+priv const MOST_NAMED: u64 = 1000
+priv const LANDING: str = "--format=%x1e%H%x1f%an%x1f%ct%x1f%B%x1f"
+
+@derive(std.Json)
+priv struct SourceRepo { name: str, private: bool, branch: str }
+
+@derive(std.Json)
+priv struct SourceFile { path: str, size: u64 }
+
+@derive(std.Json)
+priv struct SourceTree { sha: str, files: Vec<SourceFile>, cut: bool }
+
+@derive(std.Json)
+priv struct SourceText { path: str, kind: str, size: u64, text: str }
+
+@derive(std.Json)
+priv struct SourceAsked { words: str, who: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SourceLanding { sha: str, change: str, title: str, asked: Option<SourceAsked>, reason: str, author: str, landed_at: u64 }
+
+@derive(std.Json)
+priv struct SourceSpan { from: u64, to: u64, landing: u64 }
+
+@derive(std.Json)
+priv struct SourceOrigins { landings: Vec<SourceLanding>, spans: Vec<SourceSpan> }
+
+@derive(std.Json)
+priv struct SourcePart { name: str, landing: SourceLanding }
+
+@derive(std.Json)
+priv struct SourceMatch { path: str, fragments: Vec<str> }
+
+/// The repos that there are, by the names that the address of an `Ask` has.
+fn source_repos(config: Config) -> str needs { std.sys.Fs } {
+    std.json.encode([SourceRepo { name: repo.shared_name(), private: false, branch: trunk_of(repo) } for repo in config.repos])
+}
+
+/// The answer to one thing that is asked about a repo.
+fn source_of(config: Config, board: std.sync.Shared<std.sync.Mutex<Board>>, name: str, what: str, query: web.Form) -> str needs { std.sys.Process } fails { Refused } {
+    let .Some(i) = config.repos.find_index({ one => one.shared_name() == name }) else { fail Refused { status: 404, why: "There is no such repo." } }
+    let (git, head) = head_of(config, board, config.repos[i].name)?
+    let path = query.get("path") ?? ""
+    let asked = query.get("at") ?? ""
+    let at = if asked.is_empty() { head.clone() } else { asked }
+    // Any other word could be an option for Git.
+    if !is_sha(at) || git.word(["cat-file", "-t", at.clone()]) != "commit" { fail Refused { status: 404, why: "This version isn't in the repo." } }
+    match what {
+        "tree" => std.json.encode(SourceTree { files: files_at(git, at), sha: at, cut: false })
+        "text" => std.json.encode(text_at(git, at, path)?)
+        "origins" => std.json.encode(origins_at(git, at, path)?)
+        "landings" => std.json.encode(landings_in(git, log_args(["-n", "$MOST_LANDINGS", head], path)))
+        // For an address that names a version and nothing else about it.
+        "landing" => std.json.encode(landings_in(git, log_args(["-n", "1", at], "")))
+        "parts" => std.json.encode(parts_at(git, at, path))
+        "search" => std.json.encode(matches_in(git, head, std.text.trim(query.get("words") ?? ""))?)
+        _ => fail Refused { status: 404, why: "There is nothing here" }
+    }
+}
+
+priv fn files_at(git: Git, at: str) -> Vec<SourceFile> needs { std.sys.Process } {
+    let out: Vec<SourceFile> = []
+    for row in std.text.split(git.text(["ls-tree", "-r", "-l", "-z", at.clone()]) ?? "", "\0") {
+        let cells = std.text.split(row, "\t")
+        let about = std.text.split_whitespace(cells[0])
+        if cells.len() < 2 || about.len() < 4 || about[1] != "blob" { continue }
+        out.push(SourceFile { path: std.text.join(cells[1..].to_vec(), "\t"), size: std.text.parse_u64(about[3]) ?? 0 })
+    }
+    out
+}
+
+priv fn text_at(git: Git, at: str, path: str) -> SourceText needs { std.sys.Process } fails { Refused } {
+    let gone = Refused { status: 404, why: "This file isn't in the repo." }
+    if path.is_empty() || git.word(["cat-file", "-t", "$at:$path"]) != "blob" { fail gone }
+    let size = std.text.parse_u64(git.word(["cat-file", "-s", "$at:$path"])) ?? 0
+    if size > MOST_SHOWN { return SourceText { path: path.clone(), kind: "large", size, text: "" } }
+    let bytes = git.bytes(["cat-file", "blob", "$at:$path"]) ?? fail gone
+    for i in 0..std.num.min(bytes.len(), 8000) { if bytes[i] == 0 { return SourceText { path: path.clone(), kind: "binary", size, text: "" } } }
+    SourceText { path: path.clone(), kind: "text", size, text: std.text.from_utf8_lossy(bytes) }
+}
+
+priv fn origins_at(git: Git, at: str, path: str) -> SourceOrigins needs { std.sys.Process } fails { Refused } {
+    let text = git.text(["blame", "--porcelain", at.clone(), "--", path.clone()]) ?? fail Refused { status: 404, why: "Git can't say who wrote this file." }
+    let shas: Vec<str> = []
+    let places: Map<str, u64> = Map.new()
+    let spans: Vec<SourceSpan> = []
+    // The code itself starts with a tab. What starts some lines is "<sha> <line before> <line> <how many>".
+    for row in text.lines() {
+        if row.len() < 41 || row.byte(40) != ' ' || !is_sha(row[..40]) { continue }
+        let words = std.text.split(row, " ")
+        if words.len() != 4 { continue }
+        let (from, many) = (std.text.parse_u64(words[2]) ?? continue, std.text.parse_u64(words[3]) ?? continue)
+        let place = places.get_cloned_str(words[0]) ?? {
+            shas.push(words[0].clone())
+            places.insert(words[0].clone(), shas.len() - 1)
+            shas.len() - 1
+        }
+        let last = spans.len()
+        if last > 0 && spans[last - 1].landing == place && spans[last - 1].to + 1 == from { spans[last - 1].to = from + many - 1 } else { spans.push(SourceSpan { from, to: from + many - 1, landing: place }) }
+    }
+    let landings: Vec<SourceLanding> = []
+    let next = 0u64
+    while next < shas.len() {
+        let end = std.num.min(next + MOST_NAMED, shas.len())
+        let args: Vec<str> = ["log", "--no-walk=unsorted", LANDING.clone()]
+        for sha in shas[next..end] { args.push(sha.clone()) }
+        for landing in landings_in(git, args) { landings.push(landing.clone()) }
+        next = end
+    }
+    if landings.len() != shas.len() { fail Refused { status: 500, why: "Git couldn't read who wrote this file." } }
+    SourceOrigins { landings, spans }
+}
+
+priv fn log_args(which: [str], path: str) -> Vec<str> {
+    let args: Vec<str> = [PLAIN_PATHS.clone(), "log", LANDING.clone()]
+    for one in which { args.push(one.clone()) }
+    args.push("--")
+    if !path.is_empty() { args.push(path.clone()) }
+    args
+}
+
+priv fn landings_in(git: Git, args: Vec<str>) -> Vec<SourceLanding> needs { std.sys.Process } {
+    [landing_from(std.text.split(record, "\x1f")) for record in std.text.split(git.text(args) ?? "", "\x1e") if std.text.contains(record, "\x1f")]
+}
+
+priv fn landing_from(fields: [str]) -> SourceLanding {
+    let message = std.text.splitn(fields[3], "\n", 2)
+    let (entry, rest) = entry_in(if message.len() > 1 { message[1] } else { "" })
+    let (words, who) = asked_in(entry.why)
+    SourceLanding {
+        sha: fields[0].clone()
+        change: fields[0].clone()
+        title: if entry.title.is_empty() { message[0].clone() } else { entry.title.clone() }
+        asked: if words.is_empty() { .None } else { .Some(SourceAsked { words, who }) }
+        reason: braid_hub.wire.clip(rest, MOST_REASON)
+        author: fields[1].clone()
+        landed_at: (std.text.parse_u64(fields[2]) ?? 0) * 1000
+    }
+}
+
+/// A commit's title and message without what is only for tools. Who asked for it, and in which words, comes first.
+fn for_people(subject: str, body: str) -> (str, str) {
+    let (entry, rest) = entry_in(body)
+    let (words, who) = asked_in(entry.why)
+    let asked = if who.is_empty() { words } else { "$who: $words" }
+    (if entry.title.is_empty() { subject.clone() } else { entry.title.clone() }, std.text.trim("$asked\n\n$rest"))
+}
+
+/// The words that asked for a change, and whose they are.
+priv fn asked_in(why: str) -> (str, str) {
+    let parts = std.text.splitn(why, "|", 2)
+    (std.text.trim(parts[0]), if parts.len() > 1 { std.text.trim(parts[1]) } else { "" })
+}
+
+/// A line that only means something to tools.
+priv fn is_trailer(line: str) -> bool {
+    let low = std.text.lower(line)
+    for start in ["co-authored-by: ", "signed-off-by: ", "claude-session: ", "proof: "] { if low.starts_with(start) { return true } }
+    low.starts_with("braid-") && std.text.contains(low, ": ")
+}
+
+/// What the changelog entry in a commit's message says about why it landed. `packages/core/src/changes/entry.ts` has all its rules.
+priv struct Entry { title: str = "", why: str = "" }
+
+/// The entry, and the rest of the message without trailers.
+priv fn entry_in(message: str) -> (Entry, str) {
+    let entry = Entry {}
+    let rest: Vec<str> = []
+    // Which line of the entry goes on in the next one.
+    let open = ""
+    for line in std.text.split(message, "\n") {
+        let key = entry_key(line)
+        if !key.is_empty() {
+            let value = std.text.trim(line[key.len() + 1..])
+            if key == "Title" && entry.title.is_empty() { entry.title = value } else if key == "Why" && entry.why.is_empty() { entry.why = value }
+            open = key
+        } else if !open.is_empty() && line.starts_with(" ") && !std.text.trim(line).is_empty() {
+            if open == "Title" { entry.title = "${entry.title} ${std.text.trim(line)}" } else if open == "Why" { entry.why = "${entry.why} ${std.text.trim(line)}" }
+        } else {
+            if !is_trailer(line) { rest.push(line.clone()) }
+            open = ""
+        }
+    }
+    (entry, std.text.trim(std.text.join(rest, "\n")))
+}
+
+priv fn entry_key(line: str) -> str {
+    for key in ["Title", "For", "Why", "Before", "Now", "Tried", "Spotlight", "Part-of"] {
+        if line.starts_with("$key:") && (line.len() == key.len() + 1 || line.byte(key.len() + 1) == ' ') { return key.clone() }
+    }
+    ""
+}
+
+/// What is in a folder, or at the top, with what changed each of it last.
+priv fn parts_at(git: Git, at: str, folder: str) -> Vec<SourcePart> needs { std.sys.Process } {
+    let start = if folder.is_empty() { "" } else { "$folder/" }
+    let names = [name.clone() for name in std.text.split(git.text(["ls-tree", "--name-only", "-z", if folder.is_empty() { at.clone() } else { "$at:$folder" }]) ?? "", "\0") if !name.is_empty()]
+    names.truncate(MOST_PARTS)
+    let found: Map<str, SourceLanding> = Map.new()
+    // With the names of its files, each record ends with them.
+    let args: Vec<str> = [PLAIN_PATHS.clone(), "log", LANDING.clone(), "-n", "$AT_ONCE", "--name-only", "-z", at.clone(), "--"]
+    if !folder.is_empty() { args.push(folder.clone()) }
+    for record in std.text.split(git.text(args) ?? "", "\x1e") {
+        let fields = std.text.split(record, "\x1f")
+        if fields.len() < 5 { continue }
+        for path in std.text.split(std.text.trim(fields[4]), "\0") {
+            let bare = std.text.trim(path)
+            if !bare.starts_with(start) || bare.len() == start.len() { continue }
+            let below = bare[start.len()..].clone()
+            let name = std.text.split(below, "/")[0].clone()
+            if !found.contains_str(name) { found.insert(name, landing_from(fields)) }
+        }
+    }
+    let out: Vec<SourcePart> = []
+    for name in names {
+        if found.get_cloned_str(name) is .Some(landing) { out.push(SourcePart { name: name.clone(), landing }) } else {
+            let all = landings_in(git, log_args(["-n", "1", at.clone()], "$start$name"))
+            if all.len() > 0 { out.push(SourcePart { name: name.clone(), landing: all[0].clone() }) }
+        }
+    }
+    out
+}
+
+/// Files whose code has these words, in any case, each with the lines they are in.
+priv fn matches_in(git: Git, at: str, words: str) -> Vec<SourceMatch> needs { std.sys.Process } fails { Refused } {
+    if words.len() < 2 || words.len() > 200 { fail Refused { status: 400, why: "Search for 2 to 200 characters." } }
+    let text = git.text(["grep", "-I", "-i", "-F", "-z", "--max-count=5", "-e", words.clone(), at.clone()]) ?? ""
+    let low = std.text.lower(words)
+    let out: Vec<SourceMatch> = []
+    for row in text.lines() {
+        // "<sha>:<path>", a sign that no path has, and the line.
+        let cells = std.text.split(row, "\0")
+        if cells.len() < 2 || cells[0].len() <= at.len() { continue }
+        let path = cells[0][at.len() + 1..].clone()
+        let line = std.text.trim(cells[1])
+        // Some letters take more room in lowercase, so this is only about where the words are.
+        let from = std.num.min(std.u64.saturating_sub(std.text.find(std.text.lower(line), low) ?? 0, BEFORE_WORDS), line.len())
+        while from > 0 && !line.is_char_boundary(from) { from -= 1 }
+        let end = std.num.min(from + MOST_FRAGMENT, line.len())
+        while !line.is_char_boundary(end) { end -= 1 }
+        let last = out.len()
+        if last > 0 && out[last - 1].path == path { out[last - 1].fragments.push(line[from..end].clone()) } else {
+            if last == MOST_MATCHES { break }
+            out.push(SourceMatch { path, fragments: [line[from..end].clone()] })
+        }
+    }
+    out
+}

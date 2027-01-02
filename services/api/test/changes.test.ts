@@ -385,6 +385,23 @@ const commit = (sha: string, date: number, state: string | null, pulls: Readonly
   statusCheckRollup: state && { state },
   associatedPullRequests: { nodes: pulls.map((number) => ({ number, state: "MERGED" })) },
 })
+/** One that came through `bwf land`, as a part of commit b. */
+const told = {
+  ...commit("c", 3, "SUCCESS"),
+  message: [
+    "fix(desktop): keep the list in place",
+    "",
+    "Title: The list stays where it was",
+    "For: people",
+    "Why: the list jumps | Robin",
+    "Before: It jumped. | no picture: nobody took one",
+    "Now: It stays. | https://proof.buildwithfriends.dev/list/now.png",
+    "Tried: Opened it twice, and it stayed. | https://proof.buildwithfriends.dev/list/tried.mp4",
+    `Part-of: ${"b".repeat(9)}`,
+    "",
+    "It measures the rows first.",
+  ].join("\n"),
+}
 const askedGitHub: Array<string> = []
 /** What GitHub says to an installation with one repository that no Braid holds, and one that our Braid has. */
 const onGitHub = GitHubChanges.make({
@@ -410,7 +427,12 @@ const onGitHub = GitHubChanges.make({
         { filename: "big.ts", status: "modified", additions: 9, deletions: 9, patch: "x".repeat(60_001) },
       ])
     }
+    if (pathname.includes("/commits/")) return Response.json({ files: [] })
     const { query, variables } = decodeQuestion(JSON.parse(String(init.body)))
+    if (query.includes("object(oid")) {
+      const object = { ...told, statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } }
+      return Response.json({ data: { repository: { object } } })
+    }
     if (query.includes("pullRequest(number")) {
       if (variables.number !== 4) return Response.json({ data: { repository: { pullRequest: null } } })
       const check = { name: "test", conclusion: "FAILURE", startedAt: day(4), completedAt: day(4), summary: "1 failed" }
@@ -448,7 +470,7 @@ const onGitHub = GitHubChanges.make({
           defaultBranchRef: {
             name: "main",
             target: {
-              history: { nodes: [commit("d", 4, "FAILURE", [4]), commit("c", 3, "SUCCESS"), commit("b", 1, null)] },
+              history: { nodes: [commit("d", 4, "FAILURE", [4]), told, commit("b", 1, null)] },
             },
           },
         },
@@ -784,6 +806,14 @@ describe("changes", () => {
       [`github:solo:site:${"b".repeat(40)}`, "merged"],
     ])
 
+    const entry = {
+      title: "The list stays where it was",
+      why: { words: "the list jumps", who: "Robin" },
+      partOf: `github:solo:site:${"b".repeat(40)}`,
+    }
+    expect(site[2]).toMatchObject({ entry, picture: { url: "https://proof.buildwithfriends.dev/list/now.png" } })
+    expect(site[4]).not.toHaveProperty("entry")
+
     expect(askedGitHub.slice(-2)).toEqual(["solo", "site"])
 
     const before = askedGitHub.length
@@ -803,6 +833,19 @@ describe("changes", () => {
         { path: "big.ts", added: 9 },
       ],
       discussions: [{ id: "conversation" }, { id: "t1", path: "a.ts", line: 1 }],
+    })
+
+    const landed = await api(
+      "tok_alice",
+      `/tenants/${ours.id}/changes/${encodeURIComponent(`github:solo:site:${"c".repeat(40)}`)}`,
+    )
+    expect(await landed.json()).toMatchObject({
+      entry: { title: entry.title, why: entry.why },
+      description: "It measures the rows first.",
+      proof: [
+        { url: "https://proof.buildwithfriends.dev/list/now.png" },
+        { url: "https://proof.buildwithfriends.dev/list/tried.mp4" },
+      ],
     })
 
     const asked = askedGitHub.length

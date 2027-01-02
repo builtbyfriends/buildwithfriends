@@ -787,7 +787,7 @@ const landingShown = (row: typeof LandingRow.Type) =>
     merged: row.merges.map((item) => new Change.Merged(item)),
   })
 
-const isPicture = (proof: { readonly url: string }) => /\.(?:png|jpe?g|webp|gif)(?:\?|$)/iu.test(proof.url)
+export const isPicture = (proof: { readonly url: string }) => /\.(?:png|jpe?g|webp|gif)(?:\?|$)/iu.test(proof.url)
 
 const runOf = (repo: Repo, row: typeof RunRow.Type) => ({
   id: row.id,
@@ -873,14 +873,17 @@ function pictureOf(row: typeof Row.Type, known: Around) {
 function entryOf(row: typeof Row.Type, known: Around) {
   const entry = landedWith(row, known)?.entry
   if (!entry) return undefined
-  return new Change.Entry({
+  return entryShown(entry, known.rows.find((other) => sameCommit(entry.partOf, other.commit))?.id)
+}
+
+export const entryShown = (entry: typeof EntryRow.Type, partOf?: Change.ID) =>
+  new Change.Entry({
     ...entry,
     before: entry.before && new Change.Shown(entry.before),
     now: entry.now.map((item) => new Change.Shown(item)),
     spotlight: entry.spotlight?.map((step) => new Change.SpotlightStep(step)),
-    partOf: known.rows.find((other) => sameCommit(entry.partOf, other.commit))?.id,
+    partOf,
   })
-}
 
 /** Why it failed: what the checks on the main branch marked as errors, or what was kept when it was taken out. */
 function failureOf(

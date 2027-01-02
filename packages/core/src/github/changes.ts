@@ -4,6 +4,7 @@ import { Change } from "@bwf/schema/change"
 import { GitHub } from "@bwf/schema/github"
 import { Option, Schema } from "effect"
 import { Braid } from "../changes/braid.js"
+import { linkProblem, readEntry, withoutEntry } from "../changes/entry.js"
 import { GitHubRequests } from "./requests.js"
 
 /**
@@ -111,10 +112,9 @@ export const make = (source: GitHubRequests.Source): Interface => {
         ])
         const row = found.repository?.object
         if (!row?.oid) return undefined
-        const words = Braid.wordsOf({ body: afterTitle(row.message), transcript: "" })
         return detail(ofCommit(wanted.repo, row), {
           sha: row.oid,
-          words,
+          words: wordsOf(row.message),
           commits: [row],
           checks: checksOf(row.statusCheckRollup),
           files: commit?.files ?? [],
@@ -176,6 +176,24 @@ function parse(id: Change.ID) {
 }
 
 const afterTitle = (message: string) => message.split("\n").slice(1).join("\n").trim()
+
+/** Its changelog entry, when it has one without mistakes. `others` has the changes that it can be a part of. */
+function entryOf(message: string, others: ReadonlyArray<{ readonly oid: string; readonly id: Change.ID }> = []) {
+  const read = readEntry(message, linkProblem)
+  if (!read.ok) return undefined
+  const { partOf, ...entry } = read.entry
+  return Braid.entryShown(entry, partOf ? others.find((other) => other.oid.startsWith(partOf))?.id : undefined)
+}
+
+/** The pictures of an entry are its proof, and the other lines of it are shown as the entry. */
+function wordsOf(message: string) {
+  const words = Braid.wordsOf({ body: afterTitle(message), transcript: "" })
+  if (!entryOf(message)) return words
+  return {
+    ...words,
+    description: Braid.wordsOf({ body: withoutEntry(afterTitle(message)), transcript: "" }).description,
+  }
+}
 
 const Login = Schema.NullOr(Schema.Struct({ login: Schema.String }))
 const RollupState = Schema.Literals(["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"])
@@ -385,6 +403,7 @@ const ofCommit = (
   row: Schema.Struct.Type<typeof Commit> & {
     readonly statusCheckRollup: { readonly state: typeof RollupState.Type } | null
   },
+  others: Parameters<typeof entryOf>[1] = [],
 ) => ({
   id: idOf(repo, row.oid),
   repo,
@@ -395,6 +414,8 @@ const ofCommit = (
   added: row.additions,
   removed: row.deletions,
   files: row.changedFilesIfAvailable ?? 0,
+  picture: wordsOf(row.message).proof.find(Braid.isPicture),
+  entry: entryOf(row.message, others),
 })
 
 function listed(repo: GitHub.RepositoryName, row: typeof Listed.Type): Braid.Repository {
@@ -403,12 +424,13 @@ function listed(repo: GitHub.RepositoryName, row: typeof Listed.Type): Braid.Rep
     const pull = commit.associatedPullRequests?.nodes.find((item) => item.state === "MERGED")
     return { commit, pull, id: idOf(repo, pull?.number ?? commit.oid), status: resultOf(commit.statusCheckRollup) }
   })
+  const others = landed.map((item) => ({ oid: item.commit.oid, id: item.id }))
   const changes = [
     // One that was merged into another branch lands with that branch.
     ...row.pullRequests.nodes
       .filter((pull) => pull.state !== "MERGED" || pull.baseRefName === main?.name)
       .map((pull) => ofPull(repo, pull)),
-    ...landed.filter((item) => !item.pull).map((item) => ofCommit(repo, item.commit)),
+    ...landed.filter((item) => !item.pull).map((item) => ofCommit(repo, item.commit, others)),
   ]
   const judged = landed.filter((item) => item.status === "passed" || item.status === "failed")
   const good = judged.findIndex((item) => item.status === "passed")

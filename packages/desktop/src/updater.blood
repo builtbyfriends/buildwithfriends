@@ -470,6 +470,7 @@ priv fn stage_mac_overlay(cfg: UpdaterConfig, version: str, files: Vec<OverlayFi
         let ditto_res = std.sys.Process.run(ditto_cmd) ?? return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractRun))
         if ditto_res.status != (.Code { code: 0u8 }) { return .Err(i18n.t(cfg.locale, .UpdaterErrorExtractFailed)) }
     }
+    if !drop_unlisted(staged_app, files) { return .Err(i18n.t(cfg.locale, .UpdaterErrorCleanStaging)) }
     metrics.clone_ms = elapsed_ms_since(t_clone)
 
     let t_dl = std.perf.now_ns()
@@ -532,6 +533,25 @@ priv fn stage_mac_overlay(cfg: UpdaterConfig, version: str, files: Vec<OverlayFi
     }
 
     .Ok(staged_app)
+}
+
+/// Takes the files out of the copied app that the new build no longer has, and the folders this leaves empty.
+/// The new signature doesn't cover them, so with one of them left macOS refuses the whole app.
+priv fn drop_unlisted(staged_app: str, files: Vec<OverlayFile>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let keep: Set<str> = Set.new()
+    for entry in files { keep.insert(entry.path.clone()) }
+    let find = std.sys.command("/usr/bin/find")
+    for word in [staged_app.clone(), "!", "-type", "d", "-print0"] { std.sys.arg(mut find, word) }
+    let found = std.sys.Process.run(find) ?? return false
+    if found.status != (.Code { code: 0u8 }) { return false }
+    for path in std.text.split(found.stdout, "\0") {
+        if path.len() <= staged_app.len() + 1 || keep.contains(path[staged_app.len() + 1..]) { continue }
+        let _ = std.sys.Fs.remove(path) ?? return false
+    }
+    let empty = std.sys.command("/usr/bin/find")
+    for word in [staged_app.clone(), "-type", "d", "-empty", "-delete"] { std.sys.arg(mut empty, word) }
+    let emptied = std.sys.Process.run(empty) ?? return false
+    emptied.status == (.Code { code: 0u8 })
 }
 
 priv fn is_safe_rel_path(path: str) -> bool {

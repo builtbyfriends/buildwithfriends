@@ -1,8 +1,21 @@
-/// Inviting friends into the open space, with a link that anyone can use for a week.
+/// Inviting friends into the open space or current channel, with optional link guardrails, revoke, and 24h pause.
 namespace desktop
 
-@derive(Copy)
-pub enum InviteAct { Open, Copy, Close }
+pub enum InviteAct {
+    Open
+    OpenChannel { id: str, name: str }
+    Copy
+    ToggleSettings
+    ScopeSpace
+    ScopeChannel
+    SetExpiry(InviteExpiry)
+    SetMaxUses(Option<u64>)
+    SetRole(InviteRole)
+    Revoke(str)
+    TogglePause
+    Retry
+    Close
+}
 
 @derive(Eq)
 pub enum Inviting {
@@ -13,22 +26,142 @@ pub enum Inviting {
     Failed(str)
 }
 
+pub struct InviteOptions {
+    /// Channel available for scoping (the channel the user opened the dialog from).
+    channel_id: str = ""
+    channel_name: str = ""
+    /// True when the generated link targets `channel_id` instead of the whole space.
+    for_channel: bool = false
+    expiry: InviteExpiry = .Default
+    max_uses: Option<u64> = .None
+    role: InviteRole = .Member
+    expanded: bool = false
+    links: Vec<InviteLinkInfo> = []
+    links_turn: u64 = 0
+    loading_links: bool = false
+    revoke_turn: u64 = 0
+    revoking_code: str = ""
+    pause_turn: u64 = 0
+    pausing: bool = false
+}
+
 pub fn App.can_invite(s: App) -> bool { s.active_space() is .Some(_) && s.tokens().access_token.len() > 0 }
 
-pub fn App.invite(mut s: App, act: InviteAct) {
-    match act {
+priv fn App.can_pause_invites(s: App) -> bool {
+    if s.active_space() is .Some(sp) { sp.role == "owner" || sp.role == "admin" } else { false }
+}
+
+priv fn App.invites_paused(s: App) -> bool {
+    if s.active_space() is .Some(sp) && sp.invites_paused_until is .Some(until) { until > s.now.to_u64() } else { false }
+}
+
+pub fn App.request_invite_link(mut s: App) {
+    s.gateway_turn += 1
+    s.inviting = .Asking { turn: s.gateway_turn }
+    let input = CreateInviteLinkInput {
+        channel_id: if s.invite_opts.for_channel { s.invite_opts.channel_id.clone() } else { "" }
+        role: .Some(s.invite_opts.role)
+        expires_in: s.invite_opts.expiry
+        max_uses: s.invite_opts.max_uses
+    }
+    s.gateway_asks.push(.MakeInviteLink { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), input })
+}
+
+pub fn App.request_invite_links_list(mut s: App) {
+    s.gateway_turn += 1
+    s.invite_opts.links_turn = s.gateway_turn
+    s.invite_opts.loading_links = true
+    s.gateway_asks.push(.ListInviteLinks { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+}
+
+pub fn App.invite(mut s: App, move act: InviteAct) {
+    match move act {
         .Open => {
             if !s.can_invite() { return }
-            s.gateway_turn += 1
-            s.inviting = .Asking { turn: s.gateway_turn }
-            s.gateway_asks.push(.MakeInviteLink { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone() })
+            let ch_id = ""
+            let ch_name = ""
+            if s.active_channel() is .Some(ch) && (ch.kind is .Text || ch.kind is .Voice) {
+                ch_id = ch.id.clone()
+                ch_name = s.channel_label(ch)
+            }
+            s.invite_opts = InviteOptions {
+                channel_id: ch_id.clone()
+                channel_name: ch_name
+                for_channel: ch_id.len() > 0
+                role: if s.active_space() is .Some(sp) && sp.role == "viewer" { .Viewer } else { .Member }
+            }
+            s.request_invite_link()
+        }
+        .OpenChannel { id, name } => {
+            if !s.can_invite() { return }
+            s.invite_opts = InviteOptions {
+                channel_id: id
+                channel_name: name
+                for_channel: true
+                role: if s.active_space() is .Some(sp) && sp.role == "viewer" { .Viewer } else { .Member }
+            }
+            s.request_invite_link()
         }
         .Copy => if s.inviting is .Ready { link, .. } {
             s.copied = link.clone()
             s.inviting = .Ready { link: link.clone(), copied: true }
             if s.account is .Some(a) { s.account = .Some(Profile { invited: true, ..a.clone() }) }
         }
-        .Close => { s.inviting = .Closed }
+        .ToggleSettings => {
+            s.invite_opts.expanded = !s.invite_opts.expanded
+            if s.invite_opts.expanded && s.can_invite() { s.request_invite_links_list() }
+        }
+        .ScopeSpace => if s.invite_opts.for_channel {
+            s.invite_opts.for_channel = false
+            s.request_invite_link()
+        }
+        .ScopeChannel => if !s.invite_opts.for_channel && s.invite_opts.channel_id.len() > 0 {
+            s.invite_opts.for_channel = true
+            s.request_invite_link()
+        }
+        .SetExpiry(expiry) => if s.invite_opts.expiry != expiry {
+            s.invite_opts.expiry = expiry
+            s.request_invite_link()
+        }
+        .SetMaxUses(max_uses) => if s.invite_opts.max_uses != max_uses {
+            s.invite_opts.max_uses = max_uses
+            s.request_invite_link()
+        }
+        .SetRole(role) => if s.invite_opts.role != role {
+            s.invite_opts.role = role
+            s.request_invite_link()
+        }
+        .Revoke(code) => {
+            if !s.can_invite() || code.len() == 0 { return }
+            s.invite_opts.revoking_code = code.clone()
+            s.gateway_turn += 1
+            s.invite_opts.revoke_turn = s.gateway_turn
+            s.gateway_asks.push(.CancelInviteLink { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), code })
+        }
+        .TogglePause => {
+            if !s.can_pause_invites() || s.invite_opts.pausing { return }
+            s.invite_opts.pausing = true
+            let next: Option<u64> = if s.invites_paused() { .None } else { .Some(s.now.to_u64() + 86_400_000u64) }
+            s.gateway_turn += 1
+            s.invite_opts.pause_turn = s.gateway_turn
+            s.gateway_asks.push(.SetInvitesPaused { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), paused_until: next })
+        }
+        .Retry => if s.can_invite() { s.request_invite_link() }
+        .Close => {
+            s.inviting = .Closed
+            s.invite_opts.expanded = false
+        }
+    }
+}
+
+priv fn choice_btn(mut v: ui.View<Msg>, look: seven.Look, key: str, label: str, active: bool, move msg: Msg) {
+    seven.button(mut v, look, look.base, key, label, seven.Button { kind: if active { .Solid } else { .Ghost }, size: .Small }, .Some(move msg))
+}
+
+priv fn setting_row(mut v: ui.View<Msg>, look: seven.Look, key: str, label: str, controls: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { v =>
+        seven.words(mut v, "label", label, .Meta, look.base.second)
+        v.row("opts", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { v => controls(mut v) }
     }
 }
 
@@ -43,13 +176,86 @@ pub fn invite_dialog(mut v: ui.View<Msg>, s: App) {
         .Failed(why) => ("", false, why.clone())
     }
     let failed = trouble.len() > 0
-    seven.short_dialog(mut v, look, "invite", 460.0, i18n.fmt(loc, .InviteDialogTitle, [("space", s.server_name())]), .Invite(.Close), { v =>
-        if s.inviting is .Asking { .. } { seven.paragraph(mut v, "pending", i18n.t(loc, .InviteDialogCreating), .Body, look.base.second) }
-        else if failed { seven.gate_trouble(mut v, look, "trouble", trouble) } else {
-            seven.link_field(mut v, look, look.base, "link", seven.LinkField { label: "", link, help: i18n.t(loc, .InviteDialogHelp), copied }, .Invite(.Copy))
+    let opts = s.invite_opts
+    let paused = s.invites_paused()
+    let help = if opts.for_channel && opts.channel_name.len() > 0 {
+        i18n.fmt(loc, .InviteDialogChannelHelp, [("space", s.server_name()), ("channel", opts.channel_name.clone())])
+    } else {
+        i18n.t(loc, .InviteDialogHelp)
+    }
+    seven.short_dialog(mut v, look, "invite", 480.0, i18n.fmt(loc, .InviteDialogTitle, [("space", s.server_name())]), .Invite(.Close), { v =>
+        v.col("invite-body", ui.Box { gap: 12.0 }) { v =>
+            if paused {
+                seven.gate_trouble(mut v, look, "paused-banner", i18n.t(loc, .InviteDialogPausedNotice))
+            }
+            if s.inviting is .Asking { .. } {
+                seven.paragraph(mut v, "pending", i18n.t(loc, .InviteDialogCreating), .Body, look.base.second)
+            } else if failed {
+                seven.gate_trouble(mut v, look, "trouble", trouble)
+            } else {
+                seven.link_field(mut v, look, look.base, "link", seven.LinkField { label: "", link, help, copied }, .Invite(.Copy))
+            }
+            v.row("settings-head", ui.Box { align: .Center, justify: .SpaceBetween }) { v =>
+                seven.button(mut v, look, look.base, "toggle-settings", i18n.t(loc, .InviteDialogSettingsToggle), seven.Button { kind: .Ghost, size: .Small }, .Some(.Invite(.ToggleSettings)))
+            }
+            if opts.expanded {
+                v.col("settings-body", ui.Box { gap: 8.0 }) { v =>
+                    if opts.channel_id.len() > 0 {
+                        setting_row(mut v, look, "scope", i18n.t(loc, .InviteDialogScopeLabel)) { v =>
+                            choice_btn(mut v, look, "scope-ch", opts.channel_name.clone(), opts.for_channel, move Msg.Invite(.ScopeChannel))
+                            choice_btn(mut v, look, "scope-sp", i18n.t(loc, .InviteDialogScopeSpace), !opts.for_channel, move Msg.Invite(.ScopeSpace))
+                        }
+                    }
+                    setting_row(mut v, look, "expiry", i18n.t(loc, .InviteDialogExpiryLabel)) { v =>
+                        choice_btn(mut v, look, "exp-24h", i18n.t(loc, .InviteDialogExpiry24h), opts.expiry == .Seconds(86_400u64), move Msg.Invite(.SetExpiry(.Seconds(86_400u64))))
+                        choice_btn(mut v, look, "exp-7d", i18n.t(loc, .InviteDialogExpiry7d), opts.expiry == .Default, move Msg.Invite(.SetExpiry(.Default)))
+                        choice_btn(mut v, look, "exp-never", i18n.t(loc, .InviteDialogExpiryNever), opts.expiry == .Never, move Msg.Invite(.SetExpiry(.Never)))
+                    }
+                    setting_row(mut v, look, "uses", i18n.t(loc, .InviteDialogUsesLabel)) { v =>
+                        choice_btn(mut v, look, "uses-inf", i18n.t(loc, .InviteDialogUsesUnlimited), opts.max_uses is .None, move Msg.Invite(.SetMaxUses(.None)))
+                        choice_btn(mut v, look, "uses-1", "1", opts.max_uses == .Some(1u64), move Msg.Invite(.SetMaxUses(.Some(1u64))))
+                        choice_btn(mut v, look, "uses-5", "5", opts.max_uses == .Some(5u64), move Msg.Invite(.SetMaxUses(.Some(5u64))))
+                        choice_btn(mut v, look, "uses-10", "10", opts.max_uses == .Some(10u64), move Msg.Invite(.SetMaxUses(.Some(10u64))))
+                    }
+                    let is_viewer = s.active_space() is .Some(sp) && sp.role == "viewer"
+                    if !is_viewer {
+                        setting_row(mut v, look, "role", i18n.t(loc, .InviteDialogRoleLabel)) { v =>
+                            choice_btn(mut v, look, "role-member", i18n.t(loc, .InviteDialogRoleMember), opts.role is .Member, move Msg.Invite(.SetRole(.Member)))
+                            choice_btn(mut v, look, "role-viewer", i18n.t(loc, .InviteDialogRoleViewer), opts.role is .Viewer, move Msg.Invite(.SetRole(.Viewer)))
+                        }
+                    }
+                    if s.can_pause_invites() {
+                        setting_row(mut v, look, "pause", i18n.t(loc, .InviteDialogPauseLabel)) { v =>
+                            seven.button(mut v, look, look.base, "pause-toggle", if paused { i18n.t(loc, .InviteDialogResumeAction) } else { i18n.t(loc, .InviteDialogPauseAction) }, seven.Button { kind: if paused { .Solid } else { .Ghost }, size: .Small, loading: opts.pausing }, .Some(.Invite(.TogglePause)))
+                        }
+                    }
+                    v.col("active-links", ui.Box { gap: 6.0 }) { v =>
+                        seven.words(mut v, "links-title", i18n.t(loc, .InviteDialogActiveLinks), .Meta, look.base.second)
+                        if opts.links.len() == 0 {
+                            if !opts.loading_links {
+                                seven.words(mut v, "links-empty", i18n.t(loc, .InviteDialogNoActiveLinks), .Meta, look.base.second)
+                            }
+                        } else {
+                            let shown = std.num.min(opts.links.len(), 5u64)
+                            for i in 0..shown {
+                                let item = opts.links[i]
+                                let uses_text = if item.max_uses is .Some(m) {
+                                    i18n.fmt(loc, .InviteDialogUsesOf, [("uses", std.text.show(item.uses)), ("max", std.text.show(m))])
+                                } else {
+                                    i18n.fmt(loc, .InviteDialogUsesCount, [("uses", std.text.show(item.uses))])
+                                }
+                                v.row("link-${i}", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }) { v =>
+                                    seven.words(mut v, "code", "${item.code} · ${uses_text}", .Meta, look.base.ink)
+                                    seven.button(mut v, look, look.base, "revoke-${i}", i18n.t(loc, .InviteDialogRevoke), seven.Button { kind: .Ghost, size: .Small, loading: opts.revoking_code == item.code }, .Some(.Invite(.Revoke(item.code.clone()))))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }) { v =>
-        if failed { seven.button(mut v, look, look.base, "again", i18n.t(loc, .InviteDialogTryAgain), seven.Button { kind: .Solid }, .Some(.Invite(.Open))) }
+        if failed { seven.button(mut v, look, look.base, "again", i18n.t(loc, .InviteDialogTryAgain), seven.Button { kind: .Solid }, .Some(.Invite(.Retry))) }
         seven.button(mut v, look, look.base, "done", i18n.t(loc, .CommonDone), seven.Button {}, .Some(.Invite(.Close)))
     }
 }

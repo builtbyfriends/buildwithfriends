@@ -17,6 +17,8 @@ pub struct Newcomer {
     project: ui.TextField = ui.TextField {}
     /// They have an account.
     returning: bool = false
+    /// Joining via invite with display name only (no email or OTP).
+    guest: bool = false
     /// Who used the app on this computer before, the last one first.
     known: Vec<Profile> = []
     /// None of them: the email gets typed.
@@ -69,15 +71,37 @@ pub enum GateAct {
 priv const CODE_LETTERS: str = "23456789abcdefghjkmnpqrstuvwxyz"
 priv const CODE_SIZE: u64 = 10
 
-/// The code of a link such as https://app.bwf.chat/i/k7m2pq9xwd, or of the code alone. Empty if it is neither.
+/// The code of a link such as https://app.bwf.chat/i/k7m2pq9xwd, bwf://invite/k7m2pq9xwd, or of the code alone. Empty if it is neither.
 pub fn invite_code(link: str) -> str {
     let text = std.text.lower(std.text.trim(link))
-    let parts = text.split("/i/")
-    let code = if parts.len() == 2 { parts[1].clone() } else { text }
+    let code = if text.starts_with("bwf://invite/") {
+        text[13..].clone()
+    } else {
+        let parts = text.split("/i/")
+        if parts.len() == 2 { parts[1].clone() } else { text }
+    }
     for end in ["/", "?", "#"] { code = code.split(end)[0].clone() }
     if code.len() != CODE_SIZE { return "" }
     for i in 0..code.len() { if !std.text.contains(CODE_LETTERS, code[i..i + 1]) { return "" } }
     code
+}
+
+/// Handles a `bwf://invite/<code>` deep link: auto-joins if signed in, or pre-fills the invite code for sign-in.
+pub fn App.open_invite_url(mut s: App, mut cmds: ui.Cmds<Msg>, raw: str) {
+    let code = invite_code(raw)
+    if code.len() == 0 { return }
+    if s.account is .Some(_) && s.tokens().access_token.len() > 0 && s.gate is .None {
+        s.gateway_turn += 1
+        s.pending_invite_turn = s.gateway_turn
+        s.gateway_asks.push(.JoinSpace { turn: s.gateway_turn, tokens: s.tokens(), code })
+        return
+    }
+    s.newcomer.link.set(code)
+    if s.is_signed_in() {
+        s.find_home()
+    } else {
+        s.turn_to(mut cmds, .Start)
+    }
 }
 
 pub fn is_email(text: str) -> bool {
@@ -181,6 +205,9 @@ priv fn App.turn_to(mut s: App, mut cmds: ui.Cmds<Msg>, page: GatePage) {
     cmds.focus(gate_field(first))
 }
 
+/// True when the newcomer arrived with an invite link and can drop in with just a display name.
+priv fn Newcomer.is_guest_join(e: Newcomer) -> bool { !e.returning && invite_code(e.link.value).len() > 0 }
+
 /// The page is done, or something on it is missing.
 priv fn App.next(mut s: App, mut cmds: ui.Cmds<Msg>) {
     let wrong = s.newcomer_lacks()
@@ -191,7 +218,9 @@ priv fn App.next(mut s: App, mut cmds: ui.Cmds<Msg>) {
     }
     let page = s.gate ?? return
     match page {
-        .Start => {
+        .Start => if s.newcomer.is_guest_join() {
+            s.knock_as_guest()
+        } else {
             s.turn_to(mut cmds, .Code)
             s.knock_for_code()
         }
@@ -280,6 +309,7 @@ pub fn App.hear_newcomer(mut s: App, tokens: Tokens, news: GatewayNews) {
                 .Expired => i18n.t(s.locale, .GateInviteExpired)
                 .UsedUp => i18n.t(s.locale, .GateInviteUsedUp)
                 .Cancelled => i18n.t(s.locale, .GateInviteCancelled)
+                .Paused => i18n.fmt(s.locale, .GateInvitePaused, [("inviter", invite.invited_by.clone())])
             }
             if why.len() > 0 { return s.refuse_invite(why) }
             s.newcomer.invite = .Some(invite.clone())
@@ -332,9 +362,11 @@ priv fn App.show_page(mut s: App, page: GatePage) {
 /// The sign-in has ended, and there is nothing to open without it.
 pub fn App.sign_in_again(mut s: App) {
     let email = s.email()
+    let pending_link = s.newcomer.link.value.clone()
     let _ = s.open_account("")
     s.newcomer = s.returning_newcomer()
     s.newcomer.email.set(email)
+    if pending_link.len() > 0 { s.newcomer.link.set(pending_link) }
     s.show_page(.Start)
     s.to_first = !s.newcomer.picks_person()
 }
@@ -393,11 +425,22 @@ pub fn gateway_words(error: GatewayError, locale: i18n.Locale = .En) -> str {
 
 priv fn App.knock_for_code(mut s: App) {
     s.knocked += 1
+    s.newcomer.guest = false
     s.newcomer.busy = true
     s.newcomer.sent = false
     s.newcomer.wrong = .None
     s.newcomer.refusal = .None
     s.knocks.push(.Send { turn: s.knocked, email: s.newcomer.email_of() })
+}
+
+priv fn App.knock_as_guest(mut s: App) {
+    s.knocked += 1
+    s.newcomer.guest = true
+    s.newcomer.busy = true
+    s.newcomer.wrong = .None
+    s.newcomer.refusal = .None
+    s.newcomer.trouble = ""
+    s.knocks.push(.Guest { turn: s.knocked, name: std.text.trim(s.newcomer.name.value) })
 }
 
 /// What bwf.chat says to the last question of these pages.
@@ -407,8 +450,9 @@ pub fn App.hear_door(mut s: App, turn: u64, news: Welcome) {
     match news {
         .Sent => { s.newcomer.sent = true }
         .No { why } => {
-            s.newcomer.wrong = .Some(.Code)
+            s.newcomer.wrong = if s.newcomer.guest { .Some(.Name) } else { .Some(.Code) }
             s.newcomer.refusal = .Some(why)
+            if s.newcomer.guest { s.newcomer.trouble = refusal_words(s.locale, why) }
             // The next digit takes the place of all of them.
             if why is .WrongCode | .OldCode { s.newcomer.code.select(0, s.newcomer.code.value.len()) }
         }
@@ -423,6 +467,11 @@ priv fn App.let_in(mut s: App, name: str, email: str, ticket: Ticket) {
     s.newcomer.name.set(name)
     s.newcomer.email.set(email)
     s.newcomer.ticket = .Some(ticket.clone())
+    let code = invite_code(s.newcomer.link.value)
+    if s.newcomer.guest && code.len() > 0 {
+        s.ask_gateway(.JoinSpace { turn: s.next_turn(), tokens: s.gate_tokens(), code })
+        return
+    }
     s.find_home()
 }
 
@@ -431,7 +480,9 @@ priv fn App.newcomer_lacks(s: App) -> Option<GateField> {
     let named = std.text.trim(e.name.value).len() > 0
     let page = s.gate ?? return .None
     match page {
-        .Start => if !e.returning && !named { .Some(.Name) } else if !is_email(e.email_of()) { .Some(.Email) } else { .None }
+        .Start => if e.is_guest_join() {
+            if !named { .Some(.Name) } else { .None }
+        } else if !e.returning && !named { .Some(.Name) } else if !is_email(e.email_of()) { .Some(.Email) } else { .None }
         .Invite => if invite_code(e.link.value).len() == 0 { .Some(.Link) } else { .None }
         .Join => .None
         .Code => if s.is_signed_in() || seven.is_code(e.code) { .None } else { .Some(.Code) }
@@ -454,7 +505,7 @@ pub fn gate_page(mut v: ui.View<Msg>, s: App, page: GatePage) {
             if e.busy { (i18n.fmt(loc, .GateTitleJoinOpening, [("space", x.space_name.clone())]), i18n.t(loc, .GateSubtitleJoinOpening)) }
             else { (i18n.fmt(loc, .GateTitleJoinInvited, [("inviter", x.invited_by.clone())]), if x.member { i18n.t(loc, .GateSubtitleJoinMember) } else { i18n.t(loc, .GateSubtitleJoinNew) }) }
         } else { ("", "") }
-        .Start => if e.left is .Some(_) { (i18n.t(loc, .GateTitleSignInAgain), i18n.t(loc, .GateSubtitleSignInAgain)) } else if e.returning { (i18n.t(loc, .GateTitleWelcomeBack), if e.picks_person() { i18n.t(loc, .GateSubtitlePickAccount) } else { "" }) } else if invited { (i18n.t(loc, .GateTitleInvite), i18n.t(loc, .GateSubtitleStartInvited)) } else { (i18n.t(loc, .GateTitleStart), i18n.t(loc, .GateSubtitleStart)) }
+        .Start => if e.left is .Some(_) { (i18n.t(loc, .GateTitleSignInAgain), i18n.t(loc, .GateSubtitleSignInAgain)) } else if e.returning { (i18n.t(loc, .GateTitleWelcomeBack), if e.picks_person() { i18n.t(loc, .GateSubtitlePickAccount) } else { "" }) } else if invited { (i18n.t(loc, .GateTitleGuestName), i18n.t(loc, .GateSubtitleGuestName)) } else { (i18n.t(loc, .GateTitleStart), i18n.t(loc, .GateSubtitleStart)) }
         .Code => if e.sent && e.again { (i18n.t(loc, .GateTitleCodeAgain), i18n.fmt(loc, .GateSubtitleCodeAgain, [("email", e.email_of())])) } else if e.sent { (i18n.t(loc, .GateTitleCode), i18n.fmt(loc, .GateSubtitleCodeSent, [("email", e.email_of())])) } else if e.busy { (i18n.t(loc, .GateTitleCode), i18n.fmt(loc, .GateSubtitleCodeSending, [("email", e.email_of())])) } else { (i18n.t(loc, .GateTitleCodeNone), i18n.fmt(loc, .GateSubtitleCodeNone, [("email", e.email_of())])) }
         .Project => if e.busy { (i18n.fmt(loc, .GateTitleProjectCreating, [("project", e.project.value.clone())]), if e.space is .Some(space) { space.name.clone() } else { i18n.fmt(loc, .GateSpaceDefaultName, [("name", e.name.value.clone())]) }) } else { (i18n.t(loc, .GateTitleProject), "") }
     }
@@ -467,6 +518,9 @@ pub fn gate_page(mut v: ui.View<Msg>, s: App, page: GatePage) {
                     v.col("people", ui.Box { gap: 8.0 }) { v =>
                         for i in 0..e.known.len() { seven.gate_person(mut v, look, "person ${i}", seven.Face.person(e.known[i].name, if i == 0 { .Accent } else { hue_of_person(e.known[i].name) }), e.known[i].name, e.known[i].email, .Gate(.Person(e.known[i].email.clone()))) }
                     }
+                } else if e.is_guest_join() {
+                    newcomer_field(mut v, s, .Name, i18n.t(loc, .GateFieldNameLabel), "")
+                    go_on(mut v, s, i18n.t(loc, .GateActionGuestJoin))
                 } else {
                     if !e.returning { newcomer_field(mut v, s, .Name, i18n.t(loc, .GateFieldNameLabel), "") }
                     newcomer_field(mut v, s, .Email, i18n.t(loc, .GateFieldEmailLabel), "")

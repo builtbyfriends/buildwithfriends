@@ -1,12 +1,11 @@
 import { OpenAuth } from "@bwf/db/auth/openauth"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
-import { ControlPlane } from "@bwf/db/control-plane/service"
 import type { GatewayRouting } from "@bwf/db/gateway/routing"
 import { detectLocale, LOCALE_COOKIE, parseLocale, t } from "@bwf/i18n"
-import type { I18nKey, Locale } from "@bwf/i18n"
+import type { Locale } from "@bwf/i18n"
 import { InviteLink } from "@bwf/schema/invite-link"
 import { Clock, Effect, Schema } from "effect"
-import { joinWithInviteLink } from "./handlers.js"
+import { joinWithInviteLink, previewInviteLinkWithPresence } from "./handlers.js"
 import { readCookie } from "./html.js"
 import { inviteProblemPage, invitePage, joinedPage } from "./invite-page.js"
 import type { DesktopDownloads } from "./invite-page.js"
@@ -22,10 +21,25 @@ const SIGN_IN_COOKIE = "__Host-bwf_invite"
 const JOINED_COOKIE = "__Host-bwf_joined"
 const COOKIE_ATTRIBUTES = "HttpOnly; Secure; SameSite=Lax; Path=/"
 
-const DEAD_MESSAGE_KEYS: Readonly<Record<Exclude<InviteLink.State, "live">, I18nKey>> = {
-  expired: "services.invite.error.expired",
-  used_up: "services.invite.error.used_up",
-  cancelled: "services.invite.error.cancelled",
+function deadLinkMessage(
+  locale: Locale,
+  preview: InviteLink.Preview,
+  state: Exclude<InviteLink.State, "live">,
+): string {
+  const inviter = preview.invitedByName.trim()
+  if (state === "paused") {
+    return inviter
+      ? t(locale, "services.invite.error.paused_by", { space: preview.tenantName, inviter })
+      : t(locale, "services.invite.error.paused", { space: preview.tenantName })
+  }
+  if (!inviter) {
+    if (state === "expired") return t(locale, "services.invite.error.expired")
+    if (state === "used_up") return t(locale, "services.invite.error.used_up")
+    return t(locale, "services.invite.error.cancelled")
+  }
+  if (state === "expired") return t(locale, "services.invite.error.expired_by", { inviter })
+  if (state === "used_up") return t(locale, "services.invite.error.used_up_by", { inviter })
+  return t(locale, "services.invite.error.cancelled_by", { inviter })
 }
 
 const PendingSignIn = Schema.fromJsonString(
@@ -62,7 +76,6 @@ export const serveInviteLink = Effect.fn("EdgeGateway.serveInviteLink")(function
   const locale = resolveLocale(request, url)
 
   return yield* Effect.gen(function* () {
-    const control = yield* ControlPlane.Service
     const cookies = request.headers.get("cookie")
     const redirectURI = `${url.origin}/i/callback`
 
@@ -76,7 +89,7 @@ export const serveInviteLink = Effect.fn("EdgeGateway.serveInviteLink")(function
     }
 
     if (route.step === "page") {
-      const preview = yield* control.previewInviteLink(route.code)
+      const preview = yield* previewInviteLinkWithPresence(route.code)
       if (readCookie(cookies, JOINED_COOKIE) === route.code) {
         const downloads = yield* Effect.tryPromise({
           try: async () => (options ? await options.downloads() : {}),
@@ -96,7 +109,7 @@ export const serveInviteLink = Effect.fn("EdgeGateway.serveInviteLink")(function
           status: 410,
           locale,
           title: t(locale, "services.invite.error.dead_title"),
-          message: t(locale, DEAD_MESSAGE_KEYS[preview.state]),
+          message: deadLinkMessage(locale, preview, preview.state),
           member: route.code,
         })
       }

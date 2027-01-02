@@ -54,6 +54,7 @@ import type {
   SessionWakeInput,
 } from "./project-routes.js"
 import {
+  allAttachments,
   broadcastEvents,
   broadcastPresence,
   canReceive,
@@ -1036,6 +1037,20 @@ export class TenantSocialDO {
       url,
     )
     if (mcpInternal) return mcpInternal
+
+    if (request.method === "GET" && url.pathname === "/__bwf_internal__/presence-summary") {
+      const host = this.hostFor(tenantID)
+      const onlineCount = SocialEngine.onlineUsers(allAttachments(host)).length
+      const voiceCounts: Record<string, number> = {}
+      SocialEngine.listVoiceRooms(this.sql).forEach((room) => {
+        const active = room.members.filter((member) => member.connected).length
+        if (active > 0) voiceCounts[room.channelID] = active
+      })
+      return new Response(JSON.stringify({ onlineCount, voiceCounts }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
 
     if (url.pathname === "/__bwf_internal__/triage/config" || url.pathname === "/internal/triage/config") {
       if (request.method === "GET") {

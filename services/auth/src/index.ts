@@ -10,6 +10,7 @@ import { Clock, Effect, Layer, Logger } from "effect"
 import { emailCodes } from "./email-code-do.js"
 import type { EmailCodeNamespace } from "./email-code-do.js"
 import { codeEmail, EmailProvider } from "./email-provider.js"
+import { GuestProvider } from "./guest-provider.js"
 import { isAllowedRedirectURI } from "./policy.js"
 import { issuerStorage } from "./storage.js"
 import type { AuthKVNamespace } from "./storage.js"
@@ -36,6 +37,32 @@ export interface AuthEnv extends FeatureFlags.EnvLike {
     }): Promise<void>
   }
 }
+
+const GUEST_EMAIL_DOMAIN = "guest.bwf.local"
+
+const createGuestUser = (connectionString: string, name: string) =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* ControlPlaneStore.Service
+        const now = yield* Clock.currentTimeMillis
+        const id = User.ID.create()
+        return yield* store.upsertUser({
+          id,
+          email: `guest+${id}@${GUEST_EMAIL_DOMAIN}`,
+          name: name.trim() || "Guest",
+          now,
+        })
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          HyperdrivePostgres.storeLayer(connectionString),
+          Logger.layer([Logger.withLeveledConsole(Logger.formatJson)]),
+        ),
+      ),
+    ),
+  )
 
 const resolveOrCreateUser = (
   connectionString: string,
@@ -146,11 +173,21 @@ function createIssuer(env: AuthEnv) {
         scopes: ["openid", "email", "profile"],
       }),
       email: emailProvider(env),
+      guest: GuestProvider({ codes: emailCodes(env.EMAIL_CODE) }),
     },
     // Released desktop apps name no provider and expect Google, not a page to choose on.
     select: async () => new Response(null, { status: 302, headers: { location: "/google/authorize" } }),
     allow: async (input) => isAllowedRedirectURI(input.redirectURI, env.APP_DOMAIN),
     success: async (subjectCtx, value) => {
+      if (value.provider === "guest") {
+        const user = await createGuestUser(env.HYPERDRIVE.connectionString, value.name)
+        return subjectCtx.subject("user", {
+          userID: user.id,
+          email: user.email,
+          name: user.name,
+          avatarURL: user.avatarURL,
+        })
+      }
       const profile =
         value.provider === "google"
           ? await fetchGoogleProfile(value.tokenset.access)

@@ -226,6 +226,7 @@ export const layer = () =>
                   plan: tenant.plan,
                   role: member.role,
                   landingChannelID: member.landingChannelID,
+                  invitesPausedUntil: tenant.invitesPausedUntil,
                   createdAt: tenant.createdAt,
                   updatedAt: tenant.updatedAt,
                 }),
@@ -320,6 +321,12 @@ export const layer = () =>
             slug: input.slug ?? existing.slug,
             name: input.name ?? existing.name,
             plan: existing.plan,
+            invitesPausedUntil:
+              input.invitesPausedUntil === undefined
+                ? existing.invitesPausedUntil
+                : input.invitesPausedUntil === null
+                  ? undefined
+                  : input.invitesPausedUntil,
             createdAt: existing.createdAt,
             updatedAt: input.now,
           })
@@ -534,9 +541,12 @@ export const layer = () =>
           const tenant = link ? tenants.get(link.tenantID) : undefined
           if (!link || !tenant) return undefined
           const channel = link.channelID ? channels.get(link.channelID) : undefined
+          const memberCount = Array.from(members.values()).filter((member) => member.tenantID === tenant.id).length
           return {
             link: copyInviteLink(link, { channelID: channel?.id }),
             tenantName: tenant.name,
+            invitesPausedUntil: tenant.invitesPausedUntil,
+            memberCount,
             channel: channel ? { id: channel.id, name: channel.name, kind: channel.kind } : undefined,
           }
         }),
@@ -567,7 +577,7 @@ export const layer = () =>
             if (blocks.has(key)) {
               return yield* new BwfError.ForbiddenError({ message: "You can't join this space." })
             }
-            const state = InviteLink.state(link, input.now)
+            const state = InviteLink.state(link, input.now, tenant.invitesPausedUntil)
             if (state !== "live") {
               return yield* new BwfError.InvalidRequestError({ message: InviteLink.deadMessage[state] })
             }
@@ -589,6 +599,7 @@ export const layer = () =>
               plan: tenant.plan,
               role: existing?.role ?? link.role,
               landingChannelID: existing ? existing.landingChannelID : channelID,
+              invitesPausedUntil: tenant.invitesPausedUntil,
               createdAt: tenant.createdAt,
               updatedAt: tenant.updatedAt,
             }),
@@ -1148,12 +1159,29 @@ export const layer = () =>
             users.delete(existingOwner)
           }
 
+          const currentUser = users.get(input.userID)
+          const claimingGuest = Boolean(currentUser && currentUser.email.endsWith("@guest.bwf.local"))
+          if (claimingGuest && currentUser) {
+            userEmails.delete(currentUser.email.toLowerCase())
+            users.set(
+              input.userID,
+              new User.Info({
+                id: currentUser.id,
+                email: normalized,
+                name: currentUser.name,
+                avatarURL: currentUser.avatarURL,
+                createdAt: currentUser.createdAt,
+                updatedAt: input.now,
+              }),
+            )
+          }
+
           const prior = userEmails.get(normalized)
           const cleanName = input.displayName?.trim() || undefined
           const nextEntry = {
             email: normalized,
             userID: input.userID,
-            isPrimary: prior?.userID === input.userID ? prior.isPrimary : false,
+            isPrimary: claimingGuest ? true : prior?.userID === input.userID ? prior.isPrimary : false,
             displayName: cleanName ?? (prior?.userID === input.userID ? prior.displayName : undefined),
             verifiedAt: input.now,
             createdAt: prior?.createdAt ?? input.now,

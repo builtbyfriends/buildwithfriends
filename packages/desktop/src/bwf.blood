@@ -15,6 +15,8 @@ pub enum Knock {
     Send { turn: u64, email: str }
     /// `name` is for an account that is new, and changes nothing for others.
     Try { turn: u64, code: str, name: str }
+    /// Unclaimed provisional session with only a display name (no email or OTP).
+    Guest { turn: u64, name: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -43,7 +45,7 @@ pub fn doorman(url: str, knocks: std.sync.Channel<Knock>, out: std.sync.Channel<
         match move knock {
             .Send { turn, email } => {
                 let news: Welcome = try {
-                    visitor = arrive(url)?
+                    visitor = arrive_as(url, "email")?
                     let _ = request_to(url, mut visitor, "/email/code", "{\"email\":${std.json.encode(email)}}")?
                     .Sent
                 } catch { Closed { why } => .No { why } }
@@ -53,17 +55,24 @@ pub fn doorman(url: str, knocks: std.sync.Channel<Knock>, out: std.sync.Channel<
                 let news: Welcome = try { enter(url, mut visitor, code, name)? } catch { Closed { why } => .No { why } }
                 let _ = out.send(.Door { turn, news })
             }
+            .Guest { turn, name } => {
+                let news: Welcome = try {
+                    visitor = arrive_as(url, "guest")?
+                    enter_guest(url, mut visitor, name)?
+                } catch { Closed { why } => .No { why } }
+                let _ = out.send(.Door { turn, news })
+            }
         }
     }
 }
 
 /// Starts a sign-in. The secret goes out only at the end, and here only its sum.
-priv fn arrive(url: str) -> Visitor needs { std.sys.Process, std.sys.Random, MacHttp } fails { Closed } {
+priv fn arrive_as(url: str, provider: str) -> Visitor needs { std.sys.Process, std.sys.Random, MacHttp } fails { Closed } {
     let secret = random_word()?
     let state = random_word()?
     let sum = std.crypto.sha256(std.bytes.of_str(secret))
     let visitor = Visitor { secret, state: state.clone() }
-    let query = "provider=email&client_id=${APP_ID}&response_type=code&redirect_uri=${escaped(GOAL)}&state=${state}&code_challenge=${std.enc.base64_str(sum, .UrlNoPad)}&code_challenge_method=S256"
+    let query = "provider=${provider}&client_id=${APP_ID}&response_type=code&redirect_uri=${escaped(GOAL)}&state=${state}&code_challenge=${std.enc.base64_str(sum, .UrlNoPad)}&code_challenge_method=S256"
     let answer = request_to(url, mut visitor, "/authorize?${query}", "")?
     // The server of a while ago knows Google only.
     if answer.status != 302 { fail Closed { why: .NotOn } }
@@ -72,9 +81,7 @@ priv fn arrive(url: str) -> Visitor needs { std.sys.Process, std.sys.Random, Mac
 
 priv fn random_word() -> str needs { std.sys.Random } fails { Closed } { std.enc.base64_str(std.sys.Random.bytes(32) ?? fail Closed { why: .Other }, .UrlNoPad) }
 
-priv fn enter(url: str, mut visitor: Visitor, code: str, name: str) -> Welcome needs { std.sys.Process, MacHttp } fails { Closed } {
-    let named = if name.len() > 0 { ",\"name\":${std.json.encode(name)}" } else { "" }
-    let answer = request_to(url, mut visitor, "/email/verify", "{\"code\":${std.json.encode(code)}${named}}")?
+priv fn finish_oauth(url: str, mut visitor: Visitor, answer: Answer) -> Welcome needs { std.sys.Process, MacHttp } fails { Closed } {
     let goal = header(answer, "location")
     if query_value(goal, "state") != visitor.state { fail Closed { why: .Other } }
     let pass = query_value(goal, "code")
@@ -84,6 +91,17 @@ priv fn enter(url: str, mut visitor: Visitor, code: str, name: str) -> Welcome n
     let keys = ticket_in(ticket.body) ?? fail Closed { why: .Other }
     let person = person_in(keys.access) ?? fail Closed { why: .Other }
     .Session { name: person.0, email: person.1, ticket: keys }
+}
+
+priv fn enter(url: str, mut visitor: Visitor, code: str, name: str) -> Welcome needs { std.sys.Process, MacHttp } fails { Closed } {
+    let named = if name.len() > 0 { ",\"name\":${std.json.encode(name)}" } else { "" }
+    let answer = request_to(url, mut visitor, "/email/verify", "{\"code\":${std.json.encode(code)}${named}}")?
+    finish_oauth(url, mut visitor, answer)?
+}
+
+priv fn enter_guest(url: str, mut visitor: Visitor, name: str) -> Welcome needs { std.sys.Process, MacHttp } fails { Closed } {
+    let answer = request_to(url, mut visitor, "/guest/enter", "{\"name\":${std.json.encode(name)}}")?
+    finish_oauth(url, mut visitor, answer)?
 }
 
 /// The access and refresh tokens in a `/token` response from `services/auth`.

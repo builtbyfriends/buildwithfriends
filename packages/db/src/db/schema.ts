@@ -47,6 +47,7 @@ export const TenantTable = bwfTenantSchema.table(
     slug: text().$type<Slug>().notNull(),
     name: text().notNull(),
     plan: text().$type<Tenant.Plan>().notNull().default("free"),
+    invites_paused_until: bigint({ mode: "number" }),
     created_at: bigint({ mode: "number" }).notNull(),
     updated_at: bigint({ mode: "number" }).notNull(),
   },

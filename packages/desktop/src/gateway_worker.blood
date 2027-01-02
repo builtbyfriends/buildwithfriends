@@ -294,9 +294,36 @@ pub fn gateway_worker(gateway: Gateway, requests: std.sync.Channel<GatewayAsk>, 
                 }
                 let _ = out.send(.Gateway { turn, tokens: current, news })
             }
-            .MakeInviteLink { turn, tokens, tenant_id } => {
+            .MakeInviteLink { turn, tokens, tenant_id, input } => {
                 let current = tokens
-                let news: GatewayNews = try { .InviteLinkMade { tenant_id: tenant_id.clone(), link: gateway.create_invite_link(mut current, tenant_id, CreateInviteLinkInput {})? } } catch {
+                let news: GatewayNews = try { .InviteLinkMade { tenant_id: tenant_id.clone(), link: gateway.create_invite_link(mut current, tenant_id, input)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .ListInviteLinks { turn, tokens, tenant_id } => {
+                let current = tokens
+                let news: GatewayNews = try { .InviteLinks { tenant_id: tenant_id.clone(), links: gateway.list_invite_links(mut current, tenant_id)? } } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .CancelInviteLink { turn, tokens, tenant_id, code } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    gateway.cancel_invite_link(mut current, tenant_id, code)?
+                    .InviteLinkCancelled { tenant_id: tenant_id.clone(), code: code.clone() }
+                } catch {
+                    GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
+                }
+                let _ = out.send(.Gateway { turn, tokens: current, news })
+            }
+            .SetInvitesPaused { turn, tokens, tenant_id, paused_until } => {
+                let current = tokens
+                let news: GatewayNews = try {
+                    let next = gateway.set_invites_paused(mut current, tenant_id, paused_until)?
+                    .InvitesPausedUpdated { tenant_id: tenant_id.clone(), paused_until: next }
+                } catch {
                     GatewayError { fault, status, message } => .Failed { action: .Read, error: GatewayError { fault, status, message } }
                 }
                 let _ = out.send(.Gateway { turn, tokens: current, news })
@@ -569,6 +596,25 @@ pub fn Gateway.mint_voice_token(g: Gateway, mut tokens: Tokens, tenant_id: str, 
 pub fn Gateway.create_invite_link(g: Gateway, mut tokens: Tokens, tenant_id: str, input: CreateInviteLinkInput) -> InviteLinkInfo needs { std.sys.Process, MacHttp } fails { GatewayError } {
     let answer = g.call(mut tokens, GatewayRequest { method: "POST", path: "/api/tenants/${escaped(tenant_id)}/invite-links", body: encode_create_invite_link(input) })?
     decode_invite_link_json(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid invite link response." }
+}
+
+/// Lists active invite links in a space (`GET /api/tenants/:tenantID/invite-links`).
+pub fn Gateway.list_invite_links(g: Gateway, mut tokens: Tokens, tenant_id: str) -> Vec<InviteLinkInfo> needs { std.sys.Process, MacHttp } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/invite-links" })?
+    decode_invite_links(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid invite links response." }
+}
+
+/// Revokes a shareable invite link (`DELETE /api/tenants/:tenantID/invite-links/:code`).
+pub fn Gateway.cancel_invite_link(g: Gateway, mut tokens: Tokens, tenant_id: str, code: str) needs { std.sys.Process, MacHttp } fails { GatewayError } {
+    let _ = g.call(mut tokens, GatewayRequest { method: "DELETE", path: "/api/tenants/${escaped(tenant_id)}/invite-links/${escaped(code)}" })?
+}
+
+/// Pauses or resumes invite-link joins for a space (`PATCH /api/tenants/:tenantID`).
+pub fn Gateway.set_invites_paused(g: Gateway, mut tokens: Tokens, tenant_id: str, paused_until: Option<u64>) -> Option<u64> needs { std.sys.Process, MacHttp } fails { GatewayError } {
+    let val = if paused_until is .Some(ts) { "${ts}" } else { "null" }
+    let answer = g.call(mut tokens, GatewayRequest { method: "PATCH", path: "/api/tenants/${escaped(tenant_id)}", body: "{\"invitesPausedUntil\":${val}}" })?
+    let root = parsed(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "Invalid space response." }
+    u64_at(root, ["invitesPausedUntil"])
 }
 
 /// Shows what an invite link leads to (`GET /api/invite-links/:code`).

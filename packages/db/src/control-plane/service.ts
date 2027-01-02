@@ -267,6 +267,7 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@bwf/ControlPlane") {}
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const MAX_INVITES_PAUSE_MS = 24 * 60 * 60 * 1000
 
 // A Build channel is an AI chat with its own compute; its preview origin serves whatever runs there.
 function withPreview(channel: Channel.Info, previewDomain: string): Channel.Info {
@@ -337,6 +338,7 @@ export const layer = (config: Config) => {
             plan: membership.tenant.plan,
             role: membership.role,
             landingChannelID: membership.landingChannelID,
+            invitesPausedUntil: membership.tenant.invitesPausedUntil,
             createdAt: membership.tenant.createdAt,
             updatedAt: membership.tenant.updatedAt,
           })
@@ -345,7 +347,19 @@ export const layer = (config: Config) => {
         updateTenant: Effect.fn("ControlPlane.updateTenant")(function* (userID, tenantID, input) {
           yield* authorize(userID, tenantID, "tenant.manage")
           const now = yield* Clock.currentTimeMillis
-          return yield* store.updateTenant({ tenantID, name: input.name, slug: input.slug, now })
+          const invitesPausedUntil =
+            input.invitesPausedUntil === undefined
+              ? undefined
+              : input.invitesPausedUntil === null || input.invitesPausedUntil <= now
+                ? null
+                : Math.min(input.invitesPausedUntil, now + MAX_INVITES_PAUSE_MS)
+          return yield* store.updateTenant({
+            tenantID,
+            name: input.name,
+            slug: input.slug,
+            invitesPausedUntil,
+            now,
+          })
         }),
 
         listMembers: Effect.fn("ControlPlane.listMembers")(function* (userID, tenantID) {
@@ -512,13 +526,14 @@ export const layer = (config: Config) => {
           const now = yield* Clock.currentTimeMillis
           return new InviteLink.Preview({
             code,
-            state: InviteLink.state(found.link, now),
+            state: InviteLink.state(found.link, now, found.invitesPausedUntil),
             tenantID: found.link.tenantID,
             tenantName: found.tenantName,
             invitedByName: found.link.createdByName,
             role: found.link.role,
             channel: found.channel,
             member: userID ? Boolean(yield* store.getMembership(found.link.tenantID, userID)) : undefined,
+            memberCount: found.memberCount,
           })
         }),
 

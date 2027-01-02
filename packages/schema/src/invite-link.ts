@@ -31,7 +31,7 @@ export type Code = typeof Code.Type
 export const Role = Schema.Literals(["member", "viewer"]).annotate({ identifier: "Bwf.InviteLink.Role" })
 export type Role = typeof Role.Type
 
-export const State = Schema.Literals(["live", "expired", "used_up", "cancelled"]).annotate({
+export const State = Schema.Literals(["live", "expired", "used_up", "cancelled", "paused"]).annotate({
   identifier: "Bwf.InviteLink.State",
 })
 export type State = typeof State.Type
@@ -53,10 +53,11 @@ export class Info extends Schema.Class<Info>("Bwf.InviteLink.Info")({
   createdAt: Schema.Number,
 }) {}
 
-export function state(link: Info, now: number): State {
+export function state(link: Info, now: number, invitesPausedUntil?: number): State {
   if (link.cancelledAt !== undefined) return "cancelled"
   if (link.expiresAt !== undefined && link.expiresAt <= now) return "expired"
   if (link.maxUses !== undefined && link.uses >= link.maxUses) return "used_up"
+  if (invitesPausedUntil !== undefined && invitesPausedUntil > now) return "paused"
   return "live"
 }
 
@@ -65,6 +66,7 @@ export const deadMessage: Readonly<Record<Exclude<State, "live">, string>> = {
   expired: "This invite link has expired. Ask for a new one.",
   used_up: "This invite link has been used up. Ask for a new one.",
   cancelled: "This invite link was cancelled. Ask for a new one.",
+  paused: "Invites to this space are paused for now. Ask for help.",
 }
 
 /** What someone holding the code may see before they join. */
@@ -78,6 +80,9 @@ export class Preview extends Schema.Class<Preview>("Bwf.InviteLink.Preview")({
   channel: optional(Schema.Struct({ id: Channel.ID, name: Schema.String, kind: Channel.Kind })),
   /** Whether the person asking already belongs to the space; absent when nobody is signed in. */
   member: optional(Schema.Boolean),
+  memberCount: optional(NonNegativeInt),
+  onlineCount: optional(NonNegativeInt),
+  inVoiceCount: optional(NonNegativeInt),
 }) {}
 
 export class Joined extends Schema.Class<Joined>("Bwf.InviteLink.Joined")({

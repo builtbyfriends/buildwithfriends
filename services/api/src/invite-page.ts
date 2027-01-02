@@ -12,14 +12,17 @@ export interface DesktopDownloads {
 }
 
 const STYLE = `
-:root{color-scheme:light dark;--bg:#f4f4f5;--card:#fff;--line:#e4e4e7;--text:#18181b;--dim:#63636e;--strong:#18181b;--on-strong:#fff}
-@media(prefers-color-scheme:dark){:root{--bg:#0e0e10;--card:#18181b;--line:#2a2a2f;--text:#f4f4f5;--dim:#a1a1aa;--strong:#f4f4f5;--on-strong:#18181b}}
+:root{color-scheme:light dark;--bg:#f4f4f5;--card:#fff;--line:#e4e4e7;--text:#18181b;--dim:#63636e;--strong:#18181b;--on-strong:#fff;--live:#22c55e}
+@media(prefers-color-scheme:dark){:root{--bg:#0e0e10;--card:#18181b;--line:#2a2a2f;--text:#f4f4f5;--dim:#a1a1aa;--strong:#f4f4f5;--on-strong:#18181b;--live:#4ade80}}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{width:100%;max-width:400px;padding:36px 32px 32px;border:1px solid var(--line);border-radius:16px;background:var(--card);text-align:center}
 main>img{display:block;width:88px;height:auto;margin:0 auto 24px}
 p{margin:0;color:var(--dim);overflow-wrap:anywhere}
 h1{margin:4px 0 6px;font-size:26px;line-height:1.25;letter-spacing:-.01em;overflow-wrap:anywhere}
+.presence{display:inline-flex;align-items:center;justify-content:center;gap:7px;margin-top:10px;font-size:13px;color:var(--dim)}
+.dot{width:8px;height:8px;border-radius:999px;background:var(--dim);flex:none}
+.dot.live{background:var(--live)}
 .actions{display:grid;gap:10px;margin-top:28px}
 .button{display:flex;align-items:center;justify-content:center;gap:10px;min-height:46px;padding:10px 16px;border:1px solid var(--line);border-radius:10px;color:var(--text);font-weight:600;text-decoration:none}
 .button.primary{border-color:var(--strong);background:var(--strong);color:var(--on-strong)}
@@ -39,20 +42,25 @@ function page(input: {
   readonly title: string
   readonly summary?: string
   readonly body: string
+  readonly retryAfterSeconds?: number
 }) {
   const title = escapeHtml(input.title)
   const summary = input.summary ? `<meta property="og:description" content="${escapeHtml(input.summary)}">` : ""
+  const headers: Record<string, string> = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  }
+  if (input.retryAfterSeconds !== undefined && input.retryAfterSeconds > 0) {
+    headers["retry-after"] = String(input.retryAfterSeconds)
+  }
   return new Response(
     `<!doctype html><html lang="${tag(input.locale)}" dir="${dir(input.locale)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><meta property="og:title" content="${title}"><meta property="og:site_name" content="Build with Friends">${summary}<style>${STYLE}</style></head><body><main><img src="${BWF_MARK}" alt="Build with Friends">${input.body}</main></body></html>`,
     {
       status: input.status,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
-        "content-security-policy":
-          "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-      },
+      headers,
     },
   )
 }
@@ -63,17 +71,44 @@ const appLink = (code: InviteLink.Code) => `bwf://invite/${code}`
 const channelName = (channel: NonNullable<InviteLink.Preview["channel"]>) =>
   channel.kind === "text" ? `#${channel.name}` : channel.name
 
+function presenceLine(preview: InviteLink.Preview, locale: Locale): string {
+  const parts: Array<string> = []
+  const live = (preview.inVoiceCount ?? 0) > 0 || (preview.onlineCount ?? 0) > 0
+  if (preview.channel?.kind === "voice" && preview.inVoiceCount && preview.inVoiceCount > 0) {
+    parts.push(
+      t(locale, "services.invite.page.talking_in", {
+        count: String(preview.inVoiceCount),
+        channel: escapeHtml(preview.channel.name),
+      }),
+    )
+  }
+  if (preview.onlineCount && preview.onlineCount > 0) {
+    parts.push(t(locale, "services.invite.page.online", { count: String(preview.onlineCount) }))
+  }
+  if (parts.length === 0 && preview.memberCount && preview.memberCount > 0) {
+    parts.push(
+      preview.memberCount === 1
+        ? t(locale, "services.invite.page.member_one")
+        : t(locale, "services.invite.page.members", { count: String(preview.memberCount) }),
+    )
+  }
+  if (parts.length === 0) return ""
+  const dotClass = live ? "dot live" : "dot"
+  return `<p class="presence"><span class="${dotClass}" aria-hidden="true"></span><span>${parts.join(" · ")}</span></p>`
+}
+
 /** What the link leads to, before joining: one button, and the way in for people who have the app. */
 export function invitePage(preview: InviteLink.Preview, locale: Locale = "en") {
   const place = preview.channel
     ? `<p>${t(locale, "services.invite.page.starts_in", { channel: escapeHtml(channelName(preview.channel)) })}</p>`
     : ""
+  const presence = presenceLine(preview, locale)
   return page({
     status: 200,
     locale,
     title: t(locale, "services.invite.page.title", { space: preview.tenantName }),
     summary: t(locale, "services.invite.page.summary", { inviter: preview.invitedByName, space: preview.tenantName }),
-    body: `<p>${t(locale, "services.invite.page.invited_by", { inviter: escapeHtml(preview.invitedByName) })}</p><h1>${escapeHtml(preview.tenantName)}</h1>${place}<div class="actions"><a class="button" href="/i/${preview.code}/join">${GOOGLE_LOGO}${t(locale, "services.invite.page.continue_with_google")}</a></div><p class="note">${t(locale, "services.invite.page.already_have_app")} <a href="${appLink(preview.code)}">${t(locale, "services.invite.page.open_in_app")}</a></p>`,
+    body: `<p>${t(locale, "services.invite.page.invited_by", { inviter: escapeHtml(preview.invitedByName) })}</p><h1>${escapeHtml(preview.tenantName)}</h1>${place}${presence}<div class="actions"><a class="button" href="/i/${preview.code}/join">${GOOGLE_LOGO}${t(locale, "services.invite.page.continue_with_google")}</a></div><p class="note">${t(locale, "services.invite.page.already_have_app")} <a href="${appLink(preview.code)}">${t(locale, "services.invite.page.open_in_app")}</a></p>`,
   })
 }
 
@@ -133,6 +168,7 @@ export function inviteProblemPage(input: {
   readonly retry?: InviteLink.Code
   /** A link that no longer lets people in, but still leads the ones who joined with it into the app. */
   readonly member?: InviteLink.Code
+  readonly retryAfterSeconds?: number
 }) {
   const locale = input.locale ?? "en"
   const retry = input.retry
@@ -146,5 +182,6 @@ export function inviteProblemPage(input: {
     locale,
     title: input.title,
     body: `<h1>${escapeHtml(input.title)}</h1><p>${escapeHtml(input.message)}</p>${retry}${member}`,
+    retryAfterSeconds: input.retryAfterSeconds,
   })
 }

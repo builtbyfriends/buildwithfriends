@@ -1,0 +1,1 @@
+ALTER TABLE "bwf_tenant"."tenant" ADD COLUMN "invites_paused_until" bigint;

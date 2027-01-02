@@ -230,10 +230,49 @@ pub fn App.hear_gateway(mut s: App, turn: u64, tokens: Tokens, news: GatewayNews
             s.say_later("Project deleted")
         }
         .InviteLinkMade { tenant_id, link } => {
-            if tenant_id == s.active_space_id && s.inviting == (.Asking { turn }) { s.inviting = .Ready { link: "${s.gateway_url}/i/${link.code}", copied: false } }
+            if tenant_id == s.active_space_id && s.inviting == (.Asking { turn }) {
+                s.inviting = .Ready { link: "${s.gateway_url}/i/${link.code}", copied: false }
+                if s.invite_opts.expanded { s.request_invite_links_list() }
+            }
+        }
+        .InviteLinks { tenant_id, links } => {
+            if tenant_id == s.active_space_id && turn == s.invite_opts.links_turn {
+                s.invite_opts.loading_links = false
+                s.invite_opts.links = links.clone()
+            }
+        }
+        .InviteLinkCancelled { tenant_id, code } => {
+            if tenant_id == s.active_space_id {
+                if turn == s.invite_opts.revoke_turn {
+                    s.invite_opts.revoke_turn = 0
+                    s.invite_opts.revoking_code = ""
+                }
+                s.invite_opts.links.retain({ item => item.code != code })
+                if s.inviting is .Ready { link, .. } && link.ends_with("/i/${code}") { s.request_invite_link() }
+                s.say_later(i18n.t(s.locale, .InviteDialogRevokedNotice))
+            }
+        }
+        .InvitesPausedUpdated { tenant_id, paused_until } => {
+            if tenant_id == s.active_space_id && turn == s.invite_opts.pause_turn {
+                s.invite_opts.pause_turn = 0
+                s.invite_opts.pausing = false
+            }
+            if s.spaces.find_index({ x => x.id == tenant_id }) is .Some(at) {
+                s.spaces[at].invites_paused_until = paused_until
+            }
+        }
+        .SpaceJoined { space, channel_id } => {
+            if turn == s.pending_invite_turn {
+                s.pending_invite_turn = 0
+                if !s.spaces.any({ x => x.id == space.id }) { s.spaces.push(space.clone()) }
+                let place = if channel_id.len() > 0 { channel_place(channel_id) } else { "" }
+                s.enter_space(space.id.clone(), place)
+                s.command("refresh", "")
+                s.say_later(i18n.fmt(s.locale, .GateInviteJoinedNotice, [("space", space.name.clone())]))
+            }
         }
         // Only the pages before the app ask for these.
-        .Inbox { .. } | .Spotlights { .. } | .SpaceCreated { .. } | .InviteSeen { .. } | .SpaceJoined { .. } => ()
+        .Inbox { .. } | .Spotlights { .. } | .SpaceCreated { .. } | .InviteSeen { .. } => ()
         .IssuesAnswered { tenant_id, answer } => if tenant_id == s.active_space_id && turn == s.issues.asked { s.issue_answered(answer, tokens) }
         .ThreadSteered { tenant_id, project_id, .. } => {
             if tenant_id != s.active_space_id || project_id != active_proj_id || turn != s.workspace.thread_action_turn { return }
@@ -334,8 +373,22 @@ pub fn App.hear_gateway(mut s: App, turn: u64, tokens: Tokens, news: GatewayNews
         .Failed { action, error } => {
             if error.status == 401 && tokens.access_token == s.multiplayer.tokens.access_token || error.status == 403 || error.status == 409 { s.command("refresh", "") }
             if s.inviting == (.Asking { turn }) {
-                s.inviting = .Failed(gateway_words(error))
+                s.inviting = .Failed(gateway_words(error, s.locale))
                 return
+            }
+            if turn == s.pending_invite_turn {
+                s.pending_invite_turn = 0
+                s.say_later(gateway_words(error, s.locale))
+                return
+            }
+            if turn == s.invite_opts.links_turn { s.invite_opts.loading_links = false }
+            if turn == s.invite_opts.pause_turn {
+                s.invite_opts.pause_turn = 0
+                s.invite_opts.pausing = false
+            }
+            if turn == s.invite_opts.revoke_turn {
+                s.invite_opts.revoke_turn = 0
+                s.invite_opts.revoking_code = ""
             }
             if !(action is .Read | .Channel | .Project) && (active_proj_id.len() == 0 || turn < s.multiplayer.project_start) { return }
             if turn == s.space_turn { s.space_turn = 0 }

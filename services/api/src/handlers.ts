@@ -13,7 +13,7 @@ import { Run } from "@bwf/schema/run"
 import { Channel } from "@bwf/schema/channel"
 import { GitHub } from "@bwf/schema/github"
 import { Identifier } from "@bwf/schema/identifier"
-import type { InviteLink } from "@bwf/schema/invite-link"
+import { InviteLink } from "@bwf/schema/invite-link"
 import type { Hub } from "@bwf/schema/hub"
 import type { Project } from "@bwf/schema/project"
 import { Tenant } from "@bwf/schema/tenant"
@@ -85,6 +85,10 @@ export interface SocialSyncInterface {
     phase: MemberGate.Phase,
     deadline?: number,
   ) => Effect.Effect<void, BwfError.ServiceUnavailableError>
+  readonly readPresenceSummary?: (
+    tenantID: Tenant.ID,
+    channelID?: Channel.ID,
+  ) => Effect.Effect<{ readonly onlineCount: number; readonly inVoiceCount?: number } | undefined>
 }
 
 export class SocialSync extends Context.Service<SocialSync, SocialSyncInterface>()("@bwf/SocialSync") {}
@@ -336,6 +340,33 @@ export interface VoiceTokenInterface {
 }
 
 export class VoiceToken extends Context.Service<VoiceToken, VoiceTokenInterface>()("@bwf/VoiceToken") {}
+
+/** Previews an invite link and enriches live links with best-effort space presence from TenantSocialDO. */
+export const previewInviteLinkWithPresence = Effect.fn("EdgeGateway.previewInviteLinkWithPresence")(function* (
+  code: InviteLink.Code,
+  userID?: User.ID,
+) {
+  const control = yield* ControlPlane.Service
+  const socialSync = yield* SocialSync
+  const preview = yield* control.previewInviteLink(code, userID)
+  if (preview.state !== "live" || !socialSync.readPresenceSummary) return preview
+  const voiceChannelID = preview.channel?.kind === "voice" ? preview.channel.id : undefined
+  const presence = yield* socialSync.readPresenceSummary(preview.tenantID, voiceChannelID)
+  if (!presence) return preview
+  return new InviteLink.Preview({
+    code: preview.code,
+    state: preview.state,
+    tenantID: preview.tenantID,
+    tenantName: preview.tenantName,
+    invitedByName: preview.invitedByName,
+    role: preview.role,
+    channel: preview.channel,
+    member: preview.member,
+    memberCount: preview.memberCount,
+    onlineCount: presence.onlineCount,
+    inVoiceCount: voiceChannelID ? presence.inVoiceCount : undefined,
+  })
+})
 
 /** Joins the link's tenant and tells the person's open devices. The app and the web page both join this way. */
 export const joinWithInviteLink = Effect.fn("EdgeGateway.joinWithInviteLink")(function* (
@@ -685,8 +716,7 @@ const InviteLinkHandlers = HttpApiBuilder.group(BwfApi, "bwf.invite-link", (hand
     .handle("invite-link.preview", (ctx) =>
       Effect.gen(function* () {
         const user = yield* CurrentUser
-        const control = yield* ControlPlane.Service
-        return yield* control.previewInviteLink(ctx.params.code, user.id)
+        return yield* previewInviteLinkWithPresence(ctx.params.code, user.id)
       }),
     )
     .handle("invite-link.join", (ctx) =>

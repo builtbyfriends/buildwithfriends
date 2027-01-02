@@ -41,6 +41,8 @@ export class Info extends Schema.Class<Info>("Bwf.Tenant.Info")({
   slug: Slug,
   name: Schema.String,
   plan: Plan,
+  /** When set in the future, new invite-link joins are paused until this epoch ms. */
+  invitesPausedUntil: optional(Schema.Number),
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
 }) {}
@@ -53,6 +55,8 @@ export class Summary extends Schema.Class<Summary>("Bwf.Tenant.Summary")({
   role: Role,
   /** The channel their invite link was for: where the app opens the space the first time, then clears it. */
   landingChannelID: optional(ChannelID),
+  /** When set in the future, new invite-link joins are paused until this epoch ms. */
+  invitesPausedUntil: optional(Schema.Number),
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
 }) {}
@@ -115,6 +119,7 @@ export type CreateInput = typeof CreateInput.Type
 export const UpdateInput = Schema.Struct({
   name: optional(Schema.String.check(Schema.isNonEmpty())),
   slug: optional(Slug),
+  invitesPausedUntil: optional(Schema.NullOr(Schema.Number)),
 }).annotate({ identifier: "Bwf.Tenant.UpdateInput" })
 export type UpdateInput = typeof UpdateInput.Type
 

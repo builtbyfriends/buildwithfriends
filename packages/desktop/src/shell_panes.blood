@@ -45,11 +45,38 @@ priv fn sidebar_edge(mut v: ui.View<Msg>, s: App, line: bool) {
     seven.resize_edge(mut v, s.look.own, "sidebar-edge", "Resize sidebar", .Vertical, edge, SIDEBAR_MAX, { move act => .SidebarEdge(move act) }, line) // i18n-scan: ok
 }
 
+pub fn App.is_guest(s: App) -> bool { s.email().ends_with("@guest.bwf.local") }
+
 /// Area 2 (Content): elevated rounded page card (`look.page.fill`, `PAGE_RADIUS`, `PAGE_GAP` inset when sidebar is shown),
 /// or flat up to the edges of the window with `edge_to_edge`. `foot` is what the tools below it take.
 /// Hosts `seven.Panes` (Build / Project) or single-view pages (Inbox / Changes / Issues / Settings).
 pub fn content_pane(mut v: ui.View<Msg>, s: App, width: f32, foot: f32) {
-    seven.page_panel(mut v, s.look.own, "page", !s.sidebar_hidden && !s.edge_to_edge, foot) { v => page(mut v, s, width) }
+    let look = s.look.own
+    let loc = s.locale
+    seven.page_panel(mut v, look, "page", !s.sidebar_hidden && !s.edge_to_edge, foot) { v =>
+        if s.is_guest() {
+            let banner_gradient = ui.Gradient { from: look.base.fill, to: look.base.fill.with_alpha(0.0), vertical: false }
+            v.col("guest-shell", ui.Box.fill()) { v =>
+                v.row("guest-banner", ui.Box {
+                    w: .Fill
+                    pad: sides(10.0, 16.0)
+                    gap: 12.0
+                    align: .Center
+                    justify: .SpaceBetween
+                    style: v.style(ui.Style { gradient: .Some(banner_gradient) })
+                }) { v =>
+                    v.row("guest-copy", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { v =>
+                        seven.icon(mut v, "guest-icon", .Warning, look.page.second)
+                        seven.words(mut v, "guest-text", i18n.t(loc, .GuestBannerText), .Meta, look.page.second)
+                    }
+                    seven.button(mut v, look, look.page, "claim-account", i18n.t(loc, .GuestBannerAction), seven.Button { kind: .Solid, size: .Small }, .Some(.Setting("Account")))
+                }
+                v.col("guest-body", ui.Box { w: .Fill, h: .Fill }) { v => page(mut v, s, width) }
+            }
+        } else {
+            page(mut v, s, width)
+        }
+    }
 }
 
 /// Resolves the active resize cursor across all shell and dev pane dividers.

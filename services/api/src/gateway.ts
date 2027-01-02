@@ -44,6 +44,10 @@ import type { InviteEmailInput } from "./handlers.js"
 import { escapeHtml, readCookie } from "./html.js"
 import { serveInviteLink } from "./invite-link.js"
 import type { InviteLinkOptions } from "./invite-link.js"
+import { inviteProblemPage } from "./invite-page.js"
+import { clientIP, createInviteRateLimiter } from "./invite-rate-limit.js"
+import type { InviteRateLimitConfig } from "./invite-rate-limit.js"
+import { detectLocale, LOCALE_COOKIE, parseLocale, t } from "@bwf/i18n"
 import { ACCOUNT_EMAILS_PREFIX, handleAccountRoute } from "./account-routes.js"
 import type { SendLinkCodeEmail } from "./account-routes.js"
 import { handleProfileRoute, PICTURES_PATH, PROFILE_PATH } from "./profile-routes.js"
@@ -73,12 +77,21 @@ import type { TriageOptions } from "./triage-routes.js"
 
 /** Internal `TenantOpenCodeDO` route that creates (POST) or deletes (DELETE) a session in a sandbox workspace. */
 const WORKSPACE_SESSION_PATH = "/__bwf_internal__/workspace-session"
+const defaultInviteRateLimiter = createInviteRateLimiter()
 const COORDINATOR_SESSION_PATH = "/__bwf_internal__/coordinator-session"
 const VOICE_TRANSCRIBE_PATH = "/api/voice/transcribe"
 const PREVIEW_COOKIE_NAME = "bwf_preview_token"
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const decodeSocialChannel = Schema.decodeUnknownOption(Channel.ID)
 const decodeSocialProject = Schema.decodeUnknownOption(Project.ID)
+const decodePresenceSummary = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      onlineCount: Schema.Number,
+      voiceCounts: Schema.Record(Schema.String, Schema.Number),
+    }),
+  ),
+)
 const decodeCreatedSession = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ id: Schema.String.check(Schema.isNonEmpty()) })),
 )
@@ -250,6 +263,7 @@ export interface GatewayOptions {
   readonly githubWebhookSecret?: string
   /** Without it, invite links still show their page but nobody can sign in from it. */
   readonly inviteLinks?: InviteLinkOptions
+  readonly inviteRateLimit?: InviteRateLimitConfig
   readonly telemetry?: TelemetryOptions
   readonly secretVault?: SecretVaultService
   readonly secretInboxWebhookSecret?: string
@@ -261,8 +275,36 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
   const control = yield* ControlPlane.Service
   const github = yield* GitHubApp.Service
   const braid = yield* Braid.Service
+  const inviteRateLimiter = options.inviteRateLimit
+    ? createInviteRateLimiter(options.inviteRateLimit)
+    : defaultInviteRateLimiter
 
   const socialSync = SocialSync.of({
+    readPresenceSummary: (tenantID, channelID) =>
+      Effect.tryPromise({
+        try: async () => {
+          const res = await options.targets.forwardSocial(
+            tenantID,
+            new Request("https://social.internal/__bwf_internal__/presence-summary", {
+              method: "GET",
+              headers: { "x-bwf-tenant-id": tenantID },
+            }),
+          )
+          if (!res.ok) return undefined
+          const decoded = decodePresenceSummary(await res.text())
+          if (Option.isNone(decoded)) return undefined
+          const inVoiceCount = channelID ? (decoded.value.voiceCounts[channelID] ?? 0) : undefined
+          return {
+            onlineCount: Math.max(0, Math.floor(decoded.value.onlineCount)),
+            inVoiceCount: inVoiceCount !== undefined ? Math.max(0, Math.floor(inVoiceCount)) : undefined,
+          }
+        },
+        catch: () => undefined,
+      }).pipe(
+        Effect.timeoutOption(1_500),
+        Effect.map((opt) => (Option.isSome(opt) ? opt.value : undefined)),
+        Effect.orElseSucceed(() => undefined),
+      ),
     inventoryChanged: (tenantID) =>
       Effect.tryPromise({
         try: async () => {
@@ -1325,6 +1367,22 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
     }
 
     if (route.kind === "invite-link") {
+      if (route.step === "page" || route.step === "join") {
+        const verdict = inviteRateLimiter.take(route.step, clientIP(request), Date.now())
+        if (!verdict.allowed) {
+          const locale =
+            parseLocale(url.searchParams.get("lang")) ??
+            parseLocale(readCookie(request.headers.get("cookie"), LOCALE_COOKIE)) ??
+            detectLocale(request.headers.get("accept-language"))
+          return inviteProblemPage({
+            status: 429,
+            locale,
+            title: t(locale, "services.invite.error.rate_limited_title"),
+            message: t(locale, "services.invite.error.rate_limited_message"),
+            retryAfterSeconds: verdict.retryAfterSeconds,
+          })
+        }
+      }
       return run(serveInviteLink({ route, request, url, options: options.inviteLinks }).pipe(Effect.provide(services)))
     }
 
@@ -1639,6 +1697,32 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
     }
 
     if (route.kind === "control-plane") {
+      const rateBucket =
+        request.method === "GET" && /^\/api\/invite-links\/[^/]+$/u.test(route.pathname)
+          ? ("page" as const)
+          : request.method === "POST" && /^\/api\/invite-links\/[^/]+\/join$/u.test(route.pathname)
+            ? ("join" as const)
+            : request.method === "POST" && /^\/api\/tenants\/[^/]+\/invite-links$/u.test(route.pathname)
+              ? ("create" as const)
+              : undefined
+      if (rateBucket) {
+        const verdict = inviteRateLimiter.take(rateBucket, clientIP(request), Date.now())
+        if (!verdict.allowed) {
+          return new Response(
+            JSON.stringify({
+              _tag: "Bwf.RateLimitedError",
+              message: "Too many invite requests. Try again shortly.",
+            }),
+            {
+              status: 429,
+              headers: {
+                "content-type": "application/json",
+                "retry-after": String(verdict.retryAfterSeconds),
+              },
+            },
+          )
+        }
+      }
       try {
         return await run(
           Effect.gen(function* () {

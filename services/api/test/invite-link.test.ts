@@ -35,6 +35,7 @@ const decodeLinks = Schema.decodeUnknownSync(Schema.Array(InviteLink.Info))
 const decodePreview = Schema.decodeUnknownSync(InviteLink.Preview)
 const decodeJoined = Schema.decodeUnknownSync(InviteLink.Joined)
 const decodeTenant = Schema.decodeUnknownSync(Tenant.Summary)
+const decodeTenantInfo = Schema.decodeUnknownSync(Tenant.Info)
 const decodeTenants = Schema.decodeUnknownSync(Schema.Array(Tenant.Summary))
 const decodeChannels = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ id: Schema.String, kind: Schema.String })))
 const decodeBlocks = Schema.decodeUnknownSync(Schema.Array(Tenant.Block))
@@ -44,7 +45,19 @@ afterEach(() => {
   setSystemTime()
 })
 
-async function setup(slug: string) {
+async function setup(
+  slug: string,
+  opts?: {
+    readonly presence?: { readonly onlineCount: number; readonly voiceCounts?: Record<string, number> }
+    readonly inviteRateLimit?: {
+      readonly windowMs?: number
+      readonly maxPage?: number
+      readonly maxJoin?: number
+      readonly maxCreate?: number
+    }
+  },
+) {
+  const voiceCounts: Record<string, number> = { ...(opts?.presence?.voiceCounts ?? {}) }
   const published: Array<{ userID: string; type: string }> = []
   const revoked: Array<string> = []
   const verifiers = new Map<string, string>()
@@ -67,7 +80,14 @@ async function setup(slug: string) {
       targets: {
         forwardOpenCode: async (_, request) => new Response("{}", { headers: request.headers }),
         forwardSocial: async (_tenantID, request) => {
-          revoked.push(new URL(request.url).pathname)
+          const pathname = new URL(request.url).pathname
+          if (pathname === "/__bwf_internal__/presence-summary") {
+            return Response.json({
+              onlineCount: opts?.presence?.onlineCount ?? 0,
+              voiceCounts,
+            })
+          }
+          revoked.push(pathname)
           return new Response("{}", { headers: request.headers })
         },
         forwardPreview: async () => new Response("{}"),
@@ -98,6 +118,7 @@ async function setup(slug: string) {
         },
         downloads: async () => ({ mac: "https://downloads.bwf.example/mac.zip" }),
       },
+      inviteRateLimit: opts?.inviteRateLimit,
     }).pipe(
       Effect.provide(
         Layer.mergeAll(authLayer, storeLayer, controlLayer, GitHubApp.unconfiguredLayer, Braid.unconfiguredLayer),
@@ -119,6 +140,7 @@ async function setup(slug: string) {
   const tenant = decodeTenant(await (await call("alice", "POST", "/api/tenants", { name: "Founders", slug })).json())
   const channels = decodeChannels(await (await call("alice", "GET", `/api/tenants/${tenant.id}/channels`)).json())
   const text = channels.find((channel) => channel.kind === "text")!.id
+  const voice = channels.find((channel) => channel.kind === "voice")!.id
   const link = async (name: string, input: unknown = {}) =>
     decodeLink(await (await call(name, "POST", `/api/tenants/${tenant.id}/invite-links`, input)).json())
   const join = (name: string, code: string) => call(name, "POST", `/api/invite-links/${code}/join`)
@@ -130,7 +152,7 @@ async function setup(slug: string) {
     const cookie = left.headers.get("set-cookie")!.split(";")[0]
     return browse(`/i/callback?code=tok_${name}&state=${state}`, { cookie })
   }
-  return { tenant, text, call, browse, link, join, joinInBrowser, published, revoked }
+  return { tenant, text, voice, voiceCounts, call, browse, link, join, joinInBrowser, published, revoked }
 }
 
 describe("invite links", () => {
@@ -213,7 +235,7 @@ describe("invite links", () => {
     expect((await app.join("carol", cancelled.code)).status).toBe(400)
     const page = await app.browse(`/i/${cancelled.code}`)
     expect(page.status).toBe(410)
-    expect(await page.text()).toContain("canceled")
+    expect(await page.text()).toContain("revoked")
 
     const short = await app.link("alice", { expiresIn: 60 })
     setSystemTime(new Date(Date.now() + 61_000))
@@ -304,5 +326,143 @@ describe("invite links", () => {
       { userID: id("carol"), type: "invite.cancelled" },
     ])
     expect((await app.call("carol", "POST", `/api/invites/${invite.id}/accept`)).status).toBe(404)
+  })
+
+  test("invite preview page shows live presence and talking count for voice rooms", async () => {
+    const app = await setup("presence-preview", {
+      presence: { onlineCount: 4 },
+    })
+    const voiceLink = await app.link("alice", { channelID: app.voice })
+    const preview = decodePreview(await (await app.call("bob", "GET", `/api/invite-links/${voiceLink.code}`)).json())
+    expect(preview.memberCount).toBe(1)
+    expect(preview.onlineCount).toBe(4)
+
+    const html = await (await app.browse(`/i/${voiceLink.code}`)).text()
+    expect(html).toContain("4 online")
+    expect(html).toContain('class="dot live"')
+
+    // With active speakers in the invited voice room, the presence line leads with talking count.
+    app.voiceCounts[app.voice] = 2
+    const speakingPreview = decodePreview(
+      await (await app.call("bob", "GET", `/api/invite-links/${voiceLink.code}`)).json(),
+    )
+    expect(speakingPreview.inVoiceCount).toBe(2)
+    expect(speakingPreview.onlineCount).toBe(4)
+    const speakingHtml = await (await app.browse(`/i/${voiceLink.code}`)).text()
+    expect(speakingHtml).toContain("2 talking in General · 4 online")
+  })
+
+  test("dead links name the inviter with friendly recovery copy", async () => {
+    const app = await setup("friendly-dead-links")
+    const link = await app.link("alice", { maxUses: 1 })
+    await app.join("bob", link.code)
+    const usedUp = await app.browse(`/i/${link.code}`)
+    expect(usedUp.status).toBe(410)
+    expect(await usedUp.text()).toContain("Ask Alice for a fresh link.")
+
+    const revoked = await app.link("alice", { maxUses: 5 })
+    await app.call("alice", "DELETE", `/api/tenants/${app.tenant.id}/invite-links/${revoked.code}`)
+    const revokedPage = await app.browse(`/i/${revoked.code}`)
+    expect(revokedPage.status).toBe(410)
+    expect(await revokedPage.text()).toContain("Ask Alice for a fresh link.")
+
+    const expiring = await app.link("alice", { expiresIn: 60 })
+    setSystemTime(new Date(Date.now() + 120_000))
+    const expiredPage = await app.browse(`/i/${expiring.code}`)
+    expect(expiredPage.status).toBe(410)
+    expect(await expiredPage.text()).toContain("Ask Alice for a fresh link.")
+  })
+
+  test("24-hour pause invites circuit breaker blocks new joins without revoking links", async () => {
+    const app = await setup("pause-invites")
+    const link = await app.link("alice")
+    await app.join("bob", link.code)
+
+    // Non-admins cannot pause invites.
+    const farFuture = Date.now() + 72 * 60 * 60 * 1000
+    expect(
+      (await app.call("bob", "PATCH", `/api/tenants/${app.tenant.id}`, { invitesPausedUntil: farFuture })).status,
+    ).toBe(403)
+
+    // Admin pauses invites; duration is clamped to at most 24h.
+    const before = Date.now()
+    const pausedRes = await app.call("alice", "PATCH", `/api/tenants/${app.tenant.id}`, {
+      invitesPausedUntil: farFuture,
+    })
+    expect(pausedRes.status).toBe(200)
+    const pausedTenant = decodeTenantInfo(await pausedRes.json())
+    expect(pausedTenant.invitesPausedUntil).toBeDefined()
+    expect(pausedTenant.invitesPausedUntil! - before).toBeLessThanOrEqual(24 * 60 * 60 * 1000 + 1000)
+
+    // New user sees paused state on preview and SSR page, and cannot join.
+    const preview = decodePreview(await (await app.call("carol", "GET", `/api/invite-links/${link.code}`)).json())
+    expect(preview.state).toBe("paused")
+    const page = await app.browse(`/i/${link.code}`)
+    expect(page.status).toBe(410)
+    expect(await page.text()).toContain("Invites to Founders are paused for now. Ask Alice for help.")
+    expect((await app.join("carol", link.code)).status).toBe(400)
+
+    // Existing member can still open the link.
+    const existingJoin = decodeJoined(await (await app.join("bob", link.code)).json())
+    expect(existingJoin.joined).toBe(false)
+
+    // Clearing the pause immediately restores the existing link without recreating it.
+    const resumed = await app.call("alice", "PATCH", `/api/tenants/${app.tenant.id}`, { invitesPausedUntil: null })
+    expect(resumed.status).toBe(200)
+    expect(decodeTenantInfo(await resumed.json()).invitesPausedUntil).toBeUndefined()
+    const carolJoined = decodeJoined(await (await app.join("carol", link.code)).json())
+    expect(carolJoined.joined).toBe(true)
+  })
+
+  test("edge rate limits throttle abusive invite requests with 429 and Retry-After", async () => {
+    const app = await setup("invite-rate-limit", {
+      inviteRateLimit: { windowMs: 60_000, maxPage: 2, maxJoin: 1, maxCreate: 2 },
+    })
+    const link = await app.link("alice")
+
+    // SSR /i/<code> allows 2 requests then returns 429 HTML with Retry-After.
+    expect((await app.browse(`/i/${link.code}`, { "cf-connecting-ip": "203.0.113.10" })).status).toBe(200)
+    expect((await app.browse(`/i/${link.code}`, { "cf-connecting-ip": "203.0.113.10" })).status).toBe(200)
+    const throttledPage = await app.browse(`/i/${link.code}`, { "cf-connecting-ip": "203.0.113.10" })
+    expect(throttledPage.status).toBe(429)
+    expect(Number(throttledPage.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
+    expect(await throttledPage.text()).toContain("Slow down a moment")
+
+    // Different IP is unaffected.
+    expect((await app.browse(`/i/${link.code}`, { "cf-connecting-ip": "203.0.113.11" })).status).toBe(200)
+
+    // API join rate limit returns 429 JSON.
+    expect((await app.join("bob", link.code)).status).toBe(200)
+    const throttledJoin = await app.join("carol", link.code)
+    expect(throttledJoin.status).toBe(429)
+    expect(Number(throttledJoin.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
+
+    // API create rate limit returns 429 JSON (1 link already created above, 2nd allowed, 3rd throttled).
+    expect((await app.call("alice", "POST", `/api/tenants/${app.tenant.id}/invite-links`, { maxUses: 2 })).status).toBe(
+      200,
+    )
+    const throttledCreate = await app.call("alice", "POST", `/api/tenants/${app.tenant.id}/invite-links`, {
+      maxUses: 3,
+    })
+    expect(throttledCreate.status).toBe(429)
+    expect(Number(throttledCreate.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
+  })
+
+  test("default rate limiter persists across per-request makeGateway instances", async () => {
+    const app1 = await setup("persist-rl-1")
+    const app2 = await setup("persist-rl-2")
+    const link1 = await app1.link("alice")
+    const link2 = await app2.link("alice")
+    const ip = "198.51.100.77"
+    for (let i = 0; i < 60; i++) {
+      const res =
+        i % 2 === 0
+          ? await app1.browse(`/i/${link1.code}`, { "cf-connecting-ip": ip })
+          : await app2.browse(`/i/${link2.code}`, { "cf-connecting-ip": ip })
+      expect(res.status).toBe(200)
+    }
+    const throttled = await app2.browse(`/i/${link2.code}`, { "cf-connecting-ip": ip })
+    expect(throttled.status).toBe(429)
+    expect(Number(throttled.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
   })
 })

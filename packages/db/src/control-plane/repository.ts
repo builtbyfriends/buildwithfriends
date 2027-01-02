@@ -62,6 +62,7 @@ export interface Interface {
     readonly tenantID: Tenant.ID
     readonly name?: string
     readonly slug?: Slug
+    readonly invitesPausedUntil?: number | null
     readonly now: number
   }) => Effect.Effect<Tenant.Info, BwfError.NotFoundError | BwfError.ConflictError>
 
@@ -143,6 +144,8 @@ export interface Interface {
     | {
         readonly link: InviteLink.Info
         readonly tenantName: string
+        readonly invitesPausedUntil?: number
+        readonly memberCount: number
         readonly channel?: { readonly id: Channel.ID; readonly name: string; readonly kind: Channel.Kind }
       }
     | undefined

@@ -65,6 +65,7 @@ const ROLE_RANK = { owner: 3, admin: 2, member: 1, viewer: 1 } satisfies Record<
 interface SlugNamePatch {
   name?: string
   slug?: typeof TenantTable.$inferInsert.slug
+  invites_paused_until?: number | null
   updated_at: number
 }
 
@@ -173,13 +174,21 @@ export const layer = (db: PostgresDb) =>
               plan: TenantTable.plan,
               role: TenantMemberTable.role,
               landingChannelID: TenantMemberTable.landing_channel_id,
+              invitesPausedUntil: TenantTable.invites_paused_until,
               createdAt: TenantTable.created_at,
               updatedAt: TenantTable.updated_at,
             })
             .from(TenantMemberTable)
             .innerJoin(TenantTable, eq(TenantMemberTable.tenant_id, TenantTable.id))
             .where(eq(TenantMemberTable.user_id, userID))
-          return rows.map((row) => new Tenant.Summary({ ...row, landingChannelID: row.landingChannelID ?? undefined }))
+          return rows.map(
+            (row) =>
+              new Tenant.Summary({
+                ...row,
+                landingChannelID: row.landingChannelID ?? undefined,
+                invitesPausedUntil: row.invitesPausedUntil ?? undefined,
+              }),
+          )
         }),
 
       getMembership: (tenantID, userID) =>
@@ -209,6 +218,7 @@ export const layer = (db: PostgresDb) =>
               slug: row.tenant.slug,
               name: row.tenant.name,
               plan: row.tenant.plan,
+              invitesPausedUntil: row.tenant.invites_paused_until ?? undefined,
               createdAt: row.tenant.created_at,
               updatedAt: row.tenant.updated_at,
             }),
@@ -275,6 +285,7 @@ export const layer = (db: PostgresDb) =>
             const patch: SlugNamePatch = { updated_at: input.now }
             if (input.name !== undefined) patch.name = input.name
             if (input.slug !== undefined) patch.slug = input.slug
+            if (input.invitesPausedUntil !== undefined) patch.invites_paused_until = input.invitesPausedUntil
             const rows = await db.update(TenantTable).set(patch).where(eq(TenantTable.id, input.tenantID)).returning()
             const row = rows[0]
             if (!row) return undefined
@@ -283,6 +294,7 @@ export const layer = (db: PostgresDb) =>
               slug: row.slug,
               name: row.name,
               plan: row.plan,
+              invitesPausedUntil: row.invites_paused_until ?? undefined,
               createdAt: row.created_at,
               updatedAt: row.updated_at,
             })
@@ -653,6 +665,8 @@ export const layer = (db: PostgresDb) =>
               link: TenantInviteLinkTable,
               createdByName: memberName,
               tenantName: TenantTable.name,
+              invitesPausedUntil: TenantTable.invites_paused_until,
+              memberCount: sql<number>`(select count(*)::int from bwf_tenant.tenant_member where tenant_id = ${TenantTable.id})`,
               channel: { id: ChannelTable.id, name: ChannelTable.name, kind: ChannelTable.kind },
             })
             .from(TenantInviteLinkTable)
@@ -673,6 +687,8 @@ export const layer = (db: PostgresDb) =>
           return {
             link: toInviteLink(row.link, row.createdByName),
             tenantName: row.tenantName,
+            invitesPausedUntil: row.invitesPausedUntil ?? undefined,
+            memberCount: Number(row.memberCount),
             channel: row.channel ?? undefined,
           }
         }),
@@ -719,6 +735,7 @@ export const layer = (db: PostgresDb) =>
                     plan: tenant.plan,
                     role: member.role,
                     landingChannelID: member.landing_channel_id ?? undefined,
+                    invitesPausedUntil: tenant.invites_paused_until ?? undefined,
                     createdAt: tenant.created_at,
                     updatedAt: tenant.updated_at,
                   }),
@@ -741,7 +758,11 @@ export const layer = (db: PostgresDb) =>
                 .limit(1)
               if (blocks[0]) return { status: "blocked" as const }
 
-              const state = InviteLink.state(toInviteLink(link, ""), input.now)
+              const state = InviteLink.state(
+                toInviteLink(link, ""),
+                input.now,
+                tenant.invites_paused_until ?? undefined,
+              )
               if (state !== "live") return { status: "dead" as const, state }
 
               const inserted = await tx
@@ -1634,7 +1655,27 @@ export const layer = (db: PostgresDb) =>
                   .returning()
               )[0]
 
-              return { ok: true as const, linked: toLinkedEmail(upserted), mergedUserID }
+              let finalRow = upserted
+              const currentUser = (await tx.select().from(UserTable).where(eq(UserTable.id, input.userID)).limit(1))[0]
+              if (currentUser && currentUser.email.endsWith("@guest.bwf.local")) {
+                await tx
+                  .delete(UserEmailTable)
+                  .where(and(eq(UserEmailTable.user_id, input.userID), eq(UserEmailTable.email, currentUser.email)))
+                const promoted = (
+                  await tx
+                    .update(UserEmailTable)
+                    .set({ is_primary: true, updated_at: input.now })
+                    .where(and(eq(UserEmailTable.user_id, input.userID), eq(UserEmailTable.email, normalized)))
+                    .returning()
+                )[0]
+                await tx
+                  .update(UserTable)
+                  .set({ email: normalized, updated_at: input.now })
+                  .where(eq(UserTable.id, input.userID))
+                if (promoted) finalRow = promoted
+              }
+
+              return { ok: true as const, linked: toLinkedEmail(finalRow), mergedUserID }
             }),
           )
           if (!outcome.ok) {

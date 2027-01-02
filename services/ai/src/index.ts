@@ -92,6 +92,7 @@ export interface OpenCodeWorkerdHandler {
     readonly repo?: string
     readonly instructions?: string
     readonly installations?: ReadonlyArray<number>
+    readonly repositories?: GitHub.Access["repositories"]
     readonly roomOnly?: boolean
   }) => Promise<string>
   /** Updates a Coordinator session's project metadata while preserving its existing `bwfSessionNonce`. */
@@ -102,6 +103,7 @@ export interface OpenCodeWorkerdHandler {
     readonly repo?: string
     readonly instructions?: string
     readonly installations?: ReadonlyArray<number>
+    readonly repositories?: GitHub.Access["repositories"]
     readonly roomOnly?: boolean
   }) => Promise<void>
   /** Lists all Project Thread sessions belonging to `projectID`. */
@@ -190,6 +192,7 @@ const decodeCoordinatorSession = Schema.decodeUnknownOption(
       repo: Schema.optional(Schema.String),
       instructions: Schema.optional(Schema.String),
       installations: Schema.optional(Schema.Array(Schema.Number)),
+      repositories: GitHub.Access.fields.repositories,
       roomOnly: Schema.optional(Schema.Boolean),
     }),
   ),
@@ -204,6 +207,7 @@ const decodeCoordinatorSessionSync = Schema.decodeUnknownOption(
       repo: Schema.optional(Schema.String),
       instructions: Schema.optional(Schema.String),
       installations: Schema.optional(Schema.Array(Schema.Number)),
+      repositories: GitHub.Access.fields.repositories,
       roomOnly: Schema.optional(Schema.Boolean),
     }),
   ),
@@ -327,6 +331,7 @@ interface CoordinatorMetadata {
   bwfProjectRepo?: string
   bwfProjectInstructions?: string
   bwfGitHubInstallations?: ReadonlyArray<number>
+  bwfGitHubRepositories?: GitHub.Access["repositories"]
 }
 
 /** What a Coordinator session knows about its project. What is not known is left out, not saved as undefined. */
@@ -338,6 +343,7 @@ function coordinatorMetadata(input: {
   readonly repo: string | undefined
   readonly instructions: string | undefined
   readonly installations: ReadonlyArray<number> | undefined
+  readonly repositories: GitHub.Access["repositories"]
 }) {
   const metadata: CoordinatorMetadata = {
     bwfProjectID: input.projectID,
@@ -349,6 +355,7 @@ function coordinatorMetadata(input: {
   if (input.repo !== undefined) metadata.bwfProjectRepo = input.repo
   if (input.instructions !== undefined) metadata.bwfProjectInstructions = input.instructions
   if (input.installations !== undefined) metadata.bwfGitHubInstallations = input.installations
+  if (input.repositories !== undefined) metadata.bwfGitHubRepositories = input.repositories
   return { ...metadata }
 }
 
@@ -429,6 +436,7 @@ export function createWorkerdBoot(): WorkerdBootFn {
                   headers: { "content-type": "application/json", "x-bwf-sandbox-internal": "1" },
                   body: JSON.stringify({
                     installations: git.installations,
+                    repositories: git.repositories,
                     repo: git.repo,
                     branch: git.branch,
                     baseBranch: git.baseBranch,
@@ -477,7 +485,16 @@ export function createWorkerdBoot(): WorkerdBootFn {
             yield* runtime.workspace.destroy({ workspaceID })
           }),
         ),
-      createCoordinatorSession: ({ projectID, title, projectName, repo, instructions, installations, roomOnly }) =>
+      createCoordinatorSession: ({
+        projectID,
+        title,
+        projectName,
+        repo,
+        instructions,
+        installations,
+        repositories,
+        roomOnly,
+      }) =>
         Effect.runPromise(
           Effect.gen(function* () {
             const session = yield* runtime.sessions.create({
@@ -492,12 +509,22 @@ export function createWorkerdBoot(): WorkerdBootFn {
                 repo,
                 instructions,
                 installations,
+                repositories,
               }),
             })
             return session.id
           }),
         ),
-      syncCoordinatorSession: ({ sessionID, projectID, projectName, repo, instructions, installations, roomOnly }) =>
+      syncCoordinatorSession: ({
+        sessionID,
+        projectID,
+        projectName,
+        repo,
+        instructions,
+        installations,
+        repositories,
+        roomOnly,
+      }) =>
         Effect.runPromise(
           Effect.gen(function* () {
             const existing = yield* runtime.sessions
@@ -519,6 +546,7 @@ export function createWorkerdBoot(): WorkerdBootFn {
                 repo,
                 instructions,
                 installations,
+                repositories,
               }),
             })
           }),

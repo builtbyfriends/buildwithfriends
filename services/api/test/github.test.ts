@@ -111,7 +111,7 @@ describe("GitHub for Build channel sandboxes", () => {
     const sandboxKey = AgentSandbox.sandboxID(tenant.id, `wrk_${channel.id.slice("chn_".length)}`)
 
     // A new Build channel's sandbox learns the tenant has no installations yet.
-    expect(configured).toEqual([{ sandboxKey, body: { installations: [], repo: null } }])
+    expect(configured).toEqual([{ sandboxKey, body: { installations: [], repositories: [], repo: null } }])
     expect(await (await api(`/api/tenants/${tenant.id}/github`)).json()).toEqual({
       installations: [],
       installURL: "https://github.com/apps/buildwf/installations/new",
@@ -141,34 +141,48 @@ describe("GitHub for Build channel sandboxes", () => {
     )
     expect(callback.status).toBe(200)
     expect(await callback.text()).toContain("<strong>acme</strong>")
-    expect(configured.at(-1)).toEqual({ sandboxKey, body: { installations: [7], repo: null } })
+    expect(configured.at(-1)).toEqual({ sandboxKey, body: { installations: [], repositories: [], repo: null } })
+
+    // Nothing of a new account is used until someone who manages the tenant chooses it.
+    const setRepo = (repo: string) =>
+      api(`/api/tenants/${tenant.id}/channels/${channel.id}/repo`, { method: "PUT", body: { repo } })
+    const chosen = async () => (await api(`/api/tenants/${tenant.id}/github/repositories`)).json()
+    const choices = `/api/tenants/${tenant.id}/github/installations/7/repositories`
+    expect((await setRepo("acme/app")).status).toBe(400)
+    expect(await chosen()).toEqual([])
+    expect(await (await api(choices)).json()).toMatchObject([{ fullName: "acme/app" }])
+    const one = { allRepositories: false, repositories: ["acme/app", "acme/app", "acme/gone"] }
+    expect((await api(choices, { token: "tok_bob" })).status).toBe(403)
+    expect((await api(choices, { method: "PUT", token: "tok_bob", body: one })).status).toBe(403)
+    expect((await api(choices.replace("/7/", "/99/"))).status).toBe(400)
+    expect(await (await api(choices, { method: "PUT", body: one })).json()).toMatchObject({
+      allRepositories: false,
+      repositories: ["acme/app"],
+    })
+    const appOnly = { installations: [], repositories: [{ installation: 7, name: "acme/app" }] }
+    expect(configured.at(-1)).toEqual({ sandboxKey, body: { ...appOnly, repo: null } })
+    await api(choices, { method: "PUT", body: { allRepositories: true, repositories: [] } })
+    expect(configured.at(-1)).toEqual({ sandboxKey, body: { installations: [7], repositories: [], repo: null } })
+    await api(choices, { method: "PUT", body: one })
 
     // A repo outside the tenant's installations is refused; one inside is cloned by the channel's sandbox.
-    const outside = await api(`/api/tenants/${tenant.id}/channels/${channel.id}/repo`, {
-      method: "PUT",
-      body: { repo: "other/app" },
-    })
+    const outside = await setRepo("other/app")
     expect(outside.status).toBe(400)
-    const set = await api(`/api/tenants/${tenant.id}/channels/${channel.id}/repo`, {
-      method: "PUT",
-      body: { repo: "acme/app" },
-    })
+    const set = await setRepo("acme/app")
     expect(set.status).toBe(200)
     expect(decodeChannel(await set.json()).repo).toBe(GitHub.RepositoryName.make("acme/app"))
-    expect(configured.at(-1)).toEqual({ sandboxKey, body: { installations: [7], repo: "acme/app" } })
+    expect(configured.at(-1)).toEqual({ sandboxKey, body: { ...appOnly, repo: "acme/app" } })
     expect(
       decodeChannels(await (await api(`/api/tenants/${tenant.id}/channels`)).json()).find((item) => item.repo)?.repo,
     ).toBe(GitHub.RepositoryName.make("acme/app"))
 
-    expect(await (await api(`/api/tenants/${tenant.id}/github/repositories`)).json()).toEqual([
-      { fullName: "acme/app", installationID: 7, private: true },
-    ])
+    expect(await chosen()).toEqual([{ fullName: "acme/app", installationID: 7, private: true }])
 
     // Unlinking stops the sandbox from signing for that installation; the repo setting stays.
     expect(await (await api(`/api/tenants/${tenant.id}/github/installations/7`, { method: "DELETE" })).json()).toBe(
       true,
     )
-    expect(configured.at(-1)).toEqual({ sandboxKey, body: { installations: [], repo: "acme/app" } })
+    expect(configured.at(-1)).toEqual({ sandboxKey, body: { installations: [], repositories: [], repo: "acme/app" } })
 
     await Effect.runPromise(Scope.close(scope, Exit.void))
   })

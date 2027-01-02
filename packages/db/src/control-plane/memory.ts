@@ -858,10 +858,29 @@ export const layer = () =>
                 account: installation.account,
                 accountType: installation.accountType,
                 createdAt: input.now,
+                allRepositories: false,
+                repositories: [],
               }),
             })
           })
           return tenantInstallations(input.tenantID)
+        }),
+
+      chooseGitHubRepositories: (tenantID, installationID, choice) =>
+        Effect.sync(() => {
+          const key = `${tenantID}:${installationID}`
+          const known = installations.get(key)
+          if (!known) return undefined
+          const installation = new GitHub.Installation({
+            id: known.installation.id,
+            account: known.installation.account,
+            accountType: known.installation.accountType,
+            createdAt: known.installation.createdAt,
+            allRepositories: choice.allRepositories,
+            repositories: choice.allRepositories ? [] : choice.repositories,
+          })
+          installations.set(key, { tenantID, installation })
+          return installation
         }),
 
       removeGitHubInstallation: (tenantID, installationID) =>

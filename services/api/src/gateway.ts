@@ -1148,9 +1148,9 @@ export const makeGateway = Effect.fn("EdgeGateway.make")(function* (options: Gat
     return callbackPage(
       200,
       "GitHub connected",
-      `${escapeHtml(membership.tenant.name)} can now use repositories from ${linked
+      `Go back to Build with Friends and choose which repositories of ${linked
         .map((installation) => `<strong>${escapeHtml(installation.account)}</strong>`)
-        .join(", ")}. You can close this tab and go back to Build with Friends.`,
+        .join(", ")} ${escapeHtml(membership.tenant.name)} uses. You can close this tab.`,
     )
   })
 

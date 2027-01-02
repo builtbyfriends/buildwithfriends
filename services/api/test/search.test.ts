@@ -50,6 +50,9 @@ async function setupFixture() {
     }),
   )
   await Effect.runPromise(
+    store.chooseGitHubRepositories(tenantID, instID, { allRepositories: false, repositories: [repoName] }),
+  )
+  await Effect.runPromise(
     store.createProject({
       id: projectID,
       tenantID,

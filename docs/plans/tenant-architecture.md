@@ -90,8 +90,9 @@ See [`docs/topology.html`](../topology.html) for the interactive visual diagram.
 - Overwrites outgoing AI prompt metadata with verified author identity so multiplayer attribution cannot be spoofed by clients.
 - Proxies HTTP and hot-reload WebSocket traffic for in-progress previews under isolated per-Build-channel origins gated by space membership, and proxies GitHub git traffic with short-lived tokens.
 - Keeps profile pictures in the R2 bucket `TENANT_BLOBS`, named by the SHA-256 of their bytes, and serves them to signed-in users.
-- Reads changes and their checks from Braid (`BRAID_URL`, with `BRAID_KEY` kept on the gateway) for every member of a space, and only for repos that the space's linked GitHub installations reach.
-- Reads the changes of the repos that those installations reach and no Braid holds straight from GitHub: pull requests, and the commits of the default branch (`packages/core/src/github/changes.ts`).
+- Holds a space to the repos it chose per linked GitHub account: all of them, or a list. A new link starts with none. Owners and admins choose, and bots, build channels and Linear get nothing else (`GitHub.Access`).
+- Reads changes and their checks from Braid (`BRAID_URL`, with `BRAID_KEY` kept on the gateway) for every member of a space, and only for repos that the space chose from its linked GitHub accounts.
+- Reads the changes of the chosen repos that no Braid holds straight from GitHub: pull requests, and the commits of the default branch (`packages/core/src/github/changes.ts`).
 
 ### Social, User Hub & Sync Engine (`services/chat`, `services/users`)
 

@@ -6,6 +6,11 @@ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
 
 const root = "/api/tenants/:tenantID/github"
 
+const installation = {
+  tenantID: Tenant.ID,
+  installationID: Schema.NumberFromString.pipe(Schema.decodeTo(GitHub.InstallationID)),
+}
+
 export const GitHubGroup = HttpApiGroup.make("bwf.github")
   .add(
     HttpApiEndpoint.get("github.get", root, {
@@ -30,7 +35,7 @@ export const GitHubGroup = HttpApiGroup.make("bwf.github")
         identifier: "github.connect",
         summary: "Start connecting GitHub",
         description:
-          "Returns a GitHub authorize URL to open in a browser. After the member authorizes, every installation of the BWF GitHub App they can reach is linked to the tenant.",
+          "Returns a GitHub authorize URL to open in a browser. After the member authorizes, every installation of the BWF GitHub App they can reach is linked to the tenant. None of its repositories are used until someone chooses them.",
       }),
     ),
   )
@@ -43,16 +48,40 @@ export const GitHubGroup = HttpApiGroup.make("bwf.github")
       OpenApi.annotations({
         identifier: "github.repositories",
         summary: "List repositories",
-        description: "List repositories the tenant's GitHub App installations can reach.",
+        description: "List the repositories that someone chose for the tenant.",
+      }),
+    ),
+  )
+  .add(
+    HttpApiEndpoint.get("github.installation.repositories", `${root}/installations/:installationID/repositories`, {
+      params: installation,
+      success: Schema.Array(GitHub.Repository),
+      error: [BwfError.ForbiddenError, BwfError.InvalidRequestError, BwfError.ServiceUnavailableError],
+    }).annotateMerge(
+      OpenApi.annotations({
+        identifier: "github.installation.repositories",
+        summary: "List an account's repositories",
+        description: "List all repositories that a linked GitHub account lets the App read, to choose from.",
+      }),
+    ),
+  )
+  .add(
+    HttpApiEndpoint.put("github.installation.choose", `${root}/installations/:installationID/repositories`, {
+      params: installation,
+      payload: GitHub.Choice,
+      success: GitHub.Installation,
+      error: [BwfError.ForbiddenError, BwfError.InvalidRequestError, BwfError.ServiceUnavailableError],
+    }).annotateMerge(
+      OpenApi.annotations({
+        identifier: "github.installation.choose",
+        summary: "Choose an account's repositories",
+        description: "Set which repositories of a linked GitHub account the tenant uses, for its changes and its bots.",
       }),
     ),
   )
   .add(
     HttpApiEndpoint.delete("github.installation.remove", `${root}/installations/:installationID`, {
-      params: {
-        tenantID: Tenant.ID,
-        installationID: Schema.NumberFromString.pipe(Schema.decodeTo(GitHub.InstallationID)),
-      },
+      params: installation,
       success: Schema.Boolean,
       error: [BwfError.ForbiddenError],
     }).annotateMerge(

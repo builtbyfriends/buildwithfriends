@@ -46,6 +46,9 @@ export default defineConfig({
       // Braid Hub on Fly, where changes and runs come from. BRAID_KEY is a Worker secret: an agent key that can only read.
       BRAID_URL: bindings.text("https://braid.buildwithfriends.dev"),
       // Where `bwf land` lands one repository. BRAID_GATE_KEY is a Worker secret: the gate's BRAID_READ_TOKEN.
+      BRAID_GATE: bindings.worker({
+        worker: "bwf-braid-gate",
+      }),
       BRAID_GATE_URL: bindings.text("https://braid-gate.buildwithfriends.dev"),
       BRAID_GATE_REPO: bindings.text("builtbyfriends/buildwithfriends"),
       HYPERDRIVE: bindings.hyperdrive({

@@ -31,6 +31,8 @@ export interface Gate {
   readonly repo: GitHub.RepositoryName
   /** Everyone who sees a change then also reads the conversation that it came from. */
   readonly showsChats: boolean
+  /** Optional Worker Service Binding (or custom fetcher) to reach the gate privately. */
+  readonly fetch?: (request: Request) => Promise<Response>
 }
 
 export interface Repository {
@@ -227,11 +229,13 @@ export const make = (config: Config): Interface => {
       if (!gate || gate.repo !== repo.fullName) return undefined
       return yield* Effect.tryPromise({
         try: async (signal) => {
-          const response = await fetch(`${gate.url}${path}`, {
+          const url = `${gate.url}${path}`
+          const init: RequestInit = {
             headers: { authorization: `Bearer ${gate.key}` },
             redirect: "manual",
             signal: AbortSignal.any([signal, AbortSignal.timeout(GATE_TIMEOUT_MS)]),
-          })
+          }
+          const response = gate.fetch ? await gate.fetch(new Request(url, init)) : await fetch(url, init)
           if (response.status === 404) return undefined
           if (!response.ok) throw new Error(`the gate answered ${response.status}`)
           return Schema.decodeUnknownSync(schema)(await response.json())

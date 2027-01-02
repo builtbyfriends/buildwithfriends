@@ -48,6 +48,7 @@ export interface GatewayEnv extends FeatureFlags.EnvLike {
   readonly BRAID_ACCESS_CLIENT_SECRET?: string
   readonly BRAID_RUNS_URL?: string
   readonly BRAID_RUNS_KEY?: string
+  readonly BRAID_GATE?: FetchableBinding
   readonly BRAID_GATE_URL?: string
   readonly BRAID_GATE_KEY?: string
   readonly BRAID_GATE_REPO?: string

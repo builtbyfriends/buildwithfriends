@@ -162,6 +162,7 @@ function braidLayer(env: GatewayEnv) {
   if (!url || !key) return Braid.unconfiguredLayer
   const accessClientID = env.BRAID_ACCESS_CLIENT_ID
   const accessClientSecret = env.BRAID_ACCESS_CLIENT_SECRET
+  const gateBinding = env.BRAID_GATE
   const gateUrl = env.BRAID_GATE_URL
   const gateKey = env.BRAID_GATE_KEY
   const gateRepo = env.BRAID_GATE_REPO
@@ -174,12 +175,13 @@ function braidLayer(env: GatewayEnv) {
       accessClientID && accessClientSecret ? { clientID: accessClientID, clientSecret: accessClientSecret } : undefined,
     kept: keptChanges,
     gate:
-      gateUrl && gateKey && gateRepo
+      (gateBinding || gateUrl) && gateKey && gateRepo
         ? {
-            url: gateUrl,
+            url: gateUrl ?? "https://braid-gate.buildwithfriends.dev",
             key: gateKey,
             repo: GitHub.RepositoryName.make(gateRepo),
             showsChats: FeatureFlags.isEnabled("braid-gate-chats", env),
+            ...(gateBinding ? { fetch: (req: Request) => gateBinding.fetch(req) } : null),
           }
         : undefined,
     runs: runsUrl && runsKey ? { url: runsUrl, key: runsKey } : undefined,

@@ -8,7 +8,7 @@
 //   bun script/deploy-services.ts [service...] [--changed] [--since <ref>] [--dry-run] [--migrate-only] [--no-migrate]
 //
 // Examples:
-//   bun script/deploy-services.ts                 # migrate + deploy all 9 services in dependency order
+//   bun script/deploy-services.ts                 # migrate + deploy all services in dependency order
 //   bun script/deploy-services.ts --changed       # smart deploy: only services affected since HEAD~1 / GITHUB_EVENT_BEFORE
 //   bun script/deploy-services.ts auth api        # migrate + deploy auth and api
 //   bun script/deploy-services.ts --migrate-only  # apply pending migrations only
@@ -30,6 +30,7 @@ const ALL_APP_SERVICES = [
   "api",
   "braid-gate",
   "qa-mailbox",
+  "site",
 ] as const
 const VALID_SERVICES = new Set<string>(ALL_APP_SERVICES)
 const DB_BACKED_SERVICES = new Set<string>(["chat", "auth", "api"])
@@ -175,6 +176,7 @@ const WORKER_NAMES: Record<string, string> = {
   api: "bwf-edge-gateway",
   "braid-gate": "bwf-braid-gate",
   "qa-mailbox": "bwf-qa-mailbox",
+  site: "bwf-site",
 }
 
 // Required Worker secrets per service (`SECRET_NAME` or `VAULT_NAME:BINDING_NAME`).

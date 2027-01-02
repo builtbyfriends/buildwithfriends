@@ -23,7 +23,7 @@ buildwithfriends is software for building software. A team and AI share one chat
 
 ## Layout
 
-Approved 2027-01-01. Not built. Mockups: <https://claude.ai/artifact/B9k6tdXsrHUn48kq3PZLyt> (private).
+Live at <https://buildwithfriends.dev>. Code: [services/site](../services/site).
 
 - **Order:** logo and sign-in link, headline, sentence, email form, app screenshot, footer.
 - **Headline and sentence:** one line each on desktop. Centered.
@@ -37,6 +37,16 @@ Approved 2027-01-01. Not built. Mockups: <https://claude.ai/artifact/B9k6tdXsrHU
 - **Sentence:** One chat for your team and AI, with the software you're building running beside it.
 - **Button:** Join the beta
 - **After sign-up:** You're on the list. We'll email you when your invite is ready.
+
+- **Invalid email:** Check the email address.
+- **Failed sign-up:** That didn't work. Try again in a minute.
+
+## Beta emails
+
+- **Stored in:** the D1 database `bwf-site`, table `beta_signup`. Columns: `email`, `created_at`. One row per address.
+- **Not in:** the app database. The website has no access to it.
+- **Read the list:** in `services/site`, run `bun run beta`.
+- **Limit:** 5 attempts per minute per IP address.
 
 ## Example data
 
@@ -54,4 +64,3 @@ For the marketing page, its screenshots, and its mockups. Run `bwf staging setup
 ## Undecided
 
 - The scene in the app icon.
-- Where beta emails are stored.

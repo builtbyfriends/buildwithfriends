@@ -16,6 +16,7 @@ Deployed via `bwf deploy` / `bun run deploy:services` (which runs `packages/db` 
 | [`app-sandbox`](./app-sandbox) | `bwf-app-sandbox`     |    No     | Container-backed sandbox Worker for hosted live apps (`Dockerfile`)      |
 | [`braid-gate`](./braid-gate)   | `bwf-braid-gate`      |    No     | Scheduled merge-gate Worker for Braid CI receipts and landings           |
 | [`qa-mailbox`](./qa-mailbox)   | `bwf-qa-mailbox`      |    No     | QA email verification mailbox Durable Object (`qa-mailbox.bwf.chat`)     |
+| [`site`](./site)               | `bwf-site`            |    No     | Website and beta list, in its own D1 database (`buildwithfriends.dev`)   |
 
 These directories are Bun workspaces. Run package commands (`bun test`, `bun typecheck`) from each service's directory. Repository-wide Turbo commands discover them through `services/*`.
 

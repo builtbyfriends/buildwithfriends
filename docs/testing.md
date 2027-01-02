@@ -26,7 +26,7 @@ Choose the lightest layer that directly exercises the behavior at risk. Unit tes
 
 ## TypeScript & Cloudflare services
 
-Workspace TS packages (`packages/{schema,protocol,core,db,client,i18n,terces}`) and Workers (`services/{api,auth,chat,users,ai,app-sandbox,braid-gate,qa-mailbox}`) run under Bun.
+Workspace TS packages (`packages/{schema,protocol,core,db,client,i18n,terces}`) and Workers (`services/{api,auth,chat,users,ai,app-sandbox,braid-gate,qa-mailbox,site}`) run under Bun.
 
 - **Opt-in unit tests:** Skip permanent unit tests for routine changes unless asked or clearly warranted (security/auth boundary, durable state, public contract). Verify day-to-day edits by running the code or throwaway `bun -e` scripts.
 - **Never run from repo root:** Root `bun test` exits non-zero by design. Run from the package or service directory (for example, `cd services/api && bun test`).

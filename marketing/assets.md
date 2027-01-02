@@ -28,13 +28,13 @@ Header logos are transparent. The app icon and the name are on paper.
 
 ## Screenshots
 
-Drawn for the mockups. Replace them with captures of the real app before the website is built.
+Captures of the real app, 2027-01-02, with the [example data](MARKETING.md#example-data). The model's replies were scripted. The edits and the running store are real.
 
-| Picture                    | Light mode                                                                      | Dark mode                                                                     |
-| -------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| **Desktop:** the app       | [light](https://reference.buildwithfriends.dev/marketing/app-light.webp)        | [dark](https://reference.buildwithfriends.dev/marketing/app-dark.webp)        |
-| **Phone:** the chat        | [light](https://reference.buildwithfriends.dev/marketing/phone-chat-light.webp) | [dark](https://reference.buildwithfriends.dev/marketing/phone-chat-dark.webp) |
-| **Phone:** the running app | [light](https://reference.buildwithfriends.dev/marketing/phone-app-light.webp)  | [dark](https://reference.buildwithfriends.dev/marketing/phone-app-dark.webp)  |
+| Picture                    | Light mode                                           | Dark mode                                          |
+| -------------------------- | ---------------------------------------------------- | -------------------------------------------------- |
+| **Desktop:** the app       | [light](../services/site/public/img/app-light.webp)  | [dark](../services/site/public/img/app-dark.webp)  |
+| **Phone:** the chat        | [light](../services/site/public/img/chat-light.webp) | [dark](../services/site/public/img/chat-dark.webp) |
+| **Phone:** the running app | [light](../services/site/public/img/live-light.webp) | [dark](../services/site/public/img/live-dark.webp) |
 
 ## Changes launch video
 

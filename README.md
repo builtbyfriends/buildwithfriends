@@ -45,16 +45,16 @@ Build with Friends is **multiplayer by default**. Every space (tenant) has share
 
 See [`docs/topology.html`](./docs/topology.html) for the full system diagram.
 
-| Area                    | Path                                                                  | Purpose                                                                                                        |
-| ----------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| **Desktop client**      | [`packages/desktop`](./packages/desktop)                              | Native Blood (`v0.0.28`) desktop app using Seven Years                                                         |
-| **Design system**       | [`packages/seven`](./packages/seven)                                  | Seven Years components, fonts, gallery and phone example in Blood                                              |
-| **Source**              | [`packages/source`](./packages/source)                                | The page that reads the code of a space's repos: its state, list, file page and notes, in Blood                |
-| **Voice stack**         | [`packages/voice`](./packages/voice)                                  | Shared Blood voice wire codecs, effect interfaces, and deterministic simulator                                 |
-| **CLI, daemon & Braid** | `packages/{cli,daemon,braid,braid-mcp}`                               | `bwf` CLI (with `bwf plugin` registry + built-in `braid`), local sync daemon, Braid core, and Braid MCP plugin |
-| **Shared TS packages**  | `packages/{schema,protocol,core,db,client,i18n}`                      | `@bwf/*` schemas, HTTP contracts, stateless engines, Postgres/OpenAuth layer, client, and i18n                 |
-| **Cloudflare services** | `services/{api,auth,chat,ai,users,app-sandbox,braid-gate,qa-mailbox}` | Edge gateway, email sign-in, tenant DOs, sandboxes, Braid merge gate, and QA mailbox                           |
-| **Native services**     | `services/{voice,braid-hub}`                                          | Fly.io Blood voice signaling/SFU gateway and Braid Hub dashboard/API                                           |
+| Area                    | Path                                                                       | Purpose                                                                                                        |
+| ----------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| **Desktop client**      | [`packages/desktop`](./packages/desktop)                                   | Native Blood (`v0.0.28`) desktop app using Seven Years                                                         |
+| **Design system**       | [`packages/seven`](./packages/seven)                                       | Seven Years components, fonts, gallery and phone example in Blood                                              |
+| **Source**              | [`packages/source`](./packages/source)                                     | The page that reads the code of a space's repos: its state, list, file page and notes, in Blood                |
+| **Voice stack**         | [`packages/voice`](./packages/voice)                                       | Shared Blood voice wire codecs, effect interfaces, and deterministic simulator                                 |
+| **CLI, daemon & Braid** | `packages/{cli,daemon,braid,braid-mcp}`                                    | `bwf` CLI (with `bwf plugin` registry + built-in `braid`), local sync daemon, Braid core, and Braid MCP plugin |
+| **Shared TS packages**  | `packages/{schema,protocol,core,db,client,i18n}`                           | `@bwf/*` schemas, HTTP contracts, stateless engines, Postgres/OpenAuth layer, client, and i18n                 |
+| **Cloudflare services** | `services/{api,auth,chat,ai,users,app-sandbox,braid-gate,qa-mailbox,site}` | Edge gateway, email sign-in, tenant DOs, sandboxes, Braid merge gate, QA mailbox, and website                  |
+| **Native services**     | `services/{voice,braid-hub}`                                               | Fly.io Blood voice signaling/SFU gateway and Braid Hub dashboard/API                                           |
 
 ### Development
 

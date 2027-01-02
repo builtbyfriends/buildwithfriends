@@ -33,7 +33,7 @@ Five scenes. The website shows one per visit, picked at random. The same scene i
 
 ## Use
 
-- **Website:** page background, behind the headline and the screenshot. Not built.
+- **Website:** page background, behind the headline and the screenshot.
 - **Desktop sign-in:** the scene beside the form and the logo above it. One scene per start of the app, picked at random. Not the last one shown. The logo is from the same scene, in the opposite light. Files: `packages/desktop/assets/colony`.
 
 ## References

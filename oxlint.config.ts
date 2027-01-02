@@ -59,6 +59,7 @@ export default defineConfig({
                   "@bwf/app-sandbox",
                   "@bwf/braid-gate",
                   "@bwf/qa-mailbox",
+                  "@bwf/site",
                 ],
                 message: "packages/* must never import from services/*.",
               },
@@ -211,6 +212,7 @@ export default defineConfig({
                   "@bwf/app-sandbox",
                   "@bwf/braid-gate",
                   "@bwf/qa-mailbox",
+                  "@bwf/site",
                 ],
                 message:
                   "Services (src and tests) must not import across sibling services/* or script/*; hoist shared code into packages/*.",

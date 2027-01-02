@@ -444,6 +444,7 @@ export const EN_DICT = {
   "changes.commits.one": "{{count}} commit",
   "changes.commits.other": "{{count}} commits",
   "changes.connect.action": "Connect GitHub",
+  "changes.connect.another": "Connect another GitHub account",
   "changes.connect.braid": "Connect Braid",
   "changes.connect.open_again": "Open the browser again",
   "changes.connect.waiting": "Finish in your browser. This page updates automatically.",
@@ -454,6 +455,8 @@ export const EN_DICT = {
   "changes.empty.connect_admin": "Connect GitHub or Braid to see what happens in this space’s repos.",
   "changes.empty.connect_member": "This space isn’t connected to GitHub or Braid. Its owner can do that here.",
   "changes.empty.connected": "None of the repos that this space is connected to are followed yet.",
+  "changes.empty.connected_admin":
+    "None of the repos that this space is connected to are followed yet. Connect the GitHub account or the Braid that yours is in.",
   "changes.empty.has_repos": "Open and merged pull requests from connected repos appear here.",
   "changes.empty.title": "No changes yet",
   "changes.entry.code": "Code and checks",
@@ -2490,6 +2493,7 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.commits.one": "{{count}} commit",
     "changes.commits.other": "{{count}} commits",
     "changes.connect.action": "Connect GitHub",
+    "changes.connect.another": "Connect another GitHub account",
     "changes.connect.braid": "Connect Braid",
     "changes.connect.open_again": "Open the browser again",
     "changes.connect.waiting": "Finish in your browser. This page updates automatically.",
@@ -2500,6 +2504,8 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.empty.connect_admin": "Connect GitHub or Braid to see what happens in this space’s repos.",
     "changes.empty.connect_member": "This space isn’t connected to GitHub or Braid. Its owner can do that here.",
     "changes.empty.connected": "None of the repos that this space is connected to are followed yet.",
+    "changes.empty.connected_admin":
+      "None of the repos that this space is connected to are followed yet. Connect the GitHub account or the Braid that yours is in.",
     "changes.empty.has_repos": "Open and merged pull requests from connected repos appear here.",
     "changes.empty.title": "No changes yet",
     "changes.entry.code": "Code and checks",
@@ -4493,6 +4499,7 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.commits.one": "{{count}} commit",
     "changes.commits.other": "{{count}} commits",
     "changes.connect.action": "Conectar GitHub",
+    "changes.connect.another": "Conectar otra cuenta de GitHub",
     "changes.connect.braid": "Conectar Braid",
     "changes.connect.open_again": "Abrir el navegador de nuevo",
     "changes.connect.waiting": "Termina en tu navegador. Esta página se actualiza automáticamente.",
@@ -4504,6 +4511,8 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.empty.connect_member":
       "Este espacio no está conectado a GitHub ni a Braid. Su propietario puede hacerlo aquí.",
     "changes.empty.connected": "Aún no se sigue ninguno de los repos conectados a este espacio.",
+    "changes.empty.connected_admin":
+      "Aún no se sigue ninguno de los repos conectados a este espacio. Conecta la cuenta de GitHub o el Braid donde está el tuyo.",
     "changes.empty.has_repos": "Aquí aparecen los pull requests abiertos y fusionados de los repos conectados.",
     "changes.empty.title": "Aún no hay cambios",
     "changes.entry.code": "Código y pruebas",
@@ -6549,6 +6558,7 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.commits.one": "[{{count}} çöɱɱîţ ö]",
     "changes.commits.other": "[{{count}} çöɱɱîţš öñ]",
     "changes.connect.action": "[Çöññéçţ ĜîţĤûƀ öñé]",
+    "changes.connect.another": "[Çöññéçţ åñöţĥéŕ ĜîţĤûƀ åççöûñţ öñé ţŵö ţĥ]",
     "changes.connect.braid": "[Çöññéçţ Ɓŕåîð öñé]",
     "changes.connect.open_again": "[Öƥéñ ţĥé ƀŕöŵšéŕ åĝåîñ öñé ţŵö]",
     "changes.connect.waiting": "[Ƒîñîšĥ îñ ýöûŕ ƀŕöŵšéŕ. Ţĥîš ƥåĝé ûƥðåţéš åûţöɱåţîçåļļý. öñé ţŵö ţĥŕéé ƒöûŕ]",
@@ -6562,6 +6572,8 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
       "[Ţĥîš šƥåçé îšñ’ţ çöññéçţéð ţö ĜîţĤûƀ öŕ Ɓŕåîð. Îţš öŵñéŕ çåñ ðö ţĥåţ ĥéŕé. öñé ţŵö ţĥŕéé ƒöûŕ ƒîṽé š]",
     "changes.empty.connected":
       "[Ñöñé öƒ ţĥé ŕéƥöš ţĥåţ ţĥîš šƥåçé îš çöññéçţéð ţö åŕé ƒöļļöŵéð ýéţ. öñé ţŵö ţĥŕéé ƒöûŕ ƒîṽ]",
+    "changes.empty.connected_admin":
+      "[Ñöñé öƒ ţĥé ŕéƥöš ţĥåţ ţĥîš šƥåçé îš çöññéçţéð ţö åŕé ƒöļļöŵéð ýéţ. Çöññéçţ ţĥé ĜîţĤûƀ åççöûñţ öŕ ţĥé Ɓŕåîð ţĥåţ ýöûŕš îš îñ. öñé ţŵö ţĥŕéé ƒöûŕ ƒîṽé šîẋ šéṽéñ éîĝĥţ ñîñ]",
     "changes.empty.has_repos":
       "[Öƥéñ åñð ɱéŕĝéð ƥûļļ ŕéǫûéšţš ƒŕöɱ çöññéçţéð ŕéƥöš åƥƥéåŕ ĥéŕé. öñé ţŵö ţĥŕéé ƒöûŕ ƒî]",
     "changes.empty.title": "[Ñö çĥåñĝéš ýéţ öñé]",
@@ -8634,6 +8646,7 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.commits.one": "{{count}}‮ commit‬",
     "changes.commits.other": "{{count}}‮ commits‬",
     "changes.connect.action": "‮Connect GitHub‬",
+    "changes.connect.another": "‮Connect another GitHub account‬",
     "changes.connect.braid": "‮Connect Braid‬",
     "changes.connect.open_again": "‮Open the browser again‬",
     "changes.connect.waiting": "‮Finish in your browser. This page updates automatically.‬",
@@ -8644,6 +8657,8 @@ export const DICTIONARIES: Record<Locale, Partial<Record<I18nKey, string>>> = {
     "changes.empty.connect_admin": "‮Connect GitHub or Braid to see what happens in this space’s repos.‬",
     "changes.empty.connect_member": "‮This space isn’t connected to GitHub or Braid. Its owner can do that here.‬",
     "changes.empty.connected": "‮None of the repos that this space is connected to are followed yet.‬",
+    "changes.empty.connected_admin":
+      "‮None of the repos that this space is connected to are followed yet. Connect the GitHub account or the Braid that yours is in.‬",
     "changes.empty.has_repos": "‮Open and merged pull requests from connected repos appear here.‬",
     "changes.empty.title": "‮No changes yet‬",
     "changes.entry.code": "‮Code and checks‬",

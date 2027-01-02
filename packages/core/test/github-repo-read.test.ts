@@ -83,7 +83,7 @@ describe("GitHubRepoRead", () => {
 
   test("searches code and lists pull requests", async () => {
     const stub = stubFetch({
-      "/search/code?q=TenantOpenCodeDO%20repo%3Abuiltbyfriends%2Fopencode&per_page=5": {
+      "/search/code?q=TenantOpenCodeDO%20repo%3Abuiltbyfriends%2Fbuildwithfriends&per_page=5": {
         body: {
           items: [
             {

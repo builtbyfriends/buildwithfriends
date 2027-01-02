@@ -1,6 +1,7 @@
 import { Braid } from "@bwf/core/changes/braid"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { GitHubApp } from "@bwf/core/github/app"
+import { GitHubChanges } from "@bwf/core/github/changes"
 import type { Change } from "@bwf/schema/change"
 import { BwfError } from "@bwf/schema/error"
 import type { GitHub } from "@bwf/schema/github"
@@ -317,4 +318,62 @@ export const resolveTenantBraid = Effect.fn("EdgeGateway.resolveTenantBraid")(fu
         return undefined
       }),
   }
+})
+
+/**
+ * The changes that a tenant may see: those of Braid, and straight from GitHub those of the repositories that its linked
+ * installations reach and no Braid holds. What one of these doesn't answer takes nothing away from the others.
+ */
+export const listTenantChanges = Effect.fn("EdgeGateway.listTenantChanges")(function* (tenantID: Tenant.ID) {
+  const store = yield* ControlPlaneStore.Service
+  const github = yield* GitHubApp.Service
+  const linked = yield* store.listGitHubInstallations(tenantID)
+  const failed: Array<BwfError.ServiceUnavailableError> = []
+  const orNone = <A, R>(list: Effect.Effect<ReadonlyArray<A>, BwfError.ServiceUnavailableError, R>) =>
+    list.pipe(
+      Effect.catch((error) => {
+        failed.push(error)
+        return Effect.as(Effect.logWarning("Showing the changes without what didn't answer", error.message), [])
+      }),
+    )
+
+  const braid = yield* orNone(resolveTenantBraid(tenantID).pipe(Effect.map((resolved) => [resolved])))
+  const repos = braid.flatMap((resolved) => resolved.repos)
+  const held = new Set(repos.map((entry) => entry.repo.fullName.toLowerCase()))
+  const [ofBraid, ofGitHub] = yield* Effect.all(
+    [
+      Effect.forEach(repos, (entry) => orNone(entry.client.changes(entry.repo).pipe(Effect.map((item) => [item]))), {
+        concurrency: 4,
+      }),
+      Effect.forEach(linked, (installation) => orNone(github.changes(installation.id, held)), { concurrency: 4 }),
+    ],
+    { concurrency: 2 },
+  )
+  const found = [...ofBraid.flat(), ...ofGitHub.flat()]
+  if (found.length === 0 && failed.length > 0) return yield* failed[0]
+  return {
+    connected: linked.length > 0 || braid.some((resolved) => resolved.connected),
+    repos: found.map((item) => item.main.repo),
+    changes: found.flatMap((item) => item.changes).toSorted((a, b) => b.updatedAt - a.updatedAt),
+    main: found.map((item) => item.main),
+  }
+})
+
+/** Undefined when the tenant has no such change, or may not see it. */
+export const findTenantChange = Effect.fn("EdgeGateway.findTenantChange")(function* (
+  tenantID: Tenant.ID,
+  id: Change.ID,
+) {
+  const repo = GitHubChanges.repositoryOf(id)
+  if (!repo) {
+    const resolved = yield* resolveTenantBraid(tenantID)
+    return yield* resolved.change(id)
+  }
+  const store = yield* ControlPlaneStore.Service
+  const github = yield* GitHubApp.Service
+  const linked = yield* store.listGitHubInstallations(tenantID)
+  if (linked.length === 0) return undefined
+  const installation = yield* installationOf(repo)
+  if (installation === undefined || !linked.some((item) => item.id === installation)) return undefined
+  return yield* github.change(installation, id)
 })

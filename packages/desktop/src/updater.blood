@@ -60,7 +60,8 @@ pub enum UpdateNews {
     UpToDate { current: str, manual: bool }
     Available { version: str, url: str, sha256: str }
     Downloading { version: str }
-    Ready { version: str, staged_app: str, target_app: str }
+    /// `auto` asks the app to install it as soon as it can.
+    Ready { version: str, staged_app: str, target_app: str, auto: bool }
     Telemetry(UpdateTelemetry)
     Restarting
     Failed { message: str, manual: bool }
@@ -249,8 +250,19 @@ priv fn parse_semver(raw: str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
-/// Background updater worker: checks on startup + periodically (4h on stable, 5s ETag on dev),
-/// downloads and verifies updates, and applies atomic `.app` swaps (immediately when `auto_apply` is set).
+/// The build that waits to be installed. `metrics` go out with the installation where that happens by itself.
+priv struct StagedUpdate { tag: str, staged_app: str, metrics: Option<UpdateTelemetry> }
+
+/// What one run of the app remembers between checks. Another copy of the app may have a different build, so it isn't in a file.
+priv struct UpdateMemory {
+    /// Of the last list that leaves nothing to download.
+    etag: str = ""
+    staged: Option<StagedUpdate> = .None
+}
+
+/// Background updater worker: checks on startup + periodically (4h on stable, 5 min with an ETag on dev),
+/// downloads and verifies updates, and applies atomic `.app` swaps when the app asks for it. With `auto_apply` the app
+/// asks by itself, but not while its own loop stands still, such as behind an open file dialog.
 pub fn updater_worker(config: UpdaterConfig, asks: std.sync.Channel<UpdateAsk>, out: std.sync.Channel<UpdateNews>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let last_check_ns = 0u64
     let initial_done = !config.auto_check
@@ -261,8 +273,7 @@ pub fn updater_worker(config: UpdaterConfig, asks: std.sync.Channel<UpdateAsk>, 
         UPDATE_INITIAL_DELAY_MS.to_u64() * 1_000_000
     }
     let check_interval_ns = if config.channel == .Dev { DEV_UPDATE_CHECK_INTERVAL_NS } else { UPDATE_CHECK_INTERVAL_NS }
-    let etag_path = if config.updates_dir.len() > 0 { "${config.updates_dir}/feed.etag" } else { "" }
-    let failed_tag = ""
+    let memory = UpdateMemory {}
 
     loop {
         while asks.try_recv() is .Ok(ask) {
@@ -270,13 +281,20 @@ pub fn updater_worker(config: UpdaterConfig, asks: std.sync.Channel<UpdateAsk>, 
                 .Check { manual } => {
                     last_check_ns = std.perf.now_ns()
                     initial_done = true
-                    failed_tag = run_update_check(config, manual, etag_path, "", out)
+                    run_update_check(config, manual, mut memory, out)
                 }
                 .Install { version, staged_app, target_app } => {
-                    if apply_mac_update(config, staged_app, target_app) {
+                    let applied = apply_mac_update(config, staged_app, target_app)
+                    if memory.staged.take() is .Some(staged) && staged.metrics is .Some(metrics) {
+                        let sent = move metrics
+                        sent.outcome = if applied { "applied" } else { "failed" }
+                        let _ = out.send(.Telemetry(move sent))
+                    }
+                    if applied {
                         let _ = out.send(.Restarting)
                     } else {
-                        let _ = out.send(.Failed { message: i18n.fmt(config.locale, .UpdaterErrorInstall, [("version", version.clone())]), manual: true })
+                        memory.etag = ""
+                        let _ = out.send(.Failed { message: i18n.fmt(config.locale, .UpdaterErrorInstall, [("version", version.clone())]), manual: !config.auto_apply })
                     }
                 }
             }
@@ -286,10 +304,10 @@ pub fn updater_worker(config: UpdaterConfig, asks: std.sync.Channel<UpdateAsk>, 
         if !initial_done && now_ns >= started_ns + initial_delay_ns {
             initial_done = true
             last_check_ns = now_ns
-            failed_tag = run_update_check(config, false, etag_path, move failed_tag, out)
+            run_update_check(config, false, mut memory, out)
         } else if config.auto_check && last_check_ns > 0 && now_ns >= last_check_ns + check_interval_ns {
             last_check_ns = now_ns
-            failed_tag = run_update_check(config, false, etag_path, move failed_tag, out)
+            run_update_check(config, false, mut memory, out)
         }
 
         if (try std.tasks.sleep(std.time.millis(UPDATE_POLL_MS))) is .Err(_) { break }
@@ -299,25 +317,20 @@ pub fn updater_worker(config: UpdaterConfig, asks: std.sync.Channel<UpdateAsk>, 
 priv fn run_update_check(
     cfg: UpdaterConfig,
     manual: bool,
-    etag_path: str,
-    move last_failed_tag: str,
+    mut memory: UpdateMemory,
     out: std.sync.Channel<UpdateNews>,
-) -> str needs { std.sys.Fs, std.sys.Process } {
-    let manifest_raw = if !manual && cfg.channel == .Dev && etag_path.len() > 0 {
-        fetch_text_etag(cfg.feed_url, etag_path)
-    } else {
-        fetch_text(cfg.feed_url)
-    }
-    if manifest_raw == "__NOT_MODIFIED__" {
-        return last_failed_tag
+) needs { std.sys.Fs, std.sys.Process } {
+    let (manifest_raw, etag) = match fetch_feed(cfg.feed_url, if manual { "" } else { memory.etag.clone() }) {
+        .Some(feed) => feed
+        .None => return
     }
     if manifest_raw.len() == 0 {
         if manual { let _ = out.send(.Failed { message: i18n.t(cfg.locale, .UpdaterErrorUnreachable), manual: true }) }
-        return last_failed_tag
+        return
     }
     let doc = std.json.decode<std.json.Value>(manifest_raw) ?? {
         if manual { let _ = out.send(.Failed { message: i18n.t(cfg.locale, .UpdaterErrorInvalidManifest), manual: true }) }
-        return last_failed_tag
+        return
     }
     let version = text_at(doc, ["version"])
     let build_number = text_at(doc, ["build_number"])
@@ -328,7 +341,7 @@ priv fn run_update_check(
 
     if version.len() == 0 {
         if manual { let _ = out.send(.Failed { message: i18n.t(cfg.locale, .UpdaterErrorMissingMacos), manual: true }) }
-        return last_failed_tag
+        return
     }
 
     let newer = if cfg.channel == .Dev {
@@ -340,20 +353,22 @@ priv fn run_update_check(
         is_newer_version(version, cfg.current_version)
     }
     if !newer {
+        memory.etag = move etag
         let _ = out.send(.UpToDate { current: cfg.current_version.clone(), manual })
-        return last_failed_tag
+        return
     }
 
     let tag = if sha.len() > 0 { sha.clone() } else if build_number.len() > 0 { build_number.clone() } else { version.clone() }
-    if !manual && last_failed_tag.len() > 0 && tag == last_failed_tag {
-        return last_failed_tag
+    if memory.staged is .Some(waiting) && waiting.tag == tag && (std.sys.Fs.exists(waiting.staged_app) ?? false) {
+        if manual { let _ = out.send(.Ready { version, staged_app: waiting.staged_app.clone(), target_app: cfg.target_app.clone(), auto: cfg.auto_apply }) }
+        return
     }
 
     if cfg.target_app.len() == 0 || cfg.updates_dir.len() == 0 {
         if url.len() > 0 {
             let _ = out.send(.Available { version, url, sha256 })
         }
-        return last_failed_tag
+        return
     }
 
     let _ = out.send(.Downloading { version: version.clone() })
@@ -379,32 +394,18 @@ priv fn run_update_check(
 
     match staged {
         .Ok(staged_app) => {
-            if cfg.auto_apply {
-                if apply_mac_update(cfg, staged_app, cfg.target_app) {
-                    metrics.outcome = "applied"
-                    let _ = out.send(.Telemetry(move metrics))
-                    let _ = out.send(.Restarting)
-                } else {
-                    let msg = i18n.fmt(cfg.locale, .UpdaterErrorInstall, [("version", version.clone())])
-                    metrics.outcome = "failed"
-                    metrics.error_reason = msg.clone()
-                    let _ = out.send(.Telemetry(move metrics))
-                    let _ = out.send(.Failed { message: msg, manual })
-                    return tag
-                }
-            } else {
-                metrics.outcome = "ready"
-                let _ = out.send(.Telemetry(move metrics))
-                let _ = out.send(.Ready { version, staged_app, target_app: cfg.target_app.clone() })
-            }
-            ""
+            metrics.outcome = "ready"
+            let held: Option<UpdateTelemetry> = .None
+            if cfg.auto_apply { held = .Some(move metrics) } else { let _ = out.send(.Telemetry(move metrics)) }
+            memory.etag = move etag
+            memory.staged = .Some(StagedUpdate { tag, staged_app: staged_app.clone(), metrics: move held })
+            let _ = out.send(.Ready { version, staged_app, target_app: cfg.target_app.clone(), auto: cfg.auto_apply })
         }
         .Err(message) => {
             metrics.outcome = "failed"
             metrics.error_reason = message.clone()
             let _ = out.send(.Telemetry(move metrics))
             let _ = out.send(.Failed { message, manual })
-            tag
         }
     }
 }
@@ -423,36 +424,24 @@ priv fn parse_overlay_files(doc: std.json.Value) -> Vec<OverlayFile> {
     out
 }
 
-priv fn fetch_text(url: str) -> str needs { std.sys.Process } {
+/// The list of builds and its ETag, `.None` when it is still the one with the ETag `known`. The list is empty when it couldn't be read.
+priv fn fetch_feed(url: str, known: str) -> Option<(str, str)> needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/curl")
-    for word in ["-fsSL", "--max-time", "15", "-H", "Cache-Control: no-cache", url.clone()] { std.sys.arg(mut cmd, word) }
-    let res = std.sys.Process.run(cmd) ?? return ""
-    if res.status != (.Code { code: 0u8 }) { return "" }
-    res.stdout
+    for word in ["-fsSL", "--max-time", "15", "-H", "Cache-Control: no-cache"] { std.sys.arg(mut cmd, word) }
+    if known.len() > 0 { for word in ["-H", "If-None-Match: ${known}"] { std.sys.arg(mut cmd, word) } }
+    for word in ["-w", "\n%{http_code} %header{etag}", url.clone()] { std.sys.arg(mut cmd, word) }
+    let res = std.sys.Process.run(cmd) ?? return .Some(("", ""))
+    if res.status != (.Code { code: 0u8 }) { return .Some(("", "")) }
+    split_feed(res.stdout)
 }
 
-/// Fetches a manifest using HTTP ETag conditional GET (`304 Not Modified` returns `"__NOT_MODIFIED__"`).
-priv fn fetch_text_etag(url: str, etag_path: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let parent = parent_dir(etag_path)
-    if parent.len() > 0 { let _ = std.sys.Fs.make_dir_all(parent) ?? () }
-    let body_path = "${etag_path}.body"
-    let cmd = std.sys.command("/usr/bin/curl")
-    for word in [
-        "-sSL",
-        "--max-time", "10",
-        "-H", "Cache-Control: no-cache",
-        "--etag-compare", etag_path.clone(),
-        "--etag-save", etag_path.clone(),
-        "-o", body_path.clone(),
-        "-w", "%{http_code}",
-        url.clone(),
-    ] { std.sys.arg(mut cmd, word) }
-    let res = std.sys.Process.run(cmd) ?? return ""
-    if res.status != (.Code { code: 0u8 }) { return "" }
-    let code = std.text.trim(res.stdout)
-    if code == "304" { return "__NOT_MODIFIED__" }
-    if code != "200" { return "" }
-    std.sys.Fs.read_text(body_path) ?? ""
+/// Takes the last line, with the status and the ETag, off what curl printed.
+pub fn split_feed(printed: str) -> Option<(str, str)> {
+    let lines = std.text.split(printed, "\n")
+    let last = lines.pop() ?? ""
+    if last.starts_with("304") { return .None }
+    let etag = if last.len() > 4 { std.text.trim(last[4..]) } else { "" }
+    .Some((std.text.join(lines, "\n"), etag))
 }
 
 priv fn elapsed_ms_since(start_ns: u64) -> u64 {
@@ -635,11 +624,13 @@ priv fn sanitize_version(raw: str) -> str {
     std.text.from_utf8(out) ?? "next"
 }
 
+/// Starts the script that swaps the app once this one is gone, and opens the new one. Two copies would write to the same files,
+/// so after 15 seconds it ends this one: the app has saved everything by then.
 priv fn apply_mac_update(cfg: UpdaterConfig, staged_app: str, target_app: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if cfg.updates_dir.len() == 0 || staged_app.len() == 0 || target_app.len() == 0 { return false }
     let _ = std.sys.Fs.make_dir_all(cfg.updates_dir) ?? return false
     let script_path = "${cfg.updates_dir}/apply-update.sh"
-    let script = "#!/bin/sh\nset -e\nPARENT_PID=\"$$1\"\nSTAGED=\"$$2\"\nTARGET=\"$$3\"\nRELAUNCH=\"$$4\"\nBACKUP=\"$$TARGET.old.$$$$\"\ni=0\nwhile [ \"$$i\" -lt 300 ]; do\n  if ! kill -0 \"$$PARENT_PID\" 2>/dev/null; then break; fi\n  sleep 0.05\n  i=$$((i + 1))\ndone\nHAD_OLD=0\nif [ -e \"$$TARGET\" ]; then\n  rm -rf \"$$BACKUP\"\n  mv \"$$TARGET\" \"$$BACKUP\"\n  HAD_OLD=1\nfi\nif ! mv \"$$STAGED\" \"$$TARGET\"; then\n  if [ \"$$HAD_OLD\" -eq 1 ]; then mv \"$$BACKUP\" \"$$TARGET\" || true; fi\n  exit 1\nfi\nif [ \"$$HAD_OLD\" -eq 1 ]; then rm -rf \"$$BACKUP\" || true; fi\nif [ \"$$RELAUNCH\" = \"1\" ]; then\n  /usr/bin/open -n \"$$TARGET\"\nfi\n"
+    let script = "#!/bin/sh\nset -e\nPARENT_PID=\"$$1\"\nSTAGED=\"$$2\"\nTARGET=\"$$3\"\nRELAUNCH=\"$$4\"\nBACKUP=\"$$TARGET.old.$$$$\"\ni=0\nwhile [ \"$$i\" -lt 300 ]; do\n  if ! kill -0 \"$$PARENT_PID\" 2>/dev/null; then break; fi\n  sleep 0.05\n  i=$$((i + 1))\ndone\nif kill \"$$PARENT_PID\" 2>/dev/null; then sleep 2; kill -9 \"$$PARENT_PID\" 2>/dev/null || true; fi\nHAD_OLD=0\nif [ -e \"$$TARGET\" ]; then\n  rm -rf \"$$BACKUP\"\n  mv \"$$TARGET\" \"$$BACKUP\"\n  HAD_OLD=1\nfi\nif ! mv \"$$STAGED\" \"$$TARGET\"; then\n  if [ \"$$HAD_OLD\" -eq 1 ]; then mv \"$$BACKUP\" \"$$TARGET\" || true; fi\n  exit 1\nfi\nif [ \"$$HAD_OLD\" -eq 1 ]; then rm -rf \"$$BACKUP\" || true; fi\nif [ \"$$RELAUNCH\" = \"1\" ]; then\n  /usr/bin/open -n \"$$TARGET\"\nfi\n"
     let _ = std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of()) ?? return false
 
     let relaunch_flag = if cfg.relaunch { "1" } else { "0" }

@@ -9,12 +9,17 @@
 //   bun script/dev-builder.ts --once [--repo <path>] [--install-app] [--skip-upload] [--skip-sign]
 //   bun script/dev-builder.ts --watch [--url <ws-url>] [--token <token>] [--repo <path>]
 //   bun script/dev-builder.ts --install-agent
+//
+// `--install-agent` takes these from its environment and writes them to the LaunchAgent:
+//   BWF_DOWNLOADS_DOMAIN, BWF_DOWNLOADS_BUCKET   where builds are published
+//   BWF_SIGNING_OWNER                            whose vault holds the APPLE_SIGN_* secrets
+//   TERCES_CONFIG                                sign-in file of an account with a `reveal` grant on them
 import { $ } from "bun"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { appendFile, chmod, cp, mkdir, readdir, rename, rm, stat } from "node:fs/promises"
 import { homedir, hostname } from "node:os"
-import { dirname, join, relative, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { prepareAppleSigning } from "./apple-signing.ts"
 import type { AppleSigningContext } from "./apple-signing.ts"
@@ -38,10 +43,14 @@ function requireEnv(name: string): string {
   return value
 }
 
-const DEFAULT_WATCH_URL = "wss://bwf-braid-gate.buildwithfriends.workers.dev/watch"
-const DEFAULT_RELEASE_NOTIFY_URL = "https://bwf-braid-gate.buildwithfriends.workers.dev/releases/notify"
+const DEFAULT_WATCH_URL = "wss://braid-gate.buildwithfriends.dev/watch"
+const DEFAULT_RELEASE_NOTIFY_URL = "https://braid-gate.buildwithfriends.dev/releases/notify"
 const REPO_URL = "git@github.com:builtbyfriends/buildwithfriends.git"
 const LAUNCH_AGENT_LABEL = "dev.buildwithfriends.dev-builder"
+const AGENT_SETTINGS = ["BWF_DOWNLOADS_DOMAIN", "BWF_DOWNLOADS_BUCKET", "BWF_SIGNING_OWNER", "TERCES_CONFIG"] as const
+const SIGNING_SECRETS = ["APPLE_SIGN_IDENTITY", "APPLE_SIGN_CERT_P12_BASE64", "APPLE_SIGN_CERT_PASSWORD"] as const
+const INSTALLED_BUILDER = "dev-builder.js"
+const INSTALLED_TERCES = "terces.js"
 
 const STATE_ROOT = join(homedir(), ".local", "state", "buildwithfriends", "dev-builder")
 const LOCK_DIR = join(STATE_ROOT, "build.lock")
@@ -479,6 +488,41 @@ async function signAppFast(appPath: string, signing: AppleSigningContext, rebuil
   await run("Verify codesign", $`/usr/bin/codesign --verify --deep --strict ${appPath}`.quiet())
 }
 
+async function signWithEnv(appPath: string, rebuilt: Set<string>): Promise<void> {
+  const workDir = join(STATE_ROOT, "work")
+  await mkdir(workDir, { recursive: true })
+  const signing = await prepareAppleSigning(workDir, ENTITLEMENTS)
+  try {
+    await signAppFast(appPath, signing, rebuilt)
+  } finally {
+    await signing.cleanup()
+  }
+}
+
+function revealArgs(tercesCli: string, owner: string): string[] {
+  return [
+    process.execPath,
+    tercesCli,
+    "run",
+    "--owner",
+    owner,
+    ...SIGNING_SECRETS.flatMap((n) => ["--reveal", n]),
+    "--",
+  ]
+}
+
+/**
+ * Signs in a child process that `terces run --reveal` starts, so the certificate never reaches the watcher or the
+ * compilers it runs. With the APPLE_SIGN_* values already in the environment, signs right here.
+ */
+async function signApp(appPath: string, rebuilt: string[]): Promise<void> {
+  if (SIGNING_SECRETS.every((name) => process.env[name]?.trim())) return signWithEnv(appPath, new Set(rebuilt))
+  const installed = join(import.meta.dir, INSTALLED_TERCES)
+  const tercesCli = existsSync(installed) ? installed : resolve(import.meta.dir, "../packages/terces/src/cli.ts")
+  const child = [process.execPath, import.meta.path, "--sign-app", appPath, "--rebuilt", rebuilt.join(",")]
+  await run("Sign with the vault", $`${[...revealArgs(tercesCli, requireEnv("BWF_SIGNING_OWNER")), ...child]}`.quiet())
+}
+
 async function fetchPublishedSha(): Promise<string | undefined> {
   try {
     const res = await fetch(`https://${requireEnv("BWF_DOWNLOADS_DOMAIN")}/mac/dev.json`, {
@@ -763,12 +807,7 @@ async function buildAndPublishLocked(opts: {
 
   const tSign0 = performance.now()
   if (!opts.skipSign) {
-    const signing = await prepareAppleSigning(workDir, ENTITLEMENTS)
-    try {
-      await signAppFast(BASE_APP_DIR, signing, new Set(rebuilt))
-    } finally {
-      await signing.cleanup()
-    }
+    await signApp(BASE_APP_DIR, rebuilt)
   }
   const signMs = Math.round(performance.now() - tSign0)
 
@@ -865,7 +904,7 @@ async function buildAndPublishLocked(opts: {
 
   const elapsedMs = Math.round(performance.now() - t0)
   console.log(
-    `[dev-builder] published ${version} (#${buildNumber}) in ${(elapsedMs / 1000).toFixed(2)}s (compile=${compileMs}ms sign=${signMs}ms check=${storageCheckMs}ms upload=${uploadMs}ms rebuilt=[${rebuilt.join(",") || "none"}] blobs=${uploadedCount} bytes=${uploadedBytes})`,
+    `[dev-builder] ${opts.skipUpload ? "built" : "published"} ${version} (#${buildNumber}) in ${(elapsedMs / 1000).toFixed(2)}s (compile=${compileMs}ms sign=${signMs}ms check=${storageCheckMs}ms upload=${uploadMs}ms rebuilt=[${rebuilt.join(",") || "none"}] blobs=${uploadedCount} bytes=${uploadedBytes})`,
   )
   await emitBuildTelemetry(
     {
@@ -1026,10 +1065,51 @@ async function runWatchLoop(opts: {
   connect(0)
 }
 
-async function installLaunchAgent(scriptPath: string): Promise<void> {
+/** Bundles `entry` and everything it imports into one file, so the job doesn't depend on a checkout. */
+async function bundle(entry: string, outFile: string): Promise<void> {
+  const built = await Bun.build({
+    entrypoints: [entry],
+    target: "bun",
+    outdir: dirname(outFile),
+    naming: basename(outFile),
+  })
+  if (!built.success) throw new Error(`Bundling ${entry} failed: ${built.logs.join("\n")}`)
+}
+
+function escapeXml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+}
+
+/** Prepares and checks everything beside the running job, and replaces it only when the new one can start and sign. */
+async function installAgent(): Promise<void> {
+  const settings = AGENT_SETTINGS.map((name) => {
+    const value = requireEnv(name)
+    // launchd starts the job in "/", so a relative path would point somewhere else.
+    return [name, name === "TERCES_CONFIG" ? resolve(value) : value] as const
+  })
+  const signInFile = resolve(requireEnv("TERCES_CONFIG"))
+  if (!existsSync(signInFile)) throw new Error(`TERCES_CONFIG: there is no vault sign-in file at ${signInFile}`)
+  await mkdir(STATE_ROOT, { recursive: true })
+  const staged = join(STATE_ROOT, `install.${process.pid}`)
+  try {
+    await bundle(resolve(import.meta.dir, "dev-builder.ts"), join(staged, INSTALLED_BUILDER))
+    await bundle(resolve(import.meta.dir, "../packages/terces/src/cli.ts"), join(staged, INSTALLED_TERCES))
+    await run("Start the installed builder", $`${process.execPath} ${join(staged, INSTALLED_BUILDER)} --help`.quiet())
+    const reveal = revealArgs(join(staged, INSTALLED_TERCES), requireEnv("BWF_SIGNING_OWNER"))
+    await run("Read the signing secrets from the vault", $`${[...reveal, "/usr/bin/true"]}`.quiet())
+    for (const name of [INSTALLED_TERCES, INSTALLED_BUILDER]) {
+      await rename(join(staged, name), join(STATE_ROOT, name))
+    }
+  } finally {
+    await rm(staged, { recursive: true, force: true })
+  }
+  await installLaunchAgent(join(STATE_ROOT, INSTALLED_BUILDER), settings)
+}
+
+async function installLaunchAgent(scriptPath: string, settings: readonly (readonly [string, string])[]): Promise<void> {
   await mkdir(LOG_DIR, { recursive: true })
-  if (!existsSync(AXIOM_TOKEN_PATH)) {
-    const token = requireEnv("AXIOM_API_TOKEN")
+  const token = (process.env.AXIOM_API_TOKEN ?? "").trim()
+  if (token && !existsSync(AXIOM_TOKEN_PATH)) {
     await mkdir(dirname(AXIOM_TOKEN_PATH), { recursive: true })
     await Bun.write(AXIOM_TOKEN_PATH, `${token}\n`)
     await chmod(AXIOM_TOKEN_PATH, 0o600)
@@ -1070,6 +1150,7 @@ async function installLaunchAgent(scriptPath: string): Promise<void> {
   <dict>
     <key>PATH</key><string>${pathEnv}</string>
     <key>HOME</key><string>${homedir()}</string>
+${settings.map(([name, value]) => `    <key>${name}</key><string>${escapeXml(value)}</string>`).join("\n")}
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -1098,6 +1179,9 @@ async function main() {
       once: { type: "boolean", default: false },
       watch: { type: "boolean", default: false },
       "install-agent": { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+      "sign-app": { type: "string" },
+      rebuilt: { type: "string", default: "" },
       "install-app": { type: "boolean", default: false },
       "app-dest": { type: "string" },
       "skip-upload": { type: "boolean", default: false },
@@ -1109,12 +1193,20 @@ async function main() {
     },
   })
 
+  if (parsed.values.help) {
+    console.log(
+      "Usage: dev-builder --once | --watch | --install-agent (options are listed at the top of script/dev-builder.ts)",
+    )
+    return
+  }
+
   if (parsed.values["install-agent"]) {
-    await mkdir(STATE_ROOT, { recursive: true })
-    const repoScript = resolve(import.meta.dir, "dev-builder.ts")
-    const installedScript = join(STATE_ROOT, "dev-builder.ts")
-    await cp(repoScript, installedScript)
-    await installLaunchAgent(installedScript)
+    await installAgent()
+    return
+  }
+
+  if (parsed.values["sign-app"]) {
+    await signWithEnv(resolve(parsed.values["sign-app"]), new Set(parsed.values.rebuilt.split(",").filter(Boolean)))
     return
   }
 

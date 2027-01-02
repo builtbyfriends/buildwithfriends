@@ -122,6 +122,7 @@ priv fn page(mut v: ui.View<Msg>, s: App, width: f32) {
     match s.setting {
         "Profiles" => profiles_page(mut v, s, width)
         "Account" => account_page(mut v, s, width)
+        "Subscriptions" => subscriptions_page(mut v, s, width)
         "Notifications" => notifications_page(mut v, s, width)
         "Voice" => voice_settings_page(mut v, s, width)
         "Experiments" => experiments_page(mut v, s, width)
@@ -312,8 +313,6 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     let dictation_orders = std.sync.Channel.unbounded<DictationOrder>()
     let daemon_asks = std.sync.Channel.unbounded<DaemonAsk>()
     let daemon_sessions = std.sync.Channel.unbounded<DaemonSession>()
-    let cli_tunnel_asks = std.sync.Channel.unbounded<CliTunnelAsk>()
-    let worker_asks = std.sync.Channel.unbounded<RemoteTarget>()
     let requests = std.sync.Channel.new<SyncRequest>(32)
     let updates = std.sync.Channel.new<SharedView>(4)
     let keys = std.sync.Channel.new<Credential>(4)
@@ -402,7 +401,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     let daemon_bin = daemon_program()
     let daemon_env = daemon_base_env()
     let manage_daemon = !custom_daemon && !headless
-    let cli_tunnel_home = std.sys.Env.var("HOME") ?? state.home.clone()
+    let home_dir = std.sys.Env.var("HOME") ?? state.home.clone()
     let ca_file = own_authority_file()
     let start_locale = state.locale
     scope {
@@ -420,19 +419,17 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
             }
         }
         let daemon = fork { daemon_worker(daemon_url.clone(), daemon_asks, news) }
-        let cli_tunnel = fork { cli_tunnel_worker(cli_tunnel_home.clone(), ca_file.clone(), cli_tunnel_asks, news) }
-        let cloud = fork { watch_worker(worker_asks, news) }
         let shared = fork { sync_work(gw_url, bwf, folder, requests, updates, keys, 1, ca_file.clone()) }
         let notices = fork { linux_mentions(mentions, clicks, start_locale) }
         let camera = fork { capture_worker(capture_asks, capture_news) }
         let packer = fork { logs_worker(logs_asks, logs_news) }
         let axiom_w = fork { axiom_logs_worker(axiom_org.clone(), axiom_proxy_url.clone(), axiom_asks, axiom_news) }
-        let media_dl = fork { media_worker(cli_tunnel_home.clone(), media_asks, media_results) }
+        let media_dl = fork { media_worker(home_dir.clone(), media_asks, media_results) }
         let films = fork { film_worker(film_asks, film_pictures) }
-        let favicon_dl = fork { favicon_worker(cli_tunnel_home.clone(), favicon_asks, favicon_results) }
+        let favicon_dl = fork { favicon_worker(home_dir.clone(), favicon_asks, favicon_results) }
         let builder = fork { build_worker(build_asks, build_news) }
         let local_agents = fork { local_agent.run_worker(local_agent_asks, local_agent_events) }
-        let eyes = fork { app_eyes(cli_tunnel_home.clone(), app_views, build_news) }
+        let eyes = fork { app_eyes(home_dir.clone(), app_views, build_news) }
         let fingers = fork { app_hands(app_deeds) }
         let inspector = fork { if socket.len() > 0 { inspect_worker(socket, inspect_asks, inspect_replies) } }
         let tel = fork { if tel_enabled { telemetry_worker(TelemetryWorkerConfig { folder: telemetry_dir.clone(), built: updater_cfg.current_version.clone(), session_id: tel_session.clone(), platform: tel_platform.clone() }, telemetry_asks) } }
@@ -443,7 +440,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
             }
         }
         let appearance = fork { if !headless { appearance_worker(dark_news) } }
-        run(mut window, mut scene, mut state, asks, news, remote_targets, knocks, gw_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, cli_tunnel_asks, worker_asks, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
+        run(mut window, mut scene, mut state, asks, news, remote_targets, knocks, gw_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
         appearance.cancel()
         release_watch.cancel()
         updater.cancel()
@@ -460,8 +457,6 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
         dictation.cancel()
         daemon.cancel()
         daemon_proc.cancel()
-        cli_tunnel.cancel()
-        cloud.cancel()
         camera.cancel()
         packer.cancel()
         axiom_w.cancel()
@@ -487,8 +482,6 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     (move dictation_orders).release()
     (move daemon_asks).release()
     (move daemon_sessions).release()
-    (move cli_tunnel_asks).release()
-    (move worker_asks).release()
     (move requests).release()
     (move updates).release()
     (move keys).release()

@@ -23,7 +23,6 @@ const ROOT = path.resolve(import.meta.dir, "..")
 const ALL_APP_SERVICES = [
   "secret-vault",
   "app-sandbox",
-  "agent-cli-runner",
   "ai",
   "chat",
   "users",
@@ -169,7 +168,6 @@ async function resolveChangedServices(
 const WORKER_NAMES: Record<string, string> = {
   "secret-vault": "bwf-secret-vault",
   "app-sandbox": "bwf-app-sandbox",
-  "agent-cli-runner": "bwf-agent-cli-runner",
   ai: "bwf-tenant-opencode",
   chat: "bwf-tenant-social",
   users: "bwf-user-hub",

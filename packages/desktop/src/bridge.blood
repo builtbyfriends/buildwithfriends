@@ -117,7 +117,6 @@ pub fn work(
                 } catch { Problem { why, .. } => .No { why } }
                 if news is .Page { visit }
                     && visit.paste
-                    && place_of_tool(provider) != .Some(.Computer)
                     && oauth_loopback_target(visit.url) is .Some(lo) {
                     let _ = loopback_orders.send(.Start { provider: provider.clone(), attempt: visit.attempt.clone(), target: move lo })
                     let _ = loopback_ready.recv() ?? false
@@ -165,20 +164,6 @@ pub fn work(
                 tell_models(mut target, out)
             }
         }
-    }
-}
-
-/// Asks the worker in the cloud how its tools are. It may have to start first, so this never holds up what the bots do.
-pub fn watch_worker(targets: std.sync.Channel<RemoteTarget>, out: std.sync.Channel<Heard>) needs { std.sys.Process, MacHttp } {
-    loop {
-        let target = targets.recv() ?? return
-        let space = target.tenant_id.clone()
-        let (report, why): (Option<WorkerReport>, str) = try {
-            let answer = json(call(mut target, out, "GET", "/api/experimental/agent-cli-runner/status?target=container&accounts=active")?)?
-            if answer.get_view("profiles") is .None { fail Problem { trouble: .Other, why: text_at(answer, ["error"]) } }
-            (.Some(worker_report_in(answer)), "")
-        } catch { Problem { why, .. } => (.None, why) }
-        let _ = out.send(.Worker { space, report, why })
     }
 }
 

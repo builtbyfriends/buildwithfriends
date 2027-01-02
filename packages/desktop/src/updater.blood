@@ -777,3 +777,84 @@ priv fn release_ws_mask() -> [u8; 4] needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(4) ?? return [0x5au8, 0x3cu8, 0x91u8, 0x27u8]
     [raw[0], raw[1], raw[2], raw[3]]
 }
+
+priv linear enum TunnelTransport {
+    Tls(Secure)
+    Local(std.os.Fd)
+}
+
+priv enum ReadOutcome {
+    Bytes(u64)
+    WouldBlock
+    Eof
+    Err(str)
+}
+
+priv fn dial_tunnel_transport(host: str, port: u16, secure: bool, ca_file: str) -> std.Result<TunnelTransport, str> needs { std.sys.Net, std.sys.Process, MacStreams } {
+    if secure {
+        let address = "${host}:${port}"
+        let line = Secure.connect(host, address, ca_file) ?? return .Err("Cannot open TLS connection")
+        return .Ok(.Tls(move line))
+    }
+    if host != "127.0.0.1" && host != "localhost" {
+        return .Err("Remote WebSocket connections require HTTPS")
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? return .Err("TCP connect failed to ${host}:${port}")
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    .Ok(.Local(move fd))
+}
+
+priv fn write_tunnel_transport(mut transport: TunnelTransport, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, MacStreams } {
+    match move transport {
+        .Tls(line) => {
+            let sent = line.write(bytes)
+            transport = .Tls(move line)
+            sent
+        }
+        .Local(fd) => {
+            let sent = try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+            transport = .Local(move fd)
+            sent
+        }
+    }
+}
+
+priv fn read_tunnel_transport(
+    mut transport: TunnelTransport,
+    mut buf: std.bytes.Bytes,
+    _timeout_ns: u64,
+) -> ReadOutcome needs { std.sys.Net, std.sys.Clock, MacStreams } {
+    match move transport {
+        .Tls(line) => {
+            let before = buf.len()
+            let ok = line.read(mut buf)
+            transport = .Tls(move line)
+            if !ok { return .Eof }
+            let added = buf.len() - before
+            if added == 0 { .WouldBlock } else { .Bytes(added) }
+        }
+        .Local(fd) => {
+            let res: ReadOutcome = try {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 16_384)?
+                if n == 0 { .Eof } else { .Bytes(n) }
+            } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock || kind is .TimedOut {
+                    std.time.sleep(std.time.millis(15))
+                    .WouldBlock
+                } else {
+                    .Err("TCP read failed")
+                }
+            }
+            transport = .Local(move fd)
+            res
+        }
+    }
+}
+
+priv fn close_tunnel_transport(move transport: TunnelTransport) needs { std.sys.Net, std.sys.Process, MacStreams } {
+    match move transport {
+        .Tls(line) => (move line).close()
+        .Local(fd) => std.sys.Net.close_quiet(move fd)
+    }
+}

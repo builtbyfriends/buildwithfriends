@@ -54,21 +54,6 @@ export default {
       inspectorPort: false,
       persistState: { path: `${state}/services/${serviceName}` },
       config: (loaded: LoadedCloudflareConfig) => {
-        if (process.cwd().endsWith("/agent-cli-runner")) {
-          const exports = loaded.worker.exports
-            ? Object.fromEntries(
-                Object.entries(loaded.worker.exports).map(([key, val]) => {
-                  const { container: _c, ...rest } = val
-                  return [key, rest]
-                }),
-              )
-            : undefined
-          return {
-            ...loaded,
-            containers: [],
-            worker: { ...loaded.worker, ...(exports ? { exports } : null) },
-          }
-        }
         return {
           ...loaded,
           worker: {

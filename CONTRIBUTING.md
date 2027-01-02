@@ -65,7 +65,6 @@ cd services/api && bun run dev
 - `services/chat`: per-space social Durable Object for chat, presence, and voice rosters (`@bwf/chat`)
 - `services/users`: per-user Durable Object hub (`@bwf/users`)
 - `services/app-sandbox`: per-build-channel sandbox Durable Object and Cloudflare Container (`@bwf/app-sandbox`)
-- `services/agent-cli-runner`: on-demand CLI runner Durable Object/container and desktop tunnel (`@bwf/agent-cli-runner`)
 
 ### Checks and Verification
 

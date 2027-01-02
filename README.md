@@ -41,19 +41,19 @@ See [`packages/desktop/README.md`](./packages/desktop/README.md) and [`packages/
 
 ### Architecture
 
-Build with Friends is **multiplayer by default**. Every space (tenant) has shared channels, voice rooms, an isolated OpenCode Durable Object (`services/ai`), on-demand CLI runners (`services/agent-cli-runner`), and per-build-channel dev sandbox containers (`services/app-sandbox`) served behind `services/api`.
+Build with Friends is **multiplayer by default**. Every space (tenant) has shared channels, voice rooms, an isolated OpenCode Durable Object (`services/ai`), and per-build-channel dev sandbox containers (`services/app-sandbox`) served behind `services/api`.
 
 See [`docs/topology.html`](./docs/topology.html) for the full system diagram.
 
-| Area                    | Path                                                                                   | Purpose                                                                                                        |
-| ----------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| **Desktop client**      | [`packages/desktop`](./packages/desktop)                                               | Native Blood (`v0.0.28`) desktop app using Seven Years                                                         |
-| **Design system**       | [`packages/seven`](./packages/seven)                                                   | Seven Years components, fonts, gallery and phone example in Blood                                              |
-| **Voice stack**         | [`packages/voice`](./packages/voice)                                                   | Shared Blood voice wire codecs, effect interfaces, and deterministic simulator                                 |
-| **CLI, daemon & Braid** | `packages/{cli,daemon,braid,braid-mcp}`                                                | `bwf` CLI (with `bwf plugin` registry + built-in `braid`), local sync daemon, Braid core, and Braid MCP plugin |
-| **Shared TS packages**  | `packages/{schema,protocol,core,db,client,i18n}`                                       | `@bwf/*` schemas, HTTP contracts, stateless engines, Postgres/OpenAuth layer, client, and i18n                 |
-| **Cloudflare services** | `services/{api,auth,chat,ai,users,app-sandbox,agent-cli-runner,braid-gate,qa-mailbox}` | Edge gateway, email sign-in, tenant DOs, sandboxes, CLI runner, Braid merge gate, and QA mailbox               |
-| **Native services**     | `services/{voice,braid-hub}`                                                           | Fly.io Blood voice signaling/SFU gateway and Braid Hub dashboard/API                                           |
+| Area                    | Path                                                                  | Purpose                                                                                                        |
+| ----------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| **Desktop client**      | [`packages/desktop`](./packages/desktop)                              | Native Blood (`v0.0.28`) desktop app using Seven Years                                                         |
+| **Design system**       | [`packages/seven`](./packages/seven)                                  | Seven Years components, fonts, gallery and phone example in Blood                                              |
+| **Voice stack**         | [`packages/voice`](./packages/voice)                                  | Shared Blood voice wire codecs, effect interfaces, and deterministic simulator                                 |
+| **CLI, daemon & Braid** | `packages/{cli,daemon,braid,braid-mcp}`                               | `bwf` CLI (with `bwf plugin` registry + built-in `braid`), local sync daemon, Braid core, and Braid MCP plugin |
+| **Shared TS packages**  | `packages/{schema,protocol,core,db,client,i18n}`                      | `@bwf/*` schemas, HTTP contracts, stateless engines, Postgres/OpenAuth layer, client, and i18n                 |
+| **Cloudflare services** | `services/{api,auth,chat,ai,users,app-sandbox,braid-gate,qa-mailbox}` | Edge gateway, email sign-in, tenant DOs, sandboxes, Braid merge gate, and QA mailbox                           |
+| **Native services**     | `services/{voice,braid-hub}`                                          | Fly.io Blood voice signaling/SFU gateway and Braid Hub dashboard/API                                           |
 
 ### Development
 
@@ -78,7 +78,6 @@ Linting, typechecking, and unit tests are compile hygiene only. For desktop UI c
 - [`docs/braid.md`](./docs/braid.md) — Braid landing workflow, standalone usage, and MCP/CLI plugins
 - [`docs/topology.html`](./docs/topology.html) — end-to-end system topology diagram
 - [`docs/plans/tenant-architecture.md`](./docs/plans/tenant-architecture.md) — living tenant and service architecture outline
-- [`docs/agent-cli-runner-proxy.md`](./docs/agent-cli-runner-proxy.md) — CLI runner wire contract
 - [`docs/agent-process.md`](./docs/agent-process.md) — subagent execution and real-verification workflow
 - [`packages/desktop/README.md`](./packages/desktop/README.md) & [`packages/desktop/AGENTS.md`](./packages/desktop/AGENTS.md) — Blood desktop setup, layout, and guardrails
 - [`packages/seven/README.md`](./packages/seven/README.md) — Seven Years components, and how to look at them

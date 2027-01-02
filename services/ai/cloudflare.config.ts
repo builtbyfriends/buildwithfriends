@@ -38,10 +38,6 @@ export default defineConfig({
         worker: "bwf-app-sandbox",
         exportName: "AppSandboxDO",
       }),
-      AGENT_CLI_RUNNER: bindings.durableObject({
-        worker: "bwf-agent-cli-runner",
-        exportName: "AgentCliRunnerDO",
-      }),
     },
   },
 })

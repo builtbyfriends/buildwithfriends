@@ -4,7 +4,7 @@ Native desktop client in [Blood](https://github.com/anomalyco/blood) (pinned in 
 
 ## Architecture & discovery
 
-- **Multiplayer by default:** Backed by `services/auth` (`auth.bwf.chat`, `BWF_AUTH_URL`), `services/api` (`app.bwf.chat`, `BWF_GATEWAY_URL`) via `src/gateway.blood`, and remote `TenantOpenCodeDO` / `services/agent-cli-runner` via `src/engine.blood` and `src/bridge.blood` (no local `opencode` binary). See [`docs/topology.html`](../../docs/topology.html) and [`README.md`](README.md).
+- **Multiplayer by default:** Backed by `services/auth` (`auth.bwf.chat`, `BWF_AUTH_URL`), `services/api` (`app.bwf.chat`, `BWF_GATEWAY_URL`) via `src/gateway.blood`, and remote `TenantOpenCodeDO` via `src/engine.blood` and `src/bridge.blood` (no local `opencode` binary). See [`docs/topology.html`](../../docs/topology.html) and [`README.md`](README.md).
 - Query live symbols directly instead of keeping file lists in Markdown:
   ```sh
   blood map src --docs

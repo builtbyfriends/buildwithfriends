@@ -15,7 +15,6 @@ PG_PORT="${BWF_PG_PORT:-54329}"
 USERS_PORT="${BWF_USERS_PORT:-5181}"
 CHAT_PORT="${BWF_CHAT_PORT:-5182}"
 AI_PORT="${BWF_AI_PORT:-5183}"
-RUNNER_PORT="${BWF_RUNNER_PORT:-5184}"
 VOICE_SIGNAL_PORT="${BWF_VOICE_SIGNAL_PORT:-7880}"
 VOICE_AUDIO_PORT="${BWF_VOICE_AUDIO_PORT:-50000}"
 VOICE_ADMIN_PORT="${BWF_VOICE_ADMIN_PORT:-50080}"
@@ -43,7 +42,7 @@ if [ "${1:-}" = "app" ]; then
   exec ./app "$@"
 fi
 
-check_ports=("$AUTH_PORT" "$GATEWAY_PORT" "$PG_PORT" "$USERS_PORT" "$CHAT_PORT" "$AI_PORT" "$RUNNER_PORT")
+check_ports=("$AUTH_PORT" "$GATEWAY_PORT" "$PG_PORT" "$USERS_PORT" "$CHAT_PORT" "$AI_PORT")
 if [ "$ENABLE_VOICE" = "1" ]; then check_ports+=("$VOICE_SIGNAL_PORT"); fi
 for port in "${check_ports[@]}"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
@@ -59,7 +58,6 @@ mkdir -p "$STATE"
 : >"$STATE/users.log"
 : >"$STATE/chat.log"
 : >"$STATE/ai.log"
-: >"$STATE/agent-cli-runner.log"
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE \
   -keyout "$STATE/tls.key" -out "$STATE/tls.crt" 2>"$STATE/tls.log" || { cat "$STATE/tls.log" >&2; exit 1; }
@@ -189,7 +187,6 @@ fi
 start auth "$AUTH_PORT"
 start users "$USERS_PORT"
 start chat "$CHAT_PORT"
-start agent-cli-runner "$RUNNER_PORT"
 start ai "$AI_PORT"
 start api "$GATEWAY_PORT" https
 echo "$$" >"$STATE/daemon.pid"

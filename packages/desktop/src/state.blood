@@ -47,9 +47,6 @@ pub enum Msg {
     FoldedCode
     /// Pages up to the edges of the window, or each as a card on its ground.
     EdgeToEdge
-    /// Whether the app asks the worker in the cloud how it is, and asking it now.
-    CheckWorker
-    AskWorker
     Connect(ConnectAct)
     Copy(str)
     /// What someone does with code: picks it, folds it, copies it.
@@ -164,10 +161,6 @@ pub enum Msg {
     Key(KeyAct)
     /// Triggers `POST /sync/catchup` on the local daemon and refreshes status.
     SyncDaemon
-    /// Toggles the built-in outbound CLI proxy tunnel on or off.
-    ToggleCliTunnel
-    /// Refreshes local CLI profile detection (`claude`, `codex`, `agy`).
-    RefreshCliTunnel
     /// Checks for, installs, or dismisses an in-app desktop update.
     Update(UpdateAct)
 }
@@ -254,11 +247,6 @@ pub struct App {
     show_cursors: bool = true
     cursors: CursorOverlay = CursorOverlay {}
     folded_code: bool = false
-    /// Experiment: Models asks the worker in the cloud how its tools are.
-    checks_worker: bool = false
-    worker: CloudWorker = .Unknown
-    /// The window's loop asks it next.
-    worker_wanted: bool = false
     source_uses: Vec<SourceUse> = []
     source_names: Vec<(str, str)> = []
     /// The dialog that connects a model: the provider whose page is open, or nothing for the list.
@@ -445,10 +433,6 @@ pub struct App {
     /// Live local daemon status (`packages/daemon`) and queued IPC requests.
     daemon: DaemonState = DaemonState {}
     daemon_asks: Vec<DaemonAsk> = []
-    /// Live outbound CLI proxy WebSocket tunnel (`cli_tunnel.blood`) state and asks.
-    cli_tunnel: CliTunnelState = CliTunnelState {}
-    cli_tunnel_asks: Vec<CliTunnelAsk> = []
-    cli_tunnel_dirty: bool = true
     /// Voice room name seeded from `state.json` (`activeVoiceRoom`) for headless E2E verification.
     seeded_voice_room: str = ""
 }
@@ -713,6 +697,7 @@ pub fn App.has_composer(s: App) -> bool {
 }
 
 pub fn App.open_setting(mut s: App, page: str) {
+    if s.setting != page && s.connect is .None { s.sign(.Cancel) }
     s.setting = page.clone()
     s.models_of = ""
     s.space_name = .None
@@ -725,7 +710,7 @@ pub fn App.open_setting(mut s: App, page: str) {
     if page == "Profiles" { s.show_profile(s.active_space_id) }
     if page == "Space" { s.refresh_braid() }
     if page == LINEAR || page == "Space" { s.linear.looked = 0 }
-    if page == "Models" { s.freshen_worker() }
+    if page == "Models" || page == "Subscriptions" { s.listed = 0 }
     if page == "Developer" { s.refresh_daemon() }
 }
 

@@ -274,16 +274,6 @@ function classifyOpenCodeAction(
   const isExperimental = s1 === "experimental"
   const group = isExperimental ? s2 : s1
 
-  // CLI runner routes: login and auth management require tenant admin; shared interactive PTY and member CLI proxy tunnels require prompt permission.
-  if (isExperimental && s2 === "agent-cli-runner") {
-    if (s3 === "auth" || s4 === "login") {
-      return { action: "tenant.manage", isPromptSubmission: false, isSessionImport: false }
-    }
-    if (s3 === "tunnel" || s4 === "pty") {
-      return { action: "agent.prompt", isPromptSubmission: false, isSessionImport: false }
-    }
-  }
-
   // Whoever may prompt the agent can already run any command in the channel's sandbox, and its terminals run nowhere
   // else. Stopping or handing over the terminal service itself is not among these paths.
   const isChannelTerminal =

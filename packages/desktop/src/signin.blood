@@ -41,7 +41,7 @@ pub enum SignStep {
 pub struct Signing { provider: str, name: str, step: SignStep, replaces: str = "" }
 
 /// What someone may already pay for every month. These come first.
-pub const PLANS: [str; 13] = ["bwf-cli-claude", "bwf-cli-codex", "bwf-cli-agy", "bwf-cli-claude-local", "bwf-cli-codex-local", "bwf-cli-agy-local", "openai", "google-ai-plan", "github-copilot", "xai", "opencode-go", "kimi-code-plan-global", "minimax-coding-plan"]
+pub const PLANS: [str; 7] = ["openai", "xai", "google-ai-plan", "github-copilot", "opencode-go", "kimi-code-plan-global", "minimax-coding-plan"]
 /// Paid for by use.
 pub const BY_USE: [str; 12] = ["anthropic", "google", "openrouter", "opencode", "deepseek", "mistral", "groq", "togetherai", "fireworks-ai", "perplexity", "cerebras", "cohere"]
 /// How often the app asks if the browser is done.
@@ -191,8 +191,9 @@ pub fn App.sign(mut s: App, move act: SignAct) {
     match move act {
         .Start(id) => if s.provider_at(id) is .Some(at) {
             let ways = s.providers[at].ways.clone()
-            // The browser first, because the plan that someone pays for is there.
-            let quick = ways.find_index({ x => !x.key && x.fields.len() == 0 })
+            // Prefer device-code flow (`chatgpt-headless`) for Codex/OpenAI, then browser OAuth with no form fields.
+            let headless = ways.find_index({ x => x.id == "chatgpt-headless" })
+            let quick = if headless is .Some(_) { headless } else { ways.find_index({ x => !x.key && x.fields.len() == 0 }) }
             if ways.len() > 0 { s.sign_with(id, quick ?? ways.find_index({ x => !x.key }) ?? 0) }
         }
         .With(id, way) => s.sign_with(id, way)
@@ -258,7 +259,6 @@ pub fn App.sign(mut s: App, move act: SignAct) {
         .Cancel => s.give_up()
         .Out(account) => {
             s.asks.push(.SignOut { account })
-            s.worker = .Unknown
             s.models_of = ""
         }
         .Search(change) => { let _ = s.provider_search.apply_change(change) }
@@ -302,8 +302,7 @@ pub fn App.take_secret(mut s: App, text: str) {
 /// Asks how the visit in the browser is going, now and then, and what there is to sign in to while that page is open.
 /// opencode gets its list from the internet after the start, so the first answer can be too short, or have no models at all.
 pub fn App.look_at_models(mut s: App) {
-    s.look_at_worker()
-    if s.online && (s.place == "Settings" && s.setting == "Models" || s.connect is .Some(_) || s.models.len() == 0) && s.now - s.listed >= LIST_LOOK {
+    if s.online && (s.place == "Settings" && (s.setting == "Models" || s.setting == "Subscriptions") || s.connect is .Some(_) || s.models.len() == 0) && s.now - s.listed >= LIST_LOOK {
         s.listed = s.now
         s.asks.push(.Providers)
         s.asks.push(.Models)
@@ -332,8 +331,6 @@ pub fn App.hear_sign(mut s: App, provider: str, news: SignNews) {
             s.say_later(i18n.fmt(s.locale, .SigninNoticeSignedIn, [("name", now.name.clone())]))
             s.source_signed_in(now.provider)
             if now.replaces.len() > 0 { s.asks.push(.SignOut { account: now.replaces.clone() }) }
-            if is_in_cloud(now.provider) { s.worker = .Unknown }
-            if place_of_tool(now.provider) == .Some(.Computer) { s.refresh_cli_tunnel() }
             s.signing = .None
             s.close_connect()
             // The messages that waited for this go out now. Who signed in from a chat stays there.
@@ -420,14 +417,19 @@ pub fn signing_part(mut v: ui.View<Msg>, s: App, one: Provider, step: SignStep, 
     seven.setting(mut v, look, one.id, seven.Setting { title: text, first }) { v =>
         match step {
             .Refused { .. } => {
+                seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost, size: .Small }, .Some(.Sign(.Cancel)))
                 for i in 0..one.ways.len() {
                     let way = one.ways[i]
                     seven.button(mut v, look, on, "way ${i}", way_label(loc, one.id, way), seven.Button { kind: if way.key && one.ways.len() > 1 { .Raised } else { .Solid }, size: .Small }, .Some(.Sign(.Take(i))))
                 }
             }
             .Form { .. } => ()
-            .Busy => seven.spinner(mut v, look, "busy", on.second)
+            .Busy => {
+                seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost, size: .Small }, .Some(.Sign(.Cancel)))
+                seven.spinner(mut v, look, "busy", on.second)
+            }
             .Visiting { visit } => {
+                seven.button(mut v, look, on, "cancel", i18n.t(loc, .CommonCancel), seven.Button { kind: .Ghost, size: .Small }, .Some(.Sign(.Cancel)))
                 if visit.paste { seven.button(mut v, look, on, "code", i18n.t(loc, .SigninActionPasteCode), seven.Button { size: .Small }, .Some(.Sign(.PasteCode))) }
                 if code_in(visit.text) is .Some(code) { seven.button(mut v, look, on, "copy", i18n.t(loc, .SigninActionCopyCode), seven.Button { size: .Small }, .Some(.Copy(code))) }
                 seven.button(mut v, look, on, "again", i18n.t(loc, .SigninActionOpenAgain), seven.Button { kind: .Solid, size: .Small }, .Some(.Sign(.Again)))

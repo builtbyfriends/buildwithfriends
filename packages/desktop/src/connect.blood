@@ -42,10 +42,9 @@ pub fn App.connect_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ConnectAct)
     }
 }
 
-/// Asks for the list right away, and for the state of the worker.
+/// Asks for the list right away.
 priv fn App.look_again(mut s: App) {
     s.listed = 0
-    s.freshen_worker()
 }
 
 pub fn App.close_connect(mut s: App) {
@@ -81,8 +80,7 @@ priv fn App.connect_groups(s: App) -> Vec<ConnectGroup> {
     let found = [x.id.clone() for x in s.found_providers()]
     let taken: Vec<str> = []
     let (signed, _) = s.used_providers()
-    // The tools on this computer have the sign-in that is there.
-    for id in found { if has(signed, id) || place_of_tool(id) == .Some(.Computer) && s.source_state(id) is .Ready { taken.push(id.clone()) } }
+    for id in found { if has(signed, id) { taken.push(id.clone()) } }
     let groups: Vec<ConnectGroup> = [ConnectGroup { name: i18n.t(loc, .ModelsConnected), ids: taken.clone() }]
     let plans = pick_new([id.clone() for id in PLANS], found, mut taken)
     let by_use = pick_new([id.clone() for id in BY_USE], found, mut taken)
@@ -121,7 +119,7 @@ priv fn provider_list(mut v: ui.View<Msg>, s: App, high: f32) {
                 for id in g.ids {
                     let state = s.source_state(id)
                     let signed = s.provider_at(id) is .Some(at) && s.providers[at].accounts.len() > 0
-                    let note = if signed || state is .Missing | .Away { .. } | .Expired { .. } || state is .Ready && place_of_tool(id) is .Some(_) { state.words(loc) } else { "" }
+                    let note = if signed || state is .Away { .. } | .Expired { .. } { state.words(loc) } else { "" }
                     seven.menu_item(mut v, look, id, s.provider_name(id), seven.MenuItem { icon: .Some(.Bot), logo: s.look.provider_logo(id), note, more: true }, .Some(.Connect(.Look(id.clone()))))
                 }
             }
@@ -143,13 +141,12 @@ priv fn provider_ways(mut v: ui.View<Msg>, s: App, id: str) {
     let trouble = !state.can_answer() && !(state is .SignedOut)
     if one.accounts.len() > 0 {
         accounts(mut v, s, one, state)
-    } else if trouble || place_of_tool(id) == .Some(.Computer) {
+    } else if trouble {
         seven.card(mut v, look, "state") { v =>
             seven.setting(mut v, look, "now", seven.Setting { title: s.provider_name(id), text: s.state_help(id, state), logo: .Some(s.look.provider_logo(id)), first: true }) { v => seven.state_words(mut v, look, "state", state.hue(), state.words(loc)) }
         }
     }
-    // Nothing gets to a tool that isn't there.
-    if one.ways.len() == 0 || state is .Missing { return }
+    if one.ways.len() == 0 { return }
     seven.card(mut v, look, "ways") { v =>
         // The browser first, because the plan that someone pays for is there.
         let order = [i for i in 0..one.ways.len() if !one.ways[i].key]
@@ -157,7 +154,7 @@ priv fn provider_ways(mut v: ui.View<Msg>, s: App, id: str) {
         for n in 0..order.len() {
             let i = order[n]
             let way = one.ways[i]
-            let title = if one.ways.len() == 1 && state is .Expired { .. } { i18n.t(loc, .ModelsSignInAgain) } else if one.ways.len() == 1 && one.accounts.len() > 0 { i18n.t(loc, .ConnectAddAccount) } else if way.key { i18n.t(loc, .ConnectByKey) } else if place_of_tool(one.id) is .Some(_) { i18n.t(loc, .SigninActionSignIn) } else { way_label(loc, one.id, way) }
+            let title = if one.ways.len() == 1 && state is .Expired { .. } { i18n.t(loc, .ModelsSignInAgain) } else if one.ways.len() == 1 && one.accounts.len() > 0 { i18n.t(loc, .ConnectAddAccount) } else if way.key { i18n.t(loc, .ConnectByKey) } else { way_label(loc, one.id, way) }
             seven.setting_link(mut v, look, "way ${i}", seven.SettingLink { title, text: "", icon: .Some(if way.key { .Key } else { .Globe }), first: n == 0, last: n + 1 == order.len() }, .Sign(.With(id.clone(), i)))
         }
     }

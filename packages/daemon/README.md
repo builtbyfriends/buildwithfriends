@@ -1,6 +1,6 @@
 # `@bwf/daemon` (`packages/daemon`)
 
-Native **Blood `v0.0.28`** local daemon process for Build with Friends (see [`docs/topology.html`](../../docs/topology.html) and [`docs/agent-cli-runner-proxy.md`](../../docs/agent-cli-runner-proxy.md)).
+Native **Blood `v0.0.28`** local daemon process for Build with Friends (see [`docs/topology.html`](../../docs/topology.html)).
 
 ## Responsibilities
 

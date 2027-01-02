@@ -18,8 +18,6 @@ import type { OpenCodeWorkerd } from "@opencode/sdk/workerd/effect"
 import { DateTime, Effect, Option, Predicate, Schema, Scope } from "effect"
 import { makeR2ObjectBucket } from "./adapters.js"
 import type { DurableObjectBinding, R2BucketBinding } from "./adapters.js"
-import { makeAgentCliRunnerPlugin, routeAgentCliRunnerRequest } from "./agent-cli-runner-plugin.js"
-import type { ActiveAccount } from "./agent-cli-runner-plugin.js"
 import { ChannelWork, makeChannelWorkPlugin } from "./channel-work.js"
 import {
   COORDINATOR_AGENT_ID,
@@ -46,7 +44,6 @@ export interface TenantOpenCodeEnv {
   readonly OPENCODE_TENANT: DurableObjectBinding
   readonly SOCIAL_TENANT?: DurableObjectBinding
   readonly APP_SANDBOX: DurableObjectBinding
-  readonly AGENT_CLI_RUNNER?: DurableObjectBinding
   readonly TENANT_BLOBS: R2BucketBinding
   readonly GITHUB_APP_ID?: string
   readonly GITHUB_APP_PRIVATE_KEY?: string
@@ -145,12 +142,6 @@ export interface TenantOpenCodeBootContext {
   readonly tenantID: Tenant.ID
   /** Namespace of `AppSandboxDO`, one per app workspace. */
   readonly sandboxes: DurableObjectBinding
-  /** Optional namespace of `AgentCliRunnerDO`, one per tenant, for CLI-backed agents. */
-  readonly agentCliRunner?: DurableObjectBinding
-  /** Returns the user ID of the member currently prompting so AgentCliRunnerDO can prefer their tunnel. */
-  readonly getActiveUserID?: () => string | undefined
-  /** Filled by the CLI plugin with the account in use of each CLI provider. */
-  readonly activeCliAccounts?: Map<string, ActiveAccount | undefined>
   /** Namespace of `TenantSocialDO` for room tools and non-waking checklists. */
   readonly social?: DurableObjectBinding
   readonly blobs: TenantBlobStore.Interface
@@ -402,17 +393,6 @@ export function createWorkerdBoot(): WorkerdBootFn {
             ensureWorkspace: (workspaceID, git) =>
               ensureWorkspaceRef ? ensureWorkspaceRef(workspaceID, git) : Effect.void,
           }),
-          ...(bootCtx.agentCliRunner
-            ? [
-                makeAgentCliRunnerPlugin({
-                  tenantID: bootCtx.tenantID,
-                  agentCliRunner: bootCtx.agentCliRunner,
-                  getActiveUserID: bootCtx.getActiveUserID,
-                  getDefaultArtifactsRepo: () => bootCtx.resolveArtifactsRepo?.(null),
-                  activeAccounts: bootCtx.activeCliAccounts,
-                }),
-              ]
-            : []),
         ],
         workspaceProviders: {
           [PROVIDER]: makeWorkspaceProvider(bootCtx.tenantID, bootCtx.sandboxes, {
@@ -668,8 +648,6 @@ export class TenantOpenCodeDO {
     })
   }
 
-  private activeUserID: string | undefined
-  private readonly activeCliAccounts = new Map<string, ActiveAccount | undefined>()
   private braidSource: StoredBraidSource | undefined
   private cachedBraidReader: GitHubRepoRead.Reader | undefined
 
@@ -741,9 +719,6 @@ export class TenantOpenCodeDO {
           tenantID,
           channelWork: this.work,
           sandboxes: this.env.APP_SANDBOX,
-          agentCliRunner: this.env.AGENT_CLI_RUNNER,
-          getActiveUserID: () => this.activeUserID,
-          activeCliAccounts: this.activeCliAccounts,
           social: this.env.SOCIAL_TENANT,
           blobs,
           githubCredentials,
@@ -869,7 +844,6 @@ export class TenantOpenCodeDO {
       if (!runtime.wakeSession) {
         return notEnabled("Session wake is not enabled.")
       }
-      this.activeUserID = input.value.userID
       await runtime.wakeSession(input.value)
       return json(200, { ok: true })
     }
@@ -892,17 +866,6 @@ export class TenantOpenCodeDO {
         return notEnabled("Coordinator sessions are not enabled.")
       }
       return json(200, { id: await runtime.createCoordinatorSession(input.value) })
-    }
-    const agentCliRunnerResponse = await routeAgentCliRunnerRequest(
-      this.env.AGENT_CLI_RUNNER,
-      tenantOpt.value,
-      request,
-      this.activeCliAccounts,
-    )
-    if (agentCliRunnerResponse) return agentCliRunnerResponse
-    if (request.method === "POST") {
-      const actorID = request.headers.get("x-bwf-user-id")
-      if (actorID && actorID.length > 0) this.activeUserID = actorID
     }
     const located = await this.locate(runtime, request)
     this.panels ??= this.makePanels(runtime, tenantOpt.value)

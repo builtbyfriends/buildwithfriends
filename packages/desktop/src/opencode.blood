@@ -114,8 +114,6 @@ pub enum Heard {
     Models { all: Vec<ModelItem>, default_model: Option<ModelItem> }
     /// What the sources that are one of several accounts are called.
     SourceNames { all: Vec<(str, str)> }
-    /// How the worker in the cloud is, or why it can’t be asked.
-    Worker { space: str, report: Option<WorkerReport>, why: str }
     Commands { all: Vec<BotCommand> }
     /// The summary that `Compact` asked for is there, or could not be written.
     Compacted { session: str, ok: bool }
@@ -126,8 +124,6 @@ pub enum Heard {
     Gateway { turn: u64, tokens: Tokens, news: GatewayNews }
     /// What came back from the local daemon IPC worker (`packages/daemon`).
     Daemon { news: DaemonNews }
-    /// Status updates from the built-in outbound CLI proxy WebSocket tunnel (`cli_tunnel.blood`).
-    CliTunnel { news: CliTunnelNews }
     /// What the program that carries the sound of a voice room said.
     Call { turn: u64, news: CallNews }
     /// What the local voice transcription helper said.
@@ -210,18 +206,8 @@ priv fn is_sign_in(kind: str, code: str, why: str) -> bool {
     ["authentication failed", "not signed in", "login required", "unauthorized"].any({ x => std.text.contains(low, x) })
 }
 
-/// A plan such as Codex answers through a runner of the space, and without a sign-in there is none that takes the message.
-pub fn has_no_runner(why: str) -> bool {
-    is_of_runner(why) && ["HTTP 401", "HTTP 403", "HTTP 404", "HTTP 503", "not connected", "not installed"].any({ x => std.text.contains(why, x) })
-}
-
-priv fn is_of_runner(why: str) -> bool { ["(Sub) rejected prompt", "(Worker)", "(Local)"].any({ x => std.text.contains(why, x) }) }
-
-/// The runner of a command line tool didn't answer. While the bot still tries, it can come back.
-pub fn has_lost_runner(why: str) -> bool { is_of_runner(why) && ["HTTP 502", "HTTP 504"].any({ x => std.text.contains(why, x) }) }
-
 /// What stopped the bot for good.
-pub fn last_trouble_in(from: std.json.Value) -> Trouble { if has_lost_runner(text_at(from, ["error", "message"])) { .NoModel } else { trouble_in(from) } }
+pub fn last_trouble_in(from: std.json.Value) -> Trouble { trouble_in(from) }
 
 /// What the `error` in this means for the person.
 pub fn trouble_in(from: std.json.Value) -> Trouble {
@@ -229,7 +215,7 @@ pub fn trouble_in(from: std.json.Value) -> Trouble {
     let code = text_at(from, ["error", "code"])
     let why = text_at(from, ["error", "message"])
     if is_sign_in(kind, code, why) { return .SignedOut }
-    if std.text.contains(kind, "model") || has_no_runner(why) { .NoModel } else { .Other }
+    if std.text.contains(kind, "model") { .NoModel } else { .Other }
 }
 
 priv fn question_options_in(items: Vec<std.json.Value>) -> Vec<QuestionOption> {

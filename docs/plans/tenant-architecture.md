@@ -19,7 +19,7 @@ Build with Friends (BWF) is a multiplayer-by-default workspace for talking, buil
 - **Social & Sync Plane:** `services/chat` (per-space `TenantSocialDO`) and `services/users` (per-user `UserHubDO`) for channels, presence, threads, voice rosters, and cross-space state.
 - **Voice Media Plane:** Self-hosted signaling gateway and edge UDP SFU (`services/voice`) backed by `packages/voice` (wire codecs, effect interfaces, and deterministic simulator), with short-lived HS256 room tokens minted by `services/api` at `/api/voice/token` (`VOICE_URL` + `VOICE_SIGNING_SECRET`).
 - **Per-Channel Dev Sandboxes:** **Cloudflare Containers** (`services/app-sandbox`) owned by per-Build-channel Durable Objects, keeping compute, coordination, and preview proxying inside Cloudflare.
-- **CLI Runner:** `services/agent-cli-runner` (`AgentCliRunnerDO` + Cloudflare Container + desktop tunnel) for routing `claude`, `codex`, and `agy` CLI agents; see [`docs/agent-cli-runner-proxy.md`](../agent-cli-runner-proxy.md).
+- **AI Runtime:** `services/ai` (`TenantOpenCodeDO`) runs OpenCode per space, using OpenCode's native providers (including OAuth subscription plans like ChatGPT/Codex and Grok, plus BYOK API keys).
 - **Domain Isolation:** Separate reserved apex domains for the primary app/auth origins (`app.bwf.chat`, `auth.bwf.chat`) and dev preview origins (`*.bwf.software`), ensuring cookie isolation and first-level wildcard TLS under Universal SSL.
 - **Multiplayer Channel + Agent UX:** Multiple users collaborate together in shared channels alongside an OpenCode agent, with human chat and agent collaboration unified in the same channel experience.
 
@@ -108,7 +108,7 @@ See [`docs/topology.html`](../topology.html) for the interactive visual diagram.
 - A Build channel is an AI chat with its own compute. There is no separate "app" record: creating the channel asks this object to create the channel's session inside the channel's sandbox workspace (`wrk_<channel suffix>`), and the channel's preview origin (`<channel>-<space>.bwf.software`) resolves to the same sandbox. A port prefix on the preview host (`<port>-<channel>-<space>.bwf.software`) reaches any port the agent serves.
 - Integrates with platform infrastructure through narrow adapters:
   - **Sandbox Provider (`services/app-sandbox`):** Implements creation, connection, idle suspension via Durable Object alarms, and teardown for per-channel dev sandboxes.
-  - **CLI Runner Plugin (`services/agent-cli-runner`):** Routes `bwf-cli-claude`, `bwf-cli-codex`, and `bwf-cli-agy` models to the desktop tunnel or an on-demand Cloudflare Container (see [`docs/agent-cli-runner-proxy.md`](../agent-cli-runner-proxy.md)).
+  - **Native OpenCode Providers:** Spaces connect personal OAuth subscriptions (ChatGPT/Codex, xAI/Grok, etc.) and BYOK API keys directly through OpenCode's integration API.
   - **Object Storage Blob Adapter:** Persists screenshots, pasted media, and attachments under a space-scoped object storage prefix instead of local disk.
 
 ### Voice Media Plane (`services/voice`)
@@ -134,7 +134,7 @@ See [`docs/topology.html`](../topology.html) for the interactive visual diagram.
 ### Live Multiplayer Building
 
 - **Joining a space:** Members connect for instant chat, presence, and voice rosters, optionally join a voice room, and read AI session history from `services/ai` without waiting for containers to boot.
-- **Iterating with an agent:** A member sends a prompt; `services/api` authenticates the member, stamps verified author metadata, and routes the prompt to `services/ai`, which wakes or connects to the channel's sandbox (`services/app-sandbox`) and routes model calls (including via `services/agent-cli-runner` when configured). The agent edits files and maintains the running dev server.
+- **Iterating with an agent:** A member sends a prompt; `services/api` authenticates the member, stamps verified author metadata, and routes the prompt to `services/ai`, which wakes or connects to the channel's sandbox (`services/app-sandbox`) and routes model calls through OpenCode's configured providers. The agent edits files and maintains the running dev server.
 - **Live shared preview:** All members viewing the channel's preview URL (`*.bwf.software`) receive hot-reload updates through `services/api`'s HTTP and WebSocket proxy as soon as the agent writes changes.
 - **Going offline:** Dev sandboxes suspend automatically on idle and restore workspace snapshots on next wake.
 
@@ -206,4 +206,3 @@ See [`docs/topology.html`](../topology.html) for the interactive visual diagram.
 - **`services/chat` (`@bwf/chat`):** Per-space hibernatable WebSocket hub (`TenantSocialDO`) for channels, presence, typing, issues, and voice rosters.
 - **`services/users` (`@bwf/users`):** Per-user Durable Object (`UserHubDO`) for cross-space user state and live updates.
 - **`services/app-sandbox` (`@bwf/app-sandbox`):** Per-build-channel Durable Object (`AppSandboxDO`) and Cloudflare Container for agent command execution, repo cloning, snapshots, and preview serving.
-- **`services/agent-cli-runner` (`@bwf/agent-cli-runner`):** On-demand CLI runner Durable Object (`AgentCliRunnerDO`), Cloudflare Container daemon, and desktop tunnel (see [`docs/agent-cli-runner-proxy.md`](../agent-cli-runner-proxy.md)).

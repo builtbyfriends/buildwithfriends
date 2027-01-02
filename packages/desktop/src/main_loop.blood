@@ -2,7 +2,7 @@
 namespace desktop
 
 /// The window's loop, until it closes. What the bots need goes out through `asks`, and `news` has what the remote runtime says.
-priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, cli_tunnel_asks: std.sync.Channel<CliTunnelAsk>, worker_asks: std.sync.Channel<RemoteTarget>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
+priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
     let mac = std.os.target() is .MacOs && gw_url == GATEWAY && bwf == BWF
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     state.glass = glass
@@ -144,7 +144,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         while news.try_recv() is .Ok(heard) {
             heard_at = polled
             diary.heard(heard)
-            let check_providers = heard is .Worker { .. } | .Providers { .. } | .CliTunnel { .. } | .Signs { .. }
+            let check_providers = heard is .Providers { .. } | .Signs { .. }
             telemetry.note_heard(telemetry_asks, heard, state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)
             state.hear(heard)
             if check_providers {
@@ -169,17 +169,12 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         }
         if state.remote_dirty {
             state.remote_dirty = false
-            state.cli_tunnel_dirty = true
             let _ = remote_targets.send(RemoteTarget {
                 gateway_url: gw_url.clone()
                 auth_url: bwf.clone()
                 tenant_id: state.active_space_id.clone()
                 tokens: state.tokens()
             })
-        }
-        if state.worker_wanted {
-            state.worker_wanted = false
-            let _ = worker_asks.send(RemoteTarget { gateway_url: gw_url.clone(), auth_url: bwf.clone(), tenant_id: state.active_space_id.clone(), tokens: state.tokens() })
         }
         let next_daemon = DaemonSession {
             server_url: gw_url.clone()
@@ -190,15 +185,6 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             daemon_session = next_daemon.clone()
             telemetry.bind(telemetry_asks, gw_url, next_daemon.access_token)
             let _ = daemon_sessions.send(move next_daemon)
-        }
-        if state.cli_tunnel_dirty {
-            state.cli_tunnel_dirty = false
-            let _ = cli_tunnel_asks.send(.Bind(CliTunnelTarget {
-                gateway_url: gw_url.clone()
-                tenant_id: state.active_space_id.clone()
-                access_token: state.tokens().access_token
-                enabled: state.cli_tunnel.enabled
-            }))
         }
         while updates.try_recv() is .Ok(update) {
             if update.turn == state.multiplayer.turn && update.mention.len() > 0 && state.account is .Some(_) && !state.mentions_quiet && should_deliver(state.notifications, is_active(), state.is_viewing(update.mention)) {
@@ -342,7 +328,6 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         for order in move std.mem.replace(mut state.dictation.orders, []) { let _ = dictation_orders.send(move order) }
         if state.dictation.phase is .Grace { .. } || state.dictation.phase is .Armed { .. } { scene.invalidate() }
         for d_ask in std.mem.replace(mut state.daemon_asks, []) { let _ = daemon_asks.send(d_ask.clone()) }
-        for t_ask in move std.mem.replace(mut state.cli_tunnel_asks, []) { let _ = cli_tunnel_asks.send(move t_ask) }
         for ask in move std.mem.replace(mut state.capture.asks, []) { let _ = capture_asks.send(move ask) }
         while capture_news.try_recv() is .Ok(heard) {
             state.hear_capture(move heard)

@@ -144,11 +144,6 @@ describe("GatewayRouting", () => {
       )
     expect(terminalAction("session/ses_1/terminal", "POST")).toMatchObject({ requiredAction: "agent.prompt" })
     expect(terminalAction("persistent-pty/shutdown", "POST")).toMatchObject({ requiredAction: "tenant.manage" })
-    expect(terminalAction("agent-cli-runner/claude/login", "GET")).toMatchObject({ requiredAction: "tenant.manage" })
-    expect(terminalAction("agent-cli-runner/tunnel", "GET")).toMatchObject({ requiredAction: "agent.prompt" })
-    expect(terminalAction("agent-cli-runner/auth/logout", "POST")).toMatchObject({ requiredAction: "tenant.manage" })
-    expect(terminalAction("agent-cli-runner/claude/pty", "GET")).toMatchObject({ requiredAction: "agent.prompt" })
-    expect(terminalAction("agent-cli-runner/status", "GET")).toMatchObject({ requiredAction: "agent.read" })
     expect(
       GatewayRouting.classifyRequest(
         new URL(`https://app.bwf.example/t/${tenantID}/api/experimental/persistent-pty/pty_1/connect`),

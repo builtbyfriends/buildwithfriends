@@ -10,7 +10,7 @@ REPOS_DIR="${DATA_DIR}/repos"
 
 mkdir -p "${DATA_DIR}/state" "${REPOS_DIR}"
 
-# Build optional repos array from comma-separated BRAID_PUBLIC_REPOS (e.g. "anomalyco/opencode,anomalyco/blood")
+# The public GitHub repos to show, separated by commas (e.g. "anomalyco/opencode,anomalyco/blood"). The hub keeps them fresh.
 REPOS_JSON="[]"
 if [ -n "${BRAID_PUBLIC_REPOS:-}" ]; then
   ITEMS=""
@@ -21,9 +21,11 @@ if [ -n "${BRAID_PUBLIC_REPOS:-}" ]; then
     name="${slug##*/}"
     git_dir="${REPOS_DIR}/${name}.git"
     if [ ! -d "${git_dir}" ]; then
-      git clone --bare --depth 50 "https://github.com/${slug}.git" "${git_dir}" 2>&1 || continue
+      git clone --bare --single-branch --depth 50 "https://github.com/${slug}.git" "${git_dir}" 2>&1 || continue
     fi
-    item="{\"name\":\"${name}\",\"shared\":\"${slug}\",\"git\":\"${git_dir}\"}"
+    train="${REPOS_DIR}/${name}.train.json"
+    printf '{"trunk":"%s"}\n' "$(git --git-dir="${git_dir}" symbolic-ref --short HEAD)" > "${train}"
+    item="{\"name\":\"${name}\",\"shared\":\"${slug}\",\"git\":\"${git_dir}\",\"train\":\"${train}\",\"fetch\":30}"
     if [ -z "${ITEMS}" ]; then ITEMS="${item}"; else ITEMS="${ITEMS},${item}"; fi
   done
   REPOS_JSON="[${ITEMS}]"

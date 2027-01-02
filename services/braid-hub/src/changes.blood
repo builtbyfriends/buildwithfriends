@@ -26,6 +26,7 @@ priv struct Known {
     bundles: Map<str, Asked>
     sizes: Map<str, Size>
     times: Map<str, u64>
+    fetch_at: u64
 }
 
 pub struct ChangeReader {
@@ -35,7 +36,7 @@ pub struct ChangeReader {
 
 pub fn ChangeReader.new(config: Config) -> ChangeReader { ChangeReader { config: config.clone(), known: Map.new() } }
 
-priv fn Known.new() -> Known { Known { online: false, problem: "", open: [], ask_at: 0, refs: "", past: [], contexts: [], bundles: Map.new(), sizes: Map.new(), times: Map.new() } }
+priv fn Known.new() -> Known { Known { online: false, problem: "", open: [], ask_at: 0, refs: "", past: [], contexts: [], bundles: Map.new(), sizes: Map.new(), times: Map.new(), fetch_at: 0 } }
 
 /// Says whether there is more to ask right away.
 pub fn ChangeReader.read(mut r: ChangeReader, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -91,6 +92,10 @@ priv fn landed_by(data: str) -> Vec<LandedBy> needs { std.sys.Fs, std.sys.Clock 
 priv fn Known.ask(mut k: Known, config: Config, git: Git, repo: RepoFile, trunk: str) -> bool needs { std.sys.Process, std.sys.Clock } {
     let now = now_ms()
     if trunk.is_empty() { return false }
+    if repo.fetch > 0 && now >= k.fetch_at {
+        k.problem = if git.fetch(trunk) { "" } else { "It can't be fetched, so newer changes are missing." }
+        k.fetch_at = now_ms() + repo.fetch * 1000
+    }
     let refs = refs_of(git)
     if refs != k.refs || k.past.is_empty() {
         k.past = past_of(git, trunk, now, mut k.sizes)

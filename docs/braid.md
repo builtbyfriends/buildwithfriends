@@ -31,7 +31,7 @@ All code lands through **Braid + Cloudflare Artifacts** (`https://bwf-braid-gate
 
 ## Watching Runs
 
-[`services/braid-hub/`](../services/braid-hub/) shows what Braid runs with live logs, the changes, the files and the agent keys, at `https://braid.buildwithfriends.dev`. The gateway reads runs from its API (`BRAID_RUNS_URL`).
+[`services/braid-hub/`](../services/braid-hub/) shows what Braid runs with live logs, the changes, the files and the agent keys, at `https://braid.buildwithfriends.dev`. The gateway reads changes and runs from its API (`BRAID_URL`).
 
 ## CLI & Plugins
 

@@ -1,6 +1,6 @@
 # Braid Hub
 
-A page to watch what Braid runs, and an API for the agents that ask about it. One program serves both. It reads Braid's own folders and never writes to them.
+A page to watch what Braid runs, and an API for the agents that ask about it. One program serves both. It reads Braid's own folders and never writes to them, except that it fetches the trunk of a repo that has `fetch` (seconds) in `hub.json`.
 
 - **Runs:** what runs now with its live log, the locks, every earlier run with its jobs and steps, and a button to start a workflow.
 - **Changes:** what needs a person, what is on its way to `main`, and what is open, each with its checks and its diff.
@@ -31,6 +31,8 @@ blood build braid_hub.main -o braid-hub --release
 `hub.example.json` has every setting. Relative paths in it start at its own folder. Without `access`, people sign in with the key that `braid-hub --config hub.json key` prints. Without `runner.command`, the hub shows runs and can't start any. The token for `sharedServer` comes from the environment variable that `tokenEnv` names.
 
 Only one hub should have `runner.command` for a runtime folder, because a real run deploys.
+
+On Fly (`fly.toml`, deployed from the repository root with `fly deploy -c services/braid-hub/fly.toml --dockerfile services/braid-hub/Dockerfile .`), `tools/start-fly.sh` writes `hub.json` and clones the public GitHub repos that `BRAID_PUBLIC_REPOS` names. The gateway's `BRAID_KEY` comes from `braid-hub --config /data/hub.json agent add gateway --reads-only` there.
 
 `tools/start.sh` starts it as a service, from a folder with the program, the built pages as `web`, and `hub.json`. It takes `BRAID_API_TOKEN` from the file that `BRAID_ENV_FILE` names.
 

@@ -1,13 +1,13 @@
 import { Artifacts } from "@bwf/core/changes/artifacts"
 import { GitHubApp } from "@bwf/core/github/app"
-import type { GitHub } from "@bwf/schema/github"
+import { GitHub } from "@bwf/schema/github"
 
 /**
  * Outbound HTTPS git proxy registered via `interceptOutboundHttps` on `github.com`, `api.github.com`,
  * and Cloudflare Artifacts remotes (`*.artifacts.cloudflare.net`).
  *
  * - For GitHub: signs git smart-HTTP and `/repos/<owner>/<repo>` REST calls with short-lived GitHub App
- *   installation tokens scoped to the tenant's linked installations.
+ *   installation tokens for the repositories that the tenant chose.
  * - For Cloudflare Artifacts: mints short-lived repo-scoped tokens via `env.ARTIFACTS` strictly for
  *   the sandbox's authorized repos/forks (enforcing read vs write scope so a read-only baseline cannot
  *   be pushed to). Containers never hold live GitHub or Artifacts credentials.
@@ -24,9 +24,8 @@ export interface GitGatewayEnv {
   readonly ARTIFACTS?: Artifacts.ArtifactsNamespace
 }
 
-export interface GitGatewayProps {
-  /** Installations the sandbox's tenant linked; the only ones this gateway signs for. */
-  readonly installations: ReadonlyArray<GitHub.InstallationID>
+/** What the sandbox's tenant chose on GitHub; the only repositories that this gateway signs for. */
+export interface GitGatewayProps extends GitHub.Access {
   /** Cloudflare Artifacts repositories/forks this sandbox may access, with their max scope. */
   readonly artifactsRepos?: ReadonlyArray<ArtifactsRepoGrant>
 }
@@ -116,12 +115,16 @@ export async function signGitRequest(request: Request, env: GitGatewayEnv, props
     return new Request(request, { headers })
   }
 
-  if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY || props.installations.length === 0) {
+  if (
+    !env.GITHUB_APP_ID ||
+    !env.GITHUB_APP_PRIVATE_KEY ||
+    (props.installations.length === 0 && !props.repositories?.length)
+  ) {
     return request
   }
   const credentials = { appID: env.GITHUB_APP_ID, privateKey: env.GITHUB_APP_PRIVATE_KEY }
   const installation = await installationFor(credentials, target.repository)
-  if (installation === undefined || !props.installations.includes(installation)) return request
+  if (installation === undefined || !GitHub.covers(props, installation, target.repository)) return request
   const token = await tokenFor(credentials, installation)
   const headers = new Headers(request.headers)
   headers.set(

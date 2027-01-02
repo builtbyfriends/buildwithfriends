@@ -487,7 +487,7 @@ const githubLayer = Layer.succeed(
                 : elsewhere,
       ),
     installationRepositories: () => Effect.succeed([]),
-    changes: (installation, skip) => fromGitHub(() => onGitHub.list(installation, skip)),
+    changes: (installation, wants) => fromGitHub(() => onGitHub.list(installation, wants)),
     change: (installation, id) => fromGitHub(() => onGitHub.change(installation, id)),
   }),
 )
@@ -557,8 +557,15 @@ async function spaces(more: Partial<Pick<Braid.Config, "runs" | "url">> = {}) {
     )
   const make = async (token: keyof typeof people, slug: string) =>
     decodeTenantSummary(await (await api(token, "/tenants", { name: slug, slug })).json())
-  const link = (tenantID: Tenant.ID, id: GitHub.InstallationID, account: string) =>
+  const choose = (tenantID: Tenant.ID, id: GitHub.InstallationID, repositories: ReadonlyArray<string> | "all") =>
     Effect.runPromise(
+      store.chooseGitHubRepositories(tenantID, id, {
+        allRepositories: repositories === "all",
+        repositories: repositories === "all" ? [] : repositories.map((name) => GitHub.RepositoryName.make(name)),
+      }),
+    )
+  const link = async (tenantID: Tenant.ID, id: GitHub.InstallationID, account: string) => {
+    await Effect.runPromise(
       store.addGitHubInstallations({
         tenantID,
         addedBy: people.tok_alice.userID,
@@ -566,10 +573,12 @@ async function spaces(more: Partial<Pick<Braid.Config, "runs" | "url">> = {}) {
         installations: [{ id, account, accountType: "Organization" }],
       }),
     )
+    await choose(tenantID, id, "all")
+  }
 
   const ours = await make("tok_alice", "ours")
   const theirs = await make("tok_bob", "theirs")
-  return { api, link, ours, theirs }
+  return { api, link, choose, ours, theirs }
 }
 
 describe("changes", () => {
@@ -803,6 +812,26 @@ describe("changes", () => {
       404,
     )
     expect(askedGitHub).toHaveLength(asked)
+  })
+
+  test("shows only the repositories that were chosen, from Braid and from GitHub", async () => {
+    const { api, link, choose, ours } = await spaces()
+    await link(ours.id, acme, "acme")
+    await link(ours.id, solo, "solo")
+    const repos = async () =>
+      decodeChangesList(await (await api("tok_alice", `/tenants/${ours.id}/changes`)).json()).repos
+    const open = async (id: string) =>
+      (await api("tok_alice", `/tenants/${ours.id}/changes/${encodeURIComponent(id)}`)).status
+    expect([await open("app-1"), await open("github:solo:site:4")]).toEqual([200, 200])
+
+    await choose(ours.id, acme, [])
+    await choose(ours.id, solo, ["solo/other"])
+    expect(await repos()).toEqual([])
+    expect([await open("app-1"), await open("github:solo:site:4")]).toEqual([404, 404])
+
+    await choose(ours.id, acme, ["acme/app"])
+    await choose(ours.id, solo, ["solo/site"])
+    expect(await repos()).toEqual(["acme/app", "solo/site"])
   })
 
   test("shows what GitHub has while Braid doesn't answer, and says so when nothing is left", async () => {

@@ -204,6 +204,13 @@ export const TenantGitHubInstallationTable = bwfTenantSchema.table(
     installation_id: bigint({ mode: "number" }).$type<GitHub.InstallationID>().notNull(),
     account: text().notNull(),
     account_type: text().notNull(),
+    /** Nothing of a new account is used until someone chooses it. */
+    all_repositories: boolean().notNull().default(false),
+    repositories: text()
+      .$type<GitHub.RepositoryName>()
+      .array()
+      .notNull()
+      .default(sql`'{}'`),
     added_by: text()
       .$type<User.ID>()
       .notNull()

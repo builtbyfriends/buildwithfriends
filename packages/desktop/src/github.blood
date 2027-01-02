@@ -1,0 +1,376 @@
+/// The GitHub accounts of a space, and which of their repos it uses: what bwf.chat says about them, and their page in the settings.
+namespace desktop
+
+@derive(Eq)
+pub struct GitHubAccount {
+    id: u64
+    name: str
+    /// It is a person's own, and not an organization's.
+    personal: bool
+    /// All of its repos are used, also those that come later.
+    all: bool
+    /// Those that someone chose, while not all of them are used.
+    chosen: Vec<str>
+}
+
+@derive(Eq)
+pub struct GitHubRepo { name: str, hidden: bool }
+
+@derive(Eq)
+pub enum GitHubOp { Look, Connect, Repos(u64), Choose(GitHubAccount), Disconnect(u64) }
+
+@derive(Eq)
+pub enum GitHubAnswer {
+    /// The accounts, and where GitHub asks which repos the app may read.
+    Accounts { accounts: Vec<GitHubAccount>, install: str }
+    Page(str)
+    Repos(u64, Vec<GitHubRepo>)
+    Chosen
+    Gone
+    Refused { op: GitHubOp, why: str }
+}
+
+pub struct GitHubSettings {
+    /// Nothing until bwf.chat answers.
+    accounts: Option<Vec<GitHubAccount>> = .None
+    install: str = ""
+    /// The account whose page is open, or 0, and all that the app may read of it.
+    open: u64 = 0
+    repos: Option<Vec<GitHubRepo>> = .None
+    search: ui.TextField = ui.TextField {}
+    connecting: bool = false
+    /// The page of GitHub that is open in the browser.
+    visit: str = ""
+    /// A choice is on its way, and the person has changed it since.
+    saving: bool = false
+    unsaved: bool = false
+    trouble: str = ""
+    looked: i64 = 0
+}
+
+pub enum GitHubAct {
+    /// From elsewhere in the app, to this page.
+    Show
+    Connect
+    VisitAgain
+    CancelVisit
+    Open(u64)
+    Search(ui.FieldChange)
+    All
+    Repo(str)
+    AskDisconnect
+    Disconnect
+    Retry
+}
+
+pub const GITHUB: str = "GitHub"
+
+/// How often the page looks for an account that someone connects in the browser, and for what others change.
+priv const GITHUB_VISIT: i64 = 3_000
+priv const GITHUB_LOOK: i64 = 30_000
+/// More repos than this can be searched, and more than `MOST_REPOS` are only found that way.
+priv const FEW_REPOS: u64 = 8
+priv const MOST_REPOS: u64 = 100
+
+priv fn App.ask_github(mut s: App, move op: GitHubOp) {
+    if s.active_space_id.len() == 0 { return }
+    s.gateway_turn += 1
+    s.gateway_asks.push(.GitHub { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), op })
+}
+
+/// Reads the accounts while their page is open, once the sign-in is there: it comes a moment after the window.
+pub fn App.look_at_github(mut s: App) {
+    if s.place != "Settings" || s.setting != GITHUB || !s.has_changes() || s.github.saving { return }
+    let pause = if s.github.visit.len() > 0 { GITHUB_VISIT } else { GITHUB_LOOK }
+    if s.github.looked > 0 && s.now - s.github.looked < pause { return }
+    s.github.looked = s.now
+    s.ask_github(.Look)
+}
+
+priv fn App.github_at(s: App, id: u64) -> Option<u64> {
+    let .Some(accounts) = s.github.accounts else { return .None }
+    accounts.find_index({ x => x.id == id })
+}
+
+fn App.open_github_account(s: App) -> Option<GitHubAccount> {
+    let at = s.github_at(s.github.open)?
+    let .Some(accounts) = s.github.accounts else { return .None }
+    .Some(accounts[at].clone())
+}
+
+/// Shows a choice at once. While one is on its way, only the last one after it is sent.
+priv fn App.choose_repos(mut s: App, move account: GitHubAccount) {
+    let .Some(at) = s.github_at(account.id) else { return }
+    let accounts = s.github.accounts.clone() ?? []
+    accounts[at] = account.clone()
+    s.github.accounts = .Some(move accounts)
+    s.github.trouble = ""
+    if s.github.saving { s.github.unsaved = true } else {
+        s.github.saving = true
+        s.ask_github(.Choose(move account))
+    }
+}
+
+priv fn App.open_github(mut s: App, id: u64) {
+    s.github.open = id
+    s.github.repos = .None
+    s.github.trouble = ""
+    s.github.search.set("")
+    if id > 0 { s.ask_github(.Repos(id)) }
+}
+
+pub fn App.github_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: GitHubAct) {
+    match move act {
+        .Show => {
+            s.go("Settings")
+            s.open_setting(GITHUB)
+        }
+        .Connect => {
+            if s.github.connecting { return }
+            s.github.connecting = true
+            s.github.trouble = ""
+            s.ask_github(.Connect)
+        }
+        .VisitAgain => s.opens = s.github.visit.clone()
+        .CancelVisit => s.github.visit = ""
+        .Open(id) => s.open_github(id)
+        .Search(change) => { let _ = s.github.search.apply_change(change) }
+        .All => if s.open_github_account() is .Some(account) {
+            let next = account.clone()
+            next.all = !account.all
+            // Going back to some of them starts with none, so that nobody shares more than they pick.
+            next.chosen = []
+            s.choose_repos(next)
+        }
+        .Repo(name) => if s.open_github_account() is .Some(account) {
+            let next = account.clone()
+            if has(next.chosen, name) { next.chosen.retain({ x => x != name }) } else { next.chosen.push(name.clone()) }
+            s.choose_repos(next)
+        }
+        .AskDisconnect => if s.open_github_account() is .Some(account) { s.ask_about(mut cmds, .GitHub(account.name.clone())) }
+        .Disconnect => if s.github.open > 0 {
+            s.ask_github(.Disconnect(s.github.open))
+            s.github.open = 0
+        }
+        .Retry => {
+            s.github.trouble = ""
+            s.ask_github(.Look)
+            if s.github.open > 0 { s.ask_github(.Repos(s.github.open)) }
+        }
+    }
+}
+
+pub fn App.hear_github(mut s: App, answer: GitHubAnswer) {
+    match answer {
+        .Accounts { accounts, install } => {
+            // It may be from before the choice that is on its way.
+            if s.github.saving { return }
+            let fresh: Vec<u64> = []
+            if s.github.accounts is .Some(before) { for x in accounts { if !before.any({ b => b.id == x.id }) { fresh.push(x.id) } } }
+            s.github.accounts = .Some(accounts.clone())
+            s.github.install = install.clone()
+            if s.github.trouble.len() > 0 && s.github.open == 0 { s.github.trouble = "" }
+            if s.github.open > 0 && s.github_at(s.github.open) is .None { s.open_github(0) }
+            if s.github.visit.len() > 0 && fresh.len() > 0 {
+                s.github.visit = ""
+                // With one new account, choosing its repos is what comes next.
+                if fresh.len() == 1 && s.github.open == 0 { s.open_github(fresh[0]) }
+            }
+        }
+        .Page(url) => {
+            s.github.connecting = false
+            if is_web_page(url) {
+                s.opens = url.clone()
+                s.github.visit = url.clone()
+            } else { s.github.trouble = i18n.t(s.locale, .GithubErrorOpenFailed) }
+        }
+        .Repos(id, repos) => if id == s.github.open { s.github.repos = .Some(repos.clone()) }
+        .Chosen => {
+            s.github.saving = false
+            if s.github.unsaved {
+                s.github.unsaved = false
+                if s.open_github_account() is .Some(account) { s.choose_repos(account) }
+            } else if s.has_changes() { s.command("changes_refresh", "") }
+        }
+        .Gone => {
+            s.ask_github(.Look)
+            s.command("changes_refresh", "")
+        }
+        .Refused { op, why } => {
+            s.github.trouble = why.clone()
+            if op is .Connect { s.github.connecting = false }
+            if op is .Choose(_) {
+                s.github.saving = false
+                s.github.unsaved = false
+                // Shows again what the space really uses.
+                s.ask_github(.Look)
+            }
+        }
+    }
+}
+
+// -- What bwf.chat says -----------------------------------------------------------------------
+
+priv fn GitHubOp.request(op: GitHubOp, tenant_id: str) -> GatewayRequest {
+    let base = "/api/tenants/${escaped(tenant_id)}/github"
+    match op {
+        .Look => GatewayRequest { method: "GET", path: base }
+        .Connect => GatewayRequest { method: "POST", path: "${base}/connect" }
+        .Repos(id) => GatewayRequest { method: "GET", path: "${base}/installations/${id}/repositories" }
+        .Choose(account) => {
+            let names = std.text.join([std.json.encode(x) for x in account.chosen], ",")
+            GatewayRequest { method: "PUT", path: "${base}/installations/${account.id}/repositories", body: "{\"allRepositories\":${account.all},\"repositories\":[${names}]}" }
+        }
+        .Disconnect(id) => GatewayRequest { method: "DELETE", path: "${base}/installations/${id}" }
+    }
+}
+
+priv fn github_account(v: std.json.Value) -> GitHubAccount {
+    GitHubAccount {
+        id: number_at(v, "id")
+        name: text_at(v, ["account"])
+        personal: text_at(v, ["accountType"]) == "User"
+        all: yes_at(v, "allRepositories")
+        chosen: [x.as_str() ?? "" for x in list_at(v, ["repositories"])]
+    }
+}
+
+pub fn Gateway.github(g: Gateway, mut tokens: Tokens, tenant_id: str, op: GitHubOp) -> GitHubAnswer needs { std.sys.Process } {
+    let answer = try { g.call(mut tokens, op.request(tenant_id))? } catch {
+        GatewayError { fault, status, message } => return .Refused { op: op.clone(), why: if message.len() > 0 && status >= 400 && status != 401 { message } else { gateway_words(GatewayError { fault, status, message }) } }
+    }
+    let .Some(v) = parsed(answer.body) else { return .Refused { op: op.clone(), why: i18n.t(.En, .ChangesErrorInvalidGithub) } }
+    match op {
+        .Look => .Accounts { accounts: [github_account(x) for x in list_at(v, ["installations"])], install: text_at(v, ["installURL"]) }
+        .Connect => .Page(text_at(v, ["url"]))
+        .Repos(id) => {
+            let repos = [GitHubRepo { name: text_at(x, ["fullName"]), hidden: yes_at(x, "private") } for x in list_at(v, [])]
+            repos.sort_by({ a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) })
+            .Repos(id, repos)
+        }
+        .Choose(_) => .Chosen
+        .Disconnect(_) => .Gone
+    }
+}
+
+// -- The page ---------------------------------------------------------------------------------
+
+/// "3 repos".
+priv fn repo_count(loc: i18n.Locale, n: u64) -> str {
+    if n == 0 { i18n.t(loc, .GithubReposNone) } else if n == 1 { i18n.t(loc, .GithubReposSingle) } else { i18n.fmt(loc, .GithubReposMany, [("count", "${n}")]) }
+}
+
+priv fn GitHubAccount.uses(account: GitHubAccount, loc: i18n.Locale) -> str { if account.all { i18n.t(loc, .GithubReposAll) } else { repo_count(loc, account.chosen.len()) } }
+
+priv fn GitHubAccount.kind(account: GitHubAccount, loc: i18n.Locale) -> str { i18n.t(loc, if account.personal { .GithubAccountPersonal } else { .GithubAccountOrganization }) }
+
+pub fn github_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    let .Some(space) = s.active_space() else {
+        settings_frame(mut v, s, width, GITHUB) { v => seven.words(mut v, "none", i18n.t(loc, .SettingsSpaceEmpty), .Body, look.page.second) }
+        return
+    }
+    if s.open_github_account() is .Some(account) && space.is_run() { return github_account_page(mut v, s, account, width) }
+    settings_frame(mut v, s, width, GITHUB) { v => settings_scroll(mut v) { v =>
+        if s.github.trouble.len() > 0 { github_trouble(mut v, s) }
+        let .Some(accounts) = s.github.accounts else {
+            if s.github.trouble.len() == 0 { waits(mut v, look) }
+            return
+        }
+        if accounts.len() > 0 {
+            seven.paragraph(mut v, "about", i18n.t(loc, if space.is_run() { .GithubAboutAdmin } else { .GithubAboutMember }), .Body, look.page.second)
+            seven.settings_list(mut v, look, "accounts", "") { v =>
+                for i in 0..accounts.len() {
+                    let x = accounts[i]
+                    let logo: Option<Option<seven.Logo>> = .Some(s.look.logo("github"))
+                    if space.is_run() {
+                        let hue: seven.Hue = if x.all || x.chosen.len() > 0 { .Green } else { .Gray }
+                        seven.setting_link(mut v, look, "account ${x.id}", seven.SettingLink { title: x.name.clone(), text: x.kind(loc), logo, state: .Some((hue, x.uses(loc))), first: i == 0, last: i + 1 == accounts.len() }, .GitHub(.Open(x.id)))
+                    } else {
+                        let names = if x.all || x.chosen.len() == 0 { x.uses(loc) } else { std.text.join([repo_name(n) for n in x.chosen], ", ") }
+                        seven.setting(mut v, look, "account ${x.id}", seven.Setting { title: x.name.clone(), text: names, logo, first: i == 0 }) { _ => () }
+                    }
+                }
+            }
+        }
+        if space.is_run() || accounts.len() == 0 { connect_github(mut v, s, accounts.len() > 0, space.is_run()) }
+    } }
+}
+
+priv fn waits(mut v: ui.View<Msg>, look: seven.Look) { v.row("wait", ui.Box { justify: .Center, ..bar(48.0, 0.0) }) { v => seven.spinner(mut v, look, "busy", look.page.third) } }
+
+priv fn connect_github(mut v: ui.View<Msg>, s: App, more: bool, runs: bool) {
+    let look = s.look.own
+    let loc = s.locale
+    let visits = s.github.visit.len() > 0
+    let text = if !runs { i18n.t(loc, .LinearSignInConnectMember) } else if visits { i18n.t(loc, .ChangesConnectWaiting) } else if more { i18n.t(loc, .GithubConnectMore) } else { i18n.t(loc, .GithubConnectFirst) }
+    seven.settings_list(mut v, look, "connect", "") { v =>
+        let logo: Option<Option<seven.Logo>> = if more { .None } else { .Some(s.look.logo("github")) }
+        seven.setting(mut v, look, "go", seven.Setting { title: i18n.t(loc, if more { .ChangesConnectAnother } else { .ChangesConnectAction }), text, logo, first: true }) { v =>
+            if !runs { return }
+            if visits {
+                seven.button(mut v, look, look.card, "cancel", i18n.t(loc, .CommonCancel), seven.Button { size: .Small, kind: .Ghost }, .Some(.GitHub(.CancelVisit)))
+                seven.button(mut v, look, look.card, "again", i18n.t(loc, .SigninActionOpenAgain), seven.Button { size: .Small }, .Some(.GitHub(.VisitAgain)))
+                return
+            }
+            seven.button(mut v, look, look.card, "connect", i18n.t(loc, .SigninActionConnect), seven.Button { size: .Small, kind: if more { .Raised } else { .Solid }, loading: s.github.connecting }, .Some(.GitHub(.Connect)))
+        }
+    }
+}
+
+priv fn github_trouble(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    seven.settings_list(mut v, look, "trouble", "") { v =>
+        seven.setting(mut v, look, "why", seven.Setting { title: i18n.t(s.locale, .GithubTroubleTitle), text: s.github.trouble.clone(), first: true }) { v =>
+            seven.button(mut v, look, look.card, "again", i18n.t(s.locale, .InviteDialogTryAgain), seven.Button { size: .Small }, .Some(.GitHub(.Retry)))
+        }
+    }
+}
+
+/// One account: all of its repos, or those that someone picks.
+priv fn github_account_page(mut v: ui.View<Msg>, s: App, account: GitHubAccount, width: f32) {
+    let look = s.look.own
+    let loc = s.locale
+    settings_frame(mut v, s, width, account.name, .Some(.GitHub(.Open(0)))) { v => settings_scroll(mut v) { v =>
+        if s.github.trouble.len() > 0 { github_trouble(mut v, s) }
+        seven.settings_list(mut v, look, "whole", "") { v =>
+            seven.setting(mut v, look, "all", seven.Setting { title: i18n.t(loc, .GithubReposAll), text: i18n.t(loc, .GithubAllDescription), first: true }) { v =>
+                seven.switch(mut v, look, look.card, "on", i18n.t(loc, .GithubReposAll), account.all, .Some(.GitHub(.All)))
+            }
+        }
+        if !account.all {
+            if s.github.repos is .Some(repos) { pick_repos(mut v, s, account, repos) } else if s.github.trouble.len() == 0 { waits(mut v, look) }
+        }
+        seven.settings_list(mut v, look, "end", "") { v =>
+            let visits = is_web_page(s.github.install)
+            if visits {
+                seven.setting(mut v, look, "missing", seven.Setting { title: i18n.t(loc, .GithubMissingTitle), text: i18n.t(loc, .GithubMissingDescription), first: true }) { v =>
+                    seven.button(mut v, look, look.card, "open", i18n.t(loc, .GithubMissingAction), seven.Button { size: .Small }, .Some(.OpenUrl(s.github.install.clone())))
+                }
+            }
+            seven.setting(mut v, look, "off", seven.Setting { title: i18n.fmt(loc, .GithubDisconnectTitle, [("name", account.name.clone())]), text: i18n.t(loc, .GithubDisconnectDescription), first: !visits }) { v =>
+                seven.button(mut v, look, look.card, "disconnect", i18n.t(loc, .LinearDisconnectAction), seven.Button { size: .Small }, .Some(.GitHub(.AskDisconnect)))
+            }
+        }
+    } }
+}
+
+priv fn pick_repos(mut v: ui.View<Msg>, s: App, account: GitHubAccount, repos: [GitHubRepo]) {
+    let look = s.look.own
+    let loc = s.locale
+    let wanted = std.text.lower(std.text.trim(s.github.search.value))
+    if repos.len() > FEW_REPOS { seven.text_field(mut v, look, look.page, "search", seven.Field { label: "", hint: i18n.t(loc, .GithubReposSearch), icon: .Some(.Search) }, s.github.search) { move change => .GitHub(.Search(move change)) } }
+    let found = [x.clone() for x in repos if wanted.len() == 0 || std.text.contains(std.text.lower(repo_name(x.name)), wanted)]
+    if found.len() == 0 {
+        seven.words(mut v, "none", i18n.t(loc, if repos.len() == 0 { .GithubReposEmpty } else { .SettingsSearchEmpty }), .Body, look.page.second)
+        return
+    }
+    seven.settings_list(mut v, look, "repos", repo_count(loc, account.chosen.len())) { v =>
+        for i in 0..std.num.min(found.len(), MOST_REPOS) {
+            let x = found[i]
+            seven.switch_row(mut v, look, x.name, repo_name(x.name), if x.hidden { i18n.t(loc, .GithubReposPrivate) } else { "" }, has(account.chosen, x.name), if i == 0 { .First } else { .After }, .GitHub(.Repo(x.name.clone())))
+        }
+    }
+    if found.len() > MOST_REPOS { seven.words(mut v, "more", i18n.fmt(loc, .GithubReposMore, [("count", "${found.len() - MOST_REPOS}")]), .Meta, look.page.third) }
+}

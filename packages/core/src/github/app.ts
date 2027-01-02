@@ -126,10 +126,10 @@ export interface Interface {
   readonly installationRepositories: (
     installationID: GitHub.InstallationID,
   ) => Effect.Effect<ReadonlyArray<GitHub.Repository>, BwfError.ServiceUnavailableError>
-  /** The repositories that an installation pushed to last and how they do, without those in `skip`, in lower case. */
+  /** Of the wanted repositories of an installation, those that were pushed to last, and how they do. */
   readonly changes: (
     installationID: GitHub.InstallationID,
-    skip: ReadonlySet<string>,
+    wants: (fullName: string) => boolean,
   ) => Effect.Effect<ReadonlyArray<Braid.Repository>, BwfError.ServiceUnavailableError>
   /** GitHub shows a public repository to any installation, so check first that it is in this one. */
   readonly change: (
@@ -263,8 +263,8 @@ export const layer = (config: Config) => {
           })(),
         ),
 
-      changes: (installationID, skip) =>
-        readable("Couldn't load the changes from GitHub. Try again soon.", () => changes.list(installationID, skip)),
+      changes: (installationID, wants) =>
+        readable("Couldn't load the changes from GitHub. Try again soon.", () => changes.list(installationID, wants)),
 
       change: (installationID, id) =>
         readable("Couldn't load this change from GitHub. Try again soon.", () => changes.change(installationID, id)),

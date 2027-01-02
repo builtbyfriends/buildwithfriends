@@ -406,6 +406,7 @@ export class AppSandboxDO {
     const binding = gateway({
       props: {
         installations: config.installations,
+        repositories: config.repositories,
         artifactsRepos,
       },
     })
@@ -831,7 +832,10 @@ export class AppSandboxDO {
         }
         if (defaultArtifactsRepo) {
           const current = this.gitConfig()
-          if (!current.artifactsRepo && (!current.repo || current.installations.length === 0)) {
+          if (
+            !current.artifactsRepo &&
+            (!current.repo || (current.installations.length === 0 && !current.repositories?.length))
+          ) {
             this.setMeta("git_config", JSON.stringify({ ...current, artifactsRepo: defaultArtifactsRepo }))
           }
         }

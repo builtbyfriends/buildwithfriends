@@ -22,7 +22,40 @@ export class Installation extends Schema.Class<Installation>("Bwf.GitHub.Install
   account: Schema.String,
   accountType: Schema.String,
   createdAt: Schema.Number,
+  /** The tenant uses all of the account's repositories, also those that come later. */
+  allRepositories: Schema.Boolean,
+  /** Those that someone chose, while the tenant doesn't use all of them. */
+  repositories: Schema.Array(RepositoryName),
 }) {}
+
+/** Which repositories of an account a tenant uses. */
+export const Choice = Schema.Struct({
+  allRepositories: Schema.Boolean,
+  repositories: Schema.Array(RepositoryName).check(Schema.isMaxLength(1000)),
+})
+export type Choice = typeof Choice.Type
+
+/** What a sandbox may sign git for: everything of some installations, and single repositories of others. */
+export const Access = Schema.Struct({
+  installations: Schema.Array(InstallationID),
+  repositories: optional(Schema.Array(Schema.Struct({ installation: InstallationID, name: RepositoryName }))),
+})
+export type Access = typeof Access.Type
+
+export const accessOf = (linked: ReadonlyArray<Installation>): Access => ({
+  installations: linked.flatMap((item) => (item.allRepositories ? [item.id] : [])),
+  repositories: linked.flatMap((item) =>
+    item.allRepositories ? [] : item.repositories.map((name) => ({ installation: item.id, name })),
+  ),
+})
+
+/** Whether this access covers a repository, which GitHub says is in `installation`. Names there have no case. */
+export const covers = (access: Access, installation: InstallationID | undefined, name: string) =>
+  installation !== undefined &&
+  (access.installations.includes(installation) ||
+    (access.repositories ?? []).some(
+      (item) => item.installation === installation && item.name.toLowerCase() === name.toLowerCase(),
+    ))
 
 export class Repository extends Schema.Class<Repository>("Bwf.GitHub.Repository")({
   fullName: RepositoryName,

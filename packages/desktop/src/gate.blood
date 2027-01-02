@@ -45,7 +45,7 @@ pub struct Newcomer {
 }
 
 /// Where someone was when their sign-in ended, and what they were writing. Only that account comes back to it.
-pub struct Left { email: str, space: str, place: str, drafts: Vec<Draft> }
+pub struct Left { email: str, user: str, space: str, place: str, drafts: Vec<Draft> }
 
 pub enum GateAct {
     Write(GateField, ui.FieldChange)
@@ -223,6 +223,13 @@ pub fn App.returning_newcomer(s: App) -> Newcomer {
         if was.account is .Some(a) { known.push(Profile { email: one.email.clone(), ..a }) }
     }
     known.reverse()
+    // Two accounts can have had the same email. The code opens the one that has it now.
+    let emails: Vec<str> = []
+    known.retain({ x =>
+        let first = !has(emails, x.email)
+        emails.push(x.email.clone())
+        first
+    })
     Newcomer { returning: s.others.any({ x => x.email.len() > 0 }), known }
 }
 
@@ -349,11 +356,14 @@ priv fn App.move_in(mut s: App, spaces: Vec<Space>, place: str, project: Option<
     let (ticket, email, left) = (s.newcomer.ticket.clone(), s.newcomer.email_of(), s.newcomer.left.clone())
     let name = std.text.trim(s.newcomer.name.value)
     let first = ticket is .Some(_) && !s.newcomer.returning
-    let new = Profile { name: name.clone(), email: email.clone(), project: "" }
-    if !s.open_account(email) { s.add_account(new.clone()) }
+    let user = if ticket is .Some(t) { t.user.clone() } else if s.account is .Some(a) { a.user.clone() } else { "" }
+    let new = Profile { name: name.clone(), email: email.clone(), project: "", user: user.clone() }
+    if !s.open_account(email, user) { s.add_account(new.clone()) }
     let old = s.account.clone() ?? new
     s.account = .Some(Profile {
         name
+        email: email.clone()
+        user: user.clone()
         project: if project is .Some(p) { p.name.clone() } else { old.project.clone() }
         ..old
     })
@@ -364,7 +374,7 @@ priv fn App.move_in(mut s: App, spaces: Vec<Space>, place: str, project: Option<
     // Nothing is news to someone who is new.
     s.spotlights.newcomer = first
     for space in spaces { if !s.spaces.any({ x => x.id == space.id }) { s.spaces.push(space.clone()) } }
-    if left is .Some(was) && was.email == email && spaces.any({ x => x.id == was.space }) {
+    if left is .Some(was) && (was.email == email || user.len() > 0 && was.user == user) && spaces.any({ x => x.id == was.space }) {
         s.enter_space(was.space, was.place)
         s.drafts = was.drafts.clone()
         s.take_draft()
@@ -408,6 +418,8 @@ pub fn App.hear_door(mut s: App, turn: u64, news: Welcome) {
 
 /// The code worked. A name that bwf.chat has counts more than one that was typed.
 priv fn App.let_in(mut s: App, name: str, email: str, ticket: Ticket) {
+    // The code went to the email that they picked. The account can have another one by now.
+    s.claim(ticket.user, [s.newcomer.email_of(), email.clone()])
     s.newcomer.name.set(name)
     s.newcomer.email.set(email)
     s.newcomer.ticket = .Some(ticket.clone())

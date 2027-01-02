@@ -1,0 +1,108 @@
+/// The accounts that are signed out here, each of them once. An account is known by the id that bwf.chat gave it, because its email can change.
+namespace desktop
+
+/// Entries from before the app kept ids have only their email.
+priv fn Kept.is_same(a: Kept, b: Kept) -> bool { if a.user.len() > 0 && b.user.len() > 0 { a.user == b.user } else { a.email == b.email } }
+
+/// Makes one entry of those that belong to the same account. The last one is the newest, so its name, email and settings stay.
+pub fn each_once(move all: Vec<Kept>) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for one in all {
+        let .Some(at) = out.find_index({ x => x.is_same(one) }) else { out.push(one.clone()); continue }
+        let older = out[at].clone()
+        out.retain({ x => x != older })
+        out.push(one.joined(older))
+    }
+    out
+}
+
+priv fn Kept.joined(newer: Kept, older: Kept) -> Kept {
+    let user = if newer.user.len() > 0 { newer.user.clone() } else { older.user.clone() }
+    Kept { email: newer.email.clone(), user, state: joined_state(newer.state, older.state) }
+}
+
+/// A copy that can't be read gives way to the other one.
+priv fn joined_state(newer: str, older: str) -> str {
+    let was = std.json.decode<Saved>(older) ?? return newer.clone()
+    let saved = std.json.decode<Saved>(newer) ?? return older.clone()
+    saved.take_in(was)
+    std.json.encode(saved)
+}
+
+/// The account that just signed in with one of these emails is this one, so what is kept under them belongs to it.
+pub fn App.claim(mut s: App, user: str, emails: Vec<str>) {
+    if user.len() == 0 { return }
+    for one in mut s.others { if one.user.len() == 0 && one.email.len() > 0 && emails.any({ x => x == one.email }) { one.user = user.clone() } }
+    s.others = each_once(s.others.clone())
+}
+
+/// Where the kept account is. An entry that belongs to someone else doesn't count, even with the same email.
+pub fn App.kept_at(s: App, email: str, user: str) -> Option<u64> {
+    if user.len() > 0 && s.others.find_index({ x => x.user == user }) is .Some(at) { return .Some(at) }
+    s.others.find_index({ x => x.email == email && (x.user.len() == 0 || user.len() == 0) })
+}
+
+/// Adds what an older copy of the same account has. Chats and answers get new numbers, because both copies counted from one.
+priv fn Saved.take_in(mut saved: Saved, older: Saved) {
+    let (chats, turns): (u64, u64) = (0, 0)
+    for x in saved.chats { chats = std.num.max(chats, x.id) }
+    for x in saved.sent { if x.reply is .Some(r) { turns = std.num.max(turns, r.turn) } }
+    let (newer_chats, newer_sent) = (std.mem.replace(mut saved.chats, []), std.mem.replace(mut saved.sent, []))
+    saved.chats = [Chat { id: x.id + chats, ..x.clone() } for x in older.chats]
+    for x in newer_chats { saved.chats.push(x.clone()) }
+    saved.sent = [Sent { place: moved_chat(x.place, chats), reply: if x.reply is .Some(r) { .Some(Reply { turn: r.turn + turns, ..r.clone() }) } else { .None }, ..x.clone() } for x in older.sent]
+    for x in newer_sent { saved.sent.push(x.clone()) }
+    for x in older.sessions { saved.sessions.push(BotSession { place: moved_chat(x.place, chats), ..x.clone() }) }
+    for x in older.drafts {
+        let place = moved_chat(x.place, chats)
+        if saved.drafts.find_index({ d => d.place == place }) is .Some(at) {
+            if x.text.len() > 0 { saved.drafts[at].text = if saved.drafts[at].text.len() > 0 { "${saved.drafts[at].text}\n\n${x.text}" } else { x.text.clone() } }
+        } else { saved.drafts.push(Draft { place, text: x.text.clone() }) }
+    }
+    for x in older.presets { if !saved.presets.any({ p => p.name == x.name }) { saved.presets.push(x.clone()) } }
+    for x in older.guides { if !saved.guides.any({ g => g.change == x.change && g.sha == x.sha }) { saved.guides.push(x.clone()) } }
+    // The open project's layout is the last one.
+    let layouts = [x.clone() for x in older.layouts if !saved.layouts.any({ l => l.project == x.project })]
+    for x in saved.layouts { layouts.push(x.clone()) }
+    saved.layouts = move layouts
+    for x in older.issue_views { if !saved.issue_views.any({ v => v.scope == x.scope }) { saved.issue_views.push(x.clone()) } }
+    add_new(mut saved.forgets, older.forgets)
+    add_new(mut saved.reviewed, older.reviewed)
+    add_new(mut saved.inbox_seen, older.inbox_seen)
+    add_new(mut saved.spotlights_seen, older.spotlights_seen)
+    if saved.issue_draft is .None { saved.issue_draft = older.issue_draft.clone() }
+    if saved.model is .None { saved.model = older.model.clone() }
+    if saved.here is .None { saved.here = older.here.clone() }
+    if saved.account is .Some(a) && older.account is .Some(was) {
+        if a.project.len() == 0 { saved.account = .Some(Profile { project: was.project.clone(), ..a.clone() }) }
+    } else if saved.account is .None { saved.account = older.account.clone() }
+}
+
+priv fn add_new(mut list: Vec<str>, more: Vec<str>) { for x in more { if !has(list, x) { list.push(x.clone()) } } }
+
+/// What was kept here for a Robin who wrote one chat.
+priv fn copy_of(email: str, text: str) -> Kept {
+    Kept { email: email.clone(), state: std.json.encode(Saved {
+        account: .Some(Profile { name: "Robin", email: email.clone(), project: "" })
+        chats: [Chat { id: 1, title: text.clone() }]
+        sent: [Sent { place: "chat/1", text: text.clone(), reply: .Some(Reply { turn: 1, bot: "Assistant", stage: .Done }) }]
+        drafts: [Draft { place: "chat/1", text: "${text} draft" }]
+    }) }
+}
+
+test "an account is kept once after its email changed, with everything from both copies" {
+    let s = App.new(.Light, Pictures { servers: [] })
+    s.restore(Saved { others: each_once([copy_of("robin@example.com", "Old"), copy_of("alex@example.com", "Alex"), copy_of("robin@example.com", "New")]) })
+    assert [x.email.clone() for x in s.others] == ["alex@example.com", "robin@example.com"] && s.newcomer.known.len() == 2
+    // The same person signs in, and bwf.chat has another email for them now.
+    s.claim("usr_robin", ["robin@example.com", "robin@work.example"])
+    assert s.open_account("robin@work.example", "usr_robin") && s.others.len() == 2
+    assert [x.title.clone() for x in s.chats] == ["Old", "New"] && [x.id for x in s.chats] == [2, 1]
+    assert [x.place.clone() for x in s.sent] == ["chat/2", "chat/1"] && s.sent[0].reply is .Some(r) && r.turn == 2
+    assert s.drafts.any({ x => x.place == "chat/2" && x.text == "Old draft" }) && s.drafts.any({ x => x.place == "chat/1" && x.text == "New draft" })
+    // Someone else who has that email now gets an account of their own.
+    let other = App.new(.Light, Pictures { servers: [] })
+    other.restore(Saved { others: [Kept { user: "usr_old", ..copy_of("robin@example.com", "Mine") }] })
+    other.claim("usr_new", ["robin@example.com"])
+    assert !other.open_account("robin@example.com", "usr_new") && other.others[0].user == "usr_old"
+}

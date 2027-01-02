@@ -18,11 +18,13 @@ pub struct Profile {
     model: bool = false
     /// They copied a link for a friend.
     invited: bool = false
+    /// The id that bwf.chat gave them. It stays the same when the email changes. Someone who signed in with an older version has none until the app connects.
+    user: str = ""
 }
 
 /// What the app had for an account when another one was opened, as in the file. The email is empty for what was there before anyone signed in.
 @derive(std.Json, Eq)
-pub struct Kept { email: str, state: str }
+pub struct Kept { email: str, state: str, user: str = "" }
 
 /// Prefix for server-backed project rooms (`project/<id>`).
 pub const PROJECT_PREFIX: str = "project/"
@@ -132,14 +134,15 @@ pub fn folder_name(text: str) -> str {
     if name.len() == 0 { "project" } else { std.text.from_utf8_lossy(name.view_of()) }
 }
 
-/// Puts away what is open and opens what belongs to this account. False if the app knows none with this email.
+/// Puts away what is open and opens what belongs to this account. False if the app knows none with this id or email.
 /// The look of the app stays, because it belongs to the person and not to the account.
-pub fn App.open_account(mut s: App, email: str) -> bool {
+pub fn App.open_account(mut s: App, email: str, user: str = "") -> bool {
     let now = s.email()
-    if now == email { return true }
-    let .Some(at) = s.others.find_index({ x => x.email == email }) else { return email.len() == 0 && s.swap(now, Saved {}) }
-    let state = s.others[at].state.clone()
-    s.others.retain({ x => x.email != email })
+    if now == email || user.len() > 0 && s.account is .Some(a) && a.user == user { return true }
+    let .Some(at) = s.kept_at(email, user) else { return email.len() == 0 && s.swap(now, Saved {}) }
+    let kept = s.others[at].clone()
+    let state = kept.state.clone()
+    s.others.retain({ x => x != kept })
     s.swap(now, std.json.decode<Saved>(state) ?? Saved {})
 }
 
@@ -157,7 +160,7 @@ priv fn App.swap(mut s: App, now: str, move next: Saved) -> bool {
     for turn in turns { s.stop(turn) }
     let old = s.saved()
     let others = std.mem.replace(mut old.others, [])
-    others.push(Kept { email: now.clone(), state: std.json.encode(old) })
+    others.push(Kept { email: now.clone(), user: if s.account is .Some(a) { a.user.clone() } else { "" }, state: std.json.encode(old) })
     next.theme = s.theme
     next.last_scene = s.last_scene.clone()
     next.locale = s.locale_saved
@@ -171,7 +174,7 @@ priv fn App.swap(mut s: App, now: str, move next: Saved) -> bool {
     next.notifications = s.notifications
     next.mentions_quiet = s.mentions_quiet
     next.sidebar_hidden = s.sidebar_hidden
-    next.others = move others
+    next.others = each_once(others)
     next.slow_unsaid = s.alarm.quiet
     next.dev_bar_hidden = !s.tools.bar_open
     // The tools belong to the app, so they stay as they are, open ones too.

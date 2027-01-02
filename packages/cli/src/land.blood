@@ -78,6 +78,23 @@ pub fn needs_proof_for_paths(paths: [str]) -> bool {
     false
 }
 
+/// True when a landing touches Cloudflare Workers, DB migrations, or shared packages Workers depend on.
+pub fn needs_deploy_for_paths(paths: [str]) -> bool {
+    for p in paths {
+        if p.starts_with("services/")
+            || p.starts_with("packages/db/")
+            || p.starts_with("packages/schema/")
+            || p.starts_with("packages/core/")
+            || p.starts_with("packages/protocol/")
+            || p.starts_with("packages/i18n/")
+            || p.starts_with("packages/terces/")
+        {
+            return true
+        }
+    }
+    false
+}
+
 pub fn is_trusted_proof_url(url: str) -> bool {
     let valid_prefix = if url.starts_with("https://proof.buildwithfriends.dev/") {
         url.len() > 35
@@ -750,6 +767,7 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
     // 8. Hand it to Braid. When another landing got in first, go on top of that one and hand it over again.
     let state = MainState.Unread
     let main = ""
+    let deploy_base = ""
     let tries: u64 = 0
     while tries < TRIES {
         tries += 1
@@ -779,6 +797,7 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
             }
         }
         let base_sha = landing_base(root)
+        deploy_base = base_sha.clone()
         let receipts: Vec<str> = []
         for (chk_name, chk_cmd, took) in passed_checks {
             receipts.push(make_receipt_json(ReceiptInput {
@@ -898,8 +917,27 @@ pub fn run_land_cmd(args: [str], repo_root: Option<str>) -> u8 needs { std.sys.C
         .Unread => return landing.refuse(Refusal { next: i18n.t(locale, .CliLandNextWaiting), ..refusal(EXIT_NOT_ON_MAIN, "main_unread", i18n.t(locale, .CliLandErrorMainUnread)) })
     }
     remove_quietly(merges_path(root))
-    remove_quietly(landing.log)
     let sha = slice_str(commit_sha, 0, 9)
+    if !has_flag(args, "--no-deploy") && !deploy_base.is_empty() && needs_deploy_for_paths(touched.touched_paths.view_of()) {
+        let deploy_started = std.sys.Clock.now()
+        if !landing.json { write_stdout("  deploy") }
+        let deploy_argv: Vec<str> = ["bun", "script/deploy-services.ts", "--changed", "--since", deploy_base.clone()]
+        let deploy_code = run_quiet(landing, deploy_argv.view_of(), root)
+        let deploy_ms = ms_since(mut deploy_started)
+        if deploy_code != 0 {
+            landing.checks.push(json_obj([("name", json_str("deploy")), ("ok", "false"), ("ms", "${deploy_ms}")]))
+            if !landing.json { write_stdout(" ✗ ${took_text(deploy_ms)}\n") }
+            return landing.refuse(Refusal {
+                check: "deploy"
+                log: last_lines(read_or_empty(landing.log), LOG_LINES)
+                next: "Commit ${sha} is on main; retry deploy with: bwf deploy --changed --since ${deploy_base}"
+                ..refusal(deploy_code, "deploy_failed", "Landed ${sha} on main, but deploying affected services failed.")
+            })
+        }
+        landing.checks.push(json_obj([("name", json_str("deploy")), ("ok", "true"), ("ms", "${deploy_ms}")]))
+        if !landing.json { write_stdout(" ✓ ${took_text(deploy_ms)}\n") }
+    }
+    remove_quietly(landing.log)
     landing.tell("landed", i18n.plural(locale, .CliLandLanded, ahead_count, [("sha", sha), ("time", took_text(ms_since(mut landing.started)))]))
     0
 }
@@ -987,6 +1025,15 @@ fn gate_refusal(locale: i18n.Locale, answer: Option<HttpAnswer>) -> Refusal {
     let error = json_field(ans.body, "error")
     let why = if !said.is_empty() { said } else if !error.is_empty() { error } else { "HTTP ${ans.status}" }
     Refusal { next: json_field(ans.body, "remediation"), ..refusal(1, "braid_refused", i18n.fmt(locale, .CliLandErrorBraidRefused, [("reason", why)])) }
+}
+
+test "needs_deploy_for_paths detects services and worker dependencies" {
+    assert needs_deploy_for_paths(["services/api/src/index.ts"])
+    assert needs_deploy_for_paths(["packages/db/migrations/001.sql"])
+    assert needs_deploy_for_paths(["packages/schema/src/tenant.ts"])
+    assert needs_deploy_for_paths(["packages/terces/src/cli.ts"])
+    assert !needs_deploy_for_paths(["packages/desktop/src/main.blood", "docs/README.md"])
+    assert !needs_deploy_for_paths(["packages/cli/src/land.blood"])
 }
 
 test "main_state_from_refs reads refs/heads/main without GitHub" {

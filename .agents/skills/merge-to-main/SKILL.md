@@ -73,4 +73,4 @@ Tried: Broke a sign-in, asked a bot, fixed it from the chat, and the bot went on
 
 ## 6. Land via Braid + Cloudflare Artifacts
 
-Do not push directly to GitHub or open a PR. Land your verified commit with local Tier-1 CI receipts and `Proof:` trailers through Braid (`bwf land`), which admits it to `shadow-main` on Cloudflare Artifacts and shadows every commit one-way to GitHub. Never force-push `main`.
+Do not push directly to GitHub or open a PR. Land your verified commit with local Tier-1 CI receipts and `Proof:` trailers through Braid (`bwf land`), which admits it to `shadow-main` on Cloudflare Artifacts, shadows every commit one-way to GitHub, and then automatically runs pending DB migrations and deploys any affected Cloudflare Workers (`--no-deploy` to skip). Never force-push `main`.

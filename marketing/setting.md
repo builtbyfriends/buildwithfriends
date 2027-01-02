@@ -15,7 +15,7 @@ Five scenes. The website shows one per visit, picked at random. The same scene i
 ## Images
 
 - Two per scene: light mode and dark mode. Same camera position, different light.
-- 2048 × 1536. Links: [assets.md](assets.md). Not in the repo.
+- 2048 × 1536. Links: [assets.md](assets.md). The repo has only the copies for the desktop sign-in, 1920 × 1440 JPEG.
 - **Upper half:** sky or distant land. Low contrast. Place text here.
 - No people, robots, spacecraft, text, or logos.
 
@@ -34,7 +34,7 @@ Five scenes. The website shows one per visit, picked at random. The same scene i
 ## Use
 
 - **Website:** page background, behind the headline and the screenshot. Not built.
-- **Desktop sign-in:** not changed. It uses `packages/desktop/assets/city-morning.jpg` and `city-dusk.jpg`.
+- **Desktop sign-in:** the scene beside the form and the logo above it. One scene per start of the app, picked at random. Not the last one shown. The logo is from the same scene, in the opposite light. Files: `packages/desktop/assets/colony`.
 
 ## References
 

@@ -1,0 +1,75 @@
+/// The space colony next to the sign-in: five painted places, each in light and in dark. `marketing/setting.md` describes them.
+namespace desktop
+
+priv struct Scene {
+    /// Its files are `assets/colony/<name>-light.jpg` and so on.
+    name: str
+    /// What stays in sight when the pane is narrower than the painting, from 0 at the left to 1 at the right.
+    look_at: f32
+}
+
+priv const SCENES: [Scene; 5] = [
+    Scene { name: "valley", look_at: 0.55 }
+    Scene { name: "rooftops", look_at: 0.5 }
+    Scene { name: "coast", look_at: 0.6 }
+    Scene { name: "yard", look_at: 0.2 }
+    Scene { name: "orbit", look_at: 0.85 }
+]
+
+/// What the sign-in shows in one of the modes.
+@derive(Copy)
+pub struct ColonyView {
+    painting: ui.ImageId
+    shape: ui.Size
+    look_at: f32
+    /// The name of the app, cut out of the same place in the opposite light, so that it stands out from the page.
+    letters: ui.ImageId
+}
+
+/// Each mode is only here once the sign-in was open in it.
+pub struct Colony {
+    scene: Option<u64> = .None
+    light: Option<ColonyView> = .None
+    dark: Option<ColonyView> = .None
+    /// Files that can’t be read aren’t tried again.
+    tried_light: bool = false
+    tried_dark: bool = false
+}
+
+/// Any scene but the last one.
+priv fn next_scene(last: str, byte: u8) -> u64 {
+    let others = [i for i in 0..SCENES.len() if SCENES[i].name != last]
+    others[byte.to_u64() % others.len()]
+}
+
+pub fn App.colony(s: App) -> Option<ColonyView> { if s.is_dark() { s.look.pictures.colony.dark } else { s.look.pictures.colony.light } }
+
+/// Loads the scene once the sign-in is open. It stays the same until the app closes. True if there is something new to draw.
+pub fn App.open_colony(mut s: App, mut window: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Random } {
+    let dark = s.is_dark()
+    if s.gate is .None || (if dark { s.look.pictures.colony.tried_dark } else { s.look.pictures.colony.tried_light }) { return false }
+    let at = s.look.pictures.colony.scene ?? next_scene(s.last_scene, (std.sys.Random.bytes(1) ?? [0u8])[0])
+    s.last_scene = SCENES[at].name.clone()
+    s.look.pictures.colony.scene = .Some(at)
+    let view = colony_in(mut window, "assets/colony", SCENES[at], dark)
+    if dark {
+        s.look.pictures.colony.tried_dark = true
+        s.look.pictures.colony.dark = view
+    } else {
+        s.look.pictures.colony.tried_light = true
+        s.look.pictures.colony.light = view
+    }
+    true
+}
+
+priv fn colony_in(mut window: ui.Window, folder: str, scene: Scene, dark: bool) -> Option<ColonyView> needs { ui.WindowHost, std.sys.Fs } {
+    let (mode, opposite) = if dark { ("dark", "light") } else { ("light", "dark") }
+    let painting = picture_in("${folder}/${scene.name}-${mode}.jpg")?
+    let letters = picture_in("${folder}/${scene.name}-${opposite}-letters.png")?
+    .Some(ColonyView {
+        painting: window.upload_image(painting.pixels[..], painting.w.to_u64(), painting.h.to_u64())
+        shape: ui.Size { w: painting.w.to_f32(), h: painting.h.to_f32() }
+        look_at: scene.look_at
+        letters: window.upload_image(letters.pixels[..], letters.w.to_u64(), letters.h.to_u64())
+    })
+}

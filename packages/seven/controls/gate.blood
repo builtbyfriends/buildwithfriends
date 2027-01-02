@@ -15,7 +15,7 @@ priv const PICTURE_GAP: f32 = 10.0
 pub enum GateFace {
     None
     /// The app, by its name in letters, of `MARK` or larger.
-    App { mark: Logo }
+    App { mark: ui.ImageId }
     /// Someone who invites.
     Person { face: Face }
 }
@@ -33,7 +33,7 @@ pub fn gate<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: GateFace, titl
         v.col("in", ui.Box { w: .Fixed(GATE_WIDTH), h: .Fixed(USUAL_HEIGHT), gap: 24.0 }) { v =>
             match face {
                 .None => ()
-                .App { mark } => v.image("mark", MARK, if look.dark { mark.dark } else { mark.light })
+                .App { mark } => v.image("mark", MARK, mark)
                 .Person { face: person_face } => avatar(mut v, look, on, "face", person_face, MARK.h)
             }
             v.col("intro", ui.Box { gap: 4.0 }) { v =>
@@ -47,15 +47,17 @@ pub fn gate<Msg>(mut v: ui.View<Msg>, look: Look, key: str, face: GateFace, titl
     }
 }
 
-/// A picture in the right half of the window, next to a `gate`. Scaled to cover the pane and clipped on the right and bottom.
-/// `shape` is the size of the picture itself.
-pub fn gate_picture<Msg>(mut v: ui.View<Msg>, look: Look, key: str, picture: ui.ImageId, shape: ui.Size) {
+/// A picture in the right half of the window, next to a `gate`. Scaled to cover the pane.
+/// `shape` is the size of the picture itself. `look_at` is what stays in sight where the pane is narrower, from 0 at the left to 1 at the right.
+pub fn gate_picture<Msg>(mut v: ui.View<Msg>, look: Look, key: str, picture: ui.ImageId, shape: ui.Size, look_at: f32 = 0.5) {
     let window = v.vp()
     if window.w < PICTURE_FROM { return }
     let room = ui.Size { w: std.f32.round(window.w / 2.0) - PICTURE_GAP, h: window.h - PICTURE_GAP * 2.0 }
-    let by = std.f32.max(room.w / shape.w, room.h / shape.h)
+    // As wide as the pane, and then larger around `look_at` until it is as tall.
+    let size = ui.Size { w: room.w, h: room.w * shape.h / shape.w }
+    let across = v.style(ui.Style { scale: std.f32.max(1.0, room.h / size.h), anchor_x: look_at, anchor_y: 0.0, transition: .Snap })
     v.col(key, ui.Box { style: v.style(ui.Style { bg: .Some(look.page.fill) }), h: .Fill, pad: insets(0.0, PICTURE_GAP, PICTURE_GAP, PICTURE_GAP) }) { v =>
-        v.stack("frame", ui.Box { style: v.style(ui.Style { radius: PANEL_RADIUS, clip_children: true }), w: .Fixed(room.w), h: .Fixed(room.h) }) { v => v.image("picture", ui.Size { w: shape.w * by, h: shape.h * by }, picture) }
+        v.stack("frame", ui.Box { style: v.style(ui.Style { radius: PANEL_RADIUS, clip_children: true }), w: .Fixed(room.w), h: .Fixed(room.h) }) { v => v.image_styled("picture", size, picture, across) }
     }
 }
 

@@ -7,11 +7,11 @@ buildwithfriends is software for building software. A team and AI share one chat
 - **Name:** buildwithfriends. One word, lowercase.
 - **Files:** see [assets.md](assets.md).
 - **Example:** [Open Games](https://github.com/nvsd/open-games), an open-source game store that takes 0% from developers. Use real apps only.
-- **Page:** headline, one or two sentences, email form, app screenshot, footer. No other sections.
+- **Page:** headline, one or two sentences, email form, the app, footer. No other sections.
 - **Video:** show the whole feature first. Then show its parts.
 - **Background:** the space colony in [setting.md](setting.md).
 - **Art:** painted. See [art-style.md](art-style.md).
-- **Screenshot:** current app, light and dark. No errors visible.
+- **The app on the page:** a copy that responds to clicks, recorded from the current app, light and dark. Sample data. No server. Phones show screenshots. No errors visible.
 - **Action:** join the beta by email. No pricing, credits, or plans.
 - **Claims:** shipped features only.
 - **People:** Zack, Joe, Louis. See [Example data](#example-data).
@@ -25,10 +25,10 @@ buildwithfriends is software for building software. A team and AI share one chat
 
 Live at <https://buildwithfriends.dev>. Code: [services/site](../services/site).
 
-- **Order:** logo and sign-in link, headline, sentence, email form, app screenshot, footer.
+- **Order:** logo and sign-in link, headline, sentence, email form, the app, footer.
 - **Headline and sentence:** one line each on desktop. Centered.
-- **App screenshot:** 1384 px wide on a 1440 px screen. Maximum 1680 px. Side margin 28 px.
-- **Fold:** on a 1440 × 900 screen, a quarter of the screenshot is below the first screen.
+- **The app:** 1384 px wide on a 1440 px screen. Maximum 1680 px. Side margin 28 px.
+- **Fold:** on a 1440 × 900 screen, a quarter of the app is below the first screen.
 - **Phone:** the chat, then the running app below it.
 
 ## Text

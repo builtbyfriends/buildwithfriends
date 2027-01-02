@@ -36,6 +36,20 @@ Captures of the real app, 2027-01-02, with the [example data](MARKETING.md#examp
 | **Phone:** the chat        | [light](../services/site/public/img/chat-light.webp) | [dark](../services/site/public/img/chat-dark.webp) |
 | **Phone:** the running app | [light](../services/site/public/img/live-light.webp) | [dark](../services/site/public/img/live-dark.webp) |
 
+The desktop screenshots are shown until the copy of the app has loaded, and without JavaScript.
+
+## Copy of the app
+
+Recorded from the real app with the [example data](MARKETING.md#example-data). Files: [services/site/public/app](../services/site/public/app).
+
+- **Screens:** one JSON file each in `light` and `dark`. Each is the list of shapes, text, icons and pictures that the app drew, and its buttons.
+- **Player:** [replica.js](../services/site/public/replica.js). Draws the list on a canvas.
+- **Which screens, and where buttons lead:** [replica-screens.ts](../script/replica-screens.ts).
+- **Record again when the app changes:** start the app with `--inspect-socket`, sign in to a space with the example data, then run `bun script/record-replica.ts --socket <socket> --images <folder> --out services/site/public/app`.
+- **Store:** static pages of [Open Games](https://github.com/nvsd/open-games), MIT license. Sign-in and purchases do nothing.
+- **Fonts:** Inter and JetBrains Mono, SIL Open Font License. License texts are next to the fonts.
+- **Emoji:** Noto Emoji. See [packages/seven/emoji](../packages/seven/emoji).
+
 ## Changes launch video
 
 Approved 2027-01-01. Album: <https://reference.buildwithfriends.dev/index.html#changes-launch>. Files: folder `changes-launch`.

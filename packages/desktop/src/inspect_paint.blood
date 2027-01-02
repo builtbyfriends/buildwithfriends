@@ -1,0 +1,61 @@
+/// What the window draws, as numbers: every surface, line, picture and text with its place, color and clip, in drawing order.
+/// The website's copy of the app (`services/site`) is made from it with `script/record-replica.ts`.
+namespace desktop
+
+@derive(std.Json)
+priv struct PaintQuad { at: Vec<f32>, kind: u32, flags: u32, clip: Vec<f32>, radii: Vec<f32>, border: Vec<f32>, fill: Vec<f32>, ink: Vec<f32>, shadow: Vec<f32> }
+
+@derive(std.Json)
+priv struct PaintStroke { ctrl: Vec<f32>, end: Vec<f32>, arc: Vec<f32>, ink: Vec<f32>, meta: Vec<u32> }
+
+@derive(std.Json)
+priv struct PaintTri { a: Vec<f32>, b: Vec<f32>, c: Vec<f32>, ink: Vec<f32>, meta: Vec<u32> }
+
+@derive(std.Json)
+priv struct PaintText { at: Vec<f32>, text: str, size: f32, face: u32, align: u32, ink: Vec<u32>, clip: Vec<f32>, slot: Vec<u32>, shift: Vec<f32> }
+
+@derive(std.Json)
+priv struct PaintImage { at: Vec<f32>, clip: Vec<f32>, uv: Vec<f32>, tint: Vec<f32>, image: u32, flags: u32 }
+
+@derive(std.Json)
+priv struct PaintClip { rect: Vec<f32>, radii: Vec<f32> }
+
+@derive(std.Json)
+priv struct PaintDoc { w: f32, h: f32, quads: Vec<PaintQuad>, strokes: Vec<PaintStroke>, tris: Vec<PaintTri>, texts: Vec<PaintText>, icons: Vec<PaintText>, images: Vec<PaintImage>, clips: Vec<PaintClip> }
+
+priv fn four(v: simd<f16, 4>) -> Vec<f32> {
+    [x.to_f32() for x in std.simd.f16x4.to_array(v)]
+}
+
+priv fn f4(v: simd<f32, 4>) -> Vec<f32> { [x for x in std.simd.f32x4.to_array(v)] }
+
+priv fn words(all: [u8], from: u32, len: u32) -> str {
+    let out: Vec<u8> = []
+    for i in from.to_u64()..(from + len).to_u64() { if i < all.len() { out.push(all[i]) } }
+    out.view_of().to_str() ?? ""
+}
+
+/// Everything in the scene's last frame, encoded the way the window draws it.
+pub fn paint_of(scene: ui.Scene<Msg>, is_dark: bool) -> str {
+    let fb = ui.engine.FrameBuffers.empty()
+    let cfg = ui.LayoutLintConfig { theme: if is_dark { .Dark } else { .Light } }
+    fb.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, cfg.theme, mut fb)
+    let bytes: Vec<u8> = []
+    if fb.text.len() > 0 { for b in fb.text { bytes.push(b) } } else { for b in scene.slab.v.decl.bytes { bytes.push(b) } }
+    let doc = PaintDoc { w: scene.slab.v.vw, h: scene.slab.v.vh, quads: [], strokes: [], tris: [], texts: [], icons: [], images: [], clips: [] }
+    for q in fb.quads { doc.quads.push(PaintQuad { at: f4(q.rect), kind: q.kind, flags: q.flags, clip: f4(q.clip), radii: four(q.radii), border: four(q.border), fill: four(q.fill), ink: four(q.second_ink), shadow: four(q.shadow) }) }
+    for s in fb.strokes { doc.strokes.push(PaintStroke { ctrl: f4(s.ctrl), end: f4(s.end_w), arc: four(s.arc), ink: four(s.ink), meta: [x for x in std.simd.u32x4.to_array(s.meta)] }) }
+    for t in fb.tris { doc.tris.push(PaintTri { a: [x for x in std.simd.f32x2.to_array(t.a)], b: [x for x in std.simd.f32x2.to_array(t.b)], c: [x for x in std.simd.f32x2.to_array(t.c)], ink: four(t.ink_a), meta: [x for x in std.simd.u32x4.to_array(t.meta)] }) }
+    for r in fb.runs {
+        let clip = f4(r.clip)
+        doc.texts.push(PaintText { at: f4(r.rect), text: words(bytes.view_of(), r.byte_off, r.byte_len), size: r.size_milli.to_f32() / ui.engine.RUN_SIZE_UNITS_PER_PT, face: r.face.to_u32(), align: r.align.to_u32(), ink: [x.to_u32() for x in r.rgba], clip, slot: [clip[0].to_bits(), clip[1].to_bits()], shift: [x for x in std.simd.f32x2.to_array(r.shift)] })
+    }
+    for r in fb.icons {
+        let clip = f4(r.clip)
+        doc.icons.push(PaintText { at: f4(r.rect), text: words(bytes.view_of(), r.byte_off, r.byte_len), size: r.size_milli.to_f32() / ui.engine.RUN_SIZE_UNITS_PER_PT, face: r.weight.to_u32(), align: r.kind.to_u32(), ink: [x.to_u32() for x in r.rgba], clip, slot: [clip[0].to_bits(), clip[1].to_bits()], shift: [0.0, 0.0] })
+    }
+    for m in fb.images { doc.images.push(PaintImage { at: f4(m.rect), clip: f4(m.clip), uv: f4(m.uv), tint: four(m.tint), image: m.image, flags: m.flags }) }
+    for c in fb.clips { doc.clips.push(PaintClip { rect: f4(c.rect), radii: f4(c.radii) }) }
+    std.json.encode(doc)
+}

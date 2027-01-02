@@ -108,6 +108,7 @@ BLOOD_CC=/usr/local/bin/blood-ui-cc blood build desktop.main -o app
 | `input`                                               | Presses, moves, wheel, keys and text, one after the other                                                             |
 | `wait`                                                | For `text`, an `id`, `idle` or a number of `frames`, or for text that is `gone`                                       |
 | `snap`, `record.start`, `record.stop`, `capture.save` | A picture, numbered pictures of each frame, a diagnostic capture                                                      |
+| `paint`                                               | Everything the app drew in the last frame, as shapes, text, icons and pictures                                        |
 | `clock`                                               | `virtual` stops time, `advance` moves it by milliseconds, `wall` lets it run again                                    |
 | `window.set`                                          | Size and theme                                                                                                        |
 | `motion`                                              | Parts that jumped, went there and back, or share an id                                                                |

@@ -238,7 +238,9 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
         while !std.tasks.scope_cancelled() {
             let now = clock.elapsed_ns() / 1_000_000
             let request = SyncRequest { turn: login.turn, action: "" }
-            if requests.recv_timeout(40_000_000) is .Ok(r) {
+            let wait = worker.poll_wait_ns(now)
+            let got: Option<SyncRequest> = if wait == 0 { requests.try_recv().ok() } else { requests.recv_timeout(wait).ok() }
+            if got is .Some(r) {
                 if r.action == "logout" && r.turn > login.turn {
                     erase = true
                     // The id is missing when an older version signed in and the app never connected since.
@@ -389,6 +391,24 @@ priv fn sync_accounts(origin: str, issuer: str, folder: str, requests: std.sync.
         let _ = beside.send(.Stop)
         for feed in feeds { let _ = feed.send(.Stop) }
     }
+}
+
+priv fn Worker.poll_wait_ns(w: Worker, now: u64) -> u64 {
+    if w.owner.network is .Offline { return 16_000_000 }
+    if now >= w.retry {
+        if now >= w.account_due || w.owner.rotated { return 0 }
+        if w.tenant.len() > 0 && w.view.spaces.any({ x => x.place == "shared/${w.tenant}" }) {
+            if now >= w.inventory_due || now >= w.page_due { return 0 }
+            if w.view.thread.place.len() > 0 && now >= w.aside_due { return 0 }
+            if now >= w.issues_due || now >= w.stats_due { return 0 }
+            if w.open_issue.len() > 0 && now >= w.open_issue_due { return 0 }
+            if w.open_change.len() > 0 && now >= w.open_change_due { return 0 }
+            if w.online && now >= w.changes_due { return 0 }
+            if w.online && now >= w.providers_due { return 0 }
+            if w.online && now >= w.prefetch_due && (w.prefetch.len() > 0 || w.prefetch_threads.len() > 0 || w.prefetch_changes.len() > 0 || w.prefetch_spaces.len() > 0) { return 0 }
+        }
+    }
+    4_000_000
 }
 
 priv fn private_folder(path: str) -> bool needs { std.sys.Fs } {

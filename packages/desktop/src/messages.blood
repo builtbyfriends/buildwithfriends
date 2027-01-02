@@ -58,8 +58,9 @@ pub fn shared_page(mut v: ui.View<Msg>, s: App, width: f32) {
 fn channel_end(mut v: ui.View<Msg>, s: App) {
     let look = s.look.own
     let current = s.multiplayer.view
-    // The message box says it when the connection is gone.
-    if !(current.link is .Lost) && current.status.len() > 0 && current.status != "Catching up…" { seven.words(mut v, "status", current.status, .Meta, look.page.second) }
+    // The message box says it when the connection is gone; suppress transient reconnect/catch-up text until stalled.
+    let quiet_status = current.status == "Catching up…" || (current.status == "Reconnecting…" && !s.is_slow(s.multiplayer.lost_since))
+    if !(current.link is .Lost) && current.status.len() > 0 && !quiet_status { seven.words(mut v, "status", current.status, .Meta, look.page.second) }
     if s.active_channel() is .Some(ch) && s.active_space_id.len() > 0 && s.tokens().access_token.len() > 0 {
         if ch.kind is .Text {
             seven.icon_button(mut v, look, look.page, "ch-invite", i18n.t(s.locale, .SettingsSpaceInviteAction), .PersonAdd, .Some(.Invite(.OpenChannel { id: ch.id.clone(), name: s.channel_label(ch) })))
@@ -80,7 +81,7 @@ pub fn shared_content(mut v: ui.View<Msg>, s: App, t: Talk, width: f32) {
     let current = t.view
     if current.more {
         v.row("older", ui.Box { h: .Fixed(24.0), align: .Center, justify: .Center }) { v =>
-            if s.multiplayer.view.link is .Lost { seven.words(mut v, "text", i18n.t(s.locale, .ChatMessagesOlderOffline), .Meta, s.look.own.page.second) } else if t.reel.asked { seven.spinner(mut v, s.look.own, "spinner", s.look.own.page.third) }
+            if s.multiplayer.view.link is .Lost { seven.words(mut v, "text", i18n.t(s.locale, .ChatMessagesOlderOffline), .Meta, s.look.own.page.second) } else if t.reel.asked && s.is_slow(t.reel.asked_at) { seven.spinner(mut v, s.look.own, "spinner", s.look.own.page.third) }
         }
     } else if !t.is_thread() { start_of_talk(mut v, s, width) }
     let confirmed = current.rows.find_index({ x => x.queued }) ?? current.rows.len()
@@ -185,7 +186,8 @@ priv fn one_message(mut v: ui.View<Msg>, s: App, t: Talk, at: u64, width: f32, n
     let loc = s.locale
     let builds = s.builds(t)
     let next = builds && row.queued && row.delivery == "queue"
-    let note = if edited.len() > 0 { i18n.t(loc, .ChatMessageSaving) } else if next { i18n.t(loc, .BuildNextLabel) } else if row.queued { if row.delivery == "queue" { i18n.t(loc, .UiStatusQueued) } else { i18n.t(loc, .ChatMessageSteering) } } else if row.edited_at > 0 { i18n.t(loc, .ChatMessageEdited) } else { "" }
+    let slow_edit = pending is .Some(i) && edited.len() > 0 && s.is_slow(s.multiplayer.changes[i].created_at)
+    let note = if slow_edit { i18n.t(loc, .ChatMessageSaving) } else if next { i18n.t(loc, .BuildNextLabel) } else if row.queued { if row.delivery == "queue" { i18n.t(loc, .UiStatusQueued) } else { i18n.t(loc, .ChatMessageSteering) } } else if row.edited_at > 0 { i18n.t(loc, .ChatMessageEdited) } else { "" }
     let shown = if builds && t.runs_at(at) { s.time_worked(t) } else if note.len() == 0 { time.clone() } else if time.len() == 0 { note.clone() } else { "${time} · ${note}" }
     let author = if row.answer { s.model_author(row.model_id, row.provider_id) } else if row.author_id.len() == 0 && (name == "Coordinator" || name == "Threads") {
         // The service wrote it, not a person with that name.
@@ -391,11 +393,12 @@ priv fn App.is_mine_now(s: App, t: Talk, row: SharedRow) -> bool {
 priv fn unsent(mut v: ui.View<Msg>, s: App, t: Talk, item: Submission, width: f32, named: bool) {
     let look = s.look.own
     let loc = s.locale
-    let status = if item.failed { "" } else if item.waiting { "Waits for the network" } else if item.files.len() > 0 { i18n.t(loc, .ChatMessageUploading) } else { i18n.t(loc, .ChatMessageSending) }
+    let slow = s.is_slow(item.created_at)
+    let status = if item.failed { "" } else if item.waiting { "Waits for the network" } else if !slow { "" } else if item.files.len() > 0 { i18n.t(loc, .ChatMessageUploading) } else { i18n.t(loc, .ChatMessageSending) }
     written(mut v, s, item.id, seven.Author { name: s.me(), face: s.face(s.me()) }, status, named, s.multiplayer.view.user_id) { v =>
         if item.text.len() > 0 {
-            // Read like the message it becomes, so that nothing jumps when it arrives.
-            let on = if item.failed { look.page } else { seven.Ground { ink: look.page.second, ..look.page } }
+            // Normal sends look identical to confirmed messages; only dim if offline or stalled past the grace threshold.
+            let on = if item.failed || (!item.waiting && !slow) { look.page } else { seven.Ground { ink: look.page.second, ..look.page } }
             message_blocks(mut v, look, on, "body", seven.read_message(item.text, t.names), width)
         }
         if item.files.len() > 0 {

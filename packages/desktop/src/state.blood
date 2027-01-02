@@ -1,6 +1,10 @@
 /// What the app remembers, what can happen to it, and what then changes.
 namespace desktop
 
+/// Milliseconds before any loading, pending, or reconnecting chrome may appear.
+/// Normal operations finish well below this threshold so the user never sees a loading state.
+pub const LOADING_GRACE_MS: i64 = 2_000
+
 @derive(std.Json, Copy, Eq)
 pub enum Theme { Light, Dark, System }
 
@@ -177,6 +181,12 @@ pub struct App {
     glass: bool = false
     /// A server project/channel, `NEW_CHAT`, a chat, a workspace page, "Settings", or "" while loading.
     place: str = ""
+    /// Epoch ms when the current place or setting was entered, for delayed loading indicators.
+    place_at: i64 = 0
+    /// Epoch ms when the Connect dialog opened, for delayed loading indicators.
+    connect_at: i64 = 0
+    /// Last `s.now` checked by `slow_threshold_crossed` to wake the scene once when a wait hits `LOADING_GRACE_MS`.
+    slow_check_at: i64 = 0
     /// Where the person was before, the last one at the end.
     past: Vec<str> = []
     /// Redacted `Msg` transitions queued by `on()` for the telemetry client to drain each frame.
@@ -498,9 +508,38 @@ pub fn App.placeholder(s: App, t: Talk) -> str {
 /// The app has a page for this place. A file of an older version can name others.
 pub fn is_place(place: str) -> bool { place.len() == 0 || is_project_place(place) || is_channel_place(place) || place == NEW_CHAT || is_chat(place) || place == INBOX_PLACE || place == CHANGES || place == ISSUES_PLACE || is_issue_place(place) || place == "Settings" }
 
+/// True once an operation started at `since_ms` has waited long enough (`LOADING_GRACE_MS`) to indicate a slow or stalled path.
+pub fn App.is_slow(s: App, since_ms: i64) -> bool {
+    since_ms > 0 && s.now > 0 && s.now - since_ms >= LOADING_GRACE_MS
+}
+
+pub fn App.page_is_slow(s: App) -> bool { s.is_slow(s.place_at) }
+
+priv fn crossed(prev: i64, now: i64, since_ms: i64) -> bool {
+    if since_ms <= 0 || now <= 0 { return false }
+    let target = since_ms + LOADING_GRACE_MS
+    now >= target && (prev == 0 || prev < target)
+}
+
+/// Returns true once when any active async wait crosses `LOADING_GRACE_MS`, so the window wakes up to show a delayed indicator.
+pub fn App.slow_threshold_crossed(mut s: App) -> bool {
+    let prev = s.slow_check_at
+    let now = s.now
+    s.slow_check_at = now
+    if now <= 0 || now == prev { return false }
+    if crossed(prev, now, s.place_at) || crossed(prev, now, s.connect_at) || crossed(prev, now, s.multiplayer.lost_since) ||
+        crossed(prev, now, s.main.reel.asked_at) || crossed(prev, now, s.side.reel.asked_at) {
+        return true
+    }
+    if s.multiplayer.outbox.any({ item => !item.failed && crossed(prev, now, item.created_at) }) { return true }
+    if s.multiplayer.changes.any({ c => crossed(prev, now, c.created_at) }) { return true }
+    false
+}
+
 /// Opens this place with what was being written there, and gives back the place before.
 pub fn App.move_to(mut s: App, move place: str) -> str {
     let old = std.mem.replace(mut s.place, move place)
+    s.place_at = s.now
     s.drafts = s.kept_drafts(old)
     s.take_draft()
     old
@@ -702,6 +741,7 @@ pub fn App.has_composer(s: App) -> bool {
 pub fn App.open_setting(mut s: App, page: str) {
     if s.setting != page && s.connect is .None { s.sign(.Cancel) }
     s.setting = page.clone()
+    s.place_at = s.now
     s.models_of = ""
     s.space_name = .None
     if page == GITHUB { s.github = GitHubSettings { visit: s.github.visit.clone(), accounts: s.github.accounts.clone(), saving: s.github.saving, install: s.github.install.clone() } }

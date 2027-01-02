@@ -162,10 +162,11 @@ fn Worker.hydrate_page(mut w: Worker, mut db: bsqlite.Database, now: u64) -> boo
     w.view.talk.title = room.name.clone()
     w.view.status = if w.online { "" } else { "Reconnecting…" }
     if room.kind == "text" {
-        let (rows, position, first_id) = w.owner.cached_chat(mut db, w.tenant, w.resource)?
+        let (rows, position, first_id, has_older) = w.owner.cached_chat_tail(mut db, w.tenant, w.resource, PAGE)?
         if position.len() == 0 { return false }
         w.oldest = first_id
         w.history = move rows
+        w.more = has_older || w.history.len() > 0 && w.oldest.len() > 0 && w.history[0].id != w.oldest
         w.view.position = position.clone()
         w.replace_history = false
         w.chat_rows()
@@ -436,15 +437,31 @@ fn Worker.sync_runs(mut w: Worker, now: u64) needs { SyncHost } fails { SyncFail
     }
 }
 
-/// Syncs the active space's providers and models into SQLite.
+/// Syncs the active space's providers and models into SQLite (in parallel).
 fn Worker.sync_providers(mut w: Worker, mut db: bsqlite.Database, now: u64) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
     w.providers_due = now + 120_000
+    let p_path = "/t/${w.tenant}/api/integration"
+    let m_path = "/t/${w.tenant}/api/model"
+    let d_path = "/t/${w.tenant}/api/model/default"
+    let prefetched = w.owner.parallel_gets([p_path.clone(), m_path.clone(), d_path.clone()])
     try {
-        let pbody = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "providers", query: "providers" }, "/t/${w.tenant}/api/integration")?
+        let pbody = if prefetched[0] is .Some(a) {
+            w.owner.commit_document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "providers", query: "providers" }, a.body)?
+        } else {
+            w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "providers", query: "providers" }, p_path)?
+        }
         if parsed(pbody) is .Some(pjson) { w.view.providers = providers_in(pjson) }
-        let mbody = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "models" }, "/t/${w.tenant}/api/model")?
+        let mbody = if prefetched[1] is .Some(a) {
+            w.owner.commit_document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "models" }, a.body)?
+        } else {
+            w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "models" }, m_path)?
+        }
         if parsed(mbody) is .Some(mjson) { w.view.models = models_in(mjson) }
-        let dbody = w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "default_model" }, "/t/${w.tenant}/api/model/default")?
+        let dbody = if prefetched[2] is .Some(a) {
+            w.owner.commit_document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "default_model" }, a.body)?
+        } else {
+            w.owner.document(mut db, DocumentKey { tenant: w.tenant.clone(), resource: "models", query: "default_model" }, d_path)?
+        }
         if parsed(dbody) is .Some(djson) { w.view.default_model = default_model_in(djson) }
     } catch {
         SyncFailure { status, denied_read } => {

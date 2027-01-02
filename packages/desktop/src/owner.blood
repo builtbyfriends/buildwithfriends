@@ -139,7 +139,7 @@ pub fn Owner.query(owner: Owner, tenant: str, resource: str, kind: str) -> deskt
 pub fn Owner.snapshot(mut owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str, path: str) -> std.json.Value needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
     let scope = owner.query(tenant, resource, path)
     let old = desktop.replica.load(mut db, scope)?
-    let cached = old.position.len() > 0 && old.position == "\"${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(old.data)), .Standard)}\""
+    let cached = old.data.len() > 0 && old.position.len() > 2 && old.position.starts_with("\"") && old.position.ends_with("\"")
     let answer = owner.request("/t/${tenant}${path}", RequestOptions { tag: if cached { old.position.clone() } else { "" } })?
     let data = if answer.status == 304 { old.data.clone() } else { answer.body.clone() }
     let tag = header(answer, "etag")
@@ -187,17 +187,53 @@ pub fn float_at(json: std.json.Value, key: str) -> f64 {
 @derive(std.Json)
 priv struct HeadResponse { kind: str, epoch: str, head: u64, userID: str, tenantID: str, channelID: str, firstID: str = "" }
 
-/// Fetches an authenticated JSON document from `path` and commits it to SQLite if changed.
-pub fn Owner.document(mut owner: Owner, mut db: bsqlite.Database, key: DocumentKey, path: str) -> str needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
+/// Fires independent GET requests concurrently when the network is normal, avoiding sequential
+/// process-spawn + TLS handshake waterfalls. Returns `.None` for any slot that needs fallback.
+pub fn Owner.parallel_gets(owner: Owner, paths: Vec<str>) -> Vec<Option<Answer>> needs { Server } {
+    if !(owner.network is .Normal) || owner.watched || paths.len() <= 1 {
+        return [.None for _ in paths]
+    }
+    let out: Vec<Option<Answer>> = [.None for _ in paths]
+    let origin = owner.origin.clone()
+    let token = owner.ticket.access.clone()
+    let calls: Vec<HttpCall> = [HttpCall { url: "${origin}${path}", token: token.clone() } for path in paths]
+    scope {
+        let jobs: Vec<std.tasks.Task<Answer, std.tasks.NoError>> = Vec.with_capacity(calls.len())
+        for i in 0..calls.len() {
+            let job = fork { authorized(calls[i].clone()) }
+            jobs.push_linear(move job)
+        }
+        let i = 0u64
+        for job in move jobs {
+            if job.join() is .Ok(ans) && ans.status >= 200 && ans.status < 300 { out[i] = .Some(move ans) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Commits an already-fetched authenticated JSON document to SQLite if changed.
+pub fn Owner.commit_document(mut owner: Owner, mut db: bsqlite.Database, key: DocumentKey, body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let scope = owner.query(key.tenant, key.resource, key.query)
     let old = desktop.replica.load(mut db, scope)?
-    let answer = owner.request(path)?
-    let tag = "\"${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(answer.body)), .Standard)}\""
-    if old.position != tag || old.data != answer.body {
-        desktop.replica.commit(mut db, scope, desktop.replica.Window { position: tag, data: answer.body.clone() })?
-        owner.note(SyncEventRow { at_ms: wall_ms(), kind: "SQL", source: "database", detail: "Saved ${key.query}, ${sync_bytes_label(answer.body.len())}" })
+    let tag = "\"${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(body)), .Standard)}\""
+    if old.position != tag || old.data != body {
+        desktop.replica.commit(mut db, scope, desktop.replica.Window { position: tag, data: body.clone() })?
+        owner.note(SyncEventRow { at_ms: wall_ms(), kind: "SQL", source: "database", detail: "Saved ${key.query}, ${sync_bytes_label(body.len())}" })
     }
-    answer.body
+    body.clone()
+}
+
+/// Fetches an authenticated JSON document from `path` and commits it to SQLite if changed.
+pub fn Owner.document(mut owner: Owner, mut db: bsqlite.Database, key: DocumentKey, path: str) -> str needs { std.sys.Fs, Server } fails { SyncFailure, bsqlite.Error } {
+    let answer = owner.request(path)?
+    owner.commit_document(mut db, key, answer.body)?
+}
+
+/// Reads a bounded tail of a locally committed chat window without a network round trip.
+pub fn Owner.cached_chat_tail(owner: Owner, mut db: bsqlite.Database, tenant: str, channel: str, limit: u64) -> (Vec<desktop.replica.Message>, str, str, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = owner.query(tenant, channel, "chat")
+    desktop.replica.load_chat_tail(mut db, scope, limit)?
 }
 
 /// Reads a previously committed JSON document directly from SQLite without a network round trip.

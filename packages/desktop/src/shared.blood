@@ -8,6 +8,8 @@ pub struct Multiplayer {
     turn: u64 = 0
     view: SharedView = SharedView {}
     hydrate_local: bool = false
+    /// Epoch ms when `view.link` became `.Lost`, or 0 while live/connecting.
+    lost_since: i64 = 0
     sequence: u64 = 0
     outbox: Vec<Submission> = []
     changes: Vec<MessageChange> = []
@@ -38,7 +40,7 @@ pub struct PendingFile {
 }
 
 /// `waiting` is until the page that it was written on can send it, for a network that is off on purpose.
-pub struct Submission { id: str, place: str, session: str, text: str, delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], failed: bool = false, waiting: bool = false }
+pub struct Submission { id: str, place: str, session: str, text: str, delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], failed: bool = false, waiting: bool = false, created_at: i64 = 0 }
 pub struct SyncRequest { turn: u64, selection: u64 = 0, place: str = "", action: str, value: str = "", id: str = "", delivery: str = "", files: Vec<PendingFile> = [], references: Vec<MentionRef> = [], ticket: Option<Ticket> = .None, user: str = "", emails: Vec<str> = [] }
 @derive(Eq)
 pub struct Destination { place: str, name: str, kind: str, session: str = "", role: str = "", slug: str = "", plan: str = "", invites_paused_until: Option<u64> = .None }
@@ -47,7 +49,7 @@ pub struct ChannelUnread { channel: str, count: u64 = 0, mention: bool = false }
 
 pub struct EditingMessage { message_id: str, draft: ui.TextField = ui.TextField {} }
 pub enum MessageAction { Edit(str), Delete, React { emoji: str, added: bool } }
-pub struct MessageChange { id: str, action: MessageAction, expires: i64 }
+pub struct MessageChange { id: str, action: MessageAction, expires: i64, created_at: i64 = 0 }
 
 pub enum ChatAct {
     StartEdit { message_id: str, body: str }
@@ -337,7 +339,7 @@ pub fn App.submit_shared(mut s: App, text: str) {
     s.multiplayer.sequence += 1
     let id = "msg_${s.multiplayer.view.prefix}${s.multiplayer.sequence}"
     let delivery = if s.main.bot_works() { if s.queues(s.main) { "queue" } else { "steer" } } else { "" }
-    s.multiplayer.outbox.push(Submission { id: id.clone(), place: s.place_of(s.main), session: s.main.view.session.clone(), text: text.clone(), delivery: delivery.clone(), files: files.clone(), references: refs.clone(), waiting: !s.can_send(s.main) })
+    s.multiplayer.outbox.push(Submission { id: id.clone(), place: s.place_of(s.main), session: s.main.view.session.clone(), text: text.clone(), delivery: delivery.clone(), files: files.clone(), references: refs.clone(), waiting: !s.can_send(s.main), created_at: s.now })
     if s.can_send(s.main) { s.deliver(text, id, delivery, files, refs) }
     s.main.draft.set("")
     s.main.mentions = []
@@ -399,6 +401,7 @@ pub fn App.shared_action(mut s: App, action: str) {
             s.command("dismiss", "", item.id)
         } else if s.main.view.writable && item.session == s.main.view.session {
             s.multiplayer.outbox[i].failed = false
+            s.multiplayer.outbox[i].created_at = s.now
             s.deliver(item.text, item.id, item.delivery, item.files, item.references)
         }
         return
@@ -424,18 +427,52 @@ pub fn App.shared_action(mut s: App, action: str) {
     s.command(action, "")
 }
 
-/// Synchronously hydrates the active channel, project, thread, or change directly from
-/// the WAL-mode SQLite database on Frame 0 using a short-lived read-only connection.
+/// Synchronously hydrates the active space, sidebar, channel, project, thread, issues, or change
+/// directly from the WAL-mode SQLite database on Frame 0 using a read-only connection.
 pub fn App.hydrate_from_sqlite(mut s: App) needs { std.sys.Fs } {
     s.multiplayer.hydrate_local = false
     let db_path = s.multiplayer.view.db_path.clone()
     let origin = s.multiplayer.view.origin.clone()
     let user = s.multiplayer.view.user_id.clone()
-    let tenant = s.active_space_id.clone()
-    if db_path.len() == 0 || origin.len() == 0 || user.len() == 0 || tenant.len() == 0 { return }
+    if db_path.len() == 0 || origin.len() == 0 || user.len() == 0 { return }
     let db = bsqlite.Database.open(db_path) ?? return
     db.set_busy_timeout(std.time.millis(500))
+    desktop.replica.tune_connection(mut db) ?? ()
     defer bsqlite.Database.close(move db)
+    if s.spaces.len() == 0 {
+        let acct_scope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: "", resource: "account", query: "1/u/state" }
+        if (try desktop.replica.load(mut db, acct_scope)).ok() is .Some(win) && win.data.len() > 0 {
+            if parsed(win.data) is .Some(st) && array_at(st, "tenants") {
+                let spaces: Vec<Space> = []
+                let dests: Vec<Destination> = []
+                for item in list_at(st, ["tenants"]) {
+                    let id = text_at(item, ["id"])
+                    if !id.starts_with("ten_") || id.contains("/") { continue }
+                    let name = text_at(item, ["name"])
+                    let role = text_at(item, ["role"])
+                    let slug = text_at(item, ["slug"])
+                    let plan = text_at(item, ["plan"])
+                    spaces.push(Space { id: id.clone(), name: name.clone(), role: role.clone(), slug: slug.clone(), plan: plan.clone() })
+                    dests.push(Destination { place: "shared/${id}", kind: "space", name, role, slug, plan })
+                }
+                if spaces.len() > 0 {
+                    s.spaces = move spaces
+                    s.multiplayer.view.spaces = move dests
+                    if array_at(st, "attention") {
+                        s.hear_inbox([item for value in list_at(st, ["attention"]) if decode_attention(value) is .Some(item)])
+                    }
+                    if s.active_space_id.len() == 0 {
+                        if !s.in_local_build() && !s.come_back() {
+                            s.active_space_id = s.spaces[0].id.clone()
+                            s.remote_dirty = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tenant = s.active_space_id.clone()
+    if tenant.len() == 0 { return }
     let live = s.multiplayer.view.link is .Live
     let writable = live && s.active_space() is .Some(sp) && (sp.role == "owner" || sp.role == "member" || sp.role == "admin")
     if s.channels.len() == 0 && s.server_projects.len() == 0 {
@@ -453,7 +490,56 @@ pub fn App.hydrate_from_sqlite(mut s: App) needs { std.sys.Fs } {
                 if channels.len() > 0 || projects.len() > 0 {
                     s.channels = move channels
                     s.server_projects = move projects
+                    if s.place.len() == 0 {
+                        let next = s.default_room()
+                        if next.len() > 0 {
+                            let _ = s.move_to(move next)
+                        }
+                    }
                 }
+            }
+        }
+    }
+    if s.multiplayer.view.people.len() == 0 {
+        let mscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "members", query: "1/members" }
+        if (try desktop.replica.load(mut db, mscope)).ok() is .Some(win) && win.data.len() > 0 {
+            if (try std.json.decode<Vec<desktop.replica.Author>>(win.data)).ok() is .Some(people) {
+                s.multiplayer.view.people = move people
+            }
+        }
+    }
+    if !s.issues.loaded {
+        let iscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "issues", query: "1/issues" }
+        if (try desktop.replica.load(mut db, iscope)).ok() is .Some(win) && win.data.len() > 0 {
+            if decode_issues(tenant, true, win.data) is .Some(news) {
+                let view = SharedView { issues: .Some(move news) }
+                s.hear_issues(view)
+            }
+        }
+    }
+    if s.providers.len() == 0 {
+        let pscope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "providers", query: "1/providers" }
+        if (try desktop.replica.load(mut db, pscope)).ok() is .Some(win) && win.data.len() > 0 {
+            if parsed(win.data) is .Some(pjson) {
+                let provs = providers_in(pjson)
+                if provs.len() > 0 {
+                    s.providers = move provs
+                    if s.account is .Some(a) { s.account = .Some(Profile { model: s.providers.any({ x => x.accounts.len() > 0 }), ..a.clone() }) }
+                }
+            }
+        }
+    }
+    if s.models.len() == 0 {
+        let mod_scope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "models", query: "1/models" }
+        if (try desktop.replica.load(mut db, mod_scope)).ok() is .Some(win) && win.data.len() > 0 {
+            if parsed(win.data) is .Some(mjson) {
+                let models = models_in(mjson)
+                let def_model: Option<ModelItem> = .None
+                let def_scope = desktop.replica.Scope { origin: origin.clone(), user: user.clone(), tenant: tenant.clone(), resource: "models", query: "1/default_model" }
+                if (try desktop.replica.load(mut db, def_scope)).ok() is .Some(dwin) && dwin.data.len() > 0 {
+                    if parsed(dwin.data) is .Some(djson) { def_model = default_model_in(djson) }
+                }
+                if models.len() > 0 { s.hear_models(models, def_model) }
             }
         }
     }

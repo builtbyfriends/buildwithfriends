@@ -134,8 +134,8 @@ pub fn App.publish(mut s: App, move incoming: SharedView) {
             }
         })
     }
-    if incoming.handled == EARLIER { s.main.reel.asked = false }
-    if incoming.handled == EARLIER_ASIDE { s.side.reel.asked = false }
+    if incoming.handled == EARLIER { s.main.reel.asked = false; s.main.reel.asked_at = 0 }
+    if incoming.handled == EARLIER_ASIDE { s.side.reel.asked = false; s.side.reel.asked_at = 0 }
     if incoming.handled == s.workspace.refresh { s.workspace.refresh = "" }
     if s.multiplayer.view.user_id.len() == 0 && incoming.user_id.len() > 0 { s.refresh_daemon() }
     s.multiplayer.outbox.retain({ item =>
@@ -241,6 +241,11 @@ pub fn App.publish(mut s: App, move incoming: SharedView) {
 
 /// Keeps what came in. The talks in it go to where they are drawn from.
 priv fn App.take_view(mut s: App, move incoming: SharedView) {
+    if incoming.link is .Lost {
+        if s.multiplayer.lost_since == 0 { s.multiplayer.lost_since = s.now }
+    } else if incoming.link is .Live {
+        s.multiplayer.lost_since = 0
+    }
     if !s.in_local_build() {
         s.main.view = std.mem.replace(mut incoming.talk, SharedTalk {})
     }
@@ -438,7 +443,7 @@ priv fn App.change_message(mut s: App, id: str, move action: MessageAction) {
         .Delete => s.command("delete_msg", "", id)
         .React { emoji, .. } => s.command("react", emoji, id)
     }
-    s.multiplayer.changes.push(MessageChange { id: id.clone(), action: move action, expires: s.now + 12_000 })
+    s.multiplayer.changes.push(MessageChange { id: id.clone(), action: move action, expires: s.now + 12_000, created_at: s.now })
 }
 
 pub fn App.delete_message(mut s: App, id: str) {

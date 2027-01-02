@@ -9,9 +9,26 @@ pub struct ChatCursor { position: str = "", first_id: str = "" }
 pub struct SearchHit { id: str, channel: str, name: str, text: str }
 pub struct OutboxItem { id: str, tenant: str, resource: str, place: str, body: str, payload: str, created_at: u64 }
 
+priv const SCHEMA_VERSION: i64 = 4
+
+/// Tunes a SQLite connection for low-latency WAL reads and writes.
+/// Safe in WAL mode: `synchronous=NORMAL` skips per-commit fsync drains while
+/// remaining crash-safe; `cache_size=-16000` gives bsqlite a 16 MiB page cache.
+pub fn tune_connection(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    let _ = db.exec("PRAGMA cache_size=-16000")?
+}
+
 pub fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.millis(2000))
     let _ = db.exec("PRAGMA journal_mode=WAL")?
+    tune_connection(mut db)?
+    let ver_rows = db.query("PRAGMA user_version")?
+    let ver = if ver_rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+    if ver == SCHEMA_VERSION {
+        compact(mut db)?
+        return
+    }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let committed = false
     defer { if !committed { let _ = try db.exec("ROLLBACK") } }
@@ -51,6 +68,7 @@ pub fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Erro
         let _ = db.exec("INSERT OR REPLACE INTO fts_meta(key, value) VALUES('v', '3')")?
     }
     let _ = db.exec("CREATE TABLE IF NOT EXISTS cleanup (id INTEGER PRIMARY KEY)")?
+    let _ = db.exec("PRAGMA user_version = 4")?
     let _ = db.exec("COMMIT")?
     committed = true
     compact(mut db)?
@@ -95,9 +113,9 @@ priv fn decode_message_row(rows: bsqlite.RowSet, i: u64, tenant: str, channel: s
     let mentions_json = rows.cell(i, 7)?.as_str() ?? "[]"
     let attachments_json = rows.cell(i, 8)?.as_str() ?? "[]"
     let reactions_json = rows.cell(i, 9)?.as_str() ?? "[]"
-    let mentions = std.json.decode<Vec<Author>>(mentions_json) ?? []
-    let attachments = std.json.decode<Vec<Attachment>>(attachments_json) ?? []
-    let reactions = std.json.decode<Vec<ReactionGroup>>(reactions_json) ?? []
+    let mentions: Vec<Author> = if mentions_json.len() > 2 { std.json.decode<Vec<Author>>(mentions_json) ?? [] } else { [] }
+    let attachments: Vec<Attachment> = if attachments_json.len() > 2 { std.json.decode<Vec<Attachment>>(attachments_json) ?? [] } else { [] }
+    let reactions: Vec<ReactionGroup> = if reactions_json.len() > 2 { std.json.decode<Vec<ReactionGroup>>(reactions_json) ?? [] } else { [] }
     .Some(Message {
         id
         channelID: channel.clone()
@@ -311,7 +329,7 @@ pub fn retain(mut db: bsqlite.Database, origin: str, user: str, tenant: str, all
         let space = a.as_str() ?? continue
         let resource = b.as_str() ?? continue
         if tenant == "" {
-            if !desktop.has(allowed, "shared/${space}") && !removals.any({ x => x.tenant == space }) {
+            if space.len() > 0 && !desktop.has(allowed, "shared/${space}") && !removals.any({ x => x.tenant == space }) {
                 removals.push(Removal { tenant: space.clone(), resource: "" })
             }
         } else if resource != "inventory" && resource != "changes" && resource != "issues" && resource != "members" && resource != "providers" && resource != "models" && !desktop.has(allowed, "shared/${space}/${resource}") {
@@ -430,14 +448,16 @@ pub fn checkpoint(position: str) -> Option<(str, u64)> {
 }
 
 priv fn insert_message(mut db: bsqlite.Database, scope: Scope, m: Message) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Delete first instead of INSERT OR REPLACE so AFTER DELETE fires and keeps chat_messages_fts in sync.
-    let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=? AND id=?",
-        [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(m.id)])?
-    let _ = db.exec_params("INSERT INTO chat_messages(origin,account,tenant,channel,id,created_at,edited_at,author_id,author_name,body,client_message_id,mentions,attachments,reactions) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    // ON CONFLICT DO UPDATE fires AFTER INSERT for new rows and AFTER UPDATE for existing rows,
+    // keeping chat_messages_fts in sync in a single statement without a separate DELETE.
+    let mentions_json = if m.mentions.len() == 0 { "[]" } else { std.json.encode(m.mentions) }
+    let attachments_json = if m.attachments.len() == 0 { "[]" } else { std.json.encode(m.attachments) }
+    let reactions_json = if m.reactions.len() == 0 { "[]" } else { std.json.encode(m.reactions) }
+    let _ = db.exec_params("INSERT INTO chat_messages(origin,account,tenant,channel,id,created_at,edited_at,author_id,author_name,body,client_message_id,mentions,attachments,reactions) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(origin,account,tenant,channel,id) DO UPDATE SET created_at=excluded.created_at,edited_at=excluded.edited_at,author_id=excluded.author_id,author_name=excluded.author_name,body=excluded.body,client_message_id=excluded.client_message_id,mentions=excluded.mentions,attachments=excluded.attachments,reactions=excluded.reactions",
         [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource),
             .text(m.id), .Int(m.createdAt.to_i64()), .Int(m.editedAt.to_i64()),
             .text(m.author.userID), .text(m.author.name), .text(m.body), .text(m.clientMessageID),
-            .text(std.json.encode(m.mentions)), .text(std.json.encode(m.attachments)), .text(std.json.encode(m.reactions))])?
+            .text(mentions_json), .text(attachments_json), .text(reactions_json)])?
 }
 
 /// Validates and atomically commits a chat snapshot or contiguous delta batch directly into
@@ -473,8 +493,15 @@ pub fn apply_chat_batch(mut db: bsqlite.Database, scope: Scope, batch: Batch) ->
         if first_id.len() == 0 && batch.messages.len() > 0 { first_id = batch.messages[0].id.clone() }
         for m in batch.messages { insert_message(mut db, scope, m)? }
         for vanished_id in batch.vanished { delete_message(mut db, scope, vanished_id)? }
-        let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=?1 AND account=?2 AND tenant=?3 AND channel=?4 AND id NOT IN (SELECT id FROM chat_messages WHERE origin=?1 AND account=?2 AND tenant=?3 AND channel=?4 ORDER BY created_at DESC, id DESC LIMIT 2048)",
-            [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+        if batch.messages.len() > 0 {
+            let cnt_rows = db.query_params("SELECT COUNT(*) FROM chat_messages WHERE origin=? AND account=? AND tenant=? AND channel=?",
+                [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+            let cnt = if cnt_rows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+            if cnt > 2048 {
+                let _ = db.exec_params("DELETE FROM chat_messages WHERE origin=?1 AND account=?2 AND tenant=?3 AND channel=?4 AND id NOT IN (SELECT id FROM chat_messages WHERE origin=?1 AND account=?2 AND tenant=?3 AND channel=?4 ORDER BY created_at DESC, id DESC LIMIT 2048)",
+                    [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource)])?
+            }
+        }
         let _ = db.exec_params("INSERT OR REPLACE INTO chat_cursors(origin,account,tenant,channel,position,first_id) VALUES(?,?,?,?,?,?)",
             [bsqlite.OwnedVal.text(scope.origin), .text(scope.user), .text(scope.tenant), .text(scope.resource), .text(position), .text(first_id)])?
         let _ = db.exec("COMMIT")?

@@ -231,8 +231,13 @@ fn Following.hydrate_cached(mut f: Following, mut talk: SharedTalk, owner: Owner
 fn Following.read(mut f: Following, mut talk: SharedTalk, mut owner: Owner, mut db: bsqlite.Database, tenant: str, resource: str, earlier: bool) needs { SyncHost } fails { SyncFailure, bsqlite.Error } {
     let session = escaped(talk.session)
     let messages = "/api/session/${session}/message?limit=${PAGE}"
-    if !f.knows_model || !talk.streaming {
-        let known = parsed(owner.request("/t/${tenant}/api/session/${session}")?.body) ?? fail SyncFailure { status: 502 }
+    let need_model = !f.knows_model || !talk.streaming
+    let session_path = "/t/${tenant}/api/session/${session}"
+    let inbox_path = "/t/${tenant}/api/session/${session}/inbox"
+    let prefetched: Vec<Option<Answer>> = if need_model { owner.parallel_gets([session_path.clone(), inbox_path.clone()]) } else { [.None, .None] }
+    if need_model {
+        let s_body = if prefetched[0] is .Some(a) { a.body.clone() } else { owner.request(session_path)?.body }
+        let known = parsed(s_body) ?? fail SyncFailure { status: 502 }
         talk.take_model(known.get_view("data") ?? fail SyncFailure { status: 502 })
         f.knows_model = true
     }
@@ -293,8 +298,8 @@ fn Following.read(mut f: Following, mut talk: SharedTalk, mut owner: Owner, mut 
     }
     // OpenCode acknowledges a prompt before it is delivered to the
     // model. Keep its inbox in memory, outside confirmed history.
-    let answer = owner.request("/t/${tenant}/api/session/${session}/inbox")?
-    let inbox = parsed(answer.body) ?? fail SyncFailure { status: 502 }
+    let inbox_body = if prefetched[1] is .Some(a) { a.body.clone() } else { owner.request(inbox_path)?.body }
+    let inbox = parsed(inbox_body) ?? fail SyncFailure { status: 502 }
     if !array_at(inbox, "data") { fail SyncFailure { status: 502 } }
     let ran = false
     for item in list_at(inbox, ["data"]) {

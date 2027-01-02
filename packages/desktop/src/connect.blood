@@ -23,16 +23,19 @@ pub fn App.connect_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: ConnectAct)
             s.sign(.Cancel)
             s.provider_search.set("")
             s.connect = .Some("")
+            s.connect_at = s.now
             s.look_again()
             cmds.focus(ui.key("window").child("connect").child("place").child("frame").child("search").child("box").child("press"))
         }
         .Look(id) => {
             s.sign(.Cancel)
             s.connect = .Some(move id)
+            s.connect_at = s.now
             s.look_again()
         }
         .SignIn(id) => {
             s.connect = .Some(id.clone())
+            s.connect_at = s.now
             s.look_again()
             // A key is something to type or paste first.
             if s.provider_at(id) is .Some(at) && s.providers[at].ways.any({ x => !x.key }) { s.sign(.Start(id)) }
@@ -106,7 +109,8 @@ priv fn provider_list(mut v: ui.View<Msg>, s: App, high: f32) {
     seven.text_field(mut v, look, look.base, "search", seven.Field { label: "", hint: i18n.t(loc, .ConnectSearch), icon: .Some(.Search) }, s.provider_search, if groups.len() > 0 { .Some(.Connect(.Look(groups[0].ids[0].clone()))) } else { .None }) { move change => .Sign(.Search(move change)) }
     seven.menu_panel(mut v, look, "all") { v =>
         if groups.len() == 0 {
-            v.row("none", ui.Box { h: .Fixed(high), align: .Center, justify: .Center }) { v => seven.words(mut v, "text", if s.providers.len() == 0 { i18n.t(loc, .CommonLoading) } else { i18n.t(loc, .SettingsSearchEmpty) }, .Body, look.card.second) }
+            let empty_text = if s.providers.len() == 0 { if s.is_slow(s.connect_at) { i18n.t(loc, .CommonLoading) } else { "" } } else { i18n.t(loc, .SettingsSearchEmpty) }
+            if empty_text.len() > 0 { v.row("none", ui.Box { h: .Fixed(high), align: .Center, justify: .Center }) { v => seven.words(mut v, "text", empty_text, .Body, look.card.second) } }
             return
         }
         // What another search finds starts at the top again.
@@ -132,7 +136,10 @@ priv fn provider_ways(mut v: ui.View<Msg>, s: App, id: str) {
     let look = s.look.own
     let loc = s.locale
     connect_head(mut v, s, s.provider_name(id), true)
-    let .Some(at) = s.provider_at(id) else { return seven.words(mut v, "wait", i18n.t(loc, .CommonLoading), .Body, look.base.second) }
+    let .Some(at) = s.provider_at(id) else {
+        if s.is_slow(s.connect_at) { seven.words(mut v, "wait", i18n.t(loc, .CommonLoading), .Body, look.base.second) }
+        return
+    }
     let one = s.providers[at]
     if s.signing is .Some(now) && now.provider == id {
         return seven.card(mut v, look, "steps") { v => signing_part(mut v, s, one, now.step, true) }

@@ -29,8 +29,21 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
     state.refresh_daemon()
     for d_ask in std.mem.replace(mut state.daemon_asks, []) { let _ = daemon_asks.send(d_ask.clone()) }
     if (!headless || !staged_show) && state.account is .Some(a) {
-        let saved = if mac { mac_credential(account_key(GATEWAY, BWF, a.kept_name()), "lookup", "") ?? "" } else { "" }
-        state.connect(a.kept_name(), (try std.json.decode<Ticket>(saved)).ok())
+        let kept_name = a.kept_name()
+        let saved = if mac { mac_credential(account_key(GATEWAY, BWF, kept_name), "lookup", "") ?? "" } else { "" }
+        let ticket = (try std.json.decode<Ticket>(saved)).ok()
+        let user_id = if ticket is .Some(t) { t.user.clone() } else { "" }
+        state.connect(kept_name.clone(), move ticket)
+        if user_id.len() > 0 {
+            let sync_folder = if std.sys.state_dir() is .Some(root) { "${root}/buildwithfriends/sync" } else { "" }
+            if sync_folder.len() > 0 {
+                state.multiplayer.view.db_path = "${sync_folder}/${account_key(gw_url, bwf, kept_name)}.sqlite"
+                state.multiplayer.view.origin = gw_url.clone()
+                state.multiplayer.view.user_id = move user_id
+                state.hydrate_from_sqlite()
+                if state.active_space_id.len() > 0 { state.subscribe() }
+            }
+        }
     }
     state.to_first = state.gate is .Some(_) && !state.newcomer.picks_person() && !state.stories.open
     let diary = Diary {}
@@ -265,6 +278,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             state.hush()
             scene.invalidate()
         }
+        if state.slow_threshold_crossed() { scene.invalidate() }
         if state.multiplayer.changes.any({ change => state.now >= change.expires }) {
             state.rollback_changes()
             telemetry.note_rollback(telemetry_asks, state.active_space_id.clone(), telemetry_view_name(state), state.now, polled)

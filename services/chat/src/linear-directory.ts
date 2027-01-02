@@ -3,6 +3,7 @@ import { HyperdrivePostgres } from "@bwf/db/db/hyperdrive"
 import { OpenCodeInternalPaths, opencodeInternalUrl } from "@bwf/protocol/internal/do-rpc"
 import { LinearMap } from "./linear/map.js"
 import type { LinearSync } from "./linear/sync.js"
+import { GitHub } from "@bwf/schema/github"
 import { Project } from "@bwf/schema/project"
 import { Slug } from "@bwf/schema/schema"
 import type { Tenant } from "@bwf/schema/tenant"
@@ -92,7 +93,7 @@ export function linearDirectory(input: {
             projectID: project.id,
             title: `${project.name} Coordinator`,
             projectName: project.name,
-            installations: installations.map((item) => item.id),
+            ...GitHub.accessOf(installations),
           }),
         }),
       )

@@ -96,7 +96,8 @@ export interface OpenCodeBridgeInterface {
       readonly projectName?: string
       readonly repo?: string
       readonly instructions?: string
-      readonly installations?: ReadonlyArray<GitHub.InstallationID>
+      readonly installations?: GitHub.Access["installations"]
+      readonly repositories?: GitHub.Access["repositories"]
     },
   ) => Effect.Effect<string, BwfError.ServiceUnavailableError>
   /** Syncs updated project name, repo, or standing instructions to its live Coordinator session. */
@@ -108,7 +109,8 @@ export interface OpenCodeBridgeInterface {
       readonly projectName: string
       readonly repo?: string
       readonly instructions?: string
-      readonly installations?: ReadonlyArray<GitHub.InstallationID>
+      readonly installations?: GitHub.Access["installations"]
+      readonly repositories?: GitHub.Access["repositories"]
     },
   ) => Effect.Effect<void, BwfError.ServiceUnavailableError>
   /** Deletes a session and destroys its sandbox workspace; what is already gone is skipped. */
@@ -122,12 +124,11 @@ export interface OpenCodeBridgeInterface {
 export class OpenCodeBridge extends Context.Service<OpenCodeBridge, OpenCodeBridgeInterface>()("@bwf/OpenCodeBridge") {}
 
 export interface SandboxGitInterface {
-  /** Tells a Build channel's sandbox which installations it may sign git with, and which repo to clone. */
+  /** Tells a Build channel's sandbox what it may sign git for, and which repo to clone. */
   readonly configure: (
     tenantID: Tenant.ID,
     channelID: Channel.ID,
-    config: {
-      readonly installations: ReadonlyArray<GitHub.InstallationID>
+    config: GitHub.Access & {
       readonly repo: GitHub.RepositoryName | null
       readonly artifactsRepo?: string
     },
@@ -146,14 +147,37 @@ function artifactsRepoForChannel(
   return undefined
 }
 
+const syncCoordinator = Effect.fn("EdgeGateway.syncCoordinator")(function* (
+  tenantID: Tenant.ID,
+  project: Project.Info,
+  access: GitHub.Access,
+) {
+  if (!project.coordinatorSessionID) return
+  const openCodeBridge = yield* OpenCodeBridge
+  yield* openCodeBridge
+    .syncCoordinatorSession(tenantID, {
+      sessionID: project.coordinatorSessionID,
+      projectID: project.id,
+      projectName: project.name,
+      repo: project.repo,
+      instructions: project.instructions,
+      ...access,
+    })
+    .pipe(
+      Effect.catch((error) =>
+        Effect.logWarning(`Coordinator metadata sync for ${project.id} failed: ${error.message}`),
+      ),
+    )
+})
+
 /**
- * Sends every Build channel of the tenant its current git config. Installation changes apply to
- * channels that already exist; a sandbox that misses one catches up on the next change.
+ * Sends every Build channel and project coordinator of the tenant what it may use on GitHub now. One that misses
+ * a change catches up on the next.
  */
 export const syncTenantGit = Effect.fn("EdgeGateway.syncTenantGit")(function* (tenantID: Tenant.ID) {
   const store = yield* ControlPlaneStore.Service
   const sandboxGit = yield* SandboxGit
-  const installations = (yield* store.listGitHubInstallations(tenantID)).map((installation) => installation.id)
+  const access = GitHub.accessOf(yield* store.listGitHubInstallations(tenantID))
   const braidSource = yield* store.getBraidSource(tenantID)
   const channels = (yield* store.listChannels(tenantID)).filter((channel) => channel.kind === "build")
   yield* Effect.forEach(
@@ -163,7 +187,7 @@ export const syncTenantGit = Effect.fn("EdgeGateway.syncTenantGit")(function* (t
       const artifactsRepo = artifactsRepoForChannel(braidSource, repo)
       return sandboxGit
         .configure(tenantID, channel.id, {
-          installations,
+          ...access,
           repo,
           ...(artifactsRepo ? { artifactsRepo } : null),
         })
@@ -173,6 +197,11 @@ export const syncTenantGit = Effect.fn("EdgeGateway.syncTenantGit")(function* (t
     },
     { concurrency: 8, discard: true },
   )
+  const projects = yield* store.listProjects(tenantID)
+  yield* Effect.forEach(projects, (project) => syncCoordinator(tenantID, project, access), {
+    concurrency: 8,
+    discard: true,
+  })
 })
 
 export interface HubPublisherInterface {
@@ -809,12 +838,12 @@ const ChannelHandlers = HttpApiBuilder.group(BwfApi, "bwf.channel", (handlers) =
 const configureChannelGit = Effect.fn("EdgeGateway.configureChannelGit")(function* (channel: Channel.Info) {
   const store = yield* ControlPlaneStore.Service
   const sandboxGit = yield* SandboxGit
-  const installations = (yield* store.listGitHubInstallations(channel.tenantID)).map((installation) => installation.id)
+  const access = GitHub.accessOf(yield* store.listGitHubInstallations(channel.tenantID))
   const braidSource = yield* store.getBraidSource(channel.tenantID)
   const repo = channel.repo ?? null
   const artifactsRepo = artifactsRepoForChannel(braidSource, repo)
   yield* sandboxGit.configure(channel.tenantID, channel.id, {
-    installations,
+    ...access,
     repo,
     ...(artifactsRepo ? { artifactsRepo } : null),
   })
@@ -835,10 +864,9 @@ const verifyTenantGitHubRepo = Effect.fn("EdgeGateway.verifyTenantGitHubRepo")(f
   }
   const github = yield* GitHubApp.Service
   const installation = yield* github.repositoryInstallation(repo)
-  const linked = (yield* store.listGitHubInstallations(tenantID)).some((item) => item.id === installation)
-  if (installation === undefined || !linked) {
+  if (!GitHub.covers(GitHub.accessOf(yield* store.listGitHubInstallations(tenantID)), installation, repo)) {
     return yield* new BwfError.InvalidRequestError({
-      message: `This space's Braid or GitHub connection can't reach ${repo}. Connect Braid or install the GitHub App on its account.`,
+      message: `This space doesn't use ${repo}. An admin can choose it in Settings, under GitHub, or connect a Braid that has it.`,
     })
   }
 })
@@ -883,14 +911,14 @@ const ProjectHandlers = HttpApiBuilder.group(BwfApi, "bwf.project", (handlers) =
         )
         if (!created.coordinatorSessionID) {
           const store = yield* ControlPlaneStore.Service
-          const installations = (yield* store.listGitHubInstallations(ctx.params.tenantID)).map((item) => item.id)
+          const access = GitHub.accessOf(yield* store.listGitHubInstallations(ctx.params.tenantID))
           const coordinatorSessionID = yield* openCodeBridge.createCoordinatorSession(ctx.params.tenantID, {
             projectID: created.id,
             title: `${created.name} Coordinator`,
             projectName: created.name,
             repo: created.repo,
             instructions: created.instructions,
-            installations,
+            ...access,
           })
           const bound = yield* control
             .bindProjectCoordinatorSession(user.id, ctx.params.tenantID, created.id, coordinatorSessionID)
@@ -907,7 +935,6 @@ const ProjectHandlers = HttpApiBuilder.group(BwfApi, "bwf.project", (handlers) =
         const user = yield* CurrentUser
         const control = yield* ControlPlane.Service
         const store = yield* ControlPlaneStore.Service
-        const openCodeBridge = yield* OpenCodeBridge
         yield* control.authorize(user.id, ctx.params.tenantID, "channel.write")
         if (ctx.payload.repo !== undefined && ctx.payload.repo !== null) {
           yield* verifyTenantGitHubRepo(ctx.params.tenantID, ctx.payload.repo)
@@ -916,21 +943,8 @@ const ProjectHandlers = HttpApiBuilder.group(BwfApi, "bwf.project", (handlers) =
         const social = yield* SocialSync
         yield* social.inventoryChanged(ctx.params.tenantID)
         if (updated.coordinatorSessionID) {
-          const installations = (yield* store.listGitHubInstallations(ctx.params.tenantID)).map((item) => item.id)
-          yield* openCodeBridge
-            .syncCoordinatorSession(ctx.params.tenantID, {
-              sessionID: updated.coordinatorSessionID,
-              projectID: updated.id,
-              projectName: updated.name,
-              repo: updated.repo,
-              instructions: updated.instructions,
-              installations,
-            })
-            .pipe(
-              Effect.catch((error) =>
-                Effect.logWarning(`Coordinator metadata sync for ${updated.id} failed: ${error.message}`),
-              ),
-            )
+          const access = GitHub.accessOf(yield* store.listGitHubInstallations(ctx.params.tenantID))
+          yield* syncCoordinator(ctx.params.tenantID, updated, access)
         }
         return updated
       }),
@@ -949,6 +963,20 @@ const ProjectHandlers = HttpApiBuilder.group(BwfApi, "bwf.project", (handlers) =
       }),
     ),
 )
+
+const NOT_LINKED = new BwfError.InvalidRequestError({ message: "This space isn't connected to that GitHub account." })
+
+/** All that a linked account lets the App read, chosen or not. */
+const reachableRepositories = Effect.fn("EdgeGateway.reachableRepositories")(function* (
+  tenantID: Tenant.ID,
+  installationID: GitHub.InstallationID,
+) {
+  const store = yield* ControlPlaneStore.Service
+  const github = yield* GitHubApp.Service
+  const linked = yield* store.listGitHubInstallations(tenantID)
+  if (!linked.some((item) => item.id === installationID)) return yield* NOT_LINKED
+  return yield* github.installationRepositories(installationID)
+})
 
 const GitHubHandlers = HttpApiBuilder.group(BwfApi, "bwf.github", (handlers) =>
   handlers
@@ -982,10 +1010,45 @@ const GitHubHandlers = HttpApiBuilder.group(BwfApi, "bwf.github", (handlers) =>
         const github = yield* GitHubApp.Service
         yield* control.authorize(user.id, ctx.params.tenantID, "channel.read")
         const installations = yield* store.listGitHubInstallations(ctx.params.tenantID)
+        const access = GitHub.accessOf(installations)
         const lists = yield* Effect.forEach(installations, (installation) =>
-          github.installationRepositories(installation.id),
+          installation.allRepositories || installation.repositories.length > 0
+            ? github.installationRepositories(installation.id)
+            : Effect.succeed([]),
         )
-        return lists.flat()
+        return lists.flat().filter((repo) => GitHub.covers(access, repo.installationID, repo.fullName))
+      }),
+    )
+    .handle("github.installation.repositories", (ctx) =>
+      Effect.gen(function* () {
+        const user = yield* CurrentUser
+        const control = yield* ControlPlane.Service
+        yield* control.authorize(user.id, ctx.params.tenantID, "tenant.manage")
+        return yield* reachableRepositories(ctx.params.tenantID, ctx.params.installationID)
+      }),
+    )
+    .handle("github.installation.choose", (ctx) =>
+      Effect.gen(function* () {
+        const user = yield* CurrentUser
+        const control = yield* ControlPlane.Service
+        const store = yield* ControlPlaneStore.Service
+        yield* control.authorize(user.id, ctx.params.tenantID, "tenant.manage")
+        const { allRepositories, repositories } = ctx.payload
+        // Only what the account has: a name that is free now could be somebody else's later.
+        const names = new Set(
+          allRepositories || repositories.length === 0
+            ? []
+            : (yield* reachableRepositories(ctx.params.tenantID, ctx.params.installationID)).map(
+                (repo) => repo.fullName,
+              ),
+        )
+        const chosen = yield* store.chooseGitHubRepositories(ctx.params.tenantID, ctx.params.installationID, {
+          allRepositories,
+          repositories: [...new Set(repositories)].filter((name) => names.has(name)),
+        })
+        if (!chosen) return yield* NOT_LINKED
+        yield* syncTenantGit(ctx.params.tenantID)
+        return chosen
       }),
     )
     .handle("github.installation.remove", (ctx) =>

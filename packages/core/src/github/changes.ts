@@ -7,7 +7,7 @@ import { Braid } from "../changes/braid.js"
 
 /**
  * Reads the changes of a repository from GitHub: its pull requests, and the commits on its main branch that came without
- * one. Nothing here knows about tenants, so whoever calls this has to check that a tenant is linked to the installation.
+ * one. Nothing here knows about tenants, so whoever calls this has to check that a tenant chose the repository.
  */
 
 export interface Source {
@@ -18,10 +18,10 @@ export interface Source {
 }
 
 export interface Interface {
-  /** The repositories of an installation that were pushed to last, without those in `skip`. */
+  /** Of the repositories that are wanted, those that were pushed to last. */
   readonly list: (
     installation: GitHub.InstallationID,
-    skip: ReadonlySet<string>,
+    wants: (fullName: string) => boolean,
   ) => Promise<ReadonlyArray<Braid.Repository>>
   /** Undefined when the repository doesn't have it. */
   readonly change: (installation: GitHub.InstallationID, id: Change.ID) => Promise<Change.Detail | undefined>
@@ -118,9 +118,9 @@ export const make = (source: Source): Interface => {
   }
 
   return {
-    list: async (installation, skip) => {
+    list: async (installation, wants) => {
       const wanted = (await repositories(installation))
-        .filter((repo) => !repo.archived && !skip.has(repo.full_name.toLowerCase()))
+        .filter((repo) => !repo.archived && wants(repo.full_name))
         .toSorted((a, b) => (b.pushed_at ?? "").localeCompare(a.pushed_at ?? ""))
         .slice(0, MAX_REPOS)
         .map((repo) => repo.full_name)

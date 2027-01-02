@@ -246,6 +246,12 @@ export interface Interface {
     readonly now: number
   }) => Effect.Effect<ReadonlyArray<GitHub.Installation>>
 
+  /** Undefined when the tenant isn't linked to this installation. */
+  readonly chooseGitHubRepositories: (
+    tenantID: Tenant.ID,
+    installationID: GitHub.InstallationID,
+    choice: GitHub.Choice,
+  ) => Effect.Effect<GitHub.Installation | undefined>
   readonly removeGitHubInstallation: (
     tenantID: Tenant.ID,
     installationID: GitHub.InstallationID,

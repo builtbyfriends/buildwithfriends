@@ -4,7 +4,7 @@ import { GitHubApp } from "@bwf/core/github/app"
 import { GitHubChanges } from "@bwf/core/github/changes"
 import type { Change } from "@bwf/schema/change"
 import { BwfError } from "@bwf/schema/error"
-import type { GitHub } from "@bwf/schema/github"
+import { GitHub } from "@bwf/schema/github"
 import type { Run } from "@bwf/schema/run"
 import type { Tenant } from "@bwf/schema/tenant"
 import { Context, Effect, Layer } from "effect"
@@ -239,7 +239,7 @@ const emptyTenantBraid: TenantBraid = {
 
 /**
  * Resolves the Braid sources visible to a tenant: its own connected Braid Hub (if configured),
- * plus any repositories on the gateway's Braid that one of its GitHub installations reaches.
+ * plus any repositories on the gateway's Braid that it chose on GitHub.
  */
 export const resolveTenantBraid = Effect.fn("EdgeGateway.resolveTenantBraid")(function* (
   tenantID: Tenant.ID,
@@ -254,9 +254,9 @@ export const resolveTenantBraid = Effect.fn("EdgeGateway.resolveTenantBraid")(fu
     [store.getBraidSource(tenantID), store.listGitHubInstallations(tenantID)],
     { concurrency: 2 },
   )
-  const linked = new Set(githubInstallations.map((item) => item.id))
+  const access = GitHub.accessOf(githubInstallations)
 
-  if (!source && linked.size === 0) return emptyTenantBraid
+  if (!source && githubInstallations.length === 0) return emptyTenantBraid
 
   // Only for our own Braid: another one could claim to have a repository of ours.
   const spaceClient = source ? tenantBraidClient(source, globalBraid.gateOf(source.url)) : undefined
@@ -271,7 +271,7 @@ export const resolveTenantBraid = Effect.fn("EdgeGateway.resolveTenantBraid")(fu
           seen.has(repo.fullName)
             ? Effect.succeed(false)
             : installationOf(repo.fullName).pipe(
-                Effect.map((installation) => installation !== undefined && linked.has(installation)),
+                Effect.map((installation) => GitHub.covers(access, installation, repo.fullName)),
               ),
         { concurrency: 4 },
       ),
@@ -280,7 +280,7 @@ export const resolveTenantBraid = Effect.fn("EdgeGateway.resolveTenantBraid")(fu
 
   const emptyRepos: ReadonlyArray<Braid.Repo> = []
   const globalRepos: ReadonlyArray<Braid.Repo> =
-    linked.size === 0
+    githubInstallations.length === 0
       ? emptyRepos
       : spaceClient
         ? yield* loadGlobalRepos.pipe(Effect.orElseSucceed(() => emptyRepos))
@@ -321,13 +321,14 @@ export const resolveTenantBraid = Effect.fn("EdgeGateway.resolveTenantBraid")(fu
 })
 
 /**
- * The changes that a tenant may see: those of Braid, and straight from GitHub those of the repositories that its linked
- * installations reach and no Braid holds. What one of these doesn't answer takes nothing away from the others.
+ * The changes that a tenant may see: those of Braid, and straight from GitHub those of the repositories that it chose
+ * and no Braid holds. What one of these doesn't answer takes nothing away from the others.
  */
 export const listTenantChanges = Effect.fn("EdgeGateway.listTenantChanges")(function* (tenantID: Tenant.ID) {
   const store = yield* ControlPlaneStore.Service
   const github = yield* GitHubApp.Service
   const linked = yield* store.listGitHubInstallations(tenantID)
+  const access = GitHub.accessOf(linked)
   const failed: Array<BwfError.ServiceUnavailableError> = []
   const orNone = <A, R>(list: Effect.Effect<ReadonlyArray<A>, BwfError.ServiceUnavailableError, R>) =>
     list.pipe(
@@ -345,7 +346,12 @@ export const listTenantChanges = Effect.fn("EdgeGateway.listTenantChanges")(func
       Effect.forEach(repos, (entry) => orNone(entry.client.changes(entry.repo).pipe(Effect.map((item) => [item]))), {
         concurrency: 4,
       }),
-      Effect.forEach(linked, (installation) => orNone(github.changes(installation.id, held)), { concurrency: 4 }),
+      Effect.forEach(
+        linked.filter((account) => account.allRepositories || account.repositories.length > 0),
+        ({ id }) =>
+          orNone(github.changes(id, (name) => !held.has(name.toLowerCase()) && GitHub.covers(access, id, name))),
+        { concurrency: 4 },
+      ),
     ],
     { concurrency: 2 },
   )
@@ -374,6 +380,6 @@ export const findTenantChange = Effect.fn("EdgeGateway.findTenantChange")(functi
   const linked = yield* store.listGitHubInstallations(tenantID)
   if (linked.length === 0) return undefined
   const installation = yield* installationOf(repo)
-  if (installation === undefined || !linked.some((item) => item.id === installation)) return undefined
+  if (installation === undefined || !GitHub.covers(GitHub.accessOf(linked), installation, repo)) return undefined
   return yield* github.change(installation, id)
 })

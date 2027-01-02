@@ -193,7 +193,7 @@ try {
 const [width, height] = [Math.round(appWindow.w * appWindow.scale), Math.round(appWindow.h * appWindow.scale)]
 const pointer = drawPointer(appWindow.scale)
 const folder = existsSync("/dev/shm") ? "/dev/shm" : tmpdir()
-const raw = `${folder}/film-${process.pid}.bgra`
+const raws: [string, string] = [`${folder}/film-${process.pid}-0.bgra`, `${folder}/film-${process.pid}-1.bgra`]
 
 const encoder = Bun.spawn(
   // prettier-ignore
@@ -206,23 +206,43 @@ const encoder = Bun.spawn(
 let [x, y] = [appWindow.w * 0.62, appWindow.h * 0.62]
 let shown = true
 let count = 0
+let encodeChain: Promise<void> = Promise.resolve()
+const slotReady: [Promise<void>, Promise<void>] = [Promise.resolve(), Promise.resolve()]
+
 /** Everything for one picture goes out at once, so that the app draws once for it. */
 async function frame(...events: Event[]) {
+  const slot: 0 | 1 = count % 2 === 0 ? 0 : 1
+  const rawPath = raws[slot]
+  await slotReady[slot]
   if (virtualClock) {
     await Promise.all([
       ...(events.length > 0 ? [askVoid("input", { events })] : []),
       askVoid("clock", { advance: count % 3 === 0 ? 34 : 33 }),
-      askVoid("snap", { path: raw }),
+      askVoid("snap", { path: rawPath }),
     ])
   } else {
     if (events.length > 0) await askVoid("input", { events })
     await Bun.sleep(count % 3 === 0 ? 34 : 33)
-    await askVoid("snap", { path: raw })
+    await askVoid("snap", { path: rawPath })
   }
-  const picture = new Uint8Array(await Bun.file(raw).arrayBuffer())
-  if (shown) putPointer(picture)
-  await encoder.stdin.write(picture)
-  await encoder.stdin.flush()
+  const drawPtr = shown
+  const px = x
+  const py = y
+  const readDone = Bun.file(rawPath)
+    .arrayBuffer()
+    .then((buf) => {
+      const picture = new Uint8Array(buf)
+      if (drawPtr) putPointer(picture, px, py)
+      return picture
+    })
+  slotReady[slot] = readDone.then(
+    () => undefined,
+    () => undefined,
+  )
+  encodeChain = encodeChain.then(async () => {
+    const picture = await readDone
+    await encoder.stdin.write(picture)
+  })
   count += 1
 }
 async function hold(seconds: number) {
@@ -376,6 +396,9 @@ try {
 }
 await askVoid("clock", { mode: "wall" }).catch(() => undefined)
 socket.end()
+await encodeChain.catch((error: unknown) => {
+  if (!failed) failed = error instanceof Error ? error.message : String(error)
+})
 await encoder.stdin.end()
 const code = await encoder.exited
 // It ends at the step that failed, which shows why.
@@ -384,7 +407,7 @@ if (failed) {
   // One from before would still look like proof.
   await rename(out, kept)
 }
-await rm(raw, { force: true })
+await Promise.all(raws.map((file) => rm(file, { force: true })))
 console.log(`${kept}: ${(count / FPS).toFixed(1)} s of film in ${((performance.now() - started) / 1000).toFixed(1)} s`)
 if (failed) console.error(failed)
 process.exit(failed || code !== 0 ? 1 : 0)
@@ -420,10 +443,10 @@ function drawPointer(scale: number) {
   return { size, pad: pad * scale, ink, alpha }
 }
 
-function putPointer(picture: Uint8Array) {
+function putPointer(picture: Uint8Array, pxAt: number, pyAt: number) {
   if (!appWindow) return
-  const left = Math.round(x * appWindow.scale - pointer.pad)
-  const top = Math.round(y * appWindow.scale - pointer.pad)
+  const left = Math.round(pxAt * appWindow.scale - pointer.pad)
+  const top = Math.round(pyAt * appWindow.scale - pointer.pad)
   for (let i = 0; i < pointer.size * pointer.size; i++) {
     const px = left + (i % pointer.size)
     const py = top + Math.floor(i / pointer.size)

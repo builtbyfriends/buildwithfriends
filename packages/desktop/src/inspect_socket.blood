@@ -3,12 +3,17 @@ namespace desktop
 
 priv const MOST_CLIENTS: u64 = 8
 priv const MOST_LINE: u64 = 1_048_576
-priv const TURN: i64 = 8
+pub const INSPECT_WAKE_TOKEN: u64 = 0
+priv const INSPECT_LISTEN_TOKEN: u64 = 1
+priv const INSPECT_CLIENT_BASE: u64 = 2
+priv const POLL_TIMEOUT_NS: u64 = 50_000_000
 
-priv struct Client { number: u64, fd: std.os.Fd, heard: std.bytes.Bytes, tells: std.bytes.Bytes, told: u64 = 0 }
+priv struct Client { number: u64, fd: std.os.Fd, heard: std.bytes.Bytes, tells: std.bytes.Bytes, told: u64 = 0, want_write: bool = false }
 
 /// Listens at `path` until the app closes. The file can be read and written only by the person who runs the app.
-pub fn inspect_worker(path: str, asks: std.sync.Channel<InspectAsk>, replies: std.sync.Channel<InspectReply>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, std.Log } {
+pub fn inspect_worker(path: str, asks: std.sync.Channel<InspectAsk>, replies: std.sync.Channel<InspectReply>, wakers: std.sync.Channel<std.sys.Waker>, wake_tx_ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.Log } {
+    let wake_tx = wake_tx_ch.try_recv().ok()
+    defer { if move wake_tx is .Some(fd) { let _ = std.sys.Net.close(move fd) ?? () } }
     // One that an app left behind when it didn’t close by itself answers nobody.
     let taken = try {
         std.sys.Net.close(std.sys.Unix.connect(path)?)?
@@ -28,14 +33,32 @@ pub fn inspect_worker(path: str, asks: std.sync.Channel<InspectAsk>, replies: st
         let _ = std.sys.Fs.remove(path) ?? ()
     }
     let _ = std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let poller = std.sys.Poll.open() catch { _ => {
+        std.Log.warn("inspector poller failed")
+        return
+    } }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    if (try poller.waker(std.sys.Token { raw: INSPECT_WAKE_TOKEN })) is .Ok(w) {
+        match wakers.send(move w) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => (move item).release()
+        }
+    }
+    let _ = std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: INSPECT_LISTEN_TOKEN }, std.sys.Interest.of(.Readable)) ?? ()
     std.Log.info("inspector open")
     let clients: Vec<Client> = []
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16)
     let count = 0u64
     loop {
-        if (try std.sys.Unix.accept(listener)) is .Ok(fd) {
+        if std.tasks.scope_cancelled() { break }
+        loop {
+            let .Ok(fd) = (try std.sys.Unix.accept(listener)) else { break }
             let _ = std.sys.Net.set_nonblocking(fd, true) ?? ()
-            if clients.len() >= MOST_CLIENTS { let _ = std.sys.Net.close(move fd) ?? () } else {
+            if clients.len() >= MOST_CLIENTS {
+                let _ = std.sys.Net.close(move fd) ?? ()
+            } else {
                 count += 1
+                let _ = std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: INSPECT_CLIENT_BASE + count }, std.sys.Interest.of(.Readable)) ?? ()
                 clients.push(Client { number: count, fd: move fd, heard: std.bytes.Bytes.with_capacity(4096), tells: std.bytes.Bytes.with_capacity(4096) })
             }
         }
@@ -43,39 +66,63 @@ pub fn inspect_worker(path: str, asks: std.sync.Channel<InspectAsk>, replies: st
             let line = finish(reply)
             if clients.find_index({ c => c.number == reply.client }) is .Some(at) { clients[at].tells.push_str("${line}\n") }
         }
+        let sent_any = false
         let at = 0u64
         while at < clients.len() {
-            if clients[at].turn(asks) {
+            let (alive, sent) = clients[at].turn(asks)
+            if sent { sent_any = true }
+            if alive {
+                let need_write = clients[at].told < clients[at].tells.len()
+                if need_write != clients[at].want_write {
+                    let interest = if need_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    let _ = std.sys.Poll.modify_fd(mut poller, clients[at].fd.borrow(), std.sys.Token { raw: INSPECT_CLIENT_BASE + clients[at].number }, interest) ?? ()
+                    clients[at].want_write = need_write
+                }
                 at += 1
                 continue
             }
             let gone = clients.remove(at) ?? break
+            let _ = std.sys.Poll.deregister_fd(mut poller, gone.fd.borrow()) ?? ()
             let _ = std.sys.Net.close(move gone.fd) ?? ()
         }
-        if (try std.tasks.sleep(std.time.millis(TURN))) is .Err(_) { break }
+        if sent_any {
+            if wake_tx is .Some(fd) { let _ = std.sys.Net.send(fd, [1u8]) ?? () }
+        }
+        if std.tasks.scope_cancelled() { break }
+        let _ = std.sys.Poll.wait(mut poller, mut poll_events, .Some(POLL_TIMEOUT_NS)) ?? 0
     }
-    for client in move clients { let _ = std.sys.Net.close(move client.fd) ?? () }
+    for client in move clients {
+        let _ = std.sys.Poll.deregister_fd(mut poller, client.fd.borrow()) ?? ()
+        let _ = std.sys.Net.close(move client.fd) ?? ()
+    }
 }
 
-/// Reads and writes as much as there is. False when the other side has gone.
-priv fn Client.turn(mut c: Client, asks: std.sync.Channel<InspectAsk>) -> bool needs { std.sys.Net } {
+/// Reads and writes as much as there is. Returns `(alive, sent_any_ask)`.
+priv fn Client.turn(mut c: Client, asks: std.sync.Channel<InspectAsk>) -> (bool, bool) needs { std.sys.Net } {
+    let sent = false
     while c.told < c.tells.len() {
-        c.told += std.sys.Net.send_from(c.fd, c.tells, c.told) catch { why => if why.kind == .WouldBlock { break } else { return false } }
+        c.told += std.sys.Net.send_from(c.fd, c.tells, c.told) catch { why => if why.kind == .WouldBlock { break } else { return (false, sent) } }
     }
     if c.told == c.tells.len() && c.told > 0 {
         c.tells.clear()
         c.told = 0
     }
-    let n = std.sys.Net.recv_upto(c.fd, mut c.heard, 65_536) catch { why => return why.kind == .WouldBlock }
-    if n == 0 { return false }
+    loop {
+        let n = std.sys.Net.recv_upto(c.fd, mut c.heard, 65_536) catch { why => if why.kind == .WouldBlock { break } else { return (false, sent) } }
+        if n == 0 { return (false, sent) }
+        if n < 65_536 { break }
+    }
     loop {
         let bytes = c.heard.view_of()
-        let .Some(end) = std.bytes.find_byte_opt(bytes, 10u8) else { return c.heard.len() <= MOST_LINE }
+        let .Some(end) = std.bytes.find_byte_opt(bytes, 10u8) else { return (c.heard.len() <= MOST_LINE, sent) }
         let line = std.text.trim(std.text.from_utf8_lossy(bytes[..end])).clone()
         c.heard.consume(end + 1)
         if line.len() == 0 { continue }
         match read_ask(c.number, line) {
-            .Ok(ask) => { let _ = asks.send(move ask) }
+            .Ok(ask) => {
+                let _ = asks.send(move ask)
+                sent = true
+            }
             .Err(answer) => c.tells.push_str("${answer}\n")
         }
     }

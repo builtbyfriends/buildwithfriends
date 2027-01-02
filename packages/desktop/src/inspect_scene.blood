@@ -174,12 +174,17 @@ priv fn key_of(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
 }
 
 /// Writes the window as it is in memory, blue first and four bytes a pixel, which takes a tenth of the time of a PNG.
-priv fn save_pixels(window: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+priv fn save_pixels(window: ui.Window, path: str, mut pixels: Vec<u8>) -> bool needs { ui.WindowHost, std.sys.Fs } {
     let size = window.pixel_size()
-    let pixels = std.Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    let need = size.w.to_u64() * size.h.to_u64() * 4
+    if pixels.len() != need { pixels = std.Vec.filled(need, 0u8) }
     if window.read_pixels(mut pixels) == 0 { return false }
-    std.sys.Fs.write(path, pixels) catch { std.sys.IoError { .. } => return false }
-    true
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, pixels.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv const UNCLIPPED_DETAIL_SUFFIX: str = ": unclipped draw spills outside viewport"

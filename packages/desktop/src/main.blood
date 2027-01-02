@@ -347,6 +347,8 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     let app_deeds = std.sync.Channel.unbounded<AppDeed>()
     let inspect_asks = std.sync.Channel.unbounded<InspectAsk>()
     let inspect_replies = std.sync.Channel.unbounded<InspectReply>()
+    let inspect_wakers = std.sync.Channel.new<std.sys.Waker>(1)
+    let inspect_wake_tx = std.sync.Channel.new<std.os.Fd>(1)
     let telemetry_asks = std.sync.Channel.new<TelemetryAsk>(1024)
     let update_asks = std.sync.Channel.unbounded<UpdateAsk>()
     let update_news = std.sync.Channel.unbounded<UpdateNews>()
@@ -416,6 +418,21 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     let home_dir = std.sys.Env.var("HOME") ?? state.home.clone()
     let ca_file = own_authority_file()
     let start_locale = state.locale
+    let inspect_wake_rx: Option<std.os.Fd> = .None
+    if socket.len() > 0 {
+        if (try std.sys.Unix.pair_nonblocking()) is .Ok((rx, tx)) {
+            match inspect_wake_tx.send(move tx) {
+                .Ok(_) => {
+                    let old = std.mem.replace(mut inspect_wake_rx, .Some(move rx))
+                    if move old is .Some(fd) { let _ = std.sys.Net.close(move fd) ?? () }
+                }
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let _ = std.sys.Net.close(move item) ?? ()
+                    let _ = std.sys.Net.close(move rx) ?? ()
+                }
+            }
+        }
+    }
     scope {
         let ears = fork { keep_connected(remote_targets, asks, news) }
         let hands = fork { work(asks, news, loopback_orders, loopback_ready) }
@@ -445,7 +462,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
         let local_agents = fork { local_agent.run_worker(local_agent_asks, local_agent_events) }
         let eyes = fork { app_eyes(home_dir.clone(), app_views, build_news) }
         let fingers = fork { app_hands(app_deeds) }
-        let inspector = fork { if socket.len() > 0 { inspect_worker(socket, inspect_asks, inspect_replies) } }
+        let inspector = fork { if socket.len() > 0 { inspect_worker(socket, inspect_asks, inspect_replies, inspect_wakers, inspect_wake_tx) } }
         let tel = fork { if tel_enabled { telemetry_worker(TelemetryWorkerConfig { folder: telemetry_dir.clone(), built: updater_cfg.current_version.clone(), session_id: tel_session.clone(), platform: tel_platform.clone() }, telemetry_asks) } }
         let updater = fork { if !headless { updater_worker(updater_cfg.clone(), update_asks, update_news) } }
         let release_watch = fork {
@@ -454,7 +471,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
             }
         }
         let appearance = fork { if !headless { appearance_worker(dark_news) } }
-        run(mut window, mut scene, mut state, asks, news, remote_targets, knocks, gw_asks, source_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
+        run(mut window, mut scene, mut state, asks, news, remote_targets, knocks, gw_asks, source_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, inspect_wakers, move inspect_wake_rx, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
         appearance.cancel()
         release_watch.cancel()
         updater.cancel()
@@ -484,6 +501,8 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
         fingers.cancel()
         inspector.cancel()
     }
+    (move inspect_wakers).close_drain({ move w => (move w).release() })
+    (move inspect_wake_tx).close_drain({ move fd => let _ = std.sys.Net.close(move fd) ?? () })
     (move asks).release()
     (move news).release()
     (move loopback_orders).release()

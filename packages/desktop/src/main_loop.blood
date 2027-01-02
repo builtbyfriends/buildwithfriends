@@ -2,7 +2,7 @@
 namespace desktop
 
 /// The window's loop, until it closes. What the bots need goes out through `asks`, and `news` has what the remote runtime says.
-priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, source_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
+priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, source_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, inspect_wakers: std.sync.Channel<std.sys.Waker>, move inspect_wake_rx: Option<std.os.Fd>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
     let mac = std.os.target() is .MacOs && gw_url == GATEWAY && bwf == BWF
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     state.glass = glass
@@ -50,6 +50,14 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
     let daemon_session = DaemonSession { server_url: gw_url.clone() }
     let quits = 0u64
     let inspector = Inspector { on: inspected, build: built.clone(), log: log_file(std.sys.state_dir() ?? ""), run: run_id, motion: MotionWatch { on: watches } }
+    let inspect_waker: Option<std.sys.Waker> = .None
+    let inspect_fd_wake: Option<ui.FdWake> = if inspect_wake_rx is .Some(fd) { window.watch_fd(fd.borrow().raw_fd(), 0u32) } else { Option<ui.FdWake>.None }
+    let wake_drain = std.bytes.Bytes.with_capacity(64)
+    defer {
+        if move inspect_fd_wake is .Some(fw) { fw.close() }
+        if move inspect_wake_rx is .Some(fd) { let _ = std.sys.Net.close(move fd) ?? () }
+        if move inspect_waker is .Some(w) { w.wake(); (move w).release() }
+    }
     let dark = true
     let was_wide = std.f32.INFINITY
     let was_active = false
@@ -132,6 +140,18 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             })
         }
         if !alive { break }
+        if inspect_wake_rx is .Some(fd) {
+            let drained = false
+            loop {
+                wake_drain.clear()
+                let n = std.sys.Net.recv_upto(fd, mut wake_drain, 64) catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0 { break }
+                drained = true
+            }
+            if drained {
+                if inspect_fd_wake is .Some(fw) { let _ = fw.rearm() }
+            }
+        }
         if !headless && !state.voice_ptt.is_recording() && state.hear_voice_events(inbox) { scene.invalidate() }
         if !headless {
             state.hear_cursor_events(scene, inbox, was_covered)
@@ -480,6 +500,14 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             while inspect_asks.try_recv() is .Ok(ask) { came.push(move ask) }
             if came.len() > 0 || inspector.is_busy() { watched_at = polled }
             inspector.before(move came, mut scene, mut state, polled)
+            if inspector.step > 0 {
+                let extra = std.mem.replace(mut inspector.step, 0)
+                leap += extra
+                let (shown, _) = warped ?? (real, real)
+                let next_shown = shown + extra
+                scene.input_with(mut state, .Tick { now_ns: next_shown }, draw, on)
+                warped = .Some((next_shown, real))
+            }
         }
         if state.follow_focus(scene) { scene.invalidate() }
         // After the caret was read, because this moves it, and before the step, which tells the window.
@@ -618,16 +646,26 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         if !covered && (window.has_pending_submit() || active != was_active) { let _ = window.present(mut scene, kind, active) }
         was_active = active
         let pressing = inspector.done > done
-        if inspector.motion.on && !covered { inspector.motion.frame(scene, MotionFrame { drew: !(kind is .Idle), input: events[0].t_ns > 0 || pressing }, encoded) }
+        let has_host_input = events[0].kind != 0u32 && events[0].t_ns > 0
+        if inspector.motion.on && !covered { inspector.motion.frame(scene, MotionFrame { drew: !(kind is .Idle), input: has_host_input || pressing }, encoded) }
         if inspector.on {
             inspector.after(mut window, scene, state, !(kind is .Idle), encoded)
-            for reply in move std.mem.replace(mut inspector.out, []) { let _ = inspect_replies.send(move reply) }
+            let replies = std.mem.replace(mut inspector.out, [])
+            let replied = replies.len() > 0
+            for reply in move replies { let _ = inspect_replies.send(move reply) }
+            if replied {
+                if inspect_waker is .None && inspect_wakers.try_recv() is .Ok(w) {
+                    let old = std.mem.replace(mut inspect_waker, .Some(move w))
+                    if move old is .Some(w2) { (move w2).release() }
+                }
+                if inspect_waker is .Some(w) { w.wake() }
+            }
             if inspector.quitting { quits += 1 }
             // The answer has to get out before the socket closes.
             if quits > 10 { break }
         }
         // A message without an event came by the clock.
-        if acted && events[0].t_ns > 0 || pressing { state.rewind.tape.pressed = true }
+        if acted && has_host_input || pressing { state.rewind.tape.pressed = true }
         if state.rewind.stage is .Recording && !(kind is .Idle) && !covered { state.rewind.tape.record(scene, encoded) }
         if state.capture.wants {
             state.capture.wants = false

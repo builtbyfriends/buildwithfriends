@@ -450,7 +450,7 @@ export const MCP_CATALOG_TOOLS: ReadonlyArray<CatalogToolDefinition> = [
     domain: "changes",
     name: "list_changes",
     description:
-      "List recent Braid changes visible to a space (id, repo, title, status, author, updatedAt, diff counts, and run id).",
+      "List recent changes visible to a space, from Braid and from its linked GitHub accounts (id, repo, title, status, author, updatedAt, diff counts, and run id).",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",

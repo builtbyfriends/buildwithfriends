@@ -162,7 +162,7 @@ export const unconfiguredLayer = Layer.succeed(
   Service,
   Service.of({
     gateOf: () => undefined,
-    repos: Effect.fail(NOT_CONFIGURED),
+    repos: Effect.succeed([]),
     changes: () => Effect.fail(NOT_CONFIGURED),
     change: () => Effect.fail(NOT_CONFIGURED),
     files: () => Effect.fail(NOT_CONFIGURED),
@@ -1058,7 +1058,7 @@ const SESSION = /^Claude-Session: (https:\/\/\S+)$/u
 const TRAILER = /^(?:Co-Authored-By|Signed-off-by|Braid-[A-Za-z-]+): /iu
 
 /** What was written about a change, with what its lines mean. */
-function wordsOf({ body, transcript }: Pick<typeof DetailRow.Type, "body" | "transcript">) {
+export function wordsOf({ body, transcript }: Pick<typeof DetailRow.Type, "body" | "transcript">) {
   const synced = SYNCED.exec(transcript)
   // The title of a commit is the first line of its message.
   const message = synced ? transcript.slice(synced[0].length).split("\n").slice(1).join("\n") : ""

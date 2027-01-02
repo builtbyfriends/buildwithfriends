@@ -5,6 +5,7 @@ import { MemoryControlPlaneStore } from "@bwf/db/control-plane/memory"
 import { ControlPlaneStore } from "@bwf/db/control-plane/repository"
 import { ControlPlane } from "@bwf/db/control-plane/service"
 import { GitHubApp } from "@bwf/core/github/app"
+import { GitHubChanges } from "@bwf/core/github/changes"
 import { BwfError } from "@bwf/schema/error"
 import { GitHub } from "@bwf/schema/github"
 import { InviteLink } from "@bwf/schema/invite-link"
@@ -48,6 +49,7 @@ const acme = GitHub.InstallationID.make(7)
 const plain = GitHub.InstallationID.make(8)
 const gated = GitHub.InstallationID.make(9)
 const elsewhere = GitHub.InstallationID.make(99)
+const solo = GitHub.InstallationID.make(11)
 
 const row = (id: string, repo: string) => ({
   id,
@@ -353,6 +355,118 @@ afterAll(async () => {
   await Promise.all([braid.stop(true), gate.stop(true), stuckBraid.stop(true), foreign.stop(true)])
 })
 
+const day = (date: number) => `2026-12-${String(date).padStart(2, "0")}T10:00:00Z`
+const pull = (number: number, state: "OPEN" | "CLOSED" | "MERGED", more: object = {}) => ({
+  number,
+  title: `Pull ${number}`,
+  state,
+  isDraft: false,
+  reviewDecision: null,
+  updatedAt: day(number),
+  mergedAt: state === "MERGED" ? day(number) : null,
+  closedAt: state === "OPEN" ? null : day(number),
+  additions: 3,
+  deletions: 1,
+  changedFiles: 2,
+  headRefName: `branch-${number}`,
+  baseRefName: "main",
+  author: { login: "robin" },
+  mergeCommit: null,
+  ...more,
+})
+const commit = (sha: string, date: number, state: string | null, pulls: ReadonlyArray<number> = []) => ({
+  oid: sha.repeat(40),
+  message: `Commit ${sha}\n\nWhy it is so.`,
+  committedDate: day(date),
+  additions: 5,
+  deletions: 0,
+  changedFilesIfAvailable: 1,
+  author: { name: "Robin", user: null },
+  statusCheckRollup: state && { state },
+  associatedPullRequests: { nodes: pulls.map((number) => ({ number, state: "MERGED" })) },
+})
+const askedGitHub: Array<string> = []
+/** What GitHub says to an installation with one repository that no Braid holds, and one that our Braid has. */
+const onGitHub = GitHubChanges.make({
+  token: async (installation) => ({ token: `token-${installation}`, expiresAt: Date.now() + 3_600_000 }),
+  fetch: async (address, init) => {
+    const { pathname } = new URL(address)
+    askedGitHub.push(pathname)
+    const key = new Headers(init.headers).get("authorization")
+    if (key === `Bearer token-${acme}`) return Response.json({ message: "Suspended" }, { status: 403 })
+    if (key !== `Bearer token-${solo}`) return Response.json({ repositories: [] })
+    if (pathname === "/installation/repositories") {
+      return Response.json({
+        repositories: [
+          { full_name: "solo/site", archived: false, pushed_at: day(9) },
+          { full_name: "acme/app", archived: false, pushed_at: day(9) },
+          { full_name: "solo/old", archived: true, pushed_at: day(1) },
+        ],
+      })
+    }
+    if (pathname.endsWith("/files")) {
+      return Response.json([
+        { filename: "a.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+new" },
+        { filename: "big.ts", status: "modified", additions: 9, deletions: 9, patch: "x".repeat(60_001) },
+      ])
+    }
+    const { query, variables } = decodeQuestion(JSON.parse(String(init.body)))
+    if (query.includes("pullRequest(number")) {
+      if (variables.number !== 4) return Response.json({ data: { repository: { pullRequest: null } } })
+      const check = { name: "test", conclusion: "FAILURE", startedAt: day(4), completedAt: day(4), summary: "1 failed" }
+      const rollup = { state: "FAILURE", contexts: { nodes: [check] } }
+      const said = { author: { login: "vera" }, body: "Looks good", createdAt: day(4) }
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              ...pull(4, "MERGED"),
+              body: "Because it was slow.",
+              headRefOid: "4".repeat(40),
+              mergeCommit: { oid: "d".repeat(40), statusCheckRollup: rollup },
+              commits: { nodes: [{ commit: { ...commit("4", 4, null), statusCheckRollup: null } }] },
+              comments: { nodes: [said] },
+              reviews: { nodes: [{ ...said, body: "" }] },
+              reviewThreads: { nodes: [{ id: "t1", path: "a.ts", line: 1, comments: { nodes: [said] } }] },
+            },
+          },
+        },
+      })
+    }
+    askedGitHub.push(...Object.values(variables).map(String))
+    return Response.json({
+      data: {
+        repo0: {
+          pullRequests: {
+            nodes: [
+              pull(6, "OPEN", { reviewDecision: "APPROVED" }),
+              pull(5, "MERGED", { baseRefName: "another-branch" }),
+              pull(4, "MERGED", { mergeCommit: { oid: "d".repeat(40), statusCheckRollup: { state: "FAILURE" } } }),
+              pull(2, "CLOSED"),
+            ],
+          },
+          defaultBranchRef: {
+            name: "main",
+            target: {
+              history: { nodes: [commit("d", 4, "FAILURE", [4]), commit("c", 3, "SUCCESS"), commit("b", 1, null)] },
+            },
+          },
+        },
+      },
+      errors: [{ message: "Resource not accessible by integration" }],
+    })
+  },
+})
+const decodeQuestion = Schema.decodeUnknownSync(
+  Schema.Struct({
+    query: Schema.String,
+    variables: Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Number])),
+  }),
+)
+
+const fromGitHub = <A>(read: () => Promise<A>) =>
+  Effect.tryPromise({ try: read, catch: () => new BwfError.ServiceUnavailableError({ message: "" }) })
+
 const githubLayer = Layer.succeed(
   GitHubApp.Service,
   GitHubApp.Service.of({
@@ -368,9 +482,13 @@ const githubLayer = Layer.succeed(
             ? plain
             : fullName === "acme/gated"
               ? gated
-              : elsewhere,
+              : fullName === "solo/site"
+                ? solo
+                : elsewhere,
       ),
     installationRepositories: () => Effect.succeed([]),
+    changes: (installation, skip) => fromGitHub(() => onGitHub.list(installation, skip)),
+    change: (installation, id) => fromGitHub(() => onGitHub.change(installation, id)),
   }),
 )
 
@@ -388,7 +506,7 @@ const foreign = Bun.serve({
 })
 
 /** A gateway with one space that is linked to `acme/app`, which Vera can look at, and one of Bob that isn't. */
-async function spaces(more: Pick<Braid.Config, "runs"> = {}) {
+async function spaces(more: Partial<Pick<Braid.Config, "runs" | "url">> = {}) {
   const storeLayer = MemoryControlPlaneStore.layer()
   const runtimeLayer = Layer.mergeAll(
     Layer.succeed(
@@ -406,8 +524,8 @@ async function spaces(more: Pick<Braid.Config, "runs"> = {}) {
     ControlPlane.layer({ previewDomain: domains.previewDomain }).pipe(Layer.provide(storeLayer)),
     githubLayer,
     Braid.layer({
-      ...more,
       url: braid.url.origin,
+      ...more,
       key: "braid-key",
       access: { clientID: "id", clientSecret: "secret" },
       gate: { url: gate.url.origin, key: "gate-key", repo: GitHub.RepositoryName.make("acme/gated"), showsChats: true },
@@ -638,6 +756,65 @@ describe("changes", () => {
     expect(asked.filter((one) => one.path === "/api/get_run_log")).toHaveLength(before)
     expect((await log("app-run", "workflow=check.yml&offset=-1")).status).toBe(400)
   })
+  test("reads the repositories that no Braid holds from GitHub, only for the spaces that are linked to them", async () => {
+    const { api, link, ours, theirs } = await spaces()
+    await link(ours.id, acme, "acme")
+    await link(ours.id, solo, "solo")
+    await link(theirs.id, plain, "plain")
+
+    const list = decodeChangesList(await (await api("tok_alice", `/tenants/${ours.id}/changes`)).json())
+    // GitHub refuses the other installation, and what Braid has of it still shows.
+    expect(list.repos).toEqual(["acme/app", "solo/site"])
+    const site = list.changes.filter((item) => item.repo === "solo/site")
+    expect(site.map((item) => [item.id, item.status])).toEqual([
+      ["github:solo:site:6", "ready"],
+      ["github:solo:site:4", "failed"],
+      [`github:solo:site:${"c".repeat(40)}`, "passed"],
+      ["github:solo:site:2", "closed"],
+      [`github:solo:site:${"b".repeat(40)}`, "merged"],
+    ])
+
+    expect(askedGitHub.slice(-2)).toEqual(["solo", "site"])
+
+    const before = askedGitHub.length
+    await api("tok_alice", `/tenants/${ours.id}/changes`)
+    expect(askedGitHub.slice(before)).toEqual(["/installation/repositories"])
+
+    const change = await api("tok_alice", `/tenants/${ours.id}/changes/${encodeURIComponent("github:solo:site:4")}`)
+    expect(await change.json()).toMatchObject({
+      title: "Pull 4",
+      status: "failed",
+      description: "Because it was slow.",
+      sha: "d".repeat(40),
+      checks: [{ name: "test", passed: false }],
+      failure: { check: "test", error: "1 failed" },
+      patches: [
+        { path: "a.ts", created: true, patch: "@@ -0,0 +1 @@\n+new" },
+        { path: "big.ts", added: 9 },
+      ],
+      discussions: [{ id: "conversation" }, { id: "t1", path: "a.ts", line: 1 }],
+    })
+
+    const asked = askedGitHub.length
+    const hidden = `/changes/${encodeURIComponent("github:solo:site:4")}`
+    expect((await api("tok_bob", `/tenants/${theirs.id}${hidden}`)).status).toBe(404)
+    expect((await api("tok_bob", `/tenants/${ours.id}${hidden}`)).status).toBe(403)
+    expect((await api("tok_alice", `/tenants/${ours.id}/changes/${encodeURIComponent("github:..:x:4")}`)).status).toBe(
+      404,
+    )
+    expect(askedGitHub).toHaveLength(asked)
+  })
+
+  test("shows what GitHub has while Braid doesn't answer, and says so when nothing is left", async () => {
+    const { api, link, ours } = await spaces({ url: "http://127.0.0.1:1" })
+    await link(ours.id, acme, "acme")
+    expect((await api("tok_alice", `/tenants/${ours.id}/changes`)).status).toBe(503)
+
+    await link(ours.id, solo, "solo")
+    const list = decodeChangesList(await (await api("tok_alice", `/tenants/${ours.id}/changes`)).json())
+    expect(list.repos).toContain("solo/site")
+  })
+
   test("connects a per-space Braid source without GitHub, even when global Braid is unconfigured", async () => {
     const spaceBraid = Bun.serve({
       port: 0,

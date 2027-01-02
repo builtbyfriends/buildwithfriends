@@ -41,6 +41,8 @@ const githubLayer = Layer.succeed(
       Effect.succeed(
         fullName === "acme/app" ? acme : fullName === "other/app" ? GitHub.InstallationID.make(99) : undefined,
       ),
+    changes: () => Effect.succeed([]),
+    change: () => Effect.succeed(undefined),
     installationRepositories: (installationID) =>
       Effect.succeed([
         new GitHub.Repository({ fullName: GitHub.RepositoryName.make("acme/app"), installationID, private: true }),

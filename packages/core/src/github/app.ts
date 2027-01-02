@@ -4,7 +4,10 @@ import { BwfError } from "@bwf/schema/error"
 import { GitHub } from "@bwf/schema/github"
 import { Tenant } from "@bwf/schema/tenant"
 import { User } from "@bwf/schema/user"
+import type { Change } from "@bwf/schema/change"
 import { Context, Effect, Layer, Option, Schema } from "effect"
+import type { Braid } from "../changes/braid.js"
+import { GitHubChanges } from "./changes.js"
 
 /**
  * The BWF GitHub App (`buildwf`). Sandboxes never hold a GitHub credential: the App's key stays in
@@ -123,6 +126,16 @@ export interface Interface {
   readonly installationRepositories: (
     installationID: GitHub.InstallationID,
   ) => Effect.Effect<ReadonlyArray<GitHub.Repository>, BwfError.ServiceUnavailableError>
+  /** The repositories that an installation pushed to last and how they do, without those in `skip`, in lower case. */
+  readonly changes: (
+    installationID: GitHub.InstallationID,
+    skip: ReadonlySet<string>,
+  ) => Effect.Effect<ReadonlyArray<Braid.Repository>, BwfError.ServiceUnavailableError>
+  /** GitHub shows a public repository to any installation, so check first that it is in this one. */
+  readonly change: (
+    installationID: GitHub.InstallationID,
+    id: Change.ID,
+  ) => Effect.Effect<Change.Detail | undefined, BwfError.ServiceUnavailableError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@bwf/GitHubApp") {}
@@ -137,11 +150,14 @@ export const unconfiguredLayer = Layer.succeed(
     userInstallations: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
     repositoryInstallation: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
     installationRepositories: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
+    changes: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
+    change: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
   }),
 )
 
-export const layer = (config: Config) =>
-  Layer.succeed(
+export const layer = (config: Config) => {
+  const changes = GitHubChanges.make({ token: (installation) => installationToken(config, installation) })
+  return Layer.succeed(
     Service,
     Service.of({
       installURL: `https://github.com/apps/${config.slug}/installations/new`,
@@ -246,8 +262,15 @@ export const layer = (config: Config) =>
             }
           })(),
         ),
+
+      changes: (installationID, skip) =>
+        readable("Couldn't load the changes from GitHub. Try again soon.", () => changes.list(installationID, skip)),
+
+      change: (installationID, id) =>
+        readable("Couldn't load this change from GitHub. Try again soon.", () => changes.change(installationID, id)),
     }),
   )
+}
 
 // ---------------------------------------------------------------------------------------------
 // Signed OAuth state: names the tenant and member that started connecting, for fifteen minutes.
@@ -329,6 +352,14 @@ function unavailable<A>(message: string, promise: Promise<A>) {
     try: () => promise,
     catch: () => new BwfError.ServiceUnavailableError({ message }),
   })
+}
+
+/** Says in the log what GitHub had against it. */
+function readable<A>(message: string, read: () => Promise<A>) {
+  return Effect.tryPromise({ try: read, catch: (cause) => cause }).pipe(
+    Effect.tapError((cause) => Effect.logWarning(`GitHub: ${cause instanceof Error ? cause.message : "no answer"}`)),
+    Effect.mapError(() => new BwfError.ServiceUnavailableError({ message })),
+  )
 }
 
 function hmacKey(secret: string) {

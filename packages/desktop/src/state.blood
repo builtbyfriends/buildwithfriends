@@ -52,6 +52,9 @@ pub enum Msg {
     /// Pages up to the edges of the window, or each as a card on its ground.
     EdgeToEdge
     MatchSidebars
+    /// The code of the repos in the sidebar, or not.
+    ReadsSource
+    Source(source.Act)
     Connect(ConnectAct)
     Copy(str)
     /// What someone does with code: picks it, folds it, copies it.
@@ -232,6 +235,9 @@ pub struct App {
     edge_to_edge: bool = false
     /// Experiment: both sidebars have the background of the page.
     match_sidebars: bool = false
+    /// Experiment: the code of the repos next to the changes, to read and search.
+    reads_source: bool = false
+    source: source.Source = source.Source {}
     sidebar_hidden: bool = false
     /// The window is small, and hid it by itself.
     sidebar_tucked: bool = false
@@ -302,6 +308,7 @@ pub struct App {
     asks: Vec<Ask> = []
     sessions: Vec<BotSession> = []
     shown: Vec<Shown> = []
+    own_code: Vec<OwnCode> = []
     turns: u64 = 0
     /// Remote `TenantOpenCodeDO` is connected and the app listens to its SSE stream.
     online: bool = false
@@ -511,7 +518,7 @@ pub fn App.placeholder(s: App, t: Talk) -> str {
 }
 
 /// The app has a page for this place. A file of an older version can name others.
-pub fn is_place(place: str) -> bool { place.len() == 0 || is_project_place(place) || is_channel_place(place) || place == NEW_CHAT || is_chat(place) || place == INBOX_PLACE || place == CHANGES || place == ISSUES_PLACE || is_issue_place(place) || place == "Settings" }
+pub fn is_place(place: str) -> bool { place.len() == 0 || is_project_place(place) || is_channel_place(place) || place == NEW_CHAT || is_chat(place) || place == INBOX_PLACE || place == CHANGES || place == SOURCE || place == ISSUES_PLACE || is_issue_place(place) || place == "Settings" }
 
 /// True once an operation started at `since_ms` has waited long enough (`LOADING_GRACE_MS`) to indicate a slow or stalled path.
 pub fn App.is_slow(s: App, since_ms: i64) -> bool {
@@ -532,7 +539,7 @@ pub fn App.slow_threshold_crossed(mut s: App) -> bool {
     let now = s.now
     s.slow_check_at = now
     if now <= 0 || now == prev { return false }
-    if crossed(prev, now, s.place_at) || crossed(prev, now, s.connect_at) || crossed(prev, now, s.multiplayer.lost_since) ||
+    if crossed(prev, now, s.place_at) || crossed(prev, now, s.connect_at) || crossed(prev, now, s.source.waits_at) || crossed(prev, now, s.multiplayer.lost_since) ||
         crossed(prev, now, s.main.reel.asked_at) || crossed(prev, now, s.side.reel.asked_at) {
         return true
     }
@@ -741,7 +748,7 @@ pub fn App.hush(mut s: App) {
 
 /// The page that is open ends in a message box.
 pub fn App.has_composer(s: App) -> bool {
-    if s.place == "Settings" || s.place == INBOX_PLACE || s.place == CHANGES || s.place == ISSUES_PLACE || is_issue_place(s.place) { return false }
+    if s.place == "Settings" || s.place == INBOX_PLACE || s.place == CHANGES || s.place == SOURCE || s.place == ISSUES_PLACE || is_issue_place(s.place) { return false }
     !(s.active_channel() is .Some(ch) && ch.kind is .Voice)
 }
 
@@ -770,6 +777,7 @@ pub fn App.post(mut s: App, mut cmds: ui.Cmds<Msg>, move text: str) {
     if place == NEW_CHAT { place = s.begin_chat(text) }
     s.raise_chat(place)
     s.sent.push(Sent { place, text })
+    s.read_own_code()
     s.expect_reply(s.sent.len() - 1)
     // The button that had the focus stops the bot from now on, and Enter must not press it.
     cmds.focus(s.chat_field())

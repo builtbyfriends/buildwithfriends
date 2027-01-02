@@ -1,0 +1,130 @@
+/// The folders and files of a repository, and finding one by its name.
+namespace source
+
+pub struct Node {
+    name: str
+    path: str
+    /// The path in lowercase, for finding it while somebody types.
+    low: str
+    folder: bool
+    /// What is in a folder: folders first, each by their names.
+    kids: Vec<u64> = []
+    /// How many files are in it and below it.
+    files: u64 = 0
+    depth: u64 = 0
+}
+
+/// The first node is the repository itself.
+pub struct Tree {
+    sha: str
+    /// There are more files than GitHub listed.
+    cut: bool
+    nodes: Vec<Node>
+}
+
+/// Git lists everything in a folder together, so only the folders around the last file can go on.
+fn Tree.of(sha: str, files: [File], cut: bool) -> Tree {
+    let nodes: Vec<Node> = [Node { name: "", path: "", low: "", folder: true }]
+    let around: Vec<u64> = [0]
+    for file in files {
+        let parts = file.path.split("/")
+        let same = 1u64
+        while same < around.len() && same < parts.len() && nodes[around[same]].name == parts[same - 1] { same += 1 }
+        around.truncate(same)
+        for i in same - 1..parts.len() {
+            let parent = around[around.len() - 1]
+            let folder = i + 1 < parts.len()
+            let at = nodes.len()
+            let path = if parent == 0 { parts[i].clone() } else { "${nodes[parent].path}/${parts[i]}" }
+            nodes.push(Node { name: parts[i].clone(), low: std.text.lower(path), path, folder, depth: i })
+            nodes[parent].kids.push(at)
+            if folder { around.push(at) }
+        }
+        for at in around { nodes[at].files += 1 }
+    }
+    for i in 0..nodes.len() {
+        let kids = [(if nodes[at].folder { "0${std.text.lower(nodes[at].name)}" } else { "1${std.text.lower(nodes[at].name)}" }, at) for at in nodes[i].kids]
+        kids.sort_by({ a, b => a.0.cmp(b.0) })
+        nodes[i].kids = [kid.1 for kid in kids]
+    }
+    Tree { sha: sha.clone(), cut, nodes }
+}
+
+fn Tree.find(tree: Tree, path: str) -> Option<u64> { tree.nodes.find_index({ x => x.path == path }) }
+
+/// The nodes that show while these folders are open, from the top down.
+fn Tree.rows(tree: Tree, open: [str]) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let left: Vec<u64> = [0]
+    while left.len() > 0 {
+        let at = left.pop() ?? 0
+        let node = tree.nodes[at]
+        if at > 0 { rows.push(at) }
+        if at > 0 && (!node.folder || !open.any({ x => x == node.path })) { continue }
+        for k in 0..node.kids.len() { left.push(node.kids[node.kids.len() - 1 - k]) }
+    }
+    rows
+}
+
+priv const MOST_FOUND: u64 = 40
+
+/// Files with all of these words in their path. Those with them in their own name come first, then the shorter ones.
+fn Tree.search(tree: Tree, query: str) -> Vec<u64> {
+    let words = [word.clone() for word in std.text.lower(query).split(" ") if word.len() > 0]
+    if words.len() == 0 { return [] }
+    let found: Vec<(u64, u64)> = []
+    for i in 1..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.folder { continue }
+        if !words.all({ word => std.text.contains(node.low, word) }) { continue }
+        let name = std.text.lower(node.name)
+        let rank: u64 = if name.starts_with(words[0]) { 0 } else if words.all({ word => std.text.contains(name, word) }) { 1 } else { 2 }
+        found.push((rank * 10_000 + std.num.min(node.path.len(), 9_999), i))
+    }
+    found.sort_by({ a, b => a.0.cmp(b.0) })
+    found.truncate(MOST_FOUND)
+    [x.1 for x in found]
+}
+
+/// The folder that a path is in, or nothing for what is at the top.
+fn folder_of(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at > 1 { path[..at - 1].clone() } else { "" }
+}
+
+fn name_of(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Where a link in a text leads that is in `folder`, such as "../README.md#start".
+fn resolved(folder: str, link: str) -> str {
+    let end = 0u64
+    while end < link.len() && link.byte(end) != '#' && link.byte(end) != '?' { end += 1 }
+    let parts: Vec<str> = if link.starts_with("/") || folder.len() == 0 { [] } else { [x.clone() for x in folder.split("/")] }
+    for part in unescaped(link[..end]).split("/") {
+        if part == ".." { let _ = parts.pop() ?? "" } else if part.len() > 0 && part != "." { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "/")
+}
+
+/// Links have signs such as "%20" for a space.
+priv fn unescaped(text: str) -> str {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) == '%' && at + 2 < text.len() && digit(text.byte(at + 1)) is .Some(high) && digit(text.byte(at + 2)) is .Some(low) {
+            out.push(high * 16u8 + low)
+            at += 3
+        } else {
+            out.push(text.byte(at))
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn digit(sign: u8) -> Option<u8> {
+    if sign >= '0' && sign <= '9' { .Some(sign - '0') } else if sign >= 'a' && sign <= 'f' { .Some(sign - 'a' + 10u8) } else if sign >= 'A' && sign <= 'F' { .Some(sign - 'A' + 10u8) } else { .None }
+}

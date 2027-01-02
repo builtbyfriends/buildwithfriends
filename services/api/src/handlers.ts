@@ -33,6 +33,7 @@ import {
   resolveTenantBraid,
   tenantBraidClient,
 } from "./braid-repos.js"
+import { listSources, readSource } from "./source-repos.js"
 
 const USER_UPSERT_TTL_MS = 5 * 60 * 1000
 const MAX_UPSERT_CACHE_ENTRIES = 1024
@@ -1237,6 +1238,35 @@ const ChangeHandlers = HttpApiBuilder.group(BwfApi, "bwf.change", (handlers) =>
     ),
 )
 
+const SourceHandlers = HttpApiBuilder.group(BwfApi, "bwf.source", (handlers) =>
+  handlers
+    .handle("source.list", (ctx) => listSources(ctx.params.tenantID))
+    .handle("source.tree", (ctx) =>
+      readSource(ctx.params, (source, installation, repo) => source.tree(installation, repo, ctx.query.at)),
+    )
+    .handle("source.text", (ctx) =>
+      readSource(ctx.params, (source, installation, repo) =>
+        source.text(installation, repo, ctx.query.at, ctx.query.path),
+      ),
+    )
+    .handle("source.origins", (ctx) =>
+      readSource(ctx.params, (source, installation, repo) =>
+        source.origins(installation, repo, ctx.query.at, ctx.query.path),
+      ),
+    )
+    .handle("source.landings", (ctx) =>
+      readSource(ctx.params, (source, installation, repo) => source.landings(installation, repo, ctx.query.path)),
+    )
+    .handle("source.parts", (ctx) =>
+      readSource(ctx.params, (source, installation, repo) =>
+        source.parts(installation, repo, ctx.query.at, ctx.query.path),
+      ),
+    )
+    .handle("source.search", (ctx) =>
+      readSource(ctx.params, (source, installation, repo) => source.search(installation, repo, ctx.query.words)),
+    ),
+)
+
 /** The Braid sources whose runs this person may see in a tenant. */
 const runSource = Effect.fn("EdgeGateway.runSource")(function* (tenantID: Tenant.ID) {
   const user = yield* CurrentUser
@@ -1472,6 +1502,7 @@ export const controlPlaneHandlers = Layer.mergeAll(
   GitHubHandlers,
   BraidHandlers,
   ChangeHandlers,
+  SourceHandlers,
   RunHandlers,
   AttentionHandlers,
   TriageHandlers,

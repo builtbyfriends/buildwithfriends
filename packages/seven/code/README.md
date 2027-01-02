@@ -18,7 +18,7 @@ seven.code_block(mut v, look, "snippet", code, width, .Raised) { move act => .Co
 | Code or a diff in a message or card | `Code.new(language, text)`              | `code_block`  |
 | A change to one file, on a page     | `Code.changed(read_patch(patch, path))` | `diff_lines`  |
 | The same as a card, with its name   | `Code.changed(read_patch(patch, path))` | `diff_card`   |
-| A file to read                      | `Code.new(language, text).numbered(1)`  | `code_file`   |
+| A file to read                      | `Code.file(language, text)`             | `code_file`   |
 
 The ground of a `code_block` is `.Raised` for a card of its own, `.Sunk` inside a card, and `.Bare` as part of one.
 
@@ -112,6 +112,8 @@ Settings, Experiments, and `/fold`.
   `code_file` draws it. In a change, `diff_lines_note_width` says how much room it has.
 - **What a search found** goes into `CodeMarks.hits`, and the one the person is at into `CodeMarks.hit`.
 - **Bars** beside rows, such as those that an agent changes now, go into `CodeMarks.hues`.
+- **Rows that an app talks about**, such as a function with a note below it, go into `CodeMarks.lit`. They look like picked lines, and give way while a
+  person picks some.
 
 ## Code that is being written
 
@@ -127,7 +129,12 @@ To add a theme, add its name and its colors for dark and light in `theme.blood`.
 ## Long code
 
 Lines are drawn 32 to a box, and boxes out of sight cost nothing. On a cloud machine a usual snippet takes about 1 ms for each picture,
-and a file of 5,000 lines about 16 ms, because all of it is laid out each time. Keep longer files in parts.
+and a file of 5,000 lines about 16 ms, because all of it is laid out each time. For a page that shows whole files:
+
+- Call `Code.lay(width)` on each turn. It keeps where the lines go until the width or the notes change, and `code_file` then only draws them.
+- Say in `CodeMarks.seen` what is in sight, with some room around it. Of the rest only the room is drawn.
+
+With both, a file of 1,900 long lines went from 30 ms to 3 ms.
 
 ## Files
 

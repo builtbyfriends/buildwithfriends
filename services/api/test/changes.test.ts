@@ -489,6 +489,7 @@ const githubLayer = Layer.succeed(
     installationRepositories: () => Effect.succeed([]),
     changes: (installation, wants) => fromGitHub(() => onGitHub.list(installation, wants)),
     change: (installation, id) => fromGitHub(() => onGitHub.change(installation, id)),
+    source: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: "" })),
   }),
 )
 

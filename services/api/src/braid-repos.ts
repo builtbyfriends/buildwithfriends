@@ -16,7 +16,7 @@ import { Context, Effect, Layer } from "effect"
 const INSTALLATION_STAYS_MS = 60_000
 const installations = new Map<GitHub.RepositoryName, { readonly id: GitHub.InstallationID; readonly until: number }>()
 
-const installationOf = Effect.fn("EdgeGateway.installationOf")(function* (repo: GitHub.RepositoryName) {
+export const installationOf = Effect.fn("EdgeGateway.installationOf")(function* (repo: GitHub.RepositoryName) {
   const known = installations.get(repo)
   if (known && known.until > Date.now()) return known.id
   const github = yield* GitHubApp.Service

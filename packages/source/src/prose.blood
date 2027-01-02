@@ -1,0 +1,105 @@
+/// The text of a Markdown file from a repository.
+namespace source
+
+/// Such a text can be very long, so only the blocks in sight are drawn, with room for the others.
+pub struct Prose {
+    blocks: Vec<seven.Block> = []
+    /// How high each block was when it was drawn.
+    highs: Vec<f32> = []
+    from: u64 = 0
+    to: u64 = 0
+    /// It was drawn once.
+    measured: bool = false
+}
+
+/// So many blocks are drawn first. How high the others are is guessed until they are in sight.
+priv const AT_ONCE: u64 = 8
+priv const GUESS: f32 = 48.0
+priv const GAP: f32 = 12.0
+
+fn Prose.read(text: str) -> Prose {
+    let blocks = seven.read_markdown(without_tags(text))
+    let highs = [GUESS for _ in blocks]
+    Prose { to: std.num.min(blocks.len(), AT_ONCE), blocks, highs }
+}
+
+fn prose<M>(mut v: ui.View<M>, look: seven.Look, on: seven.Ground, p: Prose, width: f32, send: fn(move Act) -> M) {
+    v.col("text", ui.Box { w: .Fixed(width) }) { v =>
+        for i in 0..p.blocks.len() {
+            if i < p.from || i >= p.to {
+                v.col_ix(i, ui.Box { h: .Fixed(p.highs[i]) }) { _ => () }
+                continue
+            }
+            // A heading belongs to what follows it.
+            let above = if i == 0 { 0.0 } else if p.blocks[i] is .Heading { .. } { GAP + 8.0 } else { GAP }
+            v.col_ix(i, ui.Box { pad: insets(0.0, above, 0.0, 0.0) }) { v => text_of(mut v, look, on, p.blocks[i..i + 1], width, send) }
+        }
+    }
+}
+
+/// Draws what is in `seen` and a little around it. `place` is the id of "text". True when it has to be laid out again.
+fn Prose.settle<M>(mut p: Prose, scene: ui.Scene<M>, place: ui.Id, seen: ui.Rect) -> bool {
+    let .Some(all) = scene.rect_of(place) else { return false }
+    for i in p.from..p.to { if scene.rect_of(place.index(i)) is .Some(block) { p.highs[i] = block.h } }
+    let (first, last) = p.blocks_in(seen.y - all.y, seen.y + seen.h - all.y)
+    if p.measured && (if first < last { first >= p.from && last <= p.to } else { p.from >= p.to }) { return false }
+    p.measured = true
+    let (from, to) = if first < last { p.blocks_in(seen.y - all.y - seen.h * 0.25, seen.y - all.y + seen.h * 1.25) } else { (0u64, 0u64) }
+    p.from = from
+    p.to = to
+    true
+}
+
+priv fn Prose.blocks_in(p: Prose, top: f32, end: f32) -> (u64, u64) {
+    let y: f32 = 0.0
+    let (from, to) = (0u64, 0u64)
+    for i in 0..p.highs.len() {
+        if y + p.highs[i] <= top { from = i + 1 }
+        if y < end { to = i + 1 }
+        y += p.highs[i]
+    }
+    (from, to)
+}
+
+/// Such files often have HTML around a logo, some badges or the first lines, which would show as it was written. Its tags go
+/// and its words stay, up to the next empty line, where Markdown goes on. Code and tags in other lines stay.
+fn without_tags(text: str) -> str {
+    if !std.text.contains(text, "<") { return text.clone() }
+    let out: Vec<str> = []
+    let fence = false
+    let html = false
+    // Inside a tag or a comment that goes on in the next line.
+    let open = false
+    for line in text.split("\n") {
+        let bare = std.text.trim(line)
+        if !html && (bare.starts_with("```") || bare.starts_with("~~~")) { fence = !fence }
+        html = !fence && (open || if html { bare.len() > 0 } else { is_tag(bare, 0) })
+        if !html {
+            out.push(line.clone())
+            continue
+        }
+        let words = ""
+        let from = 0u64
+        for i in 0..bare.len() {
+            if !open && is_tag(bare, i) {
+                words.push(bare[from..i])
+                open = true
+            } else if open && bare.byte(i) == '>' {
+                open = false
+                from = i + 1
+            }
+        }
+        if !open { words.push(bare[from..]) }
+        out.push(std.text.trim(words).clone())
+    }
+    // What looked like a tag never ended, so it wasn't one.
+    if open { text.clone() } else { std.text.join(out, "\n") }
+}
+
+priv fn is_tag(line: str, at: u64) -> bool {
+    if at + 1 >= line.len() || line.byte(at) != '<' { return false }
+    let rest = line[at..]
+    if rest.starts_with("<http") || rest.starts_with("<mailto") { return false }
+    let next = line.byte(at + 1)
+    next == '/' || next == '!' || next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z'
+}

@@ -8,6 +8,7 @@ import type { Change } from "@bwf/schema/change"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import type { Braid } from "../changes/braid.js"
 import { GitHubChanges } from "./changes.js"
+import { GitHubSource } from "./source.js"
 
 /**
  * The BWF GitHub App (`buildwf`). Sandboxes never hold a GitHub credential: the App's key stays in
@@ -136,6 +137,10 @@ export interface Interface {
     installationID: GitHub.InstallationID,
     id: Change.ID,
   ) => Effect.Effect<Change.Detail | undefined, BwfError.ServiceUnavailableError>
+  /** Reads code. Check first that the repository is in the installation, as for `change`. */
+  readonly source: <A>(
+    read: (source: GitHubSource.Interface) => Promise<A>,
+  ) => Effect.Effect<A, BwfError.ServiceUnavailableError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@bwf/GitHubApp") {}
@@ -152,11 +157,14 @@ export const unconfiguredLayer = Layer.succeed(
     installationRepositories: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
     changes: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
     change: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
+    source: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: NOT_CONFIGURED })),
   }),
 )
 
 export const layer = (config: Config) => {
-  const changes = GitHubChanges.make({ token: (installation) => installationToken(config, installation) })
+  const requests = { token: (installation: GitHub.InstallationID) => installationToken(config, installation) }
+  const changes = GitHubChanges.make(requests)
+  const source = GitHubSource.make(requests)
   return Layer.succeed(
     Service,
     Service.of({
@@ -268,6 +276,8 @@ export const layer = (config: Config) => {
 
       change: (installationID, id) =>
         readable("Couldn't load this change from GitHub. Try again soon.", () => changes.change(installationID, id)),
+
+      source: (read) => readable("Couldn't read this from GitHub. Try again in a minute.", () => read(source)),
     }),
   )
 }

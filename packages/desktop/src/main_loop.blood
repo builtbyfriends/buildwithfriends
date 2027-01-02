@@ -2,7 +2,7 @@
 namespace desktop
 
 /// The window's loop, until it closes. What the bots need goes out through `asks`, and `news` has what the remote runtime says.
-priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
+priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, asks: std.sync.Channel<Ask>, news: std.sync.Channel<Heard>, remote_targets: std.sync.Channel<RemoteTarget>, knocks: std.sync.Channel<Knock>, gw_asks: std.sync.Channel<GatewayAsk>, source_asks: std.sync.Channel<GatewayAsk>, call_orders: std.sync.Channel<CallOrder>, voice_preview_orders: std.sync.Channel<VoicePreviewOrder>, voice_preview_news: std.sync.Channel<VoicePreviewNews>, dictation_orders: std.sync.Channel<DictationOrder>, daemon_asks: std.sync.Channel<DaemonAsk>, daemon_sessions: std.sync.Channel<DaemonSession>, capture_asks: std.sync.Channel<CaptureAsk>, capture_news: std.sync.Channel<CaptureNews>, logs_asks: std.sync.Channel<LogsAsk>, logs_news: std.sync.Channel<str>, axiom_asks: std.sync.Channel<AxiomLogsAsk>, axiom_news: std.sync.Channel<AxiomLogsNews>, media_asks: std.sync.Channel<MediaFetchAsk>, media_results: std.sync.Channel<MediaFetchResult>, favicon_asks: std.sync.Channel<FaviconAsk>, favicon_results: std.sync.Channel<FaviconResult>, film_asks: std.sync.Channel<FilmAsk>, film_pictures: std.sync.Channel<FilmPicture>, build_asks: std.sync.Channel<BuildAsk>, build_news: std.sync.Channel<BuildHeard>, local_agent_asks: std.sync.Channel<local_agent.TurnControl>, local_agent_events: std.sync.Channel<local_agent.AgentEvent>, app_views: std.sync.Channel<Option<AppView>>, app_deeds: std.sync.Channel<AppDeed>, inspect_asks: std.sync.Channel<InspectAsk>, inspect_replies: std.sync.Channel<InspectReply>, telemetry_asks: std.sync.Channel<TelemetryAsk>, update_asks: std.sync.Channel<UpdateAsk>, update_news: std.sync.Channel<UpdateNews>, dark_news: std.sync.Channel<bool>, tel_session: str, tel_enabled: bool, inspected: bool, watches: bool, built: str, run_id: i64, gw_url: str, bwf: str, daemon_url: str, glass: bool, headless: bool, total_frames: u64, move show_words: Vec<str>, move steps: Vec<str>, requests: std.sync.Channel<SyncRequest>, updates: std.sync.Channel<SharedView>, keys: std.sync.Channel<Credential>, mentions: std.sync.Channel<Posted>, clicks: std.sync.Channel<Posted>) needs { ui.WindowHost, std.sys.Host, std.tasks.Tasks, std.Log, MacApp, MacAlerts, MacCrash, ui.desktop.CredentialHost, ui.desktop.Host } {
     let mac = std.os.target() is .MacOs && gw_url == GATEWAY && bwf == BWF
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     state.glass = glass
@@ -303,6 +303,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
         state.look_at_linear()
         state.look_at_github()
         state.follow_changes()
+        if state.follow_source() { scene.invalidate() }
         if state.follow_runs(((real - before_runs).to_f64() * pace + leap.to_f64()).to_f32() / SECOND.to_f32()) { scene.invalidate() }
         before_runs = real
         if state.follow_issues() { scene.invalidate() }
@@ -340,7 +341,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             let _ = asks.send(ask.clone())
         }
         for knock in std.mem.replace(mut state.knocks, []) { let _ = knocks.send(knock.clone()) }
-        for gw_ask in std.mem.replace(mut state.gateway_asks, []) { let _ = gw_asks.send(gw_ask.clone()) }
+        for gw_ask in std.mem.replace(mut state.gateway_asks, []) { let _ = if gw_ask is .Source { .. } { source_asks.send(gw_ask.clone()) } else { gw_asks.send(gw_ask.clone()) } }
         state.follow_call()
         for order in move std.mem.replace(mut state.call.orders, []) { let _ = call_orders.send(move order) }
         state.follow_voice_preview()
@@ -603,6 +604,7 @@ priv fn run(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ask
             let moved = state.settle(mut scene)
             if state.settle_issues(mut scene) { moved = true }
             if state.settle_sync(mut scene) { moved = true }
+            if state.settle_source(mut scene) { moved = true }
             if state.sees_thread() && state.in_thread({ s => s.settle(mut scene) }) { moved = true }
             if !moved && !sought { break }
         }

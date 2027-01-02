@@ -107,6 +107,7 @@ const fakeGithub: GitHubApp.Interface = {
   repositoryInstallation: (fullName) => Effect.succeed(fullName === repoName ? instID : undefined),
   changes: () => Effect.succeed([]),
   change: () => Effect.succeed(undefined),
+  source: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: "" })),
   installationRepositories: () =>
     Effect.succeed([new GitHub.Repository({ fullName: repoName, installationID: instID, private: true })]),
 }

@@ -1,0 +1,298 @@
+/// The lines that someone picks in a file: which function they are, what wrote them, and the question about them.
+namespace source
+
+/// Lines of a file, counted from 1, and the name of what they are.
+@derive(Eq)
+struct Block { from: u64, to: u64, name: str }
+
+priv fn line_of(row: seven.CodeRow) -> Option<(u64, str)> { if row is .Line(line) { .Some((line.new, line.text.clone())) } else { .None } }
+
+/// The line of a row. A note has the one above it.
+priv fn OpenFile.line_at(file: OpenFile, row: u64) -> u64 {
+    let at = std.num.min(row, std.num.max(file.code.rows.len(), 1) - 1)
+    while at > 0 && line_of(file.code.rows[at]) is .None { at -= 1 }
+    if at < file.code.rows.len() && line_of(file.code.rows[at]) is .Some((line, _)) { line } else { 1 }
+}
+
+/// A line without its note. Lines count from 1.
+fn OpenFile.text_of(file: OpenFile, line: u64, note: u64) -> str {
+    let at = if note > 0 && line > note { line } else { line - 1 }
+    if at < file.code.rows.len() && line_of(file.code.rows[at]) is .Some((_, text)) { text } else { "" }
+}
+
+/// The innermost function around a line, with what is written about it above.
+fn OpenFile.function_at(file: OpenFile, line: u64, note: u64) -> Option<Block> {
+    let best: Option<Block> = .None
+    for fold in file.code.folds {
+        if fold.cut is .None { continue }
+        // The line before the body has its bracket, and the body ends with the other one.
+        let from = signature_start({ n => file.text_of(n, note) }, fold.from)
+        let to = std.num.max(fold.to, fold.from)
+        let top = from
+        while top > 1 && is_about(file.text_of(top - 1, note)) { top -= 1 }
+        if line < top || line > to { continue }
+        if best is .Some(b) && b.to - b.from <= to - top { continue }
+        let name = name_in({ n => file.text_of(n, note) }, from, fold.from)
+        best = .Some(Block { from: top, to, name })
+    }
+    best
+}
+
+priv fn indent_of(text: str) -> u64 {
+    let n = 0u64
+    while n < text.len() && text.byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// A signature over several lines ends with its bracket at the same depth as it began.
+priv fn signature_start(text_of: |u64| -> str, last: u64) -> u64 {
+    let end = text_of(last)
+    let closes = std.text.trim(end)
+    if !(closes.starts_with(")") || closes.starts_with("]") || closes.starts_with("}") || closes.starts_with(">")) { return last }
+    let depth = indent_of(end)
+    let at = last
+    while at > 1 {
+        at -= 1
+        let text = text_of(at)
+        if std.text.trim(text).len() > 0 && indent_of(text) <= depth { return at }
+    }
+    last
+}
+
+/// A comment or an attribute, which belongs to what is below it.
+priv fn is_about(text: str) -> bool {
+    let words = std.text.trim(text)
+    words.starts_with("//") || words.starts_with("/*") || words.starts_with("*") || words.starts_with("@") || words.starts_with("#")
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' }
+
+/// The name that a signature gives: the word before its first bracket, or before "=".
+priv fn name_in(text_of: |u64| -> str, from: u64, to: u64) -> str {
+    for n in from..std.num.min(to, from + 2) + 1 {
+        let text = text_of(n)
+        for word in [" = ", "(", "<", "{"] {
+            let end = std.text.find(text, word) ?? continue
+            while end > 0 && !is_letter(text.byte(end - 1)) { end -= 1 }
+            let at = end
+            while at > 0 && (is_letter(text.byte(at - 1)) || text.byte(at - 1) == '.') { at -= 1 }
+            let name = text[at..end]
+            if name.len() > 0 && !(["fn", "function", "if", "while", "for", "switch", "return", "async", "const"].any({ x => x == name })) { return name.clone() }
+        }
+    }
+    ""
+}
+
+// -- Picking ---------------------------------------------------------------------------------
+
+/// A click picks the function that it is in, and a number or a drag over numbers picks those lines. Words are only words.
+fn Source.code_act(mut s: Source, mut deeds: Vec<Deed>, act: seven.CodeAct) {
+    match act.does {
+        .Pick(pick) => s.press = .Some(pick)
+        .Reach(place) => if s.press is .Some(pick) { s.press = .Some(seven.CodePick { to: place, ..pick }) }
+        .Drop => s.press = .None
+        .Release => {
+            let .Some(pick) = s.press else { return }
+            s.press = .None
+            let .Some(file) = s.file else { return }
+            if pick.grain is .Line {
+                let (a, b) = (file.line_at(pick.from.row), file.line_at(pick.to.row))
+                let (from, to) = (std.num.min(a, b), std.num.max(a, b))
+                s.pick_lines(Block { from, to, name: "" }, to)
+            } else if pick.grain is .Letter && pick.from == pick.to {
+                let line = file.line_at(pick.from.row)
+                let below = s.note_line()
+                // The same place again lets go of it.
+                if s.note is .Some(note) && line >= note.from && line <= note.to { return s.close_note() }
+                if std.text.trim(file.text_of(line, below)).len() == 0 { return s.close_note() }
+                s.pick_lines(file.function_at(line, below) ?? Block { from: line, to: line, name: "" }, line)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The lines stay marked in the color of the page, so the app can let go of what it keeps.
+pub fn Source.keeps_lines(s: Source) -> bool { s.press is .Some(pick) && pick.grain is .Line }
+
+fn Source.note_line(s: Source) -> u64 { if s.note is .Some(note) { note.line } else { 0 } }
+
+priv fn Source.pick_lines(mut s: Source, move block: Block, line: u64) {
+    let gone = if s.note is .Some(note) && note.line < line { s.note_high } else { 0.0 }
+    s.close_note()
+    let .Some(file) = std.mem.replace(mut s.file, .None) else { return }
+    let next = file
+    let _ = seven.take_note(mut next.code.rows, line)
+    s.file = .Some(next)
+    s.note = .Some(Note { from: block.from, to: block.to, line, name: block.name.clone() })
+    s.seek = .Show(gone)
+    s.find_writers()
+}
+
+fn Source.close_note(mut s: Source) {
+    if s.note is .None { return }
+    s.note = .None
+    let .Some(file) = std.mem.replace(mut s.file, .None) else { return }
+    let next = file
+    next.code.rows.retain({ x => !(x is .Note) })
+    s.file = .Some(next)
+}
+
+/// Goes to the line that a search found.
+fn Source.seek_words(mut s: Source) {
+    let .Some(file) = s.file else { return }
+    if file.sought.len() == 0 || file.kind is .None { return }
+    let words = std.text.lower(file.words)
+    let wanted = [std.text.trim(x).clone() for x in std.text.replace(file.sought, "\t", "    ").lines() if std.text.contains(std.text.lower(x), words)]
+    let found = 0u64
+    for n in 1..file.lines + 1 {
+        let text = std.text.trim(file.text_of(n, s.note_line()))
+        // GitHub may cut the line that it shows.
+        if if wanted.len() > 0 { wanted.any({ x => x.len() > 0 && std.text.contains(text, x) }) } else { std.text.contains(std.text.lower(text), words) } {
+            found = n
+            break
+        }
+    }
+    if found == 0 { return }
+    s.pick_lines(Block { from: found, to: found, name: "" }, found)
+    s.seek = .Jump
+}
+
+/// Counts which landings wrote the lines.
+fn Source.find_writers(mut s: Source) {
+    let .Some(file) = s.file else { return }
+    let .Some(note) = s.note else { return }
+    if !file.known { return }
+    let writers: Vec<(u64, u64)> = []
+    for span in file.spans {
+        let (from, to) = (std.num.max(span.from, note.from), std.num.min(span.to, note.to))
+        if from > to { continue }
+        let lines = to - from + 1
+        if writers.find_index({ x => x.0 == span.landing }) is .Some(at) { writers[at].1 += lines } else { writers.push((span.landing, lines)) }
+    }
+    writers.sort_by({ a, b => b.1.cmp(a.1) })
+    s.note = .Some(Note { writers, ..note.clone() })
+    s.show_writer(0)
+}
+
+fn Source.show_writer(mut s: Source, at: u64) {
+    let .Some(file) = s.file else { return }
+    let .Some(note) = s.note else { return }
+    if at >= note.writers.len() { return }
+    s.note = .Some(Note { writer: at, whole: false, reason: seven.read_markdown(file.landings[note.writers[at].0].reason), ..note.clone() })
+}
+
+// -- Asking ----------------------------------------------------------------------------------
+
+/// What the lines are called in a question.
+fn Note.title(note: Note, locale: i18n.Locale) -> str {
+    if note.name.len() > 0 { note.name.clone() } else if note.from == note.to { i18n.fmt(locale, .SourceNoteLine, [("line", "${note.from}")]) } else { i18n.fmt(locale, .SourceNoteLines, [("from", "${note.from}"), ("to", "${note.to}")]) }
+}
+
+/// The question, and below it what it is about, for a model that sees only this.
+fn Source.question(s: Source) -> Option<str> {
+    let .Some(file) = s.file else { return .None }
+    let .Some(note) = s.note else { return .None }
+    let words = std.text.trim(note.ask.value)
+    if words.len() == 0 { return .None }
+    let last = std.num.min(note.to, note.from + MOST_QUOTED - 1)
+    let code = std.text.join([file.text_of(n, note.line) for n in note.from..last + 1], "\n")
+    // Code can have such a fence of its own.
+    let fence = "```"
+    while std.text.contains(code, fence) { fence.push("`") }
+    let what = if note.name.len() > 0 { "`${note.name}` in `${file.path}`" } else { "`${file.path}`" }
+    let why = if note.writers.len() > 0 { "\nLast landed there: ${file.landings[note.writers[note.writer].0].title}" } else { "" }
+    let lines = if note.from == note.to { "line ${note.from}" } else { "lines ${note.from} to ${note.to}" }
+    .Some("${words}\n\nThis is about ${what}, ${lines}, in ${s.repo} at ${file.sha[..std.num.min(file.sha.len(), 9)]}.${why}\n\n${fence}${extension_of(name_of(file.path))}\n${code}\n${fence}")
+}
+
+// -- After a layout --------------------------------------------------------------------------
+
+/// Above and below the note when it is brought into view.
+priv const AROUND: f32 = 24.0
+
+/// Brings the note into view. `place` is the id that holds "files" with `column` and "page" with `page`, and `top` what lies over its start. True when it has to be laid out again.
+pub fn Source.settle<M>(mut s: Source, mut scene: ui.Scene<M>, place: ui.Id, top: f32) -> bool {
+    let moved = s.settle_tree(mut scene, place.child("files").child("list").child("files/${s.repo}"))
+    if std.mem.replace(mut s.folder, .None) is .Some(folder) {
+        let next = folder
+        let scroll = place.child("page").child("folder/${next.path}")
+        let again = if scene.rect_of(scroll) is .Some(seen) { next.text.settle(scene, scroll.child("in").child("readme").child("in").child("text"), seen) } else { false }
+        s.folder = .Some(next)
+        return again || moved
+    }
+    let .Some(file) = s.file else { return moved }
+    let scroll = place.child("page").child(scroll_key(file))
+    let .Some(seen) = scene.rect_of(scroll) else { return moved }
+    if std.mem.replace(mut s.file, .None) is .Some(file) {
+        let next = file
+        let _ = next.code.lay(seen.w)
+        let again = next.prose && next.text.settle(scene, scroll.child("prose").child("text"), seen)
+        let prose = next.prose
+        s.file = .Some(next)
+        if prose { return again || moved }
+    }
+    if s.wide != seen.w {
+        // Lines part at other places now, so the note moved.
+        let again = s.wide > 0.0 && s.note is .Some(_) && s.seek is .Nothing
+        s.wide = seen.w
+        if again {
+            s.seek = .Jump
+            return true
+        }
+    }
+    let note = scene.rect_of(scroll.child("code").index(1).child("note"))
+    if s.seek is .Nothing || note is .None { return in_sight(mut s.seen, scene.scroll_of(scroll), seen.h, if note is .Some(x) { x.h + AROUND + top } else { top }) || moved }
+    let .Some(note) = note else { return moved }
+    s.note_high = note.h
+    let seek = s.seek
+    s.seek = .Nothing
+    let (first, last) = (seen.y + top + AROUND, seen.y + seen.h - AROUND)
+    let dy: f32 = 0.0
+    match seek {
+        .Jump => dy = note.y - first - (last - first) * 0.35
+        .Show(gone) => {
+            let at = note.y + gone
+            dy = -gone
+            // The line that was clicked is right above it, and stays in sight.
+            if at + note.h > last { dy += std.f32.min(at + note.h - last, std.f32.max(at - first - AROUND, 0.0)) }
+        }
+        .Nothing => ()
+    }
+    dy = std.f32.max(dy, -scene.scroll_of(scroll))
+    if dy.abs() < 0.5 { return moved }
+    let _ = scene.eph.scroll_by(scroll, dy, scene.scroll_of(scroll) + dy, scene.now_ns)
+    scene.invalidate()
+    true
+}
+
+/// Brings the row of what was opened into view, and says which rows are.
+priv fn Source.settle_tree<M>(mut s: Source, mut scene: ui.Scene<M>, scroll: ui.Id) -> bool {
+    let .Some(seen) = scene.rect_of(scroll) else { return false }
+    let at = scene.scroll_of(scroll)
+    if s.reveal {
+        s.reveal = false
+        let here = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+        if s.tree is .Some(tree) && s.rows.find_index({ x => tree.nodes[x].path == here }) is .Some(row) {
+            let y = row.to_f32() * ROW
+            if y < at || y + ROW > at + seen.h {
+                let to = std.f32.max(y - seen.h * 0.35, 0.0)
+                let _ = scene.eph.scroll_by(scroll, to - at, to, scene.now_ns)
+                scene.invalidate()
+                let _ = in_sight(mut s.rows_seen, to, seen.h, 0.0)
+                return true
+            }
+        }
+    }
+    in_sight(mut s.rows_seen, at, seen.h, 0.0)
+}
+
+/// Widens what is drawn when what is in sight leaves it. True when it has to be drawn again. What is above may start up to `above` lower than it seems.
+priv fn in_sight(mut drawn: Drawn, at: f32, high: f32, above: f32) -> bool {
+    if std.f32.max(at - above, 0.0) >= drawn.from && at + high <= drawn.to { return false }
+    drawn = Drawn { from: std.f32.max(at - above - high, 0.0), to: at + 2.0 * high }
+    true
+}
+
+/// Every file begins at its start.
+fn scroll_key(file: OpenFile) -> str { "file/${file.path}/${file.prose}" }

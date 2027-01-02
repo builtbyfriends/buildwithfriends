@@ -4,18 +4,12 @@ import { Change } from "@bwf/schema/change"
 import { GitHub } from "@bwf/schema/github"
 import { Option, Schema } from "effect"
 import { Braid } from "../changes/braid.js"
+import { GitHubRequests } from "./requests.js"
 
 /**
  * Reads the changes of a repository from GitHub: its pull requests, and the commits on its main branch that came without
  * one. Nothing here knows about tenants, so whoever calls this has to check that a tenant chose the repository.
  */
-
-export interface Source {
-  readonly token: (
-    installation: GitHub.InstallationID,
-  ) => Promise<{ readonly token: string; readonly expiresAt: number }>
-  readonly fetch?: (url: string, init: RequestInit) => Promise<Response>
-}
 
 export interface Interface {
   /** Of the repositories that are wanted, those that were pushed to last. */
@@ -27,12 +21,9 @@ export interface Interface {
   readonly change: (installation: GitHub.InstallationID, id: Change.ID) => Promise<Change.Detail | undefined>
 }
 
-const API = "https://api.github.com"
-const TIMEOUT_MS = 15_000
 /** The app asks every few seconds, and GitHub counts what an installation asks in an hour. */
 const STAYS_MS = 60_000
 const MAX_KEPT = 1_000
-const TOKEN_BUFFER_MS = 60_000
 const MAX_REPOS = 20
 const REPOS_A_QUESTION = 5
 const MAX_REPO_PAGES = 10
@@ -45,51 +36,8 @@ const MAX_LOG = 8_000
 /** The repository that an ID of `Change` names, when it is one from here. */
 export const repositoryOf = (id: Change.ID) => parse(id)?.repo
 
-export const make = (source: Source): Interface => {
-  const ask = source.fetch ?? fetch
-
-  const tokenOf = async (installation: GitHub.InstallationID) => {
-    const kept = tokens.get(installation)
-    if (kept && kept.expiresAt - Date.now() > TOKEN_BUFFER_MS) return kept.token
-    const fresh = await source.token(installation)
-    tokens.set(installation, fresh)
-    return fresh.token
-  }
-
-  /** Undefined when GitHub has no such thing. */
-  const request = async <S extends Schema.Top & { readonly DecodingServices: never }>(
-    installation: GitHub.InstallationID,
-    path: string,
-    schema: S,
-    body?: unknown,
-  ) => {
-    const response = await ask(`${API}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${await tokenOf(installation)}`,
-        "user-agent": "build-with-friends",
-        "x-github-api-version": "2022-11-28",
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    })
-    if (response.status === 404) return undefined
-    if (!response.ok) throw new Error(`GitHub answered ${response.status} to ${path}`)
-    return Schema.decodeUnknownSync(schema)(await response.json())
-  }
-
-  /** What the App may not read, such as checks, comes back empty next to an error, and the rest is still good. */
-  const query = async <S extends Schema.Top & { readonly DecodingServices: never }>(
-    installation: GitHub.InstallationID,
-    text: string,
-    variables: Record<string, string | number>,
-    schema: S,
-  ) => {
-    const answer = await request(installation, "/graphql", Answer, { query: text, variables })
-    if (!answer?.data) throw new Error(`GitHub didn't answer: ${answer?.errors?.[0]?.message ?? "no data"}`)
-    return Schema.decodeUnknownSync(schema)(answer.data)
-  }
+export const make = (source: GitHubRequests.Source): Interface => {
+  const { request, query } = GitHubRequests.make(source)
 
   const repositories = async (installation: GitHub.InstallationID) => {
     const kept = fresh(reachable, installation)
@@ -200,7 +148,6 @@ interface Kept<A> {
 }
 
 // A Worker makes its services anew for each request, and keeps these from one to the next.
-const tokens = new Map<GitHub.InstallationID, { readonly token: string; readonly expiresAt: number }>()
 const reachable = new Map<GitHub.InstallationID, Kept<ReadonlyArray<typeof RepositoryRow.Type>>>()
 const known = new Map<string, Kept<Braid.Repository>>()
 
@@ -234,11 +181,6 @@ const Login = Schema.NullOr(Schema.Struct({ login: Schema.String }))
 const RollupState = Schema.Literals(["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"])
 const Rollup = Schema.NullOr(Schema.Struct({ state: RollupState }))
 const nodes = <S extends Schema.Top>(item: S) => Schema.Struct({ nodes: Schema.Array(item) })
-
-const Answer = Schema.Struct({
-  data: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  errors: Schema.optionalKey(Schema.Array(Schema.Struct({ message: Schema.String }))),
-})
 
 const RepositoryRow = Schema.Struct({
   full_name: GitHub.RepositoryName,

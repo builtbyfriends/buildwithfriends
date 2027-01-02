@@ -159,7 +159,10 @@ pub fn diff_lines_note_width(lines: f32) -> f32 { lines - NOTE_START - CODE_X }
 pub fn code_file<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, look: Look, key: str, code: Code, width: f32, marks: CodeMarks, act: |move CodeAct| -> Msg, note: |mut ui.View<Msg>, u64| -> ()) {
     v.col(key, ui.Box { w: .Fixed(width) }) { v =>
         let block = v.scope_id()
-        let spread = code_spread(mut v, code.rows, code.layout, width, false, false)
+        let shape = CodeShape.of(mut v, .CodeLine, width, code.rows, false, LEAST_LETTERS)
+        let left = if code.laid is .Some(laid) && laid.fits(code.rows, shape.most) { laid.sheet.clone() } else { Sheet.of(code.rows, [], [], file_fit(code, shape), false) }
+        let runs = left.runs(code.rows, false)
+        let spread = CodeSpread { shape, two: false, left, right: Sheet {}, runs }
         for n in 0..spread.runs.len() {
             if spread.own(code.rows, false, n) is .Some(i) {
                 v.col_ix(n, ui.Box {}) { v =>
@@ -170,4 +173,25 @@ pub fn code_file<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, look: Look,
             } else { spread.draw(mut v, look, look.page, block, code.rows, n, marks, act) }
         }
     }
+}
+
+priv fn file_fit(code: Code, shape: CodeShape) -> CodeFit { CodeFit { layout: code.layout, most: shape.most, line: shape.line, after: LEAST_AFTER } }
+
+/// The lines of a file in one width, kept so that they aren't laid out again for each picture.
+struct Laid { most: u64, rows: u64, notes: Vec<u64>, sheet: Sheet }
+
+priv fn Laid.fits(laid: Laid, rows: [CodeRow], most: u64) -> bool { laid.most == most && laid.rows == rows.len() && laid.notes == notes_in(rows) }
+
+priv fn notes_in(rows: [CodeRow]) -> Vec<u64> { [i for i in 0..rows.len() if rows[i] is .Note] }
+
+/// How wide a letter of code is, for its size. Were it ever wrong, `code_file` would only be slower.
+priv const LETTER: f32 = 0.6
+
+/// Lays out a file for this width ahead of `code_file`, which then only draws it. Call it on each turn: it does nothing while the width and the notes
+/// stay. True when it did something.
+pub fn Code.lay(mut code: Code, width: f32) -> bool {
+    let shape = CodeShape.sized(LETTER * Type.CodeLine.font().size_pt, .CodeLine, width, code.rows, false, LEAST_LETTERS)
+    if code.laid is .Some(laid) && laid.fits(code.rows, shape.most) { return false }
+    code.laid = .Some(Laid { most: shape.most, rows: code.rows.len(), notes: notes_in(code.rows), sheet: Sheet.of(code.rows, [], [], file_fit(code, shape), false) })
+    true
 }

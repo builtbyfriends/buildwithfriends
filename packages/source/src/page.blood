@@ -1,0 +1,216 @@
+/// The page itself: a folder with what is in it, or a file with a note about some of its lines.
+namespace source
+
+pub fn page<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
+    if s.file is .Some(file) { file_page(mut v, look, s, file, width, when, send) } else if s.folder is .Some(folder) { folder_page(mut v, look, s, folder, width, when, send) }
+}
+
+// -- A folder --------------------------------------------------------------------------------
+
+priv fn folder_page<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, folder: Folder, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
+    let on = look.page
+    let loc = look.locale
+    let Option.Some(tree) = s.tree else { return }
+    let Option.Some(at) = tree.find(folder.path) else { return }
+    let side = std.f32.max((width - PROSE) / 2.0, 24.0)
+    let inner = width - 2.0 * side
+    v.scroll("folder/${folder.path}", ui.Box { h: .Fill }) { v => v.col("in", ui.Box { pad: insets(side, BAR + 28.0, side, 64.0), gap: 20.0 }) { v =>
+        v.col("head", ui.Box { gap: 4.0 }) { v =>
+            seven.words(mut v, "name", if folder.path.len() > 0 { tree.nodes[at].name.clone() } else { name_of(s.repo) }, .PageTitle, on.ink)
+            seven.words(mut v, "size", i18n.plural(loc, .SourceFolderFiles, tree.nodes[at].files), .Body, on.third)
+            if s.past is .Some(past) { seven.paragraph(mut v, "past", i18n.fmt(loc, .SourceBarAsOf, [("title", past.title.clone())]), .Body, on.second) }
+        }
+        let why = s.trouble({ ask => ask is .Parts { .. } })
+        if why.len() > 0 { trouble(mut v, look, why, send(.Retry)) }
+        seven.card(mut v, look, "parts") { v => v.col("rows", ui.Box { pad: insets(4.0, 4.0, 4.0, 4.0) }) { v =>
+            let card = look.card
+            for kid in tree.nodes[at].kids {
+                let node = tree.nodes[kid]
+                let landing: Option<Landing> = if folder.parts.find_index({ x => x.name == node.name }) is .Some(i) { .Some(folder.parts[i].landing.clone()) } else { .None }
+                seven.press(mut v, look, node.name, node.name, row_look(card, false), .Fill, .Fixed(32.0), ui.Box { gap: 10.0, align: .Center, pad: sides(8.0, 10.0) }, .Some(send(.Open(node.path.clone())))) { v, _ =>
+                    seven.icon(mut v, "sign", if node.folder { .Folder } else { .File }, card.third)
+                    v.row("name", ui.Box { w: .Fixed(std.f32.min(inner * 0.36, 220.0)) }) { v => seven.cut_words(mut v, "text", node.name, .Body, card.ink) }
+                    if landing is .Some(x) {
+                        seven.cut_words(mut v, "last", x.title, .Body, card.third)
+                        seven.words(mut v, "when", when(x.landed_at), .Figures, card.third)
+                    }
+                }
+            }
+        } }
+        if folder.text.blocks.len() > 0 { seven.card(mut v, look, "readme") { v => v.col("in", ui.Box { pad: ui.Insets.all(24.0) }) { v => prose(mut v, look, look.card, folder.text, inner - 48.0, send) } } }
+    } }
+}
+
+fn text_of<M>(mut v: ui.View<M>, look: seven.Look, on: seven.Ground, blocks: [seven.Block], width: f32, send: fn(move Act) -> M) {
+    seven.markdown(mut v, look, on, "text", blocks, width, 100_000.0, { link => if link.starts_with("#") { .None } else { .Some(send(.Link(link.clone()))) } }, { move act => send(.Words(move act)) }) { _ => .None }
+}
+
+// -- A file ----------------------------------------------------------------------------------
+
+/// Such as "1.2 MB".
+priv fn size_of(bytes: u64) -> str { if bytes < 1_000_000 { "${std.num.max(bytes / 1000, 1)} KB" } else { "${bytes / 1_000_000}.${bytes / 100_000 % 10} MB" } }
+
+priv fn file_page<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, file: OpenFile, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
+    let on = look.page
+    let loc = look.locale
+    if s.note is .Some(_) { v.key(.Escape, ui.Mods {}, send(.CloseNote)) }
+    v.scroll(scroll_key(file), ui.Box { h: .Fill }) { v =>
+        file_line(mut v, look, file, when, send)
+        let Option.Some(kind) = file.kind else {
+            v.col("none", ui.Box { pad: insets(20.0, 16.0, 20.0, 0.0) }) { v =>
+                let why = s.trouble({ ask => ask is .Text { .. } || ask is .Tree { .. } })
+                if why.len() > 0 { trouble(mut v, look, why, send(.Retry)) } else { busy(mut v, look, s, "") }
+            }
+            return
+        }
+        let missing = match kind {
+            .Binary => i18n.t(loc, .SourceFileBinary)
+            .Large => i18n.fmt(loc, .SourceFileLarge, [("size", size_of(file.size))])
+            .Text => if file.size == 0 { i18n.t(loc, .SourceFileEmpty) } else { "" }
+        }
+        if missing.len() > 0 {
+            v.col("missing", ui.Box { pad: insets(20.0, 16.0, 20.0, 0.0), gap: 12.0, align: .Start }) { v =>
+                seven.paragraph(mut v, "text", missing, .Message, on.second)
+                if file.size > 0 { seven.button(mut v, look, on, "github", i18n.t(loc, .SourceFileOpenGithub), seven.Button { size: .Small }, .Some(send(.OnGitHub))) }
+            }
+            return
+        }
+        if file.prose {
+            let side = std.f32.max((width - PROSE) / 2.0, 24.0)
+            v.col("prose", ui.Box { pad: insets(side, 16.0, side, 64.0) }) { v => prose(mut v, look, on, file.text, width - 2.0 * side, send) }
+            return
+        }
+        seven.code_file(mut v, look, "code", file.code, width, marks_of(s, file), { move act => send(.Code(move act)) }) { v, _ =>
+            if s.note is .Some(note) { note_card(mut v, look, s, file, note, std.f32.min(seven.diff_lines_note_width(width), 860.0), when, send) }
+        }
+        v.spacer("below", .Fill, .Fixed(160.0))
+    }
+}
+
+/// The row of a line. The note takes one of its own.
+priv fn Note.row(note: Note, line: u64) -> u64 { if line > note.line { line } else { line - 1 } }
+
+/// The lines that the note is about, and the words of the search that led here.
+priv fn marks_of(s: Source, file: OpenFile) -> seven.CodeMarks {
+    let Option.Some(note) = s.note else { return seven.CodeMarks { seen: .Some((s.seen.from, s.seen.to)) } }
+    let hits: Vec<seven.CodeHit> = []
+    if file.words.len() > 0 && note.from == note.to {
+        let (text, words) = (std.text.lower(file.text_of(note.from, note.line)), std.text.lower(file.words))
+        let at = std.text.find(text, words) ?? text.len()
+        if at < text.len() { hits.push(seven.CodeHit { row: note.row(note.from), from: at, to: at + words.len() }) }
+    }
+    seven.CodeMarks { hits, lit: .Some((note.row(note.from), note.row(note.to))), seen: .Some((s.seen.from, s.seen.to)) }
+}
+
+/// How long it is, and what landed in it last.
+priv fn file_line<M>(mut v: ui.View<M>, look: seven.Look, file: OpenFile, when: |i64| -> str, send: fn(move Act) -> M) {
+    let on = look.page
+    v.row("about", ui.Box { h: .Fixed(BAR + 40.0), gap: 16.0, align: .Center, pad: insets(20.0, BAR, 12.0, 0.0) }) { v =>
+        if file.kind is .Some(.Text) { seven.words(mut v, "lines", i18n.plural(look.locale, .SourceFileLines, file.lines), .Body, on.third) }
+        push(mut v)
+        let last: Option<Landing> = .None
+        for x in file.landings { if last is .None || last is .Some(y) && x.landed_at > y.landed_at { last = .Some(x.clone()) } }
+        if last is .Some(x) {
+            seven.press(mut v, look, "last", x.title, seven.Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: 6.0 }, .Hug, .Fixed(28.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(send(.List(.Landings)))) { v, over =>
+                seven.icon(mut v, "sign", .Clock, on.third)
+                seven.words(mut v, "title", short(x.title, 64), .Body, if over { on.ink } else { on.second })
+                seven.words(mut v, "when", when(x.landed_at), .Figures, on.third)
+            }
+        }
+    }
+}
+
+priv fn short(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    "${std.text.trim(text[..end])}…"
+}
+
+// -- The note --------------------------------------------------------------------------------
+
+/// So much of a reason says enough at first.
+priv const FIRST: u64 = 2
+priv const MOST_WRITERS: u64 = 4
+
+priv fn note_card<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, file: OpenFile, note: Note, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
+    let on = look.card
+    let loc = look.locale
+    let inner = width - 32.0
+    v.col("card", ui.Box { w: .Fixed(width) }) { v => seven.card(mut v, look, "note") { v =>
+        v.col("in", ui.Box { pad: insets(16.0, 10.0, 16.0, 14.0), gap: 8.0 }) { v =>
+            if note.writers.len() == 0 {
+                v.row("top", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { v =>
+                    let why = s.trouble({ ask => ask is .Origins { .. } })
+                    if why.len() > 0 {
+                        seven.cut_words(mut v, "why", why, .Body, on.second)
+                        seven.button(mut v, look, on, "again", i18n.t(loc, .SourceTroubleAgain), seven.Button { kind: .Ghost, size: .Small }, .Some(send(.Retry)))
+                    } else if !file.known {
+                        seven.spinner(mut v, look, "busy", on.third)
+                        seven.words(mut v, "looking", i18n.t(loc, .SourceNoteLooking), .Body, on.second)
+                        push(mut v)
+                    } else { push(mut v) }
+                    close_button(mut v, look, send)
+                }
+                return
+            }
+            let (at, lines) = note.writers[note.writer]
+            let x = file.landings[at]
+            v.row("top", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { v =>
+                if v.measure_text(x.title, seven.Type.BodyStrong.font()) < inner - 220.0 {
+                    seven.words(mut v, "title", x.title, .BodyStrong, on.ink)
+                    seven.words(mut v, "when", when(x.landed_at), .Meta, on.third)
+                    push(mut v)
+                } else {
+                    seven.cut_words(mut v, "title", x.title, .BodyStrong, on.ink)
+                    seven.words(mut v, "when", when(x.landed_at), .Meta, on.third)
+                }
+                seven.button(mut v, look, on, "open", i18n.t(loc, .SourceNoteOpen), seven.Button { kind: .Ghost, size: .Small }, .Some(send(.Change(x.clone()))))
+                close_button(mut v, look, send)
+            }
+            if x.asked.len() > 0 {
+                v.row("asked", ui.Box { gap: 10.0 }) { v =>
+                    v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(on.strong_line), radius: 1.0 }), w: .Fixed(2.0), h: .Fill })
+                    v.col("words", ui.Box { gap: 2.0 }) { v =>
+                        seven.paragraph(mut v, "text", x.asked, .Message, on.ink)
+                        if x.who.len() > 0 { seven.words(mut v, "who", x.who, .Meta, on.third) }
+                    }
+                }
+            }
+            if note.reason.len() > 0 {
+                let shown = if note.whole { note.reason.len() } else { std.num.min(FIRST, note.reason.len()) }
+                text_of(mut v, look, on, note.reason[..shown], inner, send)
+                if note.reason.len() > FIRST { v.row("more", ui.Box { pad: sides(0.0, 0.0) }) { v => seven.log_link(mut v, look, "all", i18n.t(loc, if note.whole { .SourceNoteLess } else { .SourceNoteMore }), send(.Reason(!note.whole))) } }
+            } else if x.asked.len() == 0 { seven.words(mut v, "none", i18n.t(loc, .SourceNoteNoReason), .Body, on.third) }
+            let all = note.to - note.from + 1
+            v.row("by", ui.Box { gap: 6.0, align: .Center }) { v =>
+                if x.author.len() > 0 { seven.words(mut v, "author", "${x.author} ·", .Meta, on.third) }
+                seven.cut_words(mut v, "lines", if lines >= all { i18n.plural(loc, .SourceNoteAllLines, all) } else { i18n.fmt(loc, .SourceNoteSomeLines, [("some", "${lines}"), ("count", "${all}")]) }, .Meta, on.third)
+            }
+            if note.writers.len() > 1 { v.col("others", ui.Box { pad: insets(0.0, 4.0, 0.0, 0.0) }) { v =>
+                for i in 0..std.num.min(note.writers.len(), MOST_WRITERS) {
+                    if i == note.writer { continue }
+                    let (other, count) = note.writers[i]
+                    let y = file.landings[other]
+                    seven.press(mut v, look, "other/${i}", y.title, seven.Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: 6.0 }, .Fill, .Fixed(28.0), ui.Box { gap: 8.0, align: .Center, pad: sides(0.0, 8.0) }, .Some(send(.Writer(i)))) { v, over =>
+                        seven.icon(mut v, "sign", .Clock, on.third)
+                        seven.cut_words(mut v, "title", y.title, .Body, if over { on.ink } else { on.second })
+                        seven.words(mut v, "count", i18n.plural(loc, .SourceFileLines, count), .Meta, on.third)
+                        seven.words(mut v, "when", when(y.landed_at), .Meta, on.third)
+                    }
+                }
+            } }
+        }
+        ask_line(mut v, look, note, send)
+    } }
+}
+
+priv fn close_button<M>(mut v: ui.View<M>, look: seven.Look, send: fn(move Act) -> M) { seven.icon_button(mut v, look, look.card, "close", i18n.t(look.locale, .SourceNoteClose), .Close, .Some(send(.CloseNote)), .Ghost, .Small) }
+
+priv fn ask_line<M>(mut v: ui.View<M>, look: seven.Look, note: Note, send: fn(move Act) -> M) {
+    let ready = std.text.trim(note.ask.value).len() > 0
+    v.row("ask", ui.Box { gap: 8.0, align: .Center, pad: insets(12.0, 0.0, 12.0, 12.0) }) { v =>
+        seven.text_field(mut v, look, look.card, "words", seven.Field { label: "", hint: i18n.fmt(look.locale, .SourceAskHint, [("name", note.title(look.locale))]) }, note.ask, if ready { .Some(send(.Send)) } else { .None }, .Some(send(.CloseNote))) { move change => send(.Ask(move change)) }
+        seven.icon_button(mut v, look, look.card, "send", i18n.t(look.locale, .SourceAskSend), .Send, if ready { .Some(send(.Send)) } else { .None })
+    }
+}

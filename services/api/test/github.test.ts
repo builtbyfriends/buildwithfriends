@@ -43,6 +43,7 @@ const githubLayer = Layer.succeed(
       ),
     changes: () => Effect.succeed([]),
     change: () => Effect.succeed(undefined),
+    source: () => Effect.fail(new BwfError.ServiceUnavailableError({ message: "" })),
     installationRepositories: (installationID) =>
       Effect.succeed([
         new GitHub.Repository({ fullName: GitHub.RepositoryName.make("acme/app"), installationID, private: true }),

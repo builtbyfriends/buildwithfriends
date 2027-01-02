@@ -6,6 +6,7 @@ import { GitHubGroup } from "./groups/github.js"
 import { InviteLinkGroup } from "./groups/invite-link.js"
 import { ProjectGroup } from "./groups/project.js"
 import { RunGroup } from "./groups/run.js"
+import { SourceGroup } from "./groups/source.js"
 import { TenantGroup } from "./groups/tenant.js"
 import { TriageGroup } from "./groups/triage.js"
 import { BraidGroup } from "./groups/braid.js"
@@ -21,6 +22,7 @@ export const BwfApi = HttpApi.make("bwf")
   .add(GitHubGroup)
   .add(BraidGroup)
   .add(ChangeGroup)
+  .add(SourceGroup)
   .add(RunGroup)
   .add(AttentionGroup)
   .add(TriageGroup)

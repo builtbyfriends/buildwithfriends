@@ -107,6 +107,14 @@ export function hasEntry(message: string) {
   return keys.has("Title") && keys.has("For")
 }
 
+/** What an entry says about its change, also when something else in it is wrong. Empty where it says nothing. */
+export function briefOf(message: string) {
+  const { lines } = split(message)
+  const value = (key: Key) => lines.find((line) => line.key === key)?.value ?? ""
+  const [words = "", who = ""] = parts(value("Why"))
+  return { title: value("Title"), words, who }
+}
+
 export const withoutEntry = (message: string) => split(message).rest
 
 /**

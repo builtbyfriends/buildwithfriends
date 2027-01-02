@@ -93,7 +93,7 @@ it, draw `seven.diagram_window` last in the window, and give what it sends to `v
 
 `code` has everything about code, wherever it shows. Make a `seven.Code` once and keep it: reading the words takes time, drawing them doesn't.
 
-- `Code.new(language, text)` for code in a message, also a diff. `Code.numbered` gives it numbers, for a file.
+- `Code.new(language, text)` for code in a message, also a diff. `Code.file(language, text)` keeps every line of a file and numbers them.
 - `Code.changed(read_patch(patch, path))` for what a change did to one file. `size` counts its lines, and `take_note` makes room for a note.
 
 | Where                                    | What draws it |

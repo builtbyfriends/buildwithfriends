@@ -1,0 +1,162 @@
+/// What the page asks a server for, and how it reads the answers.
+namespace source
+
+@derive(Eq)
+pub struct Repo { name: str, hidden: bool }
+
+/// Something that landed on the main branch.
+@derive(Eq)
+pub struct Landing {
+    sha: str
+    /// What the page with the changes calls it.
+    change: str
+    title: str
+    /// The words of whoever wanted it, and who that was. Both can be empty.
+    asked: str
+    who: str
+    /// What its author wrote about it, in Markdown.
+    reason: str
+    author: str
+    landed_at: i64
+}
+
+@derive(Eq)
+pub struct File { path: str, size: u64 }
+
+@derive(Eq)
+pub struct Part { name: str, landing: Landing }
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Binary, Large }
+
+/// Lines next to each other that one landing wrote.
+@derive(Copy, Eq)
+pub struct Span { from: u64, to: u64, landing: u64 }
+
+@derive(Eq)
+pub struct Match { path: str, fragments: Vec<str> }
+
+/// `at` is a commit. Without one it is the newest.
+@derive(Eq)
+pub enum Ask {
+    Repos
+    Tree { repo: str, at: str }
+    Text { repo: str, at: str, path: str }
+    Origins { repo: str, at: str, path: str }
+    Landings { repo: str, path: str }
+    Parts { repo: str, at: str, path: str }
+    Search { repo: str, words: str }
+}
+
+@derive(Eq)
+pub enum Answer {
+    Repos(Vec<Repo>)
+    Tree { sha: str, files: Vec<File>, cut: bool }
+    Text { kind: Kind, size: u64, text: str }
+    Origins { landings: Vec<Landing>, spans: Vec<Span> }
+    Landings(Vec<Landing>)
+    Parts(Vec<Part>)
+    Search(Vec<Match>)
+}
+
+/// Where a server has it, below the address of the space.
+pub fn Ask.route(ask: Ask) -> str {
+    match ask {
+        .Repos => "source"
+        .Tree { repo, at } => if at.len() > 0 { "source/${repo}/tree?at=${at}" } else { "source/${repo}/tree" }
+        .Text { repo, at, path } => "source/${repo}/text?at=${at}&path=${escaped(path)}"
+        .Origins { repo, at, path } => "source/${repo}/origins?at=${at}&path=${escaped(path)}"
+        .Landings { repo, path } => if path.len() > 0 { "source/${repo}/landings?path=${escaped(path)}" } else { "source/${repo}/landings" }
+        .Parts { repo, at, path } => if path.len() > 0 { "source/${repo}/parts?at=${at}&path=${escaped(path)}" } else { "source/${repo}/parts?at=${at}" }
+        .Search { repo, words } => "source/${repo}/search?words=${escaped(words)}"
+    }
+}
+
+/// The same for all that ask for the same sort of thing.
+fn Ask.kind(ask: Ask) -> u64 {
+    match ask {
+        .Repos => 0
+        .Tree { .. } => 1
+        .Text { .. } => 2
+        .Origins { .. } => 3
+        .Landings { .. } => 4
+        .Parts { .. } => 5
+        .Search { .. } => 6
+    }
+}
+
+/// The answer never changes, because it is about one commit.
+fn Ask.lasts(ask: Ask) -> bool {
+    match ask {
+        .Tree { at, .. } => at.len() > 0
+        .Text { .. } | .Origins { .. } | .Parts { .. } => true
+        .Repos | .Landings { .. } | .Search { .. } => false
+    }
+}
+
+/// Reads what a server answered, or nothing when it makes no sense.
+pub fn Ask.read(ask: Ask, body: str) -> Option<Answer> {
+    let json = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    match ask {
+        .Repos => .Some(.Repos([Repo { name: text_at(x, "name"), hidden: yes_at(x, "private") } for x in items_of(json)? if text_at(x, "name").len() > 0]))
+        .Tree { .. } => {
+            let sha = text_at(json, "sha")
+            if sha.len() == 0 { return .None }
+            .Some(.Tree { sha, files: [File { path: text_at(x, "path"), size: count_at(x, "size") } for x in list_at(json, "files")?], cut: yes_at(json, "cut") })
+        }
+        .Text { .. } => {
+            let kind: Kind = match text_at(json, "kind") { "text" => .Text, "binary" => .Binary, "large" => .Large, _ => return .None }
+            .Some(.Text { kind, size: count_at(json, "size"), text: text_at(json, "text") })
+        }
+        .Origins { .. } => {
+            let landings = [landing_of(x) for x in list_at(json, "landings")?]
+            let spans: Vec<Span> = []
+            for x in list_at(json, "spans")? {
+                let span = Span { from: count_at(x, "from"), to: count_at(x, "to"), landing: count_at(x, "landing") }
+                if span.landing < landings.len() && span.from > 0 && span.to >= span.from { spans.push(span) }
+            }
+            .Some(.Origins { landings, spans })
+        }
+        .Landings { .. } => .Some(.Landings([landing_of(x) for x in items_of(json)?]))
+        .Parts { .. } => {
+            let parts: Vec<Part> = []
+            for x in items_of(json)? { if x.get_view("landing") is .Some(landing) { parts.push(Part { name: text_at(x, "name"), landing: landing_of(landing) }) } }
+            .Some(.Parts(parts))
+        }
+        .Search { .. } => .Some(.Search([Match { path: text_at(x, "path"), fragments: [y.as_str() ?? "" for y in list_at(x, "fragments") ?? []] } for x in items_of(json)?]))
+    }
+}
+
+priv fn landing_of(v: std.json.Value) -> Landing {
+    let (asked, who) = if v.get_view("asked") is .Some(x) { (text_at(x, "words"), text_at(x, "who")) } else { ("", "") }
+    Landing { sha: text_at(v, "sha"), change: text_at(v, "change"), title: text_at(v, "title"), asked, who, reason: text_at(v, "reason"), author: text_at(v, "author"), landed_at: count_at(v, "landedAt").to_i64() }
+}
+
+priv fn text_at(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn yes_at(v: std.json.Value, name: str) -> bool { v.get_view(name) is .Some(x) && (x.as_bool() ?? false) }
+
+priv fn count_at(v: std.json.Value, name: str) -> u64 { if v.get_view(name) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+
+priv fn list_at(v: std.json.Value, name: str) -> Option<Vec<std.json.Value>> { if v.get_view(name) is .Some(x) { items_of(x) } else { .None } }
+
+priv fn items_of(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() { return .None }
+    let all: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) { all.push(one.to_owned()) } }
+    .Some(all)
+}
+
+/// For an address.
+fn escaped(text: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    for b in std.bytes.of_str(text) {
+        let plain = b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if plain { out.push(std.text.from_utf8_lossy([b])) } else {
+            let (high, low) = ((b >> 4u8).to_u64(), (b & 15u8).to_u64())
+            out.push("%${digits[high..high + 1]}${digits[low..low + 1]}")
+        }
+    }
+    out
+}

@@ -1,0 +1,147 @@
+/// The code of the space's repos: what `packages/source` draws, with what only the app can do for it.
+namespace desktop
+
+pub const SOURCE: str = "source"
+
+/// What stands beside the path in the bar, and can't be used for it.
+priv const BAR_REST: f32 = 190.0
+
+pub fn App.has_source(s: App) -> bool { s.reads_source && s.has_changes() }
+
+/// Reads what the page asks for (`GET /api/tenants/:tenantID/source/…`).
+pub fn Gateway.read_source(g: Gateway, mut tokens: Tokens, tenant_id: str, ask: source.Ask) -> source.Answer needs { std.sys.Process, MacHttp } fails { GatewayError } {
+    let answer = g.call(mut tokens, GatewayRequest { method: "GET", path: "/api/tenants/${escaped(tenant_id)}/${ask.route()}" })?
+    ask.read(answer.body) ?? fail GatewayError { fault: .BadResponse, status: answer.status, message: "" }
+}
+
+/// The window's loop calls this on every turn. True when there is something new to draw.
+pub fn App.follow_source(mut s: App) -> bool {
+    if s.place != SOURCE || !s.has_source() || s.account is .None {
+        s.source.rest()
+        return false
+    }
+    let deeds = s.source.follow(s.now)
+    let news = deeds.len() > 0
+    for deed in move deeds { s.fetch_source(move deed) }
+    news
+}
+
+priv fn App.fetch_source(mut s: App, move deed: source.Deed) {
+    if move deed is .Fetch(ask) { s.gateway_asks.push(.Source { turn: s.gateway_turn, tokens: s.tokens(), tenant_id: s.active_space_id.clone(), ask }) }
+}
+
+pub fn App.hear_source(mut s: App, ask: source.Ask, answer: source.Answer) {
+    for deed in move s.source.hear(ask, answer.clone()) { s.fetch_source(move deed) }
+}
+
+pub fn App.miss_source(mut s: App, ask: source.Ask, why: str) { for deed in move s.source.miss(ask, why) { s.fetch_source(move deed) } }
+
+pub fn App.settle_source(mut s: App, mut scene: ui.Scene<Msg>) -> bool { s.place == SOURCE && s.source.settle(mut scene, OPEN_PAGE.child("source"), 44.0) }
+
+pub fn App.source_act(mut s: App, mut cmds: ui.Cmds<Msg>, move act: source.Act) {
+    if act is .Code(code) | .Words(code) {
+        // The page marks the lines itself, and keeps them when the keyboard goes elsewhere.
+        let done = act is .Code(_) && code.does is .Release && s.source.keeps_lines()
+        if s.look.own.hands.take(code.clone()) is .Some(text) {
+            s.copied = text
+            s.say(mut cmds, i18n.t(s.locale, .PaneNoticeTextCopied))
+        }
+        if done { let _ = s.look.own.hands.take(seven.CodeAct { block: code.block, does: .Drop }) }
+    }
+    for deed in move s.source.act(move act) {
+        match move deed {
+            .Fetch(ask) => s.fetch_source(.Fetch(ask))
+            .Visit(url) => s.opens = url
+            .Copy(link) => {
+                s.copied = link
+                s.say(mut cmds, i18n.t(s.locale, .SourceBarLinkCopied))
+            }
+            .Chat(text) => {
+                s.open_new_chat(mut cmds)
+                // Something unsent may wait in the box for a new chat, and stays there.
+                let left = seven.lines_text(s.main.draft)
+                s.post(mut cmds, text)
+                s.main.draft.set("")
+                if std.text.trim(left).len() > 0 { s.drafts.push(Draft { place: NEW_CHAT.clone(), text: left }) }
+            }
+            .Change(landing) => s.see_landing(landing)
+        }
+    }
+}
+
+/// Where a landing is told in the changes, or on GitHub when they don't have it.
+priv fn App.see_landing(mut s: App, landing: source.Landing) {
+    let .Some(list) = s.changes.list else { return s.go_to_change(landing.title.clone()) }
+    // Two can have the same title, so that counts only when none has its id.
+    let here = list.changes.find_index({ x => x.id == landing.change })
+    if here is .None { here = list.changes.find_index({ x => x.repo == s.source.repo && (x.title == landing.title || x.entry is .Some(entry) && entry.title == landing.title) }) }
+    if here is .Some(at) {
+        let id = list.changes[at].id.clone()
+        s.go(CHANGES.clone())
+        s.changes.wanted = ""
+        s.show_change(id)
+        return
+    }
+    s.opens = "https://github.com/${s.source.repo}/commit/${landing.sha}"
+}
+
+pub fn source_page(mut v: ui.View<Msg>, s: App, width: f32) {
+    let look = s.look.own
+    if s.source.repos is .Some(repos) && repos.len() == 0 {
+        v.stack("source", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: sides(24.0, 24.0) }) { v => no_source(mut v, s) }
+            pane_bar(mut v, s, true, { v => title(mut v, look.page, i18n.t(s.locale, .SidebarSource)) }, { _ => })
+        }
+        return
+    }
+    let narrow = width < source.BOTH
+    let page = if narrow { width } else { width - source.COLUMN - 1.0 }
+    v.row("source", ui.Box { w: .Fixed(width), h: .Fill }) { v =>
+        if !narrow || s.source.drawer {
+            let wide = if narrow { width } else { source.COLUMN }
+            v.stack("files", ui.Box { w: .Fixed(wide), h: .Fill }) { v =>
+                source.column(mut v, look, s.source, wide, { at => when_came(at, s.now, s.inbox.zone) }, { move act => .Source(move act) })
+                pane_bar(mut v, s, true, { v => source.column_start(mut v, look, s.source, { move act => .Source(move act) }) }, { v => source.column_end(mut v, look, s.source, narrow, { at => when_came(at, s.now, s.inbox.zone) }, { move act => .Source(move act) }) })
+            }
+            if narrow { return }
+            down(mut v, "edge", look.page.line)
+        }
+        v.stack("page", ui.Box { w: .Fixed(page), h: .Fill }) { v =>
+            source.page(mut v, look, s.source, page, { at => when_came(at, s.now, s.inbox.zone) }, { move act => .Source(move act) })
+            pane_bar(mut v, s, narrow, { v => source.page_start(mut v, look, s.source, page - BAR_REST, narrow, { move act => .Source(move act) }) }, { v => source.page_end(mut v, look, s.source, { move act => .Source(move act) }) })
+        }
+    }
+}
+
+priv fn no_source(mut v: ui.View<Msg>, s: App) {
+    let look = s.look.own
+    let loc = s.locale
+    let manages = s.active_space() is .Some(space) && (space.role == "owner" || space.role == "admin")
+    seven.words(mut v, "title", i18n.t(loc, .SourceEmptyTitle), .PanelTitle, look.page.ink)
+    seven.words(mut v, "text", i18n.t(loc, if manages { .SourceEmptyManager } else { .SourceEmptyMember }), .Message, look.page.second)
+    if manages {
+        gap(mut v, "room", 8.0)
+        seven.button(mut v, look, look.page, "choose", i18n.t(loc, .SourceEmptyChoose), seven.Button { kind: .Solid }, .Some(.GitHub(.Show)))
+    }
+}
+
+/// For what the app notes about its use. No path, name or word of anyone's code is in it.
+fn source_action(act: source.Act) -> str {
+    match act {
+        .Repo(_) => "source.repo"
+        .Home | .Open(_) | .OpenAt(_, _) | .TakeFirst | .Link(_) => "source.open"
+        .Turn(_) => "source.turn"
+        .List(_) | .Whole(_) | .Drawer(_) => "source.list"
+        .Past(_) => "source.past"
+        .Write(_) | .ClearSearch => "source.search"
+        .Code(_) | .Words(_) => "code.act"
+        .Writer(_) | .Reason(_) | .CloseNote => "source.why"
+        .Ask(_) => "source.type_question"
+        .Send => "source.ask"
+        .Prose(_) => "source.prose"
+        .CopyLink => "source.copy_link"
+        .OnGitHub => "source.on_github"
+        .Change(_) => "source.change"
+        .Retry => "source.retry"
+    }
+}

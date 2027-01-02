@@ -115,6 +115,7 @@ priv fn page(mut v: ui.View<Msg>, s: App, width: f32) {
     if s.place.starts_with("shared/") { return shared_page(mut v, s, width) }
     if s.in_chat() { return chat_page(mut v, s, width) }
     if s.place == CHANGES { return changes_page(mut v, s, width) }
+    if s.place == SOURCE && s.has_source() { return source_page(mut v, s, width) }
     if s.place == ISSUES_PLACE { return issues_page(mut v, s, width) }
     if is_issue_place(s.place) { return issue_page(mut v, s, width) }
     if s.place == INBOX_PLACE { return inbox_page(mut v, s, width) }
@@ -311,6 +312,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     let remote_targets = std.sync.Channel.unbounded<RemoteTarget>()
     let knocks = std.sync.Channel.unbounded<Knock>()
     let gw_asks = std.sync.Channel.unbounded<GatewayAsk>()
+    let source_asks = std.sync.Channel.unbounded<GatewayAsk>()
     let call_orders = std.sync.Channel.unbounded<CallOrder>()
     let voice_preview_orders = std.sync.Channel.unbounded<VoicePreviewOrder>()
     let voice_preview_news = std.sync.Channel.new<VoicePreviewNews>(64)
@@ -420,6 +422,8 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
         let oauth_loopback = fork { oauth_loopback_worker(loopback_orders, loopback_ready, asks) }
         let door = fork { doorman(bwf, knocks, news) }
         let gw = fork { gateway_worker(Gateway { url: gw_url.clone(), auth_url: bwf.clone() }, gw_asks, news) }
+        // Who wrote each line of a long file can take seconds, and nothing else should wait for that.
+        let reader = fork { gateway_worker(Gateway { url: gw_url.clone(), auth_url: bwf.clone() }, source_asks, news) }
         let call = fork { call_worker(program.clone(), call_orders, news) }
         let voice_preview_w = fork { voice_preview_worker(program, voice_preview_orders, voice_preview_news) }
         let dictation = fork { dictation_worker(dictation_prog, dictation_orders, news) }
@@ -450,7 +454,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
             }
         }
         let appearance = fork { if !headless { appearance_worker(dark_news) } }
-        run(mut window, mut scene, mut state, asks, news, remote_targets, knocks, gw_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
+        run(mut window, mut scene, mut state, asks, news, remote_targets, knocks, gw_asks, source_asks, call_orders, voice_preview_orders, voice_preview_news, dictation_orders, daemon_asks, daemon_sessions, capture_asks, capture_news, logs_asks, logs_news, axiom_asks, axiom_news, media_asks, media_results, favicon_asks, favicon_results, film_asks, film_pictures, build_asks, build_news, local_agent_asks, local_agent_events, app_views, app_deeds, inspect_asks, inspect_replies, telemetry_asks, update_asks, update_news, dark_news, tel_session, tel_enabled, socket.len() > 0, socket.len() > 0 || state.flags.is_on(.MotionLog), built, run_id, gw_url, bwf, daemon_url, glass, headless, total_frames, move show_words, move steps, requests, updates, keys, mentions, clicks)
         appearance.cancel()
         release_watch.cancel()
         updater.cancel()
@@ -462,6 +466,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
         oauth_loopback.cancel()
         door.cancel()
         gw.cancel()
+        reader.cancel()
         call.cancel()
         voice_preview_w.cancel()
         dictation.cancel()
@@ -486,6 +491,7 @@ priv fn live(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: App, ar
     (move remote_targets).release()
     (move knocks).release()
     (move gw_asks).release()
+    (move source_asks).release()
     (move call_orders).release()
     (move voice_preview_orders).release()
     (move voice_preview_news).release()

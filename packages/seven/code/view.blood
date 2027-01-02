@@ -39,8 +39,10 @@ priv const COPY_HIGH: f32 = 24.0
 /// So many lines are one box, which costs nothing while it is out of sight.
 priv const CHUNK: u64 = 32
 
-fn CodeShape.of<Msg>(mut v: ui.View<Msg>, kind: Type, width: f32, rows: [CodeRow], folds: bool, least: u64) -> CodeShape {
-    let one = letter_of(mut v, kind)
+fn CodeShape.of<Msg>(mut v: ui.View<Msg>, kind: Type, width: f32, rows: [CodeRow], folds: bool, least: u64) -> CodeShape { CodeShape.sized(letter_of(mut v, kind), kind, width, rows, folds, least) }
+
+/// `one` is how wide a letter is.
+fn CodeShape.sized(one: f32, kind: Type, width: f32, rows: [CodeRow], folds: bool, least: u64) -> CodeShape {
     let highest = 0u64
     for row in rows { if row is .Line(line) { highest = std.num.max(highest, std.num.max(line.old, line.new)) } }
     // Two letters before the number and one after it, and never less than three figures.
@@ -71,6 +73,10 @@ pub struct CodeMarks {
     hit: u64 = 0
     /// Rows with a bar at their side, such as those that an agent changes now.
     hues: Vec<(u64, Hue)> = []
+    /// Rows from the first to the last that an app talks about, such as those of a function. They look like lines that someone picked.
+    lit: Option<(u64, u64)> = .None
+    /// What can be in sight, from the top of the first line on and as if notes took no room. Of the rest only the room is drawn. None draws everything.
+    seen: Option<(f32, f32)> = .None
 }
 
 /// The strips from `first` to `end`, which have no note between them. What someone does with them goes to `act`.
@@ -85,7 +91,9 @@ fn code_run<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, column: CodeColumn
             while from < end {
                 let to = std.num.min(from + CHUNK, end)
                 let top = sheet.tops[from]
+                let seen = if marks.seen is .Some((start, stop)) { sheet.tops[to] > start && top < stop } else { true }
                 v.stack_ix((from - first) / CHUNK, ui.Box { h: .Fixed(sheet.tops[to] - top) }) { v =>
+                    if !seen { return }
                     paint_ground(mut v, look, on, column, rows, sheet, from, to, marks)
                     if column.slid > 0.0 || sheet.longest > shape.most || sheet.longest.to_f32() * shape.one > shape.room + 0.5 {
                         // What is moved sideways goes under the numbers.
@@ -231,6 +239,10 @@ priv fn paint_ground<Msg>(mut v: ui.View<Msg>, look: Look, on: Ground, column: C
         // Picked lines are picked from their numbers on.
         let strip = sheet.strips[k]
         if strip.kind is .Text && strip.row >= from.row && strip.row <= to.row { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: sheet.tops[k] - top, w: shape.width, h: shape.line }, fill: look.picked() }) }
+    } }
+    if mine is .None && marks.lit is .Some((from, to)) { for k in first..end {
+        let strip = sheet.strips[k]
+        if strip.kind is .Text && strip.row >= from && strip.row <= to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: sheet.tops[k] - top, w: shape.width, h: shape.line }, fill: look.picked() }) }
     } }
     if shape.numbers == 0.0 { return }
     for k in first..end {

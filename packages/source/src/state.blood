@@ -1,0 +1,562 @@
+/// What the page shows, and what a person does there. It gives an app `Deed`s: what to fetch, and what only an app can do.
+namespace source
+
+pub enum Act {
+    /// Another repository, by its name.
+    Repo(str)
+    /// The top of the repository.
+    Home
+    /// A file or a folder, by its path.
+    Open(str)
+    /// A file that a search found, at these lines of it.
+    OpenAt(str, str)
+    /// Opens a folder in the list, or closes it.
+    Turn(str)
+    List(Listing)
+    /// In the list of landings: those of everything, or only those of the open file.
+    Whole(bool)
+    /// How the repository was after a landing, or how it is now.
+    Past(Option<Landing>)
+    Write(ui.FieldChange)
+    ClearSearch
+    /// Opens the first thing that the search found.
+    TakeFirst
+    /// What someone does with the code. The app keeps what is picked, as for all code.
+    Code(seven.CodeAct)
+    /// The same with code in a text.
+    Words(seven.CodeAct)
+    /// Another landing that wrote some of the lines.
+    Writer(u64)
+    /// All of the reason, or only its start.
+    Reason(bool)
+    CloseNote
+    Ask(ui.FieldChange)
+    Send
+    /// A text that Markdown makes, or what it is made from.
+    Prose(bool)
+    /// The list takes the place of the page, where there is no room for both.
+    Drawer(bool)
+    Link(str)
+    CopyLink
+    OnGitHub
+    Change(Landing)
+    Retry
+}
+
+/// What an app has to do.
+pub enum Deed {
+    Fetch(Ask)
+    /// Shows a landing on the page with the changes.
+    Change(Landing)
+    /// Sends this as the first message of a new chat.
+    Chat(str)
+    Copy(str)
+    /// A page on the web.
+    Visit(str)
+}
+
+@derive(Copy, Eq)
+pub enum Listing { Files, Landings, Repos }
+
+pub struct Folder {
+    path: str
+    parts: Vec<Part> = []
+    readme: str = ""
+    text: Prose = Prose {}
+}
+
+pub struct OpenFile {
+    path: str
+    /// The commit it was read from. It stays that one when something lands while someone reads.
+    sha: str
+    kind: Option<Kind> = .None
+    size: u64 = 0
+    lines: u64 = 0
+    code: seven.Code
+    text: Prose = Prose {}
+    /// Markdown is shown as the text that it makes.
+    prose: bool = false
+    landings: Vec<Landing> = []
+    spans: Vec<Span> = []
+    /// Who wrote the lines is known.
+    known: bool = false
+    /// The words that led here, and the lines they were found in.
+    words: str = ""
+    sought: str = ""
+}
+
+/// Lines that someone picked, and what wrote them.
+pub struct Note {
+    from: u64
+    to: u64
+    /// It is below this line.
+    line: u64
+    /// The function that it is, or nothing.
+    name: str
+    /// Landings in the file, and how many of the lines each wrote. The one with the most is first.
+    writers: Vec<(u64, u64)> = []
+    writer: u64 = 0
+    reason: Vec<seven.Block> = []
+    whole: bool = false
+    ask: ui.TextField = ui.TextField {}
+}
+
+/// What the next layout has to bring into view.
+@derive(Copy, Eq)
+enum Seek {
+    Nothing
+    /// The note, if it is out of sight. What was above it took this much room and is gone.
+    Show(f32)
+    /// The note, to the middle.
+    Jump
+}
+
+/// From where to where something is drawn.
+@derive(Copy)
+struct Drawn { from: f32 = 0.0, to: f32 = 0.0 }
+
+pub struct Source {
+    repos: Option<Vec<Repo>> = .None
+    repo: str = ""
+    /// The landing after which it is shown, or none for how it is now.
+    past: Option<Landing> = .None
+    tree: Option<Tree> = .None
+    open: Vec<str> = []
+    rows: Vec<u64> = []
+    listing: Listing = .Files
+    whole: bool = false
+    drawer: bool = false
+    folder: Option<Folder> = .None
+    file: Option<OpenFile> = .None
+    note: Option<Note> = .None
+    press: Option<seven.CodePick> = .None
+    landings: Option<Vec<Landing>> = .None
+    /// Of which file they are, or of everything.
+    landings_of: str = ""
+    query: ui.TextField = ui.TextField {}
+    found: Vec<u64> = []
+    /// The words whose code was searched, and what that found.
+    searched: str = ""
+    matches: Option<Vec<Match>> = .None
+    typed: i64 = 0
+    /// Asked, and not answered yet.
+    /// Asked for, and not answered yet.
+    waits: Vec<Ask> = []
+    /// Of those, what the server hasn't got yet.
+    queue: Vec<Ask> = []
+    /// When the newest of them was asked.
+    waits_at: i64 = 0
+    failed: Vec<(Ask, str)> = []
+    kept: Vec<(Ask, Answer)> = []
+    asked: i64 = 0
+    now: i64 = 0
+    seek: Seek = .Nothing
+    note_high: f32 = 0.0
+    /// Which part of the file and of the files next to it is drawn, from their tops. `settle` keeps it around what is in sight.
+    seen: Drawn = Drawn {}
+    rows_seen: Drawn = Drawn {}
+    /// How wide the file was drawn.
+    wide: f32 = 0.0
+    /// What was opened may be out of sight among the files.
+    reveal: bool = false
+}
+
+/// Code is searched once someone stops typing for this long.
+priv const PAUSE: i64 = 350
+/// How often it looks for something new that landed.
+priv const AGAIN: i64 = 60_000
+priv const MOST_KEPT: u64 = 24
+/// More code than this makes a question no clearer.
+priv const MOST_QUOTED: u64 = 200
+
+// -- Asking ----------------------------------------------------------------------------------
+
+/// Call it on each turn while the page is open. What it asks for comes back in `hear`.
+pub fn Source.follow(mut s: Source, now: i64) -> Vec<Deed> {
+    let deeds: Vec<Deed> = []
+    s.now = now
+    if s.asked == 0 || now - s.asked >= AGAIN {
+        s.asked = now
+        s.want(mut deeds, .Repos)
+        if s.repo.len() > 0 && s.past is .None { s.want(mut deeds, .Tree { repo: s.repo.clone(), at: "" }) }
+        s.want_landings(mut deeds)
+    }
+    let words = std.text.trim(s.query.value).clone()
+    if words != s.searched && now - s.typed >= PAUSE && s.repo.len() > 0 {
+        s.searched = words.clone()
+        s.matches = .None
+        if s.past is .None && can_search(words) { s.want(mut deeds, .Search { repo: s.repo.clone(), words }) }
+    }
+    deeds
+}
+
+/// The server takes from 2 to 200 characters. Without these signs, because GitHub doesn't look for them.
+fn can_search(words: str) -> bool {
+    let n = 0u64
+    let at = 0u64
+    while at < words.len() {
+        let sign = std.text.decode_char(words, at)
+        if sign.c != '"' && sign.c != '\\' { n += 1 }
+        at += sign.len
+    }
+    n >= 2 && words.len() <= 200
+}
+
+/// Call it while another page is open, so that it looks for news as soon as someone is back.
+pub fn Source.rest(mut s: Source) { s.asked = 0 }
+
+/// When `follow` has something to do, if that is soon.
+pub fn Source.is_due(s: Source) -> bool { std.text.trim(s.query.value) != s.searched }
+
+fn Source.want(mut s: Source, mut deeds: Vec<Deed>, move ask: Ask) {
+    // What went wrong with another file or other words is over.
+    s.failed.retain({ x => x.0.kind() != ask.kind() })
+    if s.kept.find_index({ x => x.0 == ask }) is .Some(at) {
+        let answer = s.kept[at].1.clone()
+        s.take(mut deeds, ask, answer)
+        return
+    }
+    if s.waits.contains(ask) { return }
+    s.waits.push(ask.clone())
+    s.waits_at = s.now
+    s.queue.push(ask.clone())
+    s.send_next(mut deeds)
+}
+
+/// Asks one thing after the other, and nothing that isn't needed any more when it is its turn. Who wrote the lines takes the longest, so
+/// it comes last.
+priv fn Source.send_next(mut s: Source, mut deeds: Vec<Deed>) {
+    let gone = [ask.clone() for ask in s.queue if !s.needs(ask)]
+    s.queue.retain({ x => !gone.contains(x) })
+    s.waits.retain({ x => !gone.contains(x) })
+    if s.queue.len() == 0 || s.waits.len() > s.queue.len() { return }
+    let at = s.queue.find_index({ x => !(x is .Origins { .. }) }) ?? 0
+    let ask = s.queue[at].clone()
+    s.queue.retain({ x => x != ask })
+    deeds.push(.Fetch(move ask))
+}
+
+/// Whether the page still shows what this is about.
+priv fn Source.needs(s: Source, ask: Ask) -> bool {
+    match ask {
+        .Repos => true
+        .Tree { repo, at } => repo == s.repo && at == s.past_sha()
+        .Text { repo, at, path } => repo == s.repo && (s.file is .Some(file) && file.path == path && file.sha == at || s.folder is .Some(folder) && folder.readme == path && at == s.sha())
+        .Origins { repo, at, path } => repo == s.repo && s.file is .Some(file) && file.path == path && file.sha == at
+        .Landings { repo, path } => repo == s.repo && s.listing is .Landings && path == s.landings_path()
+        .Parts { repo, at, path } => repo == s.repo && at == s.sha() && s.folder is .Some(folder) && folder.path == path
+        .Search { repo, words } => repo == s.repo && words == s.searched
+    }
+}
+
+priv fn Source.want_landings(mut s: Source, mut deeds: Vec<Deed>) {
+    if !(s.listing is .Landings) || s.repo.len() == 0 { return }
+    let path = s.landings_path()
+    // Those of the same file stay while newer ones come.
+    if path != s.landings_of {
+        s.landings = .None
+        s.landings_of = path.clone()
+    }
+    s.want(mut deeds, .Landings { repo: s.repo.clone(), path })
+}
+
+/// Of what the list of landings is: a file, or everything.
+fn Source.landings_path(s: Source) -> str { if s.file is .Some(file) && !s.whole { file.path.clone() } else { "" } }
+
+pub fn Source.hear(mut s: Source, ask: Ask, move answer: Answer) -> Vec<Deed> {
+    let deeds: Vec<Deed> = []
+    s.waits.retain({ x => x != ask })
+    s.failed.retain({ x => x.0 != ask })
+    if ask.lasts() {
+        if s.kept.len() >= MOST_KEPT { s.kept = s.kept.slice(1, s.kept.len()) }
+        s.kept.push((ask.clone(), answer.clone()))
+    }
+    s.take(mut deeds, ask, move answer)
+    s.send_next(mut deeds)
+    deeds
+}
+
+pub fn Source.miss(mut s: Source, ask: Ask, why: str) -> Vec<Deed> {
+    let deeds: Vec<Deed> = []
+    s.waits.retain({ x => x != ask })
+    s.failed.retain({ x => x.0 != ask })
+    // It is only looked at again in a while, and what is there stays.
+    let quiet = match ask { .Repos => s.repos is .Some(_), .Tree { .. } => s.tree is .Some(_), .Landings { .. } => s.landings is .Some(_), _ => false }
+    if !quiet { s.failed.push((ask.clone(), why.clone())) }
+    s.send_next(mut deeds)
+    deeds
+}
+
+/// Uses an answer, if the page still shows what it is about.
+priv fn Source.take(mut s: Source, mut deeds: Vec<Deed>, ask: Ask, move answer: Answer) {
+    match move answer {
+        .Repos(repos) => {
+            let gone = !repos.any({ x => x.name == s.repo })
+            if gone {
+                let first = if repos.len() > 0 { repos[0].name.clone() } else { "" }
+                s.repos = .Some(repos)
+                s.enter(mut deeds, first)
+            } else { s.repos = .Some(repos) }
+        }
+        .Tree { sha, files, cut } => {
+            let .Tree { repo, at } = ask else { return }
+            if repo != s.repo || at != s.past_sha() { return }
+            if s.tree is .Some(tree) && tree.sha == sha { return }
+            s.tree = .Some(Tree.of(sha, files, cut))
+            s.list_again()
+            if s.folder is .Some(folder) { s.show(mut deeds, folder.path.clone(), "", "") } else if s.file is .Some(file) && file.sha.len() == 0 { s.show(mut deeds, file.path.clone(), "", "") }
+        }
+        .Text { kind, size, text } => {
+            let .Text { repo, at, path } = ask else { return }
+            if repo != s.repo { return }
+            if s.folder is .Some(folder) && path == folder.readme && at == s.sha() { s.folder = .Some(Folder { text: Prose.read(text), ..folder.clone() }) }
+            if s.file is .Some(file) && file.path == path && file.sha == at { s.read_file(kind, size, text) }
+        }
+        .Origins { landings, spans } => {
+            let .Origins { repo, at, path } = ask else { return }
+            if s.file is .Some(file) && repo == s.repo && file.path == path && file.sha == at {
+                let next = std.mem.replace(mut s.file, .None)
+                if next is .Some(file) { s.file = .Some(OpenFile { landings, spans, known: true, ..file }) }
+                s.find_writers()
+            }
+        }
+        .Landings(all) => if ask is .Landings { repo, path } && repo == s.repo && path == s.landings_path() { s.landings = .Some(all) }
+        .Parts(parts) => if ask is .Parts { repo, at, path } && repo == s.repo && at == s.sha() && s.folder is .Some(folder) && folder.path == path { s.folder = .Some(Folder { parts, ..folder.clone() }) }
+        .Search(found) => if ask is .Search { repo, words } && repo == s.repo && words == s.searched { s.matches = .Some(found) }
+    }
+}
+
+/// How long an answer may take before the page says that it waits.
+priv const PATIENCE: i64 = 2_000
+
+fn Source.is_slow(s: Source) -> bool { s.now - s.waits_at >= PATIENCE }
+
+/// Why this can't be shown, or nothing.
+fn Source.trouble(s: Source, is_it: |Ask| -> bool) -> str {
+    if s.failed.find_index({ x => is_it(x.0) && s.needs(x.0) }) is .Some(at) { s.failed[at].1.clone() } else { "" }
+}
+
+// -- Going places ----------------------------------------------------------------------------
+
+/// The commit that is shown, once it is known.
+fn Source.sha(s: Source) -> str { if s.tree is .Some(tree) { tree.sha.clone() } else { s.past_sha() } }
+
+priv fn Source.past_sha(s: Source) -> str { if s.past is .Some(past) { past.sha.clone() } else { "" } }
+
+priv fn Source.enter(mut s: Source, mut deeds: Vec<Deed>, move repo: str) {
+    s.repo = move repo
+    s.past = .None
+    s.tree = .None
+    s.open = []
+    s.rows = []
+    s.found = []
+    s.listing = .Files
+    s.landings = .None
+    s.query.set("")
+    s.searched = ""
+    s.matches = .None
+    s.close_file()
+    s.folder = .Some(Folder { path: "" })
+    if s.repo.len() > 0 { s.want(mut deeds, .Tree { repo: s.repo.clone(), at: "" }) }
+}
+
+priv fn Source.close_file(mut s: Source) {
+    s.file = .None
+    s.note = .None
+    s.press = .None
+    s.seek = .Nothing
+}
+
+priv fn Source.list_again(mut s: Source) {
+    s.rows = if s.tree is .Some(tree) { tree.rows(s.open) } else { [] }
+    s.found = if s.tree is .Some(tree) { tree.search(s.query.value) } else { [] }
+}
+
+/// Opens the folders around it, so that it shows in the list.
+priv fn Source.point_at(mut s: Source, path: str) {
+    let folder = folder_of(path)
+    while folder.len() > 0 {
+        if !s.open.contains(folder) { s.open.push(folder.clone()) }
+        folder = folder_of(folder)
+    }
+    s.reveal = true
+    s.list_again()
+}
+
+priv fn Source.show(mut s: Source, mut deeds: Vec<Deed>, path: str, words: str, lines: str) {
+    s.drawer = false
+    let .Some(tree) = s.tree else { return }
+    let node = tree.find(path)
+    if node is .Some(at) && !tree.nodes[at].folder { s.show_file(mut deeds, path, words, lines) } else if node is .Some(_) { s.show_folder(mut deeds, path) } else if words.len() == 0 {
+        // It wasn't there then, or it isn't any more. A folder around it may be.
+        let around = folder_of(path)
+        while tree.find(around) is .None { around = folder_of(around) }
+        s.show_folder(mut deeds, around)
+    } else { s.show_file(mut deeds, path, words, lines) }
+}
+
+priv fn Source.show_folder(mut s: Source, mut deeds: Vec<Deed>, path: str) {
+    let readme = ""
+    if s.tree is .Some(tree) && tree.find(path) is .Some(at) { for kid in tree.nodes[at].kids { if std.text.lower(tree.nodes[kid].name) == "readme.md" { readme = tree.nodes[kid].path.clone() } } }
+    let before: Option<Folder> = if s.folder is .Some(folder) && folder.path == path { .Some(folder.clone()) } else { .None }
+    let is_new = before is .None
+    s.close_file()
+    // What is there stays until the new answers come.
+    s.folder = .Some(if before is .Some(folder) { Folder { readme: readme.clone(), text: if folder.readme == readme { folder.text.clone() } else { Prose {} }, ..folder } } else { Folder { path: path.clone(), readme: readme.clone() } })
+    // The list stays as it is when something lands.
+    if is_new { s.point_at(path) }
+    if s.tree is .None { return }
+    let (repo, at) = (s.repo.clone(), s.sha())
+    s.want(mut deeds, .Parts { repo: repo.clone(), at: at.clone(), path: path.clone() })
+    if readme.len() > 0 { s.want(mut deeds, .Text { repo, at, path: readme }) }
+    s.want_landings(mut deeds)
+}
+
+priv fn Source.show_file(mut s: Source, mut deeds: Vec<Deed>, path: str, words: str, lines: str) {
+    let (repo, sha) = (s.repo.clone(), s.sha())
+    if s.file is .Some(file) && file.path == path && file.sha == sha && file.kind is .Some(_) {
+        let next = std.mem.replace(mut s.file, .None)
+        if next is .Some(file) { s.file = .Some(OpenFile { words: words.clone(), sought: lines.clone(), prose: file.prose && words.len() == 0, ..file }) }
+        s.seek_words()
+        return
+    }
+    s.close_file()
+    s.folder = .None
+    s.file = .Some(OpenFile { path: path.clone(), sha: sha.clone(), code: seven.Code.new("", ""), words: words.clone(), sought: lines.clone() })
+    s.point_at(path)
+    s.want(mut deeds, .Text { repo: repo.clone(), at: sha.clone(), path: path.clone() })
+    s.want(mut deeds, .Origins { repo, at: sha, path: path.clone() })
+    s.want_landings(mut deeds)
+}
+
+priv fn Source.read_file(mut s: Source, kind: Kind, size: u64, text: str) {
+    let .Some(file) = std.mem.replace(mut s.file, .None) else { return }
+    let name = name_of(file.path)
+    let language = extension_of(name)
+    let code = seven.Code.file(language, text.clone())
+    let prose = language == "md" && file.words.len() == 0
+    s.file = .Some(OpenFile { kind: .Some(kind), size, lines: code.rows.len(), text: if language == "md" { Prose.read(text) } else { Prose {} }, prose, code, ..file })
+    s.seek_words()
+}
+
+fn extension_of(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() > 1 { std.text.lower(parts[parts.len() - 1]) } else if name == "Dockerfile" || name == "Makefile" { std.text.lower(name) } else { "" }
+}
+
+// -- What a person does ----------------------------------------------------------------------
+
+pub fn Source.act(mut s: Source, move act: Act) -> Vec<Deed> {
+    let deeds: Vec<Deed> = []
+    match move act {
+        .Repo(name) => {
+            s.listing = .Files
+            if name != s.repo { s.enter(mut deeds, name) }
+        }
+        .Home => {
+            s.drawer = false
+            s.show_folder(mut deeds, "")
+        }
+        .Open(path) => s.show(mut deeds, path, "", "")
+        .OpenAt(path, lines) => s.show(mut deeds, path, std.text.trim(s.query.value).clone(), lines)
+        .Turn(path) => {
+            if s.open.contains(path) { s.open.retain({ x => x != path }) } else { s.open.push(path) }
+            s.list_again()
+        }
+        .List(listing) => {
+            s.listing = listing
+            s.want_landings(mut deeds)
+        }
+        .Whole(whole) => if whole != s.whole {
+            s.whole = whole
+            s.want_landings(mut deeds)
+        }
+        .Past(past) => s.go_back(mut deeds, move past)
+        .Write(change) => {
+            let _ = s.query.apply_change(change)
+            s.typed = s.now
+            s.list_again()
+        }
+        .ClearSearch => {
+            s.query.set("")
+            s.list_again()
+        }
+        .TakeFirst => if s.tree is .Some(tree) && s.found.len() > 0 {
+            let path = tree.nodes[s.found[0]].path.clone()
+            s.show(mut deeds, path, "", "")
+        } else if s.matches is .Some(found) && found.len() > 0 {
+            let (path, lines) = (found[0].path.clone(), if found[0].fragments.len() > 0 { found[0].fragments[0].clone() } else { "" })
+            s.show(mut deeds, path, std.text.trim(s.query.value).clone(), lines)
+        }
+        .Code(code) => s.code_act(mut deeds, code)
+        .Writer(at) => s.show_writer(at)
+        .Reason(whole) => if s.note is .Some(note) { s.note = .Some(Note { whole, ..note.clone() }) }
+        .Words(_) => ()
+        .CloseNote => s.close_note()
+        .Ask(change) => if std.mem.replace(mut s.note, .None) is .Some(note) {
+            let next = note
+            let _ = next.ask.apply_change(change)
+            s.note = .Some(next)
+        }
+        .Send => if s.question() is .Some(text) {
+            s.close_note()
+            deeds.push(.Chat(text))
+        }
+        .Prose(on) => if std.mem.replace(mut s.file, .None) is .Some(file) {
+            s.file = .Some(OpenFile { prose: on, ..file })
+            s.close_note()
+        }
+        .Drawer(on) => s.drawer = on
+        .Link(link) => s.follow_link(mut deeds, link)
+        .CopyLink => deeds.push(.Copy(s.address()))
+        .OnGitHub => deeds.push(.Visit(s.address()))
+        .Change(landing) => deeds.push(.Change(landing))
+        .Retry => {
+            let failed = std.mem.replace(mut s.failed, [])
+            for (ask, _) in move failed { if s.needs(ask) { s.want(mut deeds, ask) } }
+        }
+    }
+    deeds
+}
+
+priv fn Source.go_back(mut s: Source, mut deeds: Vec<Deed>, move past: Option<Landing>) {
+    let path = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+    let is_file = s.file is .Some(_)
+    s.past = move past
+    s.tree = .None
+    s.close_file()
+    s.searched = ""
+    s.matches = .None
+    s.drawer = false
+    // The tree that comes opens it again.
+    if is_file {
+        s.folder = .None
+        s.file = .Some(OpenFile { path, sha: "", code: seven.Code.new("", "") })
+    } else { s.folder = .Some(Folder { path }) }
+    s.want(mut deeds, .Tree { repo: s.repo.clone(), at: s.past_sha() })
+}
+
+priv fn Source.follow_link(mut s: Source, mut deeds: Vec<Deed>, link: str) {
+    if link.starts_with("http://") || link.starts_with("https://") || link.starts_with("mailto:") {
+        deeds.push(.Visit(link.clone()))
+        return
+    }
+    let here = if s.file is .Some(file) { folder_of(file.path) } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+    let path = resolved(here, link)
+    if s.tree is .Some(tree) && tree.find(path) is .Some(_) { s.show(mut deeds, path, "", "") }
+}
+
+/// What is open, on GitHub, as it is now and will stay.
+fn Source.address(s: Source) -> str {
+    let root = "https://github.com/${s.repo}"
+    let path = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+    let link = ""
+    for part in path.split("/") { if part.len() > 0 { link.push("/${escaped(part)}") } }
+    if s.file is .Some(file) {
+        let lines = if s.note is .Some(note) { if note.from == note.to { "#L${note.from}" } else { "#L${note.from}-L${note.to}" } } else { "" }
+        // Without it, GitHub shows the text that Markdown makes, which has no lines.
+        let plain = if lines.len() > 0 && extension_of(file.path) == "md" { "?plain=1" } else { "" }
+        return "${root}/blob/${file.sha}${link}${plain}${lines}"
+    }
+    if s.sha().len() > 0 { "${root}/tree/${s.sha()}${link}" } else { root }
+}

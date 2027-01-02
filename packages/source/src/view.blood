@@ -1,0 +1,300 @@
+/// Draws the page. An app puts `column` and `page` next to each other below its own bars, and `*_start` and `*_end` into those.
+namespace source
+
+/// How wide the list of files is next to the page.
+pub const COLUMN: f32 = 264.0
+/// With less room for both, the list takes the place of the page.
+pub const BOTH: f32 = 720.0
+/// What the bars of the app take at the top.
+const BAR: f32 = 44.0
+/// Longer lines are hard to read.
+const PROSE: f32 = 760.0
+const INDENT: f32 = 14.0
+/// How high a file or folder is in the list.
+const ROW: f32 = 28.0
+
+fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+
+fn sides(left: f32, right: f32) -> ui.Insets { insets(left, 0.0, right, 0.0) }
+
+fn push<M>(mut v: ui.View<M>) { v.spacer("push", .Fill, .Fill) }
+
+/// A row in a list, from edge to edge.
+fn row_look(on: seven.Ground, open: bool) -> seven.Press {
+    if open { seven.Press { fill: on.pressed, hover: on.pressed, pressed: on.pressed, ring: on.ink, out: -1.0 } } else { seven.Press { hover: on.hover, pressed: on.pressed, ring: on.ink, out: -1.0 } }
+}
+
+fn trouble<M>(mut v: ui.View<M>, look: seven.Look, why: str, move again: M) {
+    v.col("trouble", ui.Box { gap: 8.0, align: .Start }) { v =>
+        seven.paragraph(mut v, "why", why, .Body, look.page.second)
+        seven.button(mut v, look, look.page, "again", i18n.t(look.locale, .SourceTroubleAgain), seven.Button { size: .Small }, .Some(move again))
+    }
+}
+
+/// Says so once the answer takes long.
+fn busy<M>(mut v: ui.View<M>, look: seven.Look, s: Source, text: str) {
+    if !s.is_slow() { return }
+    v.row("busy", ui.Box { gap: 10.0, align: .Center, h: .Fixed(28.0) }) { v =>
+        seven.spinner(mut v, look, "sign", look.page.third)
+        if text.len() > 0 { seven.words(mut v, "text", text, .Body, look.page.third) }
+    }
+}
+
+// -- The list --------------------------------------------------------------------------------
+
+/// For the bar above the list: whose code it is.
+pub fn column_start<M>(mut v: ui.View<M>, look: seven.Look, s: Source, send: fn(move Act) -> M) {
+    let on = look.page
+    let loc = look.locale
+    if !(s.listing is .Files) {
+        seven.button(mut v, look, on, "back", i18n.t(loc, .SourceBarFiles), seven.Button { kind: .Ghost, size: .Small, icon: .Some(.Back) }, .Some(send(.List(.Files))))
+        return
+    }
+    if s.repo.len() == 0 { return }
+    let many = s.repos is .Some(repos) && repos.len() > 1
+    let home = s.folder is .Some(folder) && folder.path.len() == 0
+    seven.press(mut v, look, "home", s.repo, seven.Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: 6.0 }, .Hug, .Fixed(28.0), ui.Box { align: .Center, pad: sides(8.0, 8.0) }, .Some(send(.Home))) { v, _ =>
+        seven.words(mut v, "name", name_of(s.repo), .BodyStrong, if home { on.ink } else { on.second })
+    }
+    if many { seven.icon_button(mut v, look, on, "repos", i18n.t(loc, .SourceColumnRepos), .ChevronDown, .Some(send(.List(.Repos))), .Ghost, .Small) }
+}
+
+/// At its end: which moment is shown, and the other ones.
+pub fn column_end<M>(mut v: ui.View<M>, look: seven.Look, s: Source, narrow: bool, when: |i64| -> str, send: fn(move Act) -> M) {
+    let loc = look.locale
+    if s.repo.len() > 0 && s.listing is .Files {
+        let label = if s.past is .Some(past) { when(past.landed_at) } else { i18n.t(loc, .SourceColumnNow) }
+        seven.button(mut v, look, look.page, "when", label, seven.Button { kind: if s.past is .Some(_) { .Raised } else { .Ghost }, size: .Small, icon: .Some(.Clock) }, .Some(send(.List(.Landings))))
+    }
+    if narrow { seven.icon_button(mut v, look, look.page, "close", i18n.t(loc, .SourceNoteClose), .Close, .Some(send(.Drawer(false)))) }
+}
+
+pub fn column<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
+    v.col("list", ui.Box { w: .Fixed(width), h: .Fill, pad: insets(0.0, BAR, 0.0, 0.0) }) { v =>
+        match s.listing {
+            .Repos => repos(mut v, look, s, send)
+            .Landings => landings(mut v, look, s, width, when, send)
+            .Files => {
+                v.col("find", ui.Box { pad: insets(8.0, 8.0, 8.0, 8.0) }) { v =>
+                    seven.text_field(mut v, look, look.page, "query", seven.Field { label: "", hint: i18n.t(look.locale, .SourceColumnSearch), icon: .Some(.Search), disabled: s.tree is .None }, s.query, .Some(send(.TakeFirst)), .Some(send(.ClearSearch))) { move change => send(.Write(move change)) }
+                }
+                if std.text.trim(s.query.value).len() > 0 { results(mut v, look, s, send) } else { files(mut v, look, s, send) }
+            }
+        }
+    }
+}
+
+priv fn files<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, send: fn(move Act) -> M) {
+    let on = look.page
+    v.scroll("files/${s.repo}", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { pad: insets(8.0, 0.0, 8.0, 24.0) }) { v =>
+        let Option.Some(tree) = s.tree else {
+            v.col("none", ui.Box { pad: insets(8.0, 8.0, 8.0, 8.0) }) { v =>
+                let why = s.trouble({ ask => ask is .Tree { .. } || ask is .Repos })
+                if why.len() > 0 { trouble(mut v, look, why, send(.Retry)) } else { busy(mut v, look, s, "") }
+            }
+            return
+        }
+        let here = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+        let (first, end) = (std.num.min((s.rows_seen.from / ROW).to_u64(), s.rows.len()), std.num.min((s.rows_seen.to / ROW).to_u64() + 1, s.rows.len()))
+        v.spacer("above", .Fill, .Fixed(first.to_f32() * ROW))
+        for at in s.rows[first..end] {
+            let node = tree.nodes[at]
+            let open = node.folder && s.open.contains(node.path)
+            let picked = node.path == here
+            let x = node.depth.to_f32() * INDENT
+            v.stack(node.path, ui.Box { h: .Fixed(ROW) }) { v =>
+                for d in 0..node.depth { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 15.5 + d.to_f32() * INDENT, y: 0.0, w: 1.0, h: 28.0 }, fill: on.line }) }
+                seven.press(mut v, look, "row", node.name, row_look(on, picked), .Fill, .Fixed(28.0), ui.Box { gap: 6.0, align: .Center, pad: sides(8.0 + x, 8.0) }, .Some(send(if node.folder { .Turn(node.path.clone()) } else { .Open(node.path.clone()) }))) { v, over =>
+                    let ink = if picked || over { on.ink } else { on.second }
+                    seven.icon(mut v, "sign", if !node.folder { .File } else if open { .ChevronDown } else { .ChevronRight }, if picked { on.second } else { on.third })
+                    seven.cut_words(mut v, "name", node.name, if picked { .BodyStrong } else { .Body }, ink)
+                }
+                if node.folder { v.describe(if open { ui.EXPANDED } else { 0u8 }, "") }
+            }
+        }
+        v.spacer("below", .Fill, .Fixed((s.rows.len() - end).to_f32() * ROW))
+        if tree.cut { v.col("cut", ui.Box { pad: insets(8.0, 12.0, 8.0, 0.0) }) { v => seven.paragraph(mut v, "text", i18n.t(look.locale, .SourceFolderCut), .Meta, on.third) } }
+    } }
+}
+
+priv fn head<M>(mut v: ui.View<M>, look: seven.Look, key: str, text: str) {
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center, pad: sides(8.0, 8.0) }) { v => seven.words(mut v, "text", text, .MetaStrong, look.page.third) }
+}
+
+/// A file by its name, with its folder below.
+priv fn found_row<M>(mut v: ui.View<M>, look: seven.Look, key: str, path: str, open: bool, move msg: M) {
+    let on = look.page
+    let folder = folder_of(path)
+    seven.press(mut v, look, key, path, row_look(on, open), .Fill, .Fixed(if folder.len() > 0 { 44.0 } else { 28.0 }), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        seven.icon(mut v, "sign", .File, on.third)
+        v.col("words", ui.Box {}) { v =>
+            seven.cut_words(mut v, "name", name_of(path), .Body, on.ink)
+            if folder.len() > 0 { seven.cut_words(mut v, "folder", folder, .Meta, on.third) }
+        }
+    }
+}
+
+priv fn results<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, send: fn(move Act) -> M) {
+    let on = look.page
+    let loc = look.locale
+    let words = std.text.trim(s.query.value).clone()
+    let here = if s.file is .Some(file) { file.path.clone() } else { "" }
+    v.scroll("found", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { pad: insets(8.0, 0.0, 8.0, 24.0) }) { v =>
+        if s.found.len() > 0 && s.tree is .Some(tree) {
+            head(mut v, look, "files", i18n.t(loc, .SourceSearchFiles))
+            for at in s.found {
+                let path = tree.nodes[at].path
+                found_row(mut v, look, "file/${path}", path, path == here, send(.Open(path.clone())))
+            }
+        }
+        if !can_search(words) {
+            if s.found.len() == 0 && words.len() > 0 { nothing(mut v, look, words) }
+            return
+        }
+        if s.past is .Some(_) {
+            v.col("past", ui.Box { pad: insets(8.0, 10.0, 8.0, 0.0) }) { v => seven.paragraph(mut v, "text", i18n.t(loc, .SourceSearchCodeNow), .Meta, on.third) }
+            return
+        }
+        let why = s.trouble({ ask => ask is .Search { .. } })
+        if why.len() > 0 {
+            v.col("failed", ui.Box { pad: insets(8.0, 10.0, 8.0, 0.0) }) { v => trouble(mut v, look, why, send(.Retry)) }
+            return
+        }
+        let Option.Some(found) = s.matches else {
+            v.col("looking", ui.Box { pad: insets(8.0, 10.0, 8.0, 0.0) }) { v => busy(mut v, look, s, i18n.t(loc, .SourceSearchLooking)) }
+            return
+        }
+        let inside = found.filter({ x => x.fragments.len() > 0 })
+        if inside.len() == 0 {
+            if s.found.len() == 0 { nothing(mut v, look, words) }
+            return
+        }
+        head(mut v, look, "code", i18n.t(loc, .SourceSearchCode))
+        for i in 0..inside.len() {
+            let x = inside[i]
+            seven.press(mut v, look, "in/${i}", x.path, row_look(on, false), .Fill, .Fixed(28.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(send(.OpenAt(x.path.clone(), x.fragments[0].clone())))) { v, over =>
+                seven.icon(mut v, "sign", .File, on.third)
+                seven.cut_words(mut v, "name", name_of(x.path), .Body, if over { on.ink } else { on.second })
+            }
+            for k in 0..x.fragments.len() {
+                let line = line_with(x.fragments[k], words)
+                let open = x.path == here && s.file is .Some(file) && file.sought == x.fragments[k]
+                seven.press(mut v, look, "line/${i}/${k}", "${x.path}, ${line}", row_look(on, open), .Fill, .Fixed(26.0), ui.Box { align: .Center, pad: sides(32.0, 8.0) }, .Some(send(.OpenAt(x.path.clone(), x.fragments[k].clone())))) { v, over => seven.cut_words(mut v, "text", line, .Code, if over || open { on.ink } else { on.second }) }
+            }
+        }
+    } }
+}
+
+priv fn nothing<M>(mut v: ui.View<M>, look: seven.Look, words: str) {
+    v.col("none", ui.Box { pad: insets(8.0, 10.0, 8.0, 0.0) }) { v => seven.paragraph(mut v, "text", i18n.fmt(look.locale, .SourceSearchNone, [("words", words.clone())]), .Body, look.page.second) }
+}
+
+/// So much of a line is shown before the words that were searched for.
+priv const BEFORE: u64 = 16
+
+/// The line of a piece of code that has the words, without the room before it.
+priv fn line_with(fragment: str, words: str) -> str {
+    let wanted = std.text.lower(words)
+    let first = ""
+    for line in fragment.lines() {
+        let text = std.text.trim(line)
+        if first.len() == 0 { first = text.clone() }
+        let at = std.text.find(std.text.lower(text), wanted) ?? text.len()
+        if at >= text.len() { continue }
+        // The words have to be among the few letters that fit.
+        if at <= BEFORE { return text.clone() }
+        let from = at - BEFORE / 2
+        while from > 0 && !text.is_char_boundary(from) { from -= 1 }
+        return "…${std.text.trim(text[from..])}"
+    }
+    first
+}
+
+priv fn landings<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, width: f32, when: |i64| -> str, send: fn(move Act) -> M) {
+    let on = look.page
+    let loc = look.locale
+    if s.file is .Some(_) {
+        v.col("which", ui.Box { pad: insets(8.0, 8.0, 8.0, 4.0) }) { v =>
+            seven.segmented(mut v, look, on, "pick", [seven.Segment { label: i18n.t(loc, .SourceLandingsFile) }, seven.Segment { label: i18n.t(loc, .SourceLandingsAll) }], if s.whole { 1 } else { 0 }, .Some(width - 16.0)) { at => send(.Whole(at == 1)) }
+        }
+    }
+    v.scroll("landings", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { pad: insets(8.0, 4.0, 8.0, 24.0) }) { v =>
+        landing_row(mut v, look, "now", i18n.t(loc, .SourceColumnNow), "", s.past is .None, send(.Past(.None)))
+        let why = s.trouble({ ask => ask is .Landings { .. } })
+        if why.len() > 0 {
+            v.col("failed", ui.Box { pad: insets(8.0, 8.0, 8.0, 0.0) }) { v => trouble(mut v, look, why, send(.Retry)) }
+            return
+        }
+        let Option.Some(all) = s.landings else {
+            v.col("looking", ui.Box { pad: insets(8.0, 8.0, 8.0, 0.0) }) { v => busy(mut v, look, s, "") }
+            return
+        }
+        if all.len() == 0 { v.col("none", ui.Box { pad: insets(8.0, 8.0, 8.0, 0.0) }) { v => seven.paragraph(mut v, "text", i18n.t(loc, .SourceLandingsNone), .Body, on.third) } }
+        for x in all { landing_row(mut v, look, x.sha, x.title, "${when(x.landed_at)} · ${x.author}", s.past is .Some(past) && past.sha == x.sha, send(.Past(.Some(x.clone())))) }
+    } }
+}
+
+priv fn landing_row<M>(mut v: ui.View<M>, look: seven.Look, key: str, title: str, text: str, open: bool, move msg: M) {
+    let on = look.page
+    seven.press(mut v, look, key, title, row_look(on, open), .Fill, .Fixed(if text.len() > 0 { 44.0 } else { 32.0 }), ui.Box { align: .Center, pad: sides(8.0, 8.0) }, .Some(move msg)) { v, _ =>
+        v.col("words", ui.Box {}) { v =>
+            seven.cut_words(mut v, "title", title, .Body, on.ink)
+            if text.len() > 0 { seven.cut_words(mut v, "text", text, .Meta, on.third) }
+        }
+    }
+}
+
+priv fn repos<M: std.Clone + std.Storable>(mut v: ui.View<M>, look: seven.Look, s: Source, send: fn(move Act) -> M) {
+    let on = look.page
+    v.scroll("repos", ui.Box { h: .Fill }) { v => v.col("rows", ui.Box { pad: insets(8.0, 8.0, 8.0, 24.0) }) { v =>
+        for x in s.repos ?? [] {
+            seven.press(mut v, look, x.name, x.name, row_look(on, x.name == s.repo), .Fill, .Fixed(32.0), ui.Box { gap: 8.0, align: .Center, pad: sides(8.0, 8.0) }, .Some(send(.Repo(x.name.clone())))) { v, _ =>
+                seven.icon(mut v, "sign", if x.hidden { .Lock } else { .Book }, on.third)
+                seven.cut_words(mut v, "name", x.name, .Body, on.ink)
+            }
+        }
+    } }
+}
+
+// -- The bar of the page ---------------------------------------------------------------------
+
+/// Where it is: the folders around it, its name and the function that someone picked. `room` is how wide that may be.
+pub fn page_start<M>(mut v: ui.View<M>, look: seven.Look, s: Source, room: f32, narrow: bool, send: fn(move Act) -> M) {
+    let on = look.page
+    if narrow { seven.icon_button(mut v, look, on, "files", i18n.t(look.locale, .SourceBarFiles), .List, .Some(send(.Drawer(true)))) }
+    let path = if s.file is .Some(file) { file.path.clone() } else if s.folder is .Some(folder) { folder.path.clone() } else { "" }
+    if path.len() == 0 {
+        if s.repo.len() > 0 { v.row("repo", ui.Box { w: .Hug, pad: sides(6.0, 0.0) }) { v => seven.words(mut v, "name", name_of(s.repo), .BodyStrong, on.ink) } }
+        return
+    }
+    let parts = path.split("/")
+    // Folders go first when there is no room for all of them.
+    let first = 0u64
+    let name = if s.note is .Some(note) { note.name.clone() } else { "" }
+    let tail = v.measure_text(parts[parts.len() - 1], seven.Type.BodyStrong.font()) + v.measure_text(name, seven.Type.Code.font()) + 40.0 + if narrow { 32.0 } else { 0.0 }
+    while first + 1 < parts.len() {
+        let wide = tail
+        for i in first..parts.len() - 1 { wide += v.measure_text(parts[i], seven.Type.Body.font()) + 20.0 }
+        if wide <= room { break }
+        first += 1
+    }
+    if first > 0 { v.row("cut", ui.Box { w: .Hug, pad: sides(6.0, 0.0) }) { v => seven.words(mut v, "dots", "…  /", .Body, on.third) } }
+    for i in first..parts.len() - 1 {
+        seven.press(mut v, look, "part/${i}", parts[i], seven.Press { hover: on.hover, pressed: on.pressed, ring: on.ink, radius: 6.0 }, .Hug, .Fixed(24.0), ui.Box { align: .Center, pad: sides(6.0, 6.0) }, .Some(send(.Open(std.text.join(parts[..i + 1].to_vec(), "/"))))) { v, over => seven.words(mut v, "name", parts[i], .Body, if over { on.ink } else { on.second }) }
+        seven.words(mut v, "line/${i}", "/", .Body, on.third)
+    }
+    v.row("name", ui.Box { gap: 10.0, align: .Center, pad: sides(6.0, 8.0) }) { v =>
+        if name.len() > 0 {
+            seven.words(mut v, "file", parts[parts.len() - 1], .BodyStrong, on.ink)
+            seven.cut_words(mut v, "function", name, .Code, on.second)
+        } else { seven.cut_words(mut v, "file", parts[parts.len() - 1], .BodyStrong, on.ink) }
+    }
+}
+
+pub fn page_end<M>(mut v: ui.View<M>, look: seven.Look, s: Source, send: fn(move Act) -> M) {
+    let on = look.page
+    let loc = look.locale
+    if s.past is .Some(_) { seven.button(mut v, look, on, "now", i18n.t(loc, .SourceBarBackToNow), seven.Button { size: .Small }, .Some(send(.Past(.None)))) }
+    if s.file is .Some(file) && file.text.blocks.len() > 0 { seven.icon_button(mut v, look, on, "prose", i18n.t(loc, if file.prose { .SourceBarShowCode } else { .SourceBarShowText }), if file.prose { .Code } else { .Book }, .Some(send(.Prose(!file.prose)))) }
+    if s.sha().len() > 0 { seven.icon_button(mut v, look, on, "link", i18n.t(loc, .SourceBarCopyLink), .Link, .Some(send(.CopyLink))) }
+}

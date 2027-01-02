@@ -19,7 +19,7 @@ Native desktop client in [Blood](https://github.com/anomalyco/blood) (pinned in 
   ```sh
   cd packages/desktop && blood check desktop && blood lint desktop && blood build desktop.main -o app
   ```
-- Drive `./app` against the real local backend (`script/dev-backend.sh app --no-window --one-pixel --inspect-socket /tmp/app.sock`). Film interactive flows in dark mode with `bun script/film.ts`; use `--headless-render <out>.png` only for static visual tweaks.
+- Drive `./app` against the real local backend (`script/dev-backend.sh app --no-window --one-pixel --inspect-socket /tmp/app.sock`). Check with one picture while working, film interactive flows once after the last edit (`bun script/film.ts`, dark mode), and use only a picture (`--headless-render <out>.png`) for small visual changes without an interaction.
 
 ## Conventions
 

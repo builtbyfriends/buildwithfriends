@@ -16,12 +16,12 @@ This repository has **no pull requests** and **no direct GitHub workflows**. Nev
 
 Verification is using the feature, with evidence. Tests, linting, type checks, and builds are not verification. Never merge or hand over work as unverified. If you are blocked, follow the "If blocked" rule in `AGENTS.md`.
 
-- **Desktop**: drive `./app` end-to-end against the real backend (`script/dev-backend.sh`). **Any interactive feature that requires usage (typing, searching, clicking, navigating, creating/editing, streaming, sync/voice) MUST have a dark-mode `.mp4` video** recorded via `bun script/film.ts` — a static PNG of an idle/un-used screen is never valid verification for an interactive feature (see `packages/desktop/AGENTS.md` and `docs/agent-process.md`).
+- **Desktop**: drive `./app` end-to-end against the real backend (`script/dev-backend.sh`). Check with one picture while working. After the last edit, film any interactive feature (typing, searching, clicking, navigating, creating/editing, streaming, sync/voice) **once**, in dark mode, with `bun script/film.ts`. Use only a picture for small visual changes that don't require an interaction (see `packages/desktop/AGENTS.md` and `docs/agent-process.md`).
 - **Services and packages**: send real traffic through the running service and keep the live logs.
 
 To sign in to the app without an inbox, run it on `script/dev-backend.sh`.
 
-Write the changelog entry (section 5) now. Show the user that entry rendered directly as readable prose with embedded pictures and clickable links (never inside a raw code block or text snippet), because it is what the changelog will say, and wait for their sign-off before merging.
+Write the changelog entry (section 5) now. Show the user that entry rendered directly as readable prose with embedded pictures and clickable links (never inside a raw code block or text snippet), because it is what the changelog will say. Don't ask before landing: verify, land, then show the evidence.
 
 ## 3. Proof
 

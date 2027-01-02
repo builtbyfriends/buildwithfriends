@@ -5,7 +5,7 @@ description: Spawn a fresh, zero-context adversarial subagent to review your ver
 
 # Adversarial Verification Review
 
-Use this skill after building and verifying a non-trivial feature, **before** reporting it as verified or landing it.
+Use this skill after building and verifying a non-trivial feature, **before** the final evidence, so that its fixes don't need a second film.
 
 ## Why
 

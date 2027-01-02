@@ -19,9 +19,9 @@ Process rules for agents working in `buildwithfriends`. See [`AGENTS.md`](../AGE
    - Blood: `blood check`, `blood lint`, `blood build desktop.main -o app` (from `packages/desktop`), `packages/voice/tools/check.sh` if voice changed.
    - TS (`packages/{schema,protocol,core,db,client,i18n,terces}`, `services/*`): `bun run check`, `bun run lint:effect-simplifications`, `bun run typecheck:tsc`.
 5. **Verify against the real app / service:**
-   - **Desktop UI:** Drive `./app` against `script/dev-backend.sh app --no-window --one-pixel --inspect-socket /tmp/app.sock`. Record a dark-mode `.mp4` with `bun script/film.ts` for any interactive flow and inspect it with `read_file`. Use `--headless-render <out>.png --frames 2 --show <state>` only for static visual tweaks. Confirm zero `ui.audit_frame_panes` layout violations.
+   - **Desktop UI:** Drive `./app` against `script/dev-backend.sh app --no-window --one-pixel --inspect-socket /tmp/app.sock`. Check with one picture while working. After the last edit, film an interactive flow once in dark mode with `bun script/film.ts` and inspect it with `read_file`. Small visual changes without an interaction need only a picture (`--headless-render <out>.png --frames 2 --show <state>`). Confirm zero `ui.audit_frame_panes` layout violations.
    - **Backend services:** Drive the running service (`script/dev-backend.sh`) with real HTTP/WS/SSE traffic and capture live request/response logs. Prove failure/rejection and concurrency boundaries, not just the happy path.
-   - **Adversarial review:** For non-trivial changes, run `.agents/skills/verify-review/SKILL.md` before calling it done.
+   - **Adversarial review:** For non-trivial changes, run `.agents/skills/verify-review/SKILL.md` before the final evidence.
 6. **Attach proof and land:**
    - Upload evidence with `bun script/proof.ts <file...> --label "<description>"` (or let `bwf land` upload files referenced in the changelog entry).
    - Write the changelog entry (`bwf land --template`) and `Proof:` trailers in the commit message, then run `bwf land`.

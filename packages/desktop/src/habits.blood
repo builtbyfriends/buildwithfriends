@@ -1,0 +1,61 @@
+/// What the person opens, how often and how recently, so that the search can put it first.
+namespace desktop
+
+/// How many things are remembered, and how long until one opening counts half.
+priv const MOST_HABITS: u64 = 200
+priv const HALF_LIFE: f64 = 604_800_000.0
+
+/// One thing that was opened: how much its openings counted at the time of the last one.
+@derive(std.Json, Eq)
+pub struct Habit { key: str, weight: f64, at: i64 }
+
+priv fn Habit.weight_at(x: Habit, now: i64) -> f64 { x.weight * std.f64.exp2(0.0 - std.num.max(now - x.at, 0).to_f64() / HALF_LIFE) }
+
+/// The name under which something is remembered, or nothing for what the search can't open.
+priv fn opened_by(msg: Msg) -> Option<str> {
+    match msg {
+        .Go(place) => .Some(place.clone())
+        .Setting(page) => .Some("setting/${page}")
+        .Issues(.Open(id)) => .Some("issue/${id}")
+        .Issues(.New(_)) => .Some("do/new-issue")
+        .Changes(.Open(id)) => .Some("change/${id}")
+        .NewChat => .Some("do/new-chat")
+        .Update(.Check) => .Some("do/check-updates")
+        .Invite(.Open) => .Some("do/invite")
+        .Theme(.Dark) => .Some("do/dark")
+        .Theme(.Light) => .Some("do/light")
+        .Dev(.Show(tab)) => .Some("dev/${tab.key()}")
+        .Dev(.Bar) => .Some("dev/bar")
+        .Dev(.CopyBuild) => .Some("dev/build")
+        .Sync(.Report) => .Some("dev/report")
+        .Capture(.Take) => .Some("dev/capture")
+        .Capture(.Choose) => .Some("dev/open-capture")
+        .ExportLogs => .Some("dev/logs")
+        _ => .None
+    }
+}
+
+/// Counts what this opens, from the search or from anywhere else in the app.
+pub fn App.count_use(mut s: App, msg: Msg) {
+    let .Some(key) = opened_by(msg) else { return }
+    let now = s.now
+    let weight = 1.0
+    if s.habits.find_index({ x => x.key == key }) is .Some(at) {
+        weight += s.habits[at].weight_at(now)
+        s.habits.retain({ x => x.key != key })
+    }
+    s.habits.push(Habit { key, weight, at: now })
+    if s.habits.len() <= MOST_HABITS { return }
+    let least: u64 = 0
+    for i in 1..s.habits.len() { if s.habits[i].weight_at(now) < s.habits[least].weight_at(now) { least = i } }
+    let gone = s.habits[least].key.clone()
+    s.habits.retain({ x => x.key != gone })
+}
+
+/// How much the person uses what this opens, 0 for never.
+pub fn App.use_of(s: App, msg: Msg) -> f64 {
+    if s.habits.len() == 0 { return 0.0 }
+    let .Some(key) = opened_by(msg) else { return 0.0 }
+    let .Some(at) = s.habits.find_index({ x => x.key == key }) else { return 0.0 }
+    s.habits[at].weight_at(s.now)
+}

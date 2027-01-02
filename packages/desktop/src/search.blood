@@ -35,11 +35,20 @@ pub fn App.find_messages(mut s: App) {
     }
 }
 
-/// What the search finds, in the order of its groups.
+/// What the search finds: first what the person opens most and last, then what fits the words best.
+/// What comes later from the messages and the server stays below, so that nothing moves under the chosen line.
 pub fn App.found(s: App) -> Vec<Found> {
+    let query = std.text.lower(std.text.trim(s.query))
+    let all = by_use(s, s.found_here(query), query)
+    if query.len() >= ENOUGH { s.add_later(mut all, query) }
+    all
+}
+
+/// What fits and is known at once. Of two that fit equally well the earlier one wins, so what the person can do or
+/// go to stands before what people wrote.
+priv fn App.found_here(s: App, query: str) -> Vec<Found> {
     let loc = s.locale
     let all: Vec<Found> = []
-    let query = std.text.lower(std.text.trim(s.query))
     let n = s.chats.len()
     let chats_heading = i18n.t(loc, .SearchGroupChats)
     let pages_heading = i18n.t(loc, .SearchGroupPages)
@@ -50,11 +59,10 @@ pub fn App.found(s: App) -> Vec<Found> {
     let actions_heading = i18n.t(loc, .SearchGroupActions)
     let dev_heading = i18n.t(loc, .SearchGroupDeveloper)
     let settings_heading = i18n.t(loc, .SearchGroupSettings)
-    let messages_heading = i18n.t(loc, .SearchGroupMessages)
-    // Without a word to look for, only the newest ones.
-    for i in 0..(if query.len() == 0 { std.num.min(n, 3) } else { n }) {
-        let chat = s.chats[n - 1 - i]
-        all.push(Found { heading: chats_heading.clone(), label: chat.title.clone(), icon: .Message, does: .Go("chat/${chat.id}") })
+    let changes_heading = i18n.t(loc, .SidebarChanges)
+    if query.len() == 0 {
+        // Without a word to look for, only the newest ones.
+        for i in 0..std.num.min(n, 3) { all.push(chat_found(s.chats[n - 1 - i], chats_heading)) }
     }
     all.push(Found { heading: pages_heading.clone(), label: i18n.t(loc, .SidebarInbox), icon: .Inbox, does: .Go(INBOX_PLACE) })
     if s.has_changes() { all.push(Found { heading: pages_heading.clone(), label: i18n.t(loc, .SidebarChanges), icon: .PullRequest, does: .Go(CHANGES) }) }
@@ -63,26 +71,6 @@ pub fn App.found(s: App) -> Vec<Found> {
     all.push(Found { heading: pages_heading, label: i18n.t(loc, .SidebarSettings), icon: .Settings, does: .Go("Settings") })
     for p in s.server_projects { all.push(Found { heading: projects_heading.clone(), label: p.name.clone(), icon: p.sign(), does: .Go(project_place(p.id)) }) }
     for ch in s.channels { all.push(Found { heading: channels_heading.clone(), label: s.channel_label(ch), detail: if ch.kind is .Voice { i18n.t(loc, .SearchChannelVoice) } else if ch.kind is .Build { i18n.t(loc, .SearchChannelBuild) } else { "" }, icon: channel_icon(ch.kind), does: .Go(channel_place(ch.id)) }) }
-    if query.len() > 0 {
-        for t in s.workspace.threads { all.push(Found { heading: threads_heading.clone(), label: t.title.clone(), icon: .Reply, does: .Go(s.thread_link_to(t.session_id)) }) }
-    }
-    if query.len() > 0 && s.has_issues() {
-        // The one with just this key comes first.
-        let ranked = [x.clone() for x in s.issues.all if std.text.lower(x.key) == query]
-        for x in s.issues.all { if std.text.lower(x.key) != query { ranked.push(x.clone()) } }
-        for x in ranked { if x.archived_at == 0 { all.push(Found { heading: issues_heading.clone(), label: x.title.clone(), detail: x.key.clone(), icon: .Issues, does: .Issues(.Open(x.id.clone())) }) } }
-    }
-    if query.len() > 0 && s.has_changes() {
-        if s.changes.list is .Some(list) {
-            let changes_heading = i18n.t(loc, .SidebarChanges)
-            for x in list.changes {
-                if std.text.contains(std.text.lower("${searched(x)}\n${x.id}"), query) {
-                    let detail = if x.branch.len() > 0 { "${x.author} · ${x.branch}" } else { "${x.author} · ${x.repo}" }
-                    all.push(Found { heading: changes_heading.clone(), label: x.name(), detail, icon: .PullRequest, does: .Changes(.Open(x.id.clone())) })
-                }
-            }
-        }
-    }
     if s.has_issues() { all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .IssuesActionNewIssue), icon: .Add, does: .Issues(.New("")) }) }
     all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .SidebarNewChat), icon: .NewChat, does: .NewChat })
     all.push(Found { heading: actions_heading.clone(), label: i18n.t(loc, .MenuAccountUpdateCheck), icon: .Download, does: .Update(.Check) })
@@ -102,10 +90,63 @@ pub fn App.found(s: App) -> Vec<Found> {
     all.push(Found { heading: dev_heading.clone(), label: i18n.t(loc, .SearchDevSaveCapture), icon: .Download, does: .Capture(.Take) })
     all.push(Found { heading: dev_heading.clone(), label: i18n.t(loc, .SearchDevOpenCapture), icon: .Folder, does: .Capture(.Choose) })
     all.push(Found { heading: dev_heading, label: i18n.t(loc, .SearchDevExportLogs), icon: .Download, does: .ExportLogs })
-    let changes_heading = i18n.t(loc, .SidebarChanges)
-    all.retain({ x => std.text.contains(std.text.lower(x.label), query) || (x.heading == issues_heading && std.text.lower(x.detail).starts_with(query)) || x.heading == changes_heading })
-    if query.len() < ENOUGH { return all }
-    for x in settings_with(query, loc) { all.push(Found { heading: settings_heading.clone(), label: x.label.clone(), detail: setting_page_title(loc, x.page), icon: .Settings, does: .Setting(x.page.clone()) }) }
+    if query.len() >= ENOUGH {
+        for x in settings_with(query, loc) { all.push(Found { heading: settings_heading.clone(), label: x.label.clone(), detail: setting_page_title(loc, x.page), icon: .Settings, does: .Setting(x.page.clone()) }) }
+    }
+    if query.len() > 0 {
+        for i in 0..n { all.push(chat_found(s.chats[n - 1 - i], chats_heading)) }
+        for t in s.workspace.threads { all.push(Found { heading: threads_heading.clone(), label: t.title.clone(), icon: .Reply, does: .Go(s.thread_link_to(t.session_id)) }) }
+    }
+    if query.len() > 0 && s.has_issues() {
+        // The one with just this key comes first.
+        let ranked = [x.clone() for x in s.issues.all if std.text.lower(x.key) == query]
+        for x in s.issues.all { if std.text.lower(x.key) != query { ranked.push(x.clone()) } }
+        for x in ranked { if x.archived_at == 0 { all.push(Found { heading: issues_heading.clone(), label: x.title.clone(), detail: x.key.clone(), icon: .Issues, does: .Issues(.Open(x.id.clone())) }) } }
+    }
+    if query.len() > 0 && s.has_changes() {
+        if s.changes.list is .Some(list) {
+            for x in list.changes {
+                if std.text.contains(std.text.lower("${searched(x)}\n${x.id}"), query) {
+                    let detail = if x.branch.len() > 0 { "${x.author} · ${x.branch}" } else { "${x.author} · ${x.repo}" }
+                    all.push(Found { heading: changes_heading.clone(), label: x.name(), detail, icon: .PullRequest, does: .Changes(.Open(x.id.clone())) })
+                }
+            }
+        }
+    }
+    // A setting or a change can fit by more than its name.
+    all.retain({ x => x.heading == settings_heading || x.heading == changes_heading || (x.heading == issues_heading && std.text.lower(x.detail).starts_with(query)) || std.text.contains(std.text.lower(x.label), query) })
+    all
+}
+
+priv fn chat_found(chat: Chat, heading: str) -> Found { Found { heading: heading.clone(), label: chat.title.clone(), icon: .Message, does: .Go("chat/${chat.id}") } }
+
+/// How well a line fits the words, 0 is best: all of it, its start, the start of a word, inside a word, or only by something else.
+priv fn fit(x: Found, query: str) -> u64 {
+    let label = std.text.lower(x.label)
+    if label == query || (x.does is .Issues(_) && std.text.lower(x.detail) == query) { return 0 }
+    if label.starts_with(query) { return 1 }
+    if label.contains(" ${query}") { return 2 }
+    if label.contains(query) { 3 } else { 4 }
+}
+
+/// A group stands where its best line belongs, and the lines in it follow the same order.
+priv fn by_use(s: App, move lines: Vec<Found>, query: str) -> Vec<Found> {
+    let order: Vec<(f64, u64, u64)> = []
+    for i in 0..lines.len() { order.push((s.use_of(lines[i].does), fit(lines[i], query), i)) }
+    order.sort_by({ a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
+    let groups: Vec<str> = []
+    for x in order { if !has(groups, lines[x.2].heading) { groups.push(lines[x.2].heading.clone()) } }
+    let out: Vec<Found> = []
+    for group in groups {
+        for x in order { if lines[x.2].heading == group { out.push(lines[x.2].clone()) } }
+    }
+    out
+}
+
+/// Messages on this machine, and what the server finds.
+priv fn App.add_later(s: App, mut all: Vec<Found>, query: str) {
+    let loc = s.locale
+    let messages_heading = i18n.t(loc, .SearchGroupMessages)
     for x in s.found_messages {
         let .Some(at) = s.channels.find_index({ c => c.id == x.channel }) else { continue }
         all.push(Found { heading: messages_heading.clone(), label: around(x.text, query), detail: i18n.fmt(loc, .SearchMessageInChannel, [("name", x.name.clone()), ("channel", s.channels[at].name.clone())]), icon: .Message, does: .Message { place: channel_place(x.channel), id: x.id.clone() } })
@@ -176,7 +217,6 @@ pub fn App.found(s: App) -> Vec<Found> {
         }
         all.push(Found { heading, label, detail, icon, does })
     }
-    all
 }
 
 /// One line of a message with the words that were looked for near its start.

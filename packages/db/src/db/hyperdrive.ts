@@ -99,6 +99,8 @@ export const storeLayer = (connectionString: string) =>
         listTenantIDsByGitHubInstallation: (installationID) =>
           Effect.flatMap(ensureStore(), (s) => s.listTenantIDsByGitHubInstallation(installationID)),
         addGitHubInstallations: (input) => Effect.flatMap(ensureStore(), (s) => s.addGitHubInstallations(input)),
+        chooseGitHubRepositories: (tenantID, installationID, choice) =>
+          Effect.flatMap(ensureStore(), (s) => s.chooseGitHubRepositories(tenantID, installationID, choice)),
         removeGitHubInstallation: (tenantID, installationID) =>
           Effect.flatMap(ensureStore(), (s) => s.removeGitHubInstallation(tenantID, installationID)),
         getBraidSource: (tenantID) => Effect.flatMap(ensureStore(), (s) => s.getBraidSource(tenantID)),

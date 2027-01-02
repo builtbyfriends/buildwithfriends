@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import type { SQLQueryBindings } from "bun:sqlite"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { GitHub } from "@bwf/schema/github"
 import { gitRepository, gitTarget, signGitRequest } from "../src/git-gateway.js"
 import { AppSandboxDO } from "../src/index.js"
@@ -251,5 +251,41 @@ describe("git in the sandbox", () => {
     expect(
       await signGitRequest(apiRequest, { GITHUB_APP_ID: "1", GITHUB_APP_PRIVATE_KEY: "key" }, { installations: [] }),
     ).toBe(apiRequest)
+  })
+
+  test("signs only for the repositories that the space chose, in the account that they were chosen from", async () => {
+    const { privateKey } = await crypto.subtle.generateKey(
+      { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+      true,
+      ["sign", "verify"],
+    )
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey)).toBase64()
+    const env = {
+      GITHUB_APP_ID: "1",
+      GITHUB_APP_PRIVATE_KEY: `-----BEGIN PRIVATE KEY-----\n${der}\n-----END PRIVATE KEY-----`,
+    }
+    const github = spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(
+        async (input: RequestInfo | URL) =>
+          String(input instanceof Request ? input.url : input).endsWith("/access_tokens")
+            ? Response.json({ token: "ghs_chosen", expires_at: "2099-01-01T00:00:00Z" }, { status: 201 })
+            : Response.json({ id: 21 }),
+        { preconnect: () => undefined },
+      ),
+    )
+    const signs = async (name: string, installation: number) => {
+      const request = new Request(`https://github.com/picky/${name}.git/info/refs?service=git-upload-pack`)
+      const repositories = [
+        {
+          installation: GitHub.InstallationID.make(installation),
+          name: GitHub.RepositoryName.make("Picky/App"),
+        },
+      ]
+      return (await signGitRequest(request, env, { installations: [], repositories })) !== request
+    }
+    expect(await signs("app", 21)).toBe(true)
+    expect(await signs("secret", 21)).toBe(false)
+    expect(await signs("app", 22)).toBe(false)
+    github.mockRestore()
   })
 })

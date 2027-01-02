@@ -45,7 +45,7 @@ const ExecPayload = Schema.Struct({
 })
 
 export const GitConfig = Schema.Struct({
-  installations: Schema.Array(GitHub.InstallationID),
+  ...GitHub.Access.fields,
   repo: Schema.NullOr(GitHub.RepositoryName),
   branch: Schema.optional(Schema.String.check(Schema.isNonEmpty())),
   baseBranch: Schema.optional(Schema.String.check(Schema.isNonEmpty())),

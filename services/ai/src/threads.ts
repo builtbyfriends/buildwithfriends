@@ -1,5 +1,6 @@
 import { AgentSandbox } from "@bwf/core/sandbox/provider"
 import { SocialInternalPaths, socialInternalUrl } from "@bwf/protocol/internal/do-rpc"
+import { GitHub } from "@bwf/schema/github"
 import { Project } from "@bwf/schema/project"
 import type { Tenant } from "@bwf/schema/tenant"
 import type { Plugin } from "@opencode/plugin/effect"
@@ -53,6 +54,7 @@ const SessionMetadataSchema = Schema.Struct({
   bwfProjectRepo: Schema.optional(Schema.String),
   bwfProjectInstructions: Schema.optional(Schema.String),
   bwfGitHubInstallations: Schema.optional(Schema.Array(Schema.Number)),
+  bwfGitHubRepositories: GitHub.Access.fields.repositories,
   bwfThreadID: Schema.optional(Schema.String),
   bwfThreadMode: Schema.optional(Schema.Literals(["coding", "readonly"])),
   bwfThreadBranch: Schema.optional(Schema.String),
@@ -70,6 +72,7 @@ export interface WorkspaceGitConfig {
   readonly branch?: string
   readonly baseBranch?: string
   readonly installations: ReadonlyArray<number>
+  readonly repositories?: GitHub.Access["repositories"]
 }
 
 export interface ThreadToolDeps {
@@ -111,6 +114,7 @@ export interface StartProjectThreadInput {
   readonly repo?: string
   readonly instructions?: string
   readonly installations?: ReadonlyArray<number>
+  readonly repositories?: GitHub.Access["repositories"]
   /** Optional server-attested Tier 2 user messages to preserve inside a Coordinator `<relay>`. */
   readonly cited?: ReadonlyArray<CitedUserMessage>
 }
@@ -149,6 +153,7 @@ export function startProjectThread(
         ? {
             repo: input.repo,
             installations: input.installations ?? [],
+            repositories: input.repositories,
             ...(branch === undefined ? null : { branch }),
             ...(input.baseBranch === undefined ? null : { baseBranch: input.baseBranch }),
           }
@@ -275,6 +280,7 @@ export function registerThreadTools(ctx: CoordinatorContext, editor: ToolAdder, 
             repo: Option.isSome(meta) ? meta.value.bwfProjectRepo : undefined,
             instructions: Option.isSome(meta) ? meta.value.bwfProjectInstructions : undefined,
             installations: Option.isSome(meta) ? meta.value.bwfGitHubInstallations : undefined,
+            repositories: Option.isSome(meta) ? meta.value.bwfGitHubRepositories : undefined,
           },
           {
             generateNonce: deps.generateNonce,

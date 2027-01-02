@@ -140,6 +140,7 @@ describe("Projects & Coordinator session lifecycle", () => {
       projectName: "Core App",
       instructions: "Always run bun test before opening a PR.",
       installations: [],
+      repositories: [],
     })
 
     // Duplicate slug after coordinator is bound returns 409 Conflict.
@@ -196,6 +197,7 @@ describe("Projects & Coordinator session lifecycle", () => {
       projectName: "Core Platform",
       instructions: "Prefer small PRs.",
       installations: [],
+      repositories: [],
     })
 
     const deletedRes = await api(`/api/tenants/${tenant.id}/projects/${created.id}`, "DELETE", "tok_alice")

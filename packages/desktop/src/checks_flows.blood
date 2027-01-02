@@ -577,6 +577,21 @@ priv fn check_44() {
     let p_side = desktop.ProjectInfo { id: "prj_side", tenant_id: "ten_side", slug: "arcade", name: "Arcade", coordinator_session_id: "ses_side" }
     hears(mut w, mut s, [.Gateway { turn: s.gateway_turn, tokens: tok, news: .Projects { tenant_id: "ten_side", projects: [p_side] } }])
     assert s.place == "project/prj_side" && sees(w, "Arcade")
+
+    // The GitHub page waits for the sign-in, which comes a moment after the window.
+    let signed = std.mem.replace(mut s.multiplayer.tokens, desktop.Tokens {})
+    let _ = desktop.on(mut s, .GitHub(.Show), ui.Cmds.new<desktop.Msg>())
+    let _ = std.mem.replace(mut s.gateway_asks, [])
+    s.look_at_github()
+    assert s.gateway_asks.len() == 0
+    s.multiplayer.tokens = signed
+    s.look_at_github()
+    assert s.gateway_asks.len() == 1 && s.gateway_asks[0] is .GitHub { op: .Look, .. }
+
+    // Without an account, its changes go too.
+    let _ = std.mem.replace(mut s.multiplayer.queue, [])
+    s.hear_github(.Gone)
+    assert s.multiplayer.queue.any({ x => x.action == "changes_refresh" })
 }
 
 /// An update that installs by itself waits for the app to ask for it. One that doesn't waits for the person.

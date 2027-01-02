@@ -1157,6 +1157,24 @@ export const layer = (db: PostgresDb) =>
           return rows.map(toInstallation)
         }),
 
+      chooseGitHubRepositories: (tenantID, installationID, choice) =>
+        Effect.promise(async () => {
+          const [row] = await db
+            .update(TenantGitHubInstallationTable)
+            .set({
+              all_repositories: choice.allRepositories,
+              repositories: choice.allRepositories ? [] : [...choice.repositories],
+            })
+            .where(
+              and(
+                eq(TenantGitHubInstallationTable.tenant_id, tenantID),
+                eq(TenantGitHubInstallationTable.installation_id, installationID),
+              ),
+            )
+            .returning()
+          return row && toInstallation(row)
+        }),
+
       removeGitHubInstallation: (tenantID, installationID) =>
         Effect.promise(async () => {
           const rows = await db
@@ -1753,6 +1771,8 @@ function toInstallation(row: typeof TenantGitHubInstallationTable.$inferSelect) 
     account: row.account,
     accountType: row.account_type,
     createdAt: row.created_at,
+    allRepositories: row.all_repositories,
+    repositories: row.repositories,
   })
 }
 
